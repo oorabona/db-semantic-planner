@@ -25,6 +25,7 @@ import {
 	max,
 	min,
 	NotYetSupportedError,
+	nqlRaw,
 	op,
 	outerRef,
 	param,
@@ -3306,6 +3307,56 @@ test.each(['direct', 'worker'] as const)(
 			expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
 				{ id: 1, amount: 3 },
 				{ id: 2, amount: 7 },
+			]);
+		} finally {
+			await fixture.dispose();
+		}
+	},
+);
+
+test.each(['direct', 'worker'] as const)(
+	'rolls back standalone NQL writes on a %s connection',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) =>
+			database.exec(`
+			CREATE TABLE employees (id INT PRIMARY KEY, code TEXT NOT NULL UNIQUE ON CONFLICT FAIL);
+			INSERT INTO employees VALUES (3, 'taken');
+		`),
+		);
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					code: { type: 'text', unique: true },
+				},
+			}),
+			adapter: fixture.adapter,
+		});
+		const unchanged = [{ id: 3, code: 'taken' }];
+		const fail = (scope: typeof orm, returning: string) =>
+			scope.nql`insert into employees values (id = 1, code = 'ok'), (id = 2, code = 'taken')
+				${nqlRaw(returning)}`.all();
+		try {
+			for (const returning of ['', '| select id, code']) {
+				await expect(fail(orm, returning)).rejects.toThrow(
+					'UNIQUE constraint failed: employees.code',
+				);
+				expect(await orm.select('employees').orderBy('id').all()).toStrictEqual(
+					unchanged,
+				);
+			}
+			await orm.transaction(async (tx) => {
+				await expect(fail(tx, '| select id, code')).rejects.toThrow(
+					'UNIQUE constraint failed: employees.code',
+				);
+				expect(await tx.select('employees').orderBy('id').all()).toStrictEqual(
+					unchanged,
+				);
+				await tx.nql`insert into employees set id = 4, code = 'next'`.run();
+			});
+			expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+				{ id: 3, code: 'taken' },
+				{ id: 4, code: 'next' },
 			]);
 		} finally {
 			await fixture.dispose();

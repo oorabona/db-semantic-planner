@@ -115,7 +115,7 @@ Each operator transforms the query progressively. The final result compiles to a
 
 ## SQLite Compatibility
 
-The private SQLite workspace adapter supports NQL reads with the same typed schema as a fluent query.
+The private SQLite workspace adapter supports NQL reads and standalone writes with the same typed schema as a fluent query.
 
 | NQL form | SQLite behavior |
 |----------|-----------------|
@@ -125,7 +125,8 @@ The private SQLite workspace adapter supports NQL reads with the same typed sche
 | Decimal comparisons in the documented `CASE` and mixed computed `WHERE` examples, JSON extraction or a literal in a projected field, and a flat include with a per-parent limit | Refused. The integer `CASE` and the correlated comparison of two declared decimal columns are supported. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
-| Mutations, mutation bindings and read snapshots | Refused before a query or transaction begins. |
+| Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |
+| Writes from query sources, mutation programs and read snapshots | Refused before a query or transaction begins. |
 | Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
 | `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
 | `FOR SHARE` | Refused. SQLite cannot acquire two writer locks for concurrent shared reads of the same row. |
@@ -1748,7 +1749,7 @@ WHERE products.sku = $2
 ```
 </details>
 
-An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. Text in single quotes is always a string value, never a column: `salary + '5'` adds 5, and `salary + bonus` (no quotes) adds the column `bonus`.
+An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. Text in single quotes is always a string value, never a column: `salary + '5'` adds 5, and `salary + bonus` (no quotes) adds the column `bonus`. Computed assignments in NQL are not yet available on SQLite.
 
 ```nql
 update products set price = price * 1.1, name = upper(name) where stock > 0!
@@ -1862,7 +1863,7 @@ insert into categories set name = 'Toys', slug = 'toys' \
   | set name = 'Sports', slug = 'sports'!
 ```
 
-Both produce a single `INSERT ... VALUES (...), (...)` statement. If rows have different columns, missing ones are normalized to NULL.
+Both produce a single `INSERT ... VALUES (...), (...)` statement. On PostgreSQL, an omitted field takes the column's default. On SQLite, use the same fields in each row.
 
 ### TypeScript Tag Mutations
 
@@ -1872,7 +1873,8 @@ When NQL is used through the TypeScript `orm.nql` tag, final mutation statements
 |--------|-------------------|
 | `.dump()` | Compiles only. Returns mutation SQL, `params`, intent, and metadata without executing or firing hooks. |
 | `.run()` | Executes the query or mutation and discards returned rows. Mutation hooks run. |
-| `.all()` | Executes the query or mutation. For mutations with `| select ...`, returned rows flow through `afterMutation` hooks; mutations without `RETURNING` return no rows from PostgreSQL. |
+| `.all()` | Executes the query or mutation. For mutations with `| select ...`, returned rows flow through `afterMutation` hooks. Mutations without `RETURNING` return an empty list. |
+| `.first()` | Executes the entire mutation and returns the first available result row or `null`. |
 
 The `| select` that ends a mutation returns columns of the written rows, renamed with `as` if needed. An expression there, `distinct` or a relation's `.*` is refused before the write is sent. As in a read, a later `select` replaces an earlier one. To compute something from the written rows, bind them and read the binding. A read of a binding has limits of its own, and its error names what it refuses:
 
