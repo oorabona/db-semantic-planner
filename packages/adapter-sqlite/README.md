@@ -1050,6 +1050,39 @@ try {
 }
 ```
 
+## Include a hierarchy
+
+Use a recursive `.include()` on a declared self-reference to read an ancestor
+chain or a descendant tree in one statement. The parent and referenced keys
+must be matching signed integers or binary text. The traversal honors default
+filters and the relation's depth bound. Use `maxDepth` to set the bound on a
+call. Use `.all()` or `.first()` to read the hydrated result, and fetch a
+sibling JOIN include in a separate typed read.
+
+```js
+import { createOrm, eq, ref, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`CREATE TABLE categories (id INTEGER PRIMARY KEY, "parentId" INTEGER);
+    INSERT INTO categories VALUES (1, NULL), (2, 1), (3, 1), (4, 2);`);
+  const definition = schema({ categories: {
+    id: { type: 'integer', primaryKey: true },
+    parentId: ref('categories', { nullable: true, roles: { parent: 'parent', children: 'children' } }),
+  } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.select('categories').columns(['id']).where(eq('id', 1))
+    .include('children', {
+      recursive: true, direction: 'descendants', maxDepth: 1, flat: true, omitSelf: true,
+      select: { type: 'fields', fields: ['id'] },
+    }).all();
+  console.log(JSON.stringify(rows)); // [{"id":1,"children":[{"id":2,"depth":1},{"id":3,"depth":1}]}]
+} finally {
+  database.close();
+}
+```
+
 ## Combine reads
 
 Combine reads issued in the same ORM scope, including the same transaction
@@ -1408,7 +1441,8 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Authored `orm.recursive()` reads | `WITH RECURSIVE` with a caller-provided anchor and step | Native recursive UNION or UNION ALL with one direct recursive input, typed positional outputs and an optional int32 depth bound | Available for admitted arms and receivers |
 | Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads |
 | To-one LATERAL hint with equivalent JOIN output | LEFT JOIN LATERAL with dotted fields | LEFT JOIN preserves the root and dotted fields. A zero limit produces a null child | Available for equivalent to-one requests |
-| Many-to-many, authored `where` inside a JSON include, or recursive include | Shape-specific relation contracts and diagnostics | Many-to-many and authored JSON predicates use the shared refusals. Recursive include requires recursive path compilation | Not yet |
+| Recursive `.include()` on a self-reference | Correlated recursive CTE with an array of visited keys | Correlated recursive CTE with exact integer or binary text keys and typed JSON rows | Available in top-level typed `.all()` and `.first()` reads |
+| Many-to-many or authored `where` inside a JSON include | Shape-specific relation contracts and diagnostics | Shared refusals | Not yet |
 | DISTINCT or DISTINCT ON with an include | PostgreSQL applies its own strategy and projection rules | `DISTINCT` with an include planned as JOIN uses the shared invalid-operation error. `DISTINCT ON` and `DISTINCT` with other include strategies report `DISTINCT with an include` | Not yet |
 | Include in a set-operation arm | PostgreSQL applies its own arm projection rules | `Include in a set-operation arm` | Not yet |
 | Include in a named read producer or receiver | PostgreSQL applies its own binding and projection rules | `Include in a named read` | Not yet |

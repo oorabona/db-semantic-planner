@@ -19,6 +19,7 @@ import {
 	integerNode,
 	nullConstNode,
 	sqlColumnRef,
+	sqlResTarget,
 } from '../ast-helpers.js';
 import type { CompilerContext } from '../handlers/types.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
@@ -72,9 +73,11 @@ export interface RecursiveCteConfig {
 	correlation?: { readonly seed: Node; readonly rootId: Node };
 	/** Internal names allocated by correlated includes; standalone SQL stays unchanged. */
 	internalNames?: {
+		anchor?: SqlIdentifier;
 		node: SqlIdentifier;
 		depth: SqlIdentifier;
 		visited: SqlIdentifier;
+		columns?: ReadonlyMap<SqlIdentifier, SqlIdentifier>;
 	};
 	/** Compiler context */
 	ctx: CompilerContext;
@@ -156,8 +159,12 @@ export function buildRecursiveCte(config: RecursiveCteConfig): {
 	const dbPk = pkColumn;
 	const dbFk = fkColumn;
 	const innerAlias = config.internalNames?.node ?? queryLocal('__n');
+	const anchorAlias = config.internalNames?.anchor ?? innerAlias;
 	const depthName = config.internalNames?.depth ?? queryLocal('__depth');
 	const visitedName = config.internalNames?.visited ?? queryLocal('__visited');
+	const columnNames = config.internalNames?.columns;
+	const cycle =
+		config.correlation && ctx.compilerDialect?.recursiveIncludeCycle;
 
 	// Ancestor joins read the parent key from the preceding CTE row.
 	const traversalColumns = isAncestors
@@ -165,17 +172,24 @@ export function buildRecursiveCte(config: RecursiveCteConfig): {
 		: selectColumns;
 
 	// Build anchor target list
-	const anchorTargets: Node[] = buildTargetList(traversalColumns, innerAlias, {
+	const anchorTargets: Node[] = buildTargetList(traversalColumns, anchorAlias, {
 		isAnchor: true,
 		depthName,
 		visitedName,
 		trackPath,
 		pkColumn: dbPk,
 		usePg14Cycle,
+		...(columnNames && { columnNames }),
+		...(cycle && {
+			visitedValue: cycle.seed(
+				sqlColumnRef(dbPk, anchorAlias),
+				config.correlation?.rootId,
+			),
+		}),
 	});
 
 	// Correlated includes retain the root in their visited ids, but seed only neighbours.
-	if (config.correlation) {
+	if (config.correlation && !cycle) {
 		const visited = anchorTargets.find(
 			(target) =>
 				'ResTarget' in target && target.ResTarget?.name === visitedName,
@@ -186,7 +200,7 @@ export function buildRecursiveCte(config: RecursiveCteConfig): {
 					A_ArrayExpr: {
 						elements: [
 							config.correlation.rootId,
-							sqlColumnRef(dbPk, innerAlias),
+							sqlColumnRef(dbPk, anchorAlias),
 						],
 					},
 				},
@@ -197,27 +211,27 @@ export function buildRecursiveCte(config: RecursiveCteConfig): {
 	const structuralAnchorWhere = config.correlation
 		? andExpr(
 				eqExpr(
-					sqlColumnRef(isAncestors ? dbPk : dbFk, innerAlias),
+					sqlColumnRef(isAncestors ? dbPk : dbFk, anchorAlias),
 					config.correlation.seed,
 				),
 				{
 					A_Expr: {
 						kind: 'AEXPR_DISTINCT',
 						name: [{ String: { sval: '=' } }],
-						lexpr: sqlColumnRef(dbPk, innerAlias),
+						lexpr: sqlColumnRef(dbPk, anchorAlias),
 						rexpr: config.correlation.rootId,
 					},
 				},
 				{
 					NullTest: {
-						arg: sqlColumnRef(dbPk, innerAlias),
+						arg: sqlColumnRef(dbPk, anchorAlias),
 						nulltesttype: 'IS_NOT_NULL',
 					},
 				},
 			)
 		: config.anchor.mode === 'correlated'
 			? buildAnchorWhere(
-					innerAlias,
+					anchorAlias,
 					config.anchor.outerAlias,
 					dbPk,
 					dbFk,
@@ -239,11 +253,15 @@ export function buildRecursiveCte(config: RecursiveCteConfig): {
 					...(ctx.schema && { schemaname: ctx.schema }),
 					inh: true,
 					relpersistence: 'p',
-					alias: { aliasname: innerAlias },
+					alias: { aliasname: anchorAlias },
 				},
 			},
 		],
 		...(anchorWhere !== undefined && { whereClause: anchorWhere }),
+	};
+	const stepCycle = cycle && {
+		visited: sqlColumnRef(visitedName, cteAlias),
+		key: sqlColumnRef(dbPk, innerAlias),
 	};
 
 	// Build recursive target list
@@ -258,6 +276,11 @@ export function buildRecursiveCte(config: RecursiveCteConfig): {
 			pkColumn: dbPk,
 			cteAlias,
 			usePg14Cycle,
+			...(columnNames && { columnNames }),
+			...(cycle &&
+				stepCycle && {
+					visitedValue: cycle.append(stepCycle.visited, stepCycle.key),
+				}),
 		},
 	);
 
@@ -270,6 +293,9 @@ export function buildRecursiveCte(config: RecursiveCteConfig): {
 		usePg14Cycle,
 		depthName,
 		visitedName,
+		cycle && stepCycle
+			? cycle.allows(stepCycle.visited, stepCycle.key)
+			: undefined,
 	);
 
 	// Build recursive JOIN condition
@@ -281,6 +307,7 @@ export function buildRecursiveCte(config: RecursiveCteConfig): {
 		dbFk,
 		isAncestors,
 		ctx,
+		columnNames,
 	);
 
 	// Build recursive SELECT
@@ -337,6 +364,8 @@ function buildTargetList(
 		isAnchor: boolean;
 		depthName?: SqlIdentifier;
 		visitedName?: SqlIdentifier;
+		visitedValue?: Node;
+		columnNames?: ReadonlyMap<SqlIdentifier, SqlIdentifier>;
 		trackPath: boolean;
 		pkColumn: SqlIdentifier;
 		cteAlias?: SqlIdentifier;
@@ -355,7 +384,7 @@ function buildTargetList(
 						fields: [{ String: { sval: alias } }, { String: { sval: dbCol } }],
 					},
 				},
-				name: dbCol,
+				name: options.columnNames?.get(dbCol) ?? dbCol,
 			},
 		});
 	}
@@ -388,8 +417,9 @@ function buildTargetList(
 		});
 	}
 
-	// Add __visited for array-based cycle detection
-	if (!options.usePg14Cycle) {
+	if (options.visitedValue) {
+		targets.push(sqlResTarget(options.visitedValue, options.visitedName));
+	} else if (!options.usePg14Cycle) {
 		const visited = buildCycleDetection(
 			alias,
 			options.pkColumn,
@@ -492,6 +522,7 @@ function buildRecursiveWhere(
 	usePg14Cycle: boolean,
 	depthName: SqlIdentifier = queryLocal('__depth'),
 	visitedName: SqlIdentifier = queryLocal('__visited'),
+	cyclePredicate?: Node,
 ): Node {
 	const conditions: Node[] = [
 		// __depth < maxDepth
@@ -509,8 +540,9 @@ function buildRecursiveWhere(
 		),
 	];
 
-	// Add the filter for array-based cycle detection
-	if (!usePg14Cycle) {
+	if (cyclePredicate) {
+		conditions.push(cyclePredicate);
+	} else if (!usePg14Cycle) {
 		conditions.push({
 			A_Expr: {
 				kind: 'AEXPR_OP_ALL',
@@ -558,46 +590,14 @@ function buildRecursiveJoin(
 	fkColumn: SqlIdentifier,
 	isAncestors: boolean,
 	ctx: CompilerContext,
+	columnNames?: ReadonlyMap<SqlIdentifier, SqlIdentifier>,
 ): Node {
-	const joinCondition = isAncestors
-		? // Ancestors: inner.pk = cte.fk (traverse up)
-			eqExpr(
-				{
-					ColumnRef: {
-						fields: [
-							{ String: { sval: innerAlias } },
-							{ String: { sval: pkColumn } },
-						],
-					},
-				},
-				{
-					ColumnRef: {
-						fields: [
-							{ String: { sval: cteAlias } },
-							{ String: { sval: fkColumn } },
-						],
-					},
-				},
-			)
-		: // Descendants: inner.fk = cte.pk (traverse down)
-			eqExpr(
-				{
-					ColumnRef: {
-						fields: [
-							{ String: { sval: innerAlias } },
-							{ String: { sval: fkColumn } },
-						],
-					},
-				},
-				{
-					ColumnRef: {
-						fields: [
-							{ String: { sval: cteAlias } },
-							{ String: { sval: pkColumn } },
-						],
-					},
-				},
-			);
+	const scanKey = isAncestors ? pkColumn : fkColumn;
+	const priorKey = isAncestors ? fkColumn : pkColumn;
+	const joinCondition = eqExpr(
+		sqlColumnRef(scanKey, innerAlias),
+		sqlColumnRef(columnNames?.get(priorKey) ?? priorKey, cteAlias),
+	);
 
 	return {
 		JoinExpr: {
