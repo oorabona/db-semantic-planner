@@ -27,6 +27,34 @@ export type SqliteTableWrite =
 	  };
 
 type IndexDefinition = { name: string; tbl_name: string; sql: string | null };
+type IndexMetadata = {
+	type: string | null;
+	name: string | null;
+	tbl_name: string | null;
+	sql: string | null;
+};
+
+// An SQLite authorizer may substitute NULL for catalogue fields.
+const unreadIndex =
+	"type IS NULL OR (type = 'index' AND (name IS NULL OR tbl_name IS NULL))";
+
+function requireReadableIndexes<Row extends IndexMetadata>(
+	rows: readonly Row[],
+	context: string,
+): asserts rows is readonly (Row & IndexDefinition & { type: string })[] {
+	if (
+		rows.some(
+			({ type, name, tbl_name, sql }) =>
+				type === null ||
+				name === null ||
+				tbl_name === null ||
+				(type === 'index' &&
+					sql === null &&
+					!name.startsWith('sqlite_autoindex_')),
+		)
+	)
+		throw new Error(`SQLite could not read the index catalogue ${context}.`);
+}
 
 function mainAddress(name: string): string {
 	return `"main".${quoteIdentifier(name)}`;
@@ -59,32 +87,30 @@ export function listTableIndexes(
 	const rows = prepareSqliteMetadata(
 		database,
 		`
-		SELECT i.rowid AS entry, i.name, t.name AS tbl_name, i.sql
-		FROM main.sqlite_schema AS t LEFT JOIN main.sqlite_schema AS i
-			ON i.type = 'index' AND i.tbl_name = t.name AND (? IS NULL OR glob(?, i.name))
-		WHERE t.type = 'table' AND t.rootpage > 0 AND t.name = ? COLLATE NOCASE
-		ORDER BY i.name
+		SELECT type, name, tbl_name, sql, rootpage FROM main.sqlite_schema
+		WHERE ${unreadIndex} OR name IS NULL
+			OR (type = 'table' AND name = ? COLLATE NOCASE)
+			OR (type = 'index' AND tbl_name = ? COLLATE NOCASE AND (? IS NULL OR glob(?, name)))
+		ORDER BY name
 	`,
-	).all(glob, glob, table) as (Omit<IndexDefinition, 'name'> & {
-		entry: number | null;
-		name: string | null;
+	).all(table, table, glob, glob) as unknown as readonly (IndexMetadata & {
+		rootpage: number | null;
 	})[];
-	if (rows.length === 0 || sqliteName(table).startsWith('sqlite_'))
+	const context = `on ${quoteIdentifier(table)}`;
+	requireReadableIndexes(rows, context);
+	const owner = rows.find(({ type }) => type === 'table');
+	if (owner?.rootpage === null)
+		throw new Error(`SQLite could not read the table catalogue ${context}.`);
+	if (!owner?.rootpage || sqliteName(table).startsWith('sqlite_'))
 		throw new Error(
 			`SQLite could not identify an ordinary main table named ${quoteIdentifier(table)}.`,
 		);
-	return rows.flatMap(({ entry, name, tbl_name, sql }) => {
-		if (entry === null) return [];
-		if (
-			name === null ||
-			(sql === null && !name.startsWith('sqlite_autoindex_'))
-		)
-			throw new Error(
-				`SQLite could not read an index definition on ${quoteIdentifier(table)}.`,
-			);
+	return rows.flatMap((row) => {
+		if (row.type !== 'index') return [];
+		const { name, sql } = row;
 		return [
 			{
-				id: indexId({ name, tbl_name, sql }),
+				id: indexId(row),
 				name,
 				definition: sql ?? '',
 				unique: sql === null || isUniqueIndex(sql),
@@ -98,13 +124,16 @@ function findIndex(
 	database: DatabaseSync,
 	name: string,
 ): IndexDefinition | undefined {
-	return prepareSqliteMetadata(
+	const rows = prepareSqliteMetadata(
 		database,
 		`
-		SELECT name, tbl_name, sql FROM main.sqlite_schema
-		WHERE type = 'index' AND name = ? COLLATE NOCASE
+		SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+		WHERE (${unreadIndex}) OR (type = 'index' AND name = ? COLLATE NOCASE)
 	`,
-	).get(name) as IndexDefinition | undefined;
+	).all(name) as unknown as readonly IndexMetadata[];
+	const context = `for ${quoteIdentifier(name)}`;
+	requireReadableIndexes(rows, context);
+	return rows[0];
 }
 
 export function tableIndexExists(
@@ -158,10 +187,14 @@ export function tableStorageBytes(
 	const occupied = prepareSqliteMetadata(
 		database,
 		`
-		SELECT 'main' AS database FROM main.sqlite_schema WHERE name = 'dbstat' COLLATE NOCASE AND type IN ('table', 'view')
-		UNION ALL SELECT 'temp' FROM temp.sqlite_schema WHERE name = 'dbstat' COLLATE NOCASE AND type IN ('table', 'view')
+		SELECT 'main' AS database, name, type FROM main.sqlite_schema
+		WHERE name IS NULL OR type IS NULL OR (name = 'dbstat' COLLATE NOCASE AND type IN ('table', 'view'))
+		UNION ALL SELECT 'temp', name, type FROM temp.sqlite_schema
+		WHERE name IS NULL OR type IS NULL OR (name = 'dbstat' COLLATE NOCASE AND type IN ('table', 'view'))
 	`,
 	).all();
+	if (occupied.some(({ name, type }) => name === null || type === null))
+		throw new Error('SQLite could not read the DBSTAT catalogue address.');
 	if (occupied.length === 2)
 		throw new Error(
 			'SQLite storageSize() requires DBSTAT. Rename the dbstat table or view in main or temp.',
@@ -173,7 +206,8 @@ export function tableStorageBytes(
 		bytes = prepareSqliteMetadata(
 			database,
 			`
-			SELECT sum(pgsize) AS bytes FROM ${address}('main', 1)
+			SELECT CASE WHEN EXISTS (SELECT 1 FROM main.sqlite_schema WHERE ${unreadIndex})
+				THEN NULL ELSE sum(pgsize) END AS bytes FROM ${address}('main', 1)
 			WHERE name = ? OR name IN
 				(SELECT name FROM main.sqlite_schema WHERE type = 'index' AND tbl_name = ?)
 		`,
@@ -268,17 +302,29 @@ function truncate(
 ): void {
 	deleteDependencies(database, table);
 	database.exec(`DELETE FROM ${mainAddress(table)}`);
-	if (
-		restartIdentity &&
-		prepareSqliteMetadata(
-			database,
-			"SELECT 1 FROM main.sqlite_schema WHERE name = 'sqlite_sequence' AND type = 'table'",
-		).get()
-	)
-		prepareSqliteMetadata(
-			database,
-			'DELETE FROM main.sqlite_sequence WHERE name = ?',
-		).run(table);
+	if (!restartIdentity) return;
+	const tables = prepareSqliteMetadata(
+		database,
+		`SELECT name, type FROM main.sqlite_schema
+		WHERE name IS NULL OR type IS NULL OR (name = 'sqlite_sequence' AND type = 'table')`,
+	).all();
+	if (tables.some(({ name, type }) => name === null || type === null))
+		throw new Error('SQLite could not read the sequence catalogue.');
+	if (tables.length === 0) return;
+	const rows = prepareSqliteMetadata(
+		database,
+		'SELECT name FROM main.sqlite_sequence WHERE name = ? OR name IS NULL',
+	).all(table);
+	if (rows.some(({ name }) => name === null))
+		throw new Error('SQLite could not read the sequence names.');
+	const { changes } = prepareSqliteMetadata(
+		database,
+		'DELETE FROM main.sqlite_sequence WHERE name = ?',
+	).run(table);
+	if (changes !== rows.length)
+		throw new Error(
+			`SQLite could not reset the sequence for ${quoteIdentifier(table)}.`,
+		);
 }
 
 function readNullability(

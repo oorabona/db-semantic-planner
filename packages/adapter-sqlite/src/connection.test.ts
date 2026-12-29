@@ -171,6 +171,13 @@ test.each(['direct', 'worker'] as const)(
 		await adapter.executeDDL(
 			'\uFEFF;; /* before */ CREATE TABLE "élèves" ("key;🔑" INTEGER); -- after\n;',
 		);
+		expect(
+			(
+				await adapter.executeRaw<{ name: string }>(
+					'PRAGMA main.table_xinfo("élèves")',
+				)
+			).map(({ name }) => name),
+		).toStrictEqual(['key;🔑']);
 		await adapter.executeDDL(`CREATE TRIGGER employee_audit AFTER INSERT ON employees BEGIN
 			INSERT INTO audit VALUES (new.id);
 			UPDATE audit SET id = id + 10;
@@ -195,6 +202,11 @@ test.each(['direct', 'worker'] as const)(
 		await expect(
 			adapter.transaction(async (scoped) => {
 				await scoped.executeDDL?.('DROP TABLE "élèves"');
+				expect(
+					await scoped.executeRaw(
+						"SELECT name FROM main.sqlite_schema WHERE name = 'élèves'",
+					),
+				).toStrictEqual([]);
 				throw new Error('rollback after DDL');
 			}),
 		).rejects.toThrow('rollback after DDL');
@@ -318,7 +330,9 @@ test('truncates and verifies SQLite nullability through table helpers', async ()
 			database.exec(`CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT, guarded TEXT NOT NULL ON CONFLICT IGNORE);
 			CREATE TABLE redundant (id INTEGER PRIMARY KEY, code TEXT NOT NULL NOT NULL);
 			CREATE TABLE related (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES related(id) ON DELETE RESTRICT);
+			CREATE TABLE counter (id INTEGER PRIMARY KEY AUTOINCREMENT);
 			INSERT INTO related VALUES (1, NULL), (2, 1);
+			INSERT INTO counter DEFAULT VALUES;
 			INSERT INTO orders (note, guarded) VALUES ('first', 'ok');`);
 		},
 	);
@@ -371,9 +385,22 @@ test('truncates and verifies SQLite nullability through table helpers', async ()
 		['note', 0],
 		['guarded', 1],
 	]);
+	expect(await orm.select('orders').orderBy('id').all()).toStrictEqual([
+		{ id: 1, note: 'first', guarded: 'ok' },
+		{ id: 3, note: null, guarded: 'ok' },
+	]);
 	await expect(
 		orm.tables.redundant.alterColumn('code', { setNotNull: false }),
 	).rejects.toThrow('could not change the nullability');
+	expect(
+		database
+			.prepare("SELECT sql FROM main.sqlite_schema WHERE name = 'redundant'")
+			.get(),
+	).toStrictEqual(
+		expect.objectContaining({
+			sql: 'CREATE TABLE redundant (id INTEGER PRIMARY KEY, code TEXT NOT NULL NOT NULL)',
+		}),
+	);
 	expect(() =>
 		database.exec('INSERT INTO redundant (id, code) VALUES (1, NULL)'),
 	).toThrow('NOT NULL constraint failed');
@@ -433,6 +460,86 @@ test('truncates and verifies SQLite nullability through table helpers', async ()
 	expect(await orm.select('orders').all()).toStrictEqual([
 		{ id: 1, note: 'restarted', guarded: 'ok' },
 	]);
+	database.exec('INSERT INTO counter DEFAULT VALUES');
+	expect(
+		await adapter.executeRaw('SELECT id FROM counter ORDER BY id'),
+	).toEqual([{ id: 1n }, { id: 2n }]);
+});
+
+test('requires readable index and sequence metadata on a borrowed connection', async () => {
+	const { database, adapter, dispose } = await connectionFixture(
+		'direct',
+		(database) => {
+			database.exec(`PRAGMA page_size = 4096;
+			CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT);
+			CREATE INDEX order_code ON orders(code);
+			INSERT INTO orders (code) VALUES ('kept');`);
+		},
+	);
+	onTestFinished(dispose);
+	const definition = schema({
+		orders: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			code: 'text',
+		},
+	});
+	const orm = createOrm({ schema: definition, adapter });
+	const { indexes, storageSize, truncate } = orm.tables.orders;
+	const ordersIndex = {
+		id: expect.any(String),
+		name: 'order_code',
+		definition: 'CREATE INDEX order_code ON orders(code)',
+		unique: false,
+		method: 'btree',
+	};
+	expect(await storageSize()).toBe(8192);
+	const hide = (table: string, field: string) => {
+		database.setAuthorizer((action, name, column) =>
+			action === constants.SQLITE_READ &&
+			name === table &&
+			column?.toLowerCase() === field
+				? constants.SQLITE_IGNORE
+				: constants.SQLITE_OK,
+		);
+	};
+	try {
+		hide('sqlite_master', 'rowid');
+		expect(await indexes.list()).toStrictEqual([ordersIndex]);
+
+		hide('sqlite_master', 'tbl_name');
+		await expect(storageSize()).rejects.toThrow('could not read');
+		await expect(indexes.list()).rejects.toThrow('could not read');
+
+		for (const field of ['name', 'type']) {
+			hide('sqlite_master', field);
+			await expect(indexes.exists('order_code')).rejects.toThrow(
+				'could not read',
+			);
+			await expect(
+				indexes.drop('order_code', { ifExists: true }),
+			).rejects.toThrow('could not read');
+		}
+
+		hide('sqlite_master', 'name');
+		await expect(truncate({ restartIdentity: true })).rejects.toThrow(
+			'could not read',
+		);
+		hide('sqlite_sequence', 'name');
+		await expect(truncate({ restartIdentity: true })).rejects.toThrow(
+			'could not read',
+		);
+	} finally {
+		database.setAuthorizer(null);
+	}
+	expect(await indexes.list()).toStrictEqual([ordersIndex]);
+	expect(await orm.select('orders').all()).toStrictEqual([
+		{ id: 1, code: 'kept' },
+	]);
+	expect(
+		await adapter.executeRaw(
+			"SELECT name, seq FROM main.sqlite_sequence WHERE name = 'orders'",
+		),
+	).toEqual([{ name: 'orders', seq: 1n }]);
 });
 
 test('refuses ambiguous index inputs on a borrowed SQLite connection', async () => {

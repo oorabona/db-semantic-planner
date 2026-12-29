@@ -2201,7 +2201,7 @@ describe('SQLite migration', () => {
 			});
 			if (prepare)
 				expect(prepare).not.toHaveBeenCalledWith(
-					'CREATE INDEX "main"."employee_labels" ON "employees" ("label");',
+					'CREATE INDEX "main"."employee_labels" ON "employees" (`label`);',
 				);
 			expect(catalogue(database)).toStrictEqual(before);
 			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
