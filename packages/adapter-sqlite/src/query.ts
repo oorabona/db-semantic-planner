@@ -168,6 +168,34 @@ function compilerDeps(
 
 type ResolveColumn = (operand: ResolvedColumnOperand) => ColumnIR;
 
+function lowerSqlitePredicateBody(
+	range: ResolvedRange,
+	predicate: SqlNode,
+	parameters: unknown[],
+	resolveColumn: ResolveColumn,
+	isJsonText?: (node: SqlNode) => boolean,
+): SqlNode {
+	const computed = sqliteComputedRead(
+		(field, qualifier) => {
+			if (qualifier !== undefined && qualifier !== range.alias)
+				deferredRead(
+					'Computed operand from an enclosing read',
+					'Use a column of the inner table in the computed expression and correlate using an ordinary column comparison.',
+				);
+			return {
+				column: resolveColumn({ kind: 'column', range, column: field }),
+			};
+		},
+		range.alias,
+		parameters,
+		undefined,
+		{ localPredicate: true, ...(isJsonText && { isJsonText }) },
+	);
+	const lowered = computed.predicate(predicate);
+	computed.bind();
+	return lowered;
+}
+
 function computedPredicateValue(
 	expression: ResolvedRhs | undefined,
 	resolveColumn: ResolveColumn,
@@ -249,6 +277,29 @@ function requireJsonbColumn(column: ColumnIR | undefined): void {
 		'SQLite JSONB read',
 		'Use a declared JSONB column or a -> extraction.',
 	);
+}
+
+function jsonTextSourceColumn(
+	left: SqlNode,
+	right: SqlNode,
+	parameters: unknown[],
+	rootQualifier: string,
+): string | undefined {
+	const fields = referenceFields(left);
+	if (
+		fields?.length !== 1 &&
+		(fields?.length !== 2 || outputName(fields[0]) !== rootQualifier)
+	)
+		return;
+	const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
+	const key = bound === undefined ? undefined : parameters[bound - 1];
+	if (
+		bound === undefined
+			? !admitJsonbLiteralKey(literalValue(right))
+			: key !== null && typeof key !== 'string'
+	)
+		return;
+	return outputName(fields.at(-1));
 }
 
 type SubqueryScope = {
@@ -2139,25 +2190,12 @@ function prepareSqliteRead(
 			},
 			lowerPredicateBody(range, predicate, parameters) {
 				if (!computedRanges.has(range.id)) return predicate;
-				const computed = sqliteComputedRead(
-					(field, qualifier) => {
-						if (qualifier !== undefined && qualifier !== range.alias)
-							deferredRead(
-								'Computed operand from an enclosing read',
-								'Use a column of the inner table in the computed expression and correlate using an ordinary column comparison.',
-							);
-						return {
-							column: resolveColumn({ kind: 'column', range, column: field }),
-						};
-					},
-					range.alias,
+				return lowerSqlitePredicateBody(
+					range,
+					predicate,
 					parameters,
-					undefined,
-					{ localPredicate: true },
+					resolveColumn,
 				);
-				const lowered = computed.predicate(predicate);
-				computed.bind();
-				return lowered;
 			},
 			encodeAggregateComparison(call, value, { literal, operator }) {
 				const aggregate = sqliteAggregate(call, outputColumn);
@@ -2216,18 +2254,12 @@ function prepareSqliteRead(
 					);
 				}
 				// The native operator normalizes bound keys before returning its node.
-				const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
-				const key = bound === undefined ? undefined : parameters[bound - 1];
 				const scalarText =
 					fromRoot &&
 					(!local || targetIntent.batchValuesSource !== undefined) &&
 					operator === '->>' &&
-					(fields?.length === 1 ||
-						(fields?.length === 2 &&
-							outputName(fields[0]) === rootQualifier)) &&
-					(bound !== undefined
-						? key === null || typeof key === 'string'
-						: admitJsonbLiteralKey(literalValue(right)));
+					jsonTextSourceColumn(left, right, parameters, rootQualifier) !==
+						undefined;
 				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
 					operator,
 					left,
@@ -2646,6 +2678,15 @@ export function sqliteMutationCompiler(
 	checkSqliteCompileSchema(options?.schemaName);
 	const deps = compilerDeps(options);
 	let jsonWhere: ReturnType<typeof typedJsonPredicates> | undefined;
+	let mutationRoot: ResolvedRange | undefined;
+	const computedRanges = new Set<string>();
+	const jsonText = new WeakSet<SqlNode>();
+	const resolveColumn: ResolveColumn = ({ column, range }) => {
+		const table = deps.model.getTable(range.table);
+		if (range.source !== 'declared' || !table)
+			return deferredRead('Reference to an undeclared mutation range');
+		return columnFromTable(column, table);
+	};
 	return {
 		...deps,
 		prepareRead: (read, enclosingDialect) => {
@@ -2665,11 +2706,44 @@ export function sqliteMutationCompiler(
 		compilerDialect: {
 			...sqliteCompilerDialect,
 			...(typedPredicates && { encodeComparison: sqlitePredicateComparison }),
-			compileJsonOperator(...args) {
-				return (
-					jsonWhere?.compileJsonOperator?.(...args) ??
-					sqliteCompilerDialect.compileJsonOperator?.(...args)
+			lowerPredicateBody(range, predicate, parameters) {
+				if (!computedRanges.has(range.id)) return predicate;
+				return lowerSqlitePredicateBody(
+					range,
+					predicate,
+					parameters,
+					resolveColumn,
+					mutationRoot === range ? (node) => jsonText.has(node) : undefined,
 				);
+			},
+			compileJsonOperator(operator, left, right, parameters) {
+				const predicate = jsonWhere?.compileJsonOperator?.(
+					operator,
+					left,
+					right,
+					parameters,
+				);
+				if (predicate) return predicate;
+				const column =
+					mutationRoot && operator === '->>'
+						? jsonTextSourceColumn(left, right, parameters, mutationRoot.alias)
+						: undefined;
+				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
+					operator,
+					left,
+					right,
+					parameters,
+				);
+				if (compiled && mutationRoot && column !== undefined) {
+					const source = resolveColumn({
+						kind: 'column',
+						range: mutationRoot,
+						column,
+					});
+					if (classifySqliteColumn(source).kind === 'jsonb')
+						jsonText.add(compiled);
+				}
+				return compiled;
 			},
 			compileJsonFunction(...args) {
 				return jsonWhere?.compileJsonFunction?.(...args);
@@ -2677,6 +2751,7 @@ export function sqliteMutationCompiler(
 		},
 		validateMutationWhere(condition, root) {
 			if (typedPredicates) {
+				mutationRoot = root;
 				const table = deps.model.getTable(root.table);
 				jsonWhere = typedJsonPredicates(
 					(field) => table?.columns.find(({ name }) => name === field),
@@ -2687,12 +2762,7 @@ export function sqliteMutationCompiler(
 			addQualifier(ranges, root);
 			checkCondition(
 				condition,
-				({ column, range }) => {
-					const table = deps.model.getTable(range.table);
-					if (range.source !== 'declared' || !table)
-						return deferredRead('Reference to an undeclared mutation range');
-					return columnFromTable(column, table);
-				},
+				resolveColumn,
 				ranges,
 				root.id,
 				true,
@@ -2702,8 +2772,14 @@ export function sqliteMutationCompiler(
 					scalar: true,
 					typedJsonPredicates: typedPredicates,
 					decimalWhere: typedPredicates,
+					...(typedPredicates && {
+						computedRange: root,
+						recordComputedRange: (range: ResolvedRange) =>
+							computedRanges.add(range.id),
+					}),
 					...(upsertTarget !== undefined && { upsertTarget }),
 				},
+				typedPredicates,
 			);
 		},
 	};

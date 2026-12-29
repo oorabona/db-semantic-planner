@@ -46,6 +46,7 @@ type Node = Parameters<CompilerDialect['render']>[0];
 
 const unicodeLowerName = 'dbsp_unicode_lower';
 export const sqliteDecimalAtScale = 'dbsp_decimal_at_scale';
+export const sqliteInt32Result = 'dbsp_int32_result';
 export const sqliteBatchAssignment = 'dbsp_batch_assignment';
 export const sqliteUniqueBatchKeys = 'dbsp_unique_batch_keys';
 export const sqliteJsonbFunctions = {
@@ -107,6 +108,16 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 		},
 		[sqliteJsonbFunctions.equal]: equalSqliteJsonb,
 		[sqliteJsonbFunctions.normalize]: normalizeSqliteJsonb,
+		[sqliteInt32Result]: (value: unknown) => {
+			if (value === null) return null;
+			if (
+				typeof value !== 'bigint' ||
+				value < -2147483648n ||
+				value > 2147483647n
+			)
+				throw new RangeError('integer out of range');
+			return value;
+		},
 		[sqliteDecimalAtScale]: (value: unknown, declaration: unknown) => {
 			if (typeof declaration !== 'string')
 				throw new TypeError('A retained decimal needs a target declaration.');
@@ -152,7 +163,8 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 			{
 				deterministic: true,
 				directOnly: true,
-				...(functionName === sqliteBatchAssignment && {
+				...((functionName === sqliteBatchAssignment ||
+					functionName === sqliteInt32Result) && {
 					useBigIntArguments: true,
 				}),
 			},
