@@ -1198,10 +1198,12 @@ try {
 ## Write rows
 
 Use the insert, update, delete and upsert builders with scalar assignments.
-Ask for declared columns with `.returning(...)`, or use `.affectedRows()`
-to count the rows changed. A mixed-field insert returns rows in input order.
-Other writes use SQLite's native return order. If the adapter cannot decode
-returned values, it rolls back the write.
+Ask for declared columns with `.returning(...)`. For a write with `RETURNING`,
+`.affectedRows()` counts the returned rows. Without `RETURNING`, it counts
+native changes, summed across the statements of a mixed-field insert. A
+mixed-field insert with `RETURNING` yields rows in input order. Other writes
+use SQLite's native return order. If the adapter cannot decode returned values,
+it rolls back the write.
 Counted writes run in a statement savepoint on the connection that executes
 them. A one-row `.values()` insert without `RETURNING` uses SQLite's native
 statement rollback behavior. In a borrowed schema, an AFTER INSERT trigger
@@ -1626,7 +1628,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.insert().values()` for one row | `INSERT INTO pg_temp.employees (…) VALUES (…)` | `INSERT INTO "main"."employees" (…) VALUES (…)` with typed assignments | Available for one explicit row |
 | All defaults, generated and optional fields | `DEFAULT VALUES` or omitted target fields | Omit columns from explicit assignments. Native SQL supports `DEFAULT VALUES` for an entirely defaulted row | Partial |
 | Insert SQL expressions | Expressions in VALUES with target coercion | `fn('now')` evaluates statement time for a timestamp assignment | Available for admitted expressions |
-| Multi-row insert | Multi-row VALUES or typed array batching | One native VALUES statement for rows with the same fields. Mixed fields use live defaults and return rows in input order | Available |
+| Multi-row insert | Multi-row VALUES or typed array batching | One native VALUES statement for rows with the same fields. Mixed fields use live defaults. With `RETURNING`, mixed inserts yield rows in input order | Available |
 | `.returning()` and typed conversions | Top-level `RETURNING` with target names, expressions and row images | Declared columns with typed decoding. SQLite returns the row image before AFTER triggers | Available for declared columns |
 | `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | `DO NOTHING` can yield no row and raw RETURNING order is arbitrary. Prove input identity or run bounded writes inside one transaction | Refused |
 | `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |

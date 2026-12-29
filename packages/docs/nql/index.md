@@ -1868,7 +1868,7 @@ insert into categories set name = 'Toys', slug = 'toys' \
   | set name = 'Sports', slug = 'sports'!
 ```
 
-Both forms use the live column defaults for omitted fields. PostgreSQL uses a single statement. SQLite also uses a single statement when every row specifies the same fields. For different field lists, SQLite runs ordered statements atomically. A final `| select` returns the inserted rows in input order. Use `| select id | bind inserted` to feed the returned IDs to a later statement in an ordered program. For an immediate foreign key across the insert statements, put the parent row first or specify the same fields in every row.
+Both forms use the live column defaults for omitted fields. PostgreSQL uses a single statement. SQLite also uses a single statement when every row specifies the same fields. SQLite runs different field lists as ordered statements in one atomic write, and a final `| select` returns that mixed batch's rows in input order. Use `| select id | bind inserted` to feed the returned IDs to a later statement in an ordered program. For an immediate foreign key across the insert statements, put the parent row first or specify the same fields in every row.
 
 ### TypeScript Tag Mutations
 
