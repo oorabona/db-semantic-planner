@@ -19,6 +19,7 @@ import {
 	fixedDecimalEqualityOperand,
 	orderSqliteDecimal,
 } from './decimal-read.js';
+import { compareSqliteEnum, sqliteEnumRank } from './enum-read.js';
 import {
 	isSqliteListOperator,
 	sqliteJsonbKeyPredicate,
@@ -33,6 +34,7 @@ import {
 	sqliteDecimalAggregates,
 } from './values/decimal-aggregates.js';
 import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
+import { sqliteEnumType } from './values/enum.js';
 import {
 	registerSqliteIntegerAggregates,
 	sqliteIntegerAggregates,
@@ -425,10 +427,17 @@ function beginVisitedPath(key: Node): Node {
 }
 
 const sqliteIncludeOrder: NonNullable<CompilerDialect['includeJson']>['order'] =
-	(sort, column) =>
-		classifySqliteColumn(column).kind === 'decimal' && sort.SortBy.node
-			? orderSqliteDecimal(sort.SortBy, sort.SortBy.node)
+	(sort, column) => {
+		const { node } = sort.SortBy;
+		const definition = sqliteEnumType(column);
+		if (node && definition)
+			return [
+				{ SortBy: { ...sort.SortBy, node: sqliteEnumRank(node, definition) } },
+			];
+		return classifySqliteColumn(column).kind === 'decimal' && node
+			? orderSqliteDecimal(sort.SortBy, node)
 			: [sort];
+	};
 
 export const sqliteCompilerDialect: CompilerDialect = {
 	lowerScalarSubquery,
@@ -522,6 +531,7 @@ export const sqliteCompilerDialect: CompilerDialect = {
 	},
 	encodeComparison: {
 		parameter: encodeSqliteOperand,
+		predicate: compareSqliteEnum,
 		listPredicate(operator, left, column, value, bind) {
 			if (
 				!isSqliteListOperator(operator) ||

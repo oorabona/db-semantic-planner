@@ -199,11 +199,19 @@ expect(generateDDL(inHr)).toEqual([
 ]);
 ```
 
-dbsp writes the target schema in front of both names. It does not create that schema: run `CREATE SCHEMA` first when it does
-not exist. `schema()` refuses an enum or a sequence that it does not
+PostgreSQL DDL qualifies both names with the target schema. Run `CREATE SCHEMA` first when that schema is absent.
+`schema()` refuses an enum or a sequence that it does not
 declare. An enum keeps the name that you give it, and `dbCasing` maps the name of a sequence. `type` gives the TypeScript
 type of an enum column. A sequence default follows the declared sequence: a comparison finds a change when the database uses
 another one.
+
+The SQLite adapter also accepts `dbType: { enum: 'mood' }` on a scalar column.
+It stores the label in a TEXT column, records the declaration in a named CHECK
+constraint and uses declaration order in typed ordering and comparisons.
+Use the same enum declaration on both columns of a comparison. SQLite
+migrations can add a label after an existing one and apply the change across
+the managed tables that use the enum in one transaction. Use
+`dbType: { enum: 'mood', array: true }` and sequence defaults with PostgreSQL.
 
 ## Primary key: its order, its name, or none
 

@@ -3,7 +3,11 @@ import {
 	shouldEmitAutoFkIndex,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl } from '@dbsp/core';
-import { escapeDiagnosticText, SQLITE_CAPABILITIES } from '@dbsp/core/internal';
+import {
+	enumAddDelta,
+	escapeDiagnosticText,
+	SQLITE_CAPABILITIES,
+} from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	ColumnIR,
@@ -14,6 +18,11 @@ import type {
 	UniqueConstraintIR,
 } from '@dbsp/types';
 import { classifySqliteColumn } from '../values/column-type.js';
+import {
+	bindSqliteEnumColumns,
+	sqliteEnumType,
+	withSqliteEnum,
+} from '../values/enum.js';
 import { generateDDL, lookupIndexBase, schemaIndexes } from './ddl.js';
 import { canonicalKeyDefault, renderDefault } from './defaults.js';
 import {
@@ -99,13 +108,13 @@ export function compareSqliteCatalogue(
 	const live = new Map(
 		[...observed.tables.values()].map((table) => [
 			sqliteName(table.name),
-			table,
+			observedEnumColumns(table, observed.sqlite.get(table.name)),
 		]),
 	);
 	const authored = new Map(
 		[...desired.tables.values()].map((table) => [
 			sqliteName(table.name),
-			table,
+			bindSqliteEnumColumns(table, desired.enums),
 		]),
 	);
 	const addresses = new Map(
@@ -143,6 +152,7 @@ export function compareSqliteCatalogue(
 			refuse(object.name, 'SQLite table facts are unread');
 		else blocked.add(key);
 	}
+	refuseEnumChanges(desired, observed, authored, objects, blocked, refuse);
 
 	const indexes = schemaIndexes(desired);
 	const wanted = new Map<string, TableIR>();
@@ -164,6 +174,15 @@ export function compareSqliteCatalogue(
 		if (blocked.has(key)) continue;
 		const found = live.get(key);
 		const facts = found && observed.sqlite.get(found.name);
+		const changedEnum = found && changedEnumIdentity(found, table);
+		if (found && changedEnum !== undefined) {
+			refuse(
+				found.name,
+				'SQLite cannot change the declared enum identity of an existing column',
+				changedEnum,
+			);
+			continue;
+		}
 		const keyProblem = found && retainedKeyProblem(found, table, facts);
 		if (keyProblem) {
 			refuse(found.name, keyProblem.reason, keyProblem.column);
@@ -350,6 +369,10 @@ function defaultSql(
 	const text = trimSqliteWhitespace(sql);
 	if (sqliteName(text) === 'null') return { sql: 'NULL' };
 	const type = classifySqliteColumn(column);
+	if (type.kind === 'enum') {
+		const literal = textOrNullDefault(text);
+		if (typeof literal === 'string') return { sql: quoteText(literal) };
+	}
 	if (type.kind === 'decimal' && type.scale !== undefined) {
 		const literal = textOrNullDefault(text);
 		if (literal !== undefined)
@@ -403,11 +426,102 @@ function storageChecks(
 ): CheckConstraintIR[] {
 	return table.columns.flatMap((column) => {
 		const name = columnName(address, column.name);
-		const guard = columnStorage(classifySqliteColumn(column), name).guard;
+		const type = classifySqliteColumn(column);
+		const guard = columnStorage(type, name).guard;
 		return guard === undefined
 			? []
-			: [{ name: guardName(name), expression: `CHECK (${guard})` }];
+			: [{ name: guardName(name, type), expression: `CHECK (${guard})` }];
 	});
+}
+
+function observedEnumColumns(
+	table: TableIR,
+	facts: SqliteTableFacts | undefined,
+): TableIR {
+	if (!facts?.enumColumns?.size) return table;
+	return {
+		...table,
+		columns: table.columns.map((column) => {
+			const definition = facts.enumColumns?.get(column.name);
+			return definition ? withSqliteEnum(column, definition) : column;
+		}),
+	};
+}
+
+function changedEnumIdentity(
+	live: TableIR,
+	desired: TableIR,
+): string | undefined {
+	const wanted = new Map(
+		desired.columns.map((column) => [sqliteName(column.name), column]),
+	);
+	for (const column of live.columns) {
+		const next = wanted.get(sqliteName(column.name));
+		if (next && sqliteEnumType(column)?.name !== sqliteEnumType(next)?.name)
+			return column.name;
+	}
+}
+
+function refuseEnumChanges(
+	desired: ModelIR,
+	observed: SqliteIntrospectedModel,
+	authored: ReadonlyMap<string, TableIR>,
+	objects: ReadonlyMap<string, SqliteIntrospectedModel['objects'][number]>,
+	blocked: ReadonlySet<string>,
+	refuse: Refuse,
+): void {
+	if (!desired.enums?.size) return;
+	const unread = [...objects].find(
+		([key, object]) =>
+			object.type === 'table' &&
+			object.nativeTableKind === undefined &&
+			!key.startsWith('sqlite_') &&
+			!observed.sqlite.get(object.name)?.enumColumns,
+	);
+	for (const [name, next] of desired.enums) {
+		const users = [...authored.values()].filter(({ columns }) =>
+			columns.some((column) => sqliteEnumType(column)?.name === name),
+		);
+		const previous = observed.enums?.get(name);
+		const copies = [...observed.sqlite].filter(([, facts]) =>
+			[...(facts.enumColumns?.values() ?? [])].some(
+				(type) => type.name === name,
+			),
+		);
+		const delta = previous ? enumAddDelta(next, previous) : undefined;
+		let reason: string | undefined;
+		if (previous === undefined && copies.length > 0) {
+			reason = 'SQLite enum CHECKs disagree on the ordered label list';
+		} else if (delta?.kind === 'unsupported') {
+			reason = 'SQLite can only add one enum label after an existing label';
+		} else if (delta?.kind !== 'none') {
+			const inaccessible = copies.find(([table, facts]) => {
+				const key = sqliteName(table);
+				const columns = authored.get(key)?.columns;
+				return (
+					blocked.has(key) ||
+					!columns ||
+					[...(facts.enumColumns ?? [])].some(
+						([column, type]) =>
+							type.name === name &&
+							!columns.some(
+								(wanted) =>
+									sqliteName(wanted.name) === sqliteName(column) &&
+									sqliteEnumType(wanted)?.name === name,
+							),
+					)
+				);
+			});
+			const table = inaccessible?.[0] ?? unread?.[1].name;
+			if (table !== undefined)
+				reason = `The SQLite enum transition needs a readable managed declaration for "${table}"`;
+		}
+		if (reason !== undefined)
+			for (const user of users) {
+				if (!blocked.has(sqliteName(user.name)))
+					refuse(user.name, reason, name);
+			}
+	}
 }
 
 function projectDesired(
@@ -574,6 +688,15 @@ function projectObserved(
 	const requestedNames = new Set(
 		requestedIndexes.map(({ name }) => sqliteName(name)),
 	);
+	const enumChecks = new Map(
+		[...(facts?.enumColumns ?? [])].map(([name, definition]) => {
+			const type = { kind: 'enum', definition } as const;
+			return [
+				sqliteName(guardName(name, type)),
+				`CHECK (${columnStorage(type, name).guard})`,
+			];
+		}),
+	);
 	return {
 		...table,
 		...(table.uniqueConstraints && {
@@ -619,7 +742,7 @@ function projectObserved(
 			),
 			...[...(facts?.storageChecks ?? [])].map(([name, expression]) => ({
 				name,
-				expression,
+				expression: enumChecks.get(sqliteName(name)) ?? expression,
 			})),
 		],
 	};

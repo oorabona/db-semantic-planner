@@ -6,6 +6,7 @@ import type {
 	ModelIR,
 	UnsupportedSchemaFeature,
 } from '@dbsp/types';
+import { bindSqliteEnum, sqliteEnumType } from '../values/enum.js';
 import { sqliteName } from './sql.js';
 
 export function unsupportedCollation(collation: string | undefined): boolean {
@@ -132,6 +133,23 @@ export function* unsupportedSqliteSchemaFeatures(
 	for (const checker of DEFAULT_FEATURE_CHECKERS) {
 		const { feature } = checker;
 		switch (feature) {
+			case 'enum': {
+				const used = new Set<string>();
+				for (const table of model.tables.values()) {
+					for (const column of table.columns) {
+						if (column.originalDbTypeSchemaScope !== 'target') continue;
+						const valid = sqliteEnumType(
+							bindSqliteEnum(column, model.enums, false),
+						);
+						if (valid) used.add(valid.name);
+						else yield { feature, element: `${table.name}.${column.name}` };
+					}
+				}
+				for (const name of model.enums?.keys() ?? []) {
+					if (!used.has(name)) yield { feature, element: name };
+				}
+				break;
+			}
 			case 'checkConstraint':
 			case 'onUpdateFK':
 			case 'collation':

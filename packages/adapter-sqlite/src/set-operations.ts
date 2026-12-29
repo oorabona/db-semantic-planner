@@ -176,6 +176,11 @@ function withTail(
 				`Compound ordering of "${key.field}" with a non-binary collation`,
 				'Use a binary-collated output or sort the rows in your application.',
 			);
+		if (selected.type.kind === 'enum')
+			deferredRead(
+				'Compound ordering of a declared enum',
+				'Order the directly declared column or choose another output for ordering.',
+			);
 		const decimal = selected.type.kind === 'decimal';
 		if (!decimal) checkComparison(selected.output.column, true);
 		return {

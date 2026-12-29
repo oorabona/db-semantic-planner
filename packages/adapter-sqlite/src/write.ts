@@ -287,9 +287,14 @@ function validateMultipleConflictUpdates(
 	validateConflictAssignments(model, table, key, assigned);
 	for (const column of key) {
 		const { kind } = classifySqliteColumn(column);
-		if (kind !== 'integer' && kind !== 'text' && kind !== 'uuid')
+		if (
+			kind !== 'integer' &&
+			kind !== 'text' &&
+			kind !== 'uuid' &&
+			kind !== 'enum'
+		)
 			refuseConflictUpdate(
-				'Multiple DO UPDATE rows require integer, text or UUID conflict keys.',
+				'Multiple DO UPDATE rows require integer, text, UUID, or declared enum conflict keys.',
 			);
 	}
 	const seen = new Set<string>();

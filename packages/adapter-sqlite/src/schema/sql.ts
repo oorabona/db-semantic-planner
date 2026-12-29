@@ -158,6 +158,35 @@ function punctuation(token: Token | undefined, spelling: string): boolean {
 export interface ObservedCheck {
 	readonly name?: string;
 	readonly expression: string;
+	readonly originalExpression?: string;
+}
+
+export function readCheckTextList(
+	expression: string,
+	column: string,
+): string[] | undefined {
+	const tokens = tokenize(expression);
+	if (
+		!word(tokens[0], 'check') ||
+		!punctuation(tokens[1], '(') ||
+		tokens[2]?.kind !== 'quoted' ||
+		tokens[2].value !== column ||
+		!word(tokens[3], 'in') ||
+		!punctuation(tokens[4], '(') ||
+		!punctuation(tokens.at(-2), ')') ||
+		!punctuation(tokens.at(-1), ')') ||
+		tokens.length < 8
+	)
+		return;
+	const values: string[] = [];
+	for (let index = 5; index < tokens.length - 2; index++) {
+		const token = tokens[index];
+		if ((index - 5) % 2 === 0) {
+			if (token?.kind !== 'string') return;
+			values.push(token.value);
+		} else if (!punctuation(token, ',')) return;
+	}
+	return values;
 }
 
 export function keySignature(columns: readonly string[]): string {
@@ -564,9 +593,11 @@ export function readTableSql(sql: string) {
 					? tokens[index - 1]?.value
 					: undefined;
 				const expression = `CHECK (${sql.slice(next.end, end.start)})`;
+				const originalExpression = sql.slice(token.start, end.end);
 				checks.push({
 					...(name === undefined ? {} : { name }),
 					expression,
+					...(originalExpression !== expression && { originalExpression }),
 				});
 				key = {
 					kind: 'CHECK',

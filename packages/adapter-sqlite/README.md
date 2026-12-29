@@ -178,6 +178,66 @@ A translated `now()` uses SQLite's statement clock, so two writes in one
 transaction can receive different times. Generated clock values use six
 fractional places with SQLite's millisecond precision.
 
+### Declared enums
+
+Declare a scalar enum in the fourth argument of `schema()` and refer to it in
+the column's `dbType`. SQLite stores labels as text. Each column has a named
+CHECK whose list also records declaration order. `introspect()` reads that
+definition back as an enum on a binary-collated TEXT column, including on an
+existing STRICT table. An ordinary CHECK remains a CHECK.
+
+```js
+import { createOrm, gt, schema } from '@dbsp/core';
+import { createSqliteAdapter, introspect, migrateSqlite, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const declareTasks = (labels) => schema({
+  tasks: {
+    id: { type: 'integer', primaryKey: true },
+    phase: { type: 'text', dbType: { enum: 'status' }, default: 'queued' },
+  },
+}, undefined, undefined, { enums: { status: labels } });
+const database = openSqliteDatabase();
+try {
+  const initial = declareTasks(['queued', 'active', 'done']);
+  await migrateSqlite(database, { schema: initial });
+  const adapter = createSqliteAdapter(database);
+  const orm = createOrm({ schema: initial, adapter });
+  await orm.insert('tasks').values([{ id: 1, phase: 'done' }, { id: 2, phase: 'queued' }]).execute();
+
+  const expanded = declareTasks(['queued', 'active', 'held', 'done']);
+  await migrateSqlite(database, { schema: expanded });
+  const current = createOrm({ schema: expanded, adapter });
+  await current.insert('tasks').values({ id: 3, phase: 'held' }).execute();
+  console.log(introspect(database).enums.get('status').values);
+  console.log(await current.select('tasks').where(gt('phase', 'active')).orderBy('phase').all());
+  // ['queued', 'active', 'held', 'done']
+  // [{ id: 3, phase: 'held' }, { id: 1, phase: 'done' }]
+} finally {
+  database.close();
+}
+```
+
+In typed reads and NQL, ordering and the four ordered comparisons use the
+declared label order. Equality uses the label. Compare columns of the same
+declared enum. Use ordered comparisons for bounds, equality conditions for
+membership and another key for cursor pagination, set operations or
+`DISTINCT ON`. Use a scalar enum with at
+least one distinct label, and keep each name and label within 63 UTF-8 bytes.
+Use a literal label as a default. Keep CHECK enforcement enabled when writing
+through native SQLite.
+
+`migrateSqlite()` can insert one new label after an existing one, including an
+append. It rebuilds all managed tables that use the changed enum together.
+Use the expanded model before writing the new label. The migration refuses
+label removal, rename, reordering and an addition before the first label.
+
+On a SQLite table whose schema and migrations you manage in native SQL, a
+matching expression index can serve enum ordering. Copy the CASE expression
+from the query's `.dump().sql` and use the unqualified column in the index.
+Refresh the expression index when the declaration order changes. DBSP
+schema comparison and migrations refuse managed tables with expression
+indexes.
+
 ## Check schema features in strict mode
 
 Pass `unsupportedFeatures: 'error'` to `createOrm` to stop on the first
@@ -1686,7 +1746,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `schema()`, `generateDDL()` | Portable and PostgreSQL-specific CREATE TABLE definitions | SQLite affinity, CHECK constraints and logical type declarations. DDL currently generates ordinary tables | Available for portable shapes |
 | Column casing, naming and validation | PostgreSQL physical-name resolver, identifier limits and quoting | Quoted identifiers over declared names, with SQLite catalogue case handling | Available with SQLite naming rules |
 | Types, column defaults and `now()` | Native declared types, default expressions and transaction time | SQLite type/codec declarations, verified defaults and statement clock for translated `now()` | Available for admitted shapes |
-| Enums, enum label order and evolution | Native ENUM declaration, PostgreSQL label order and updates | Declared enums are refused. A text column with CHECK can validate labels. Use an explicit sort key when label order matters | Portable CHECK alternative |
+| Enums, enum label order and evolution | Native ENUM declaration, PostgreSQL label order and updates | Declared scalar enums use TEXT and a named CHECK. Typed reads use declaration order. Migrations can add a label after an existing one. | Available for scalar enum columns |
 | Generated identity, rowid and sequence defaults | PostgreSQL identity options, independent sequences and `nextval()` | SQLite `INTEGER PRIMARY KEY` and AUTOINCREMENT. Managed rebuild carries sequence high-water. A general sequence needs a separate allocation policy | Rowid counterpart available |
 | UNIQUE, CHECK, FK and lookup indexes | Named constraints, FK actions and generated lookup indexes | SQLite constraints and existing shared FK lookup logic. Fixed-scale text is required for decimal keys | Available for admitted constraints |
 | Index keys, predicates, expressions, collations, operator classes | PostgreSQL key/partial/expression indexes and operator classes | Managed portable indexes and proof of observed identity. Additional expressions/predicates need a SQLite contract; PostgreSQL operator classes are database-specific | Partial |

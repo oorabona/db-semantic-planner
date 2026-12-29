@@ -2892,6 +2892,173 @@ describe('SQLite migration', () => {
 });
 
 describe('SQLite table replacement', () => {
+	it.each(['direct', 'worker'] as const)(
+		'adds an enum label across managed tables atomically on %s',
+		async (mode) => {
+			const { database, target, migrate } = await migrationFixture(
+				{ onTestFinished },
+				mode,
+				{ empty: true },
+			);
+			const phase = {
+				type: 'text',
+				dbType: { enum: 'status' },
+				nullable: true,
+			} as const;
+			const tables = {
+				tasks: { id, phase },
+				history: { id, phase: { ...phase, default: 'done' } },
+			};
+			const model = (values: string[]) =>
+				schema(tables, undefined, undefined, { enums: { status: values } });
+			const initial = model(['queued', 'active', 'done']);
+			for (const sql of generateDDL(initial.model)) database.exec(sql);
+			database.exec(`
+				INSERT INTO tasks VALUES (1, 'active'), (2, NULL);
+				INSERT INTO history VALUES (10, 'queued');
+				CREATE VIRTUAL TABLE articles USING fts5(body);
+				INSERT INTO articles VALUES ('docs');
+			`);
+			const before = catalogue(database);
+			const next = schema(
+				{ ...tables, tasks: { id, Phase: phase } },
+				undefined,
+				undefined,
+				{ enums: { status: ['queued', 'active', 'held', 'done'] } },
+			);
+			const unmanagedTables = [
+				'articles',
+				'articles_config',
+				'articles_content',
+				'articles_data',
+				'articles_docsize',
+				'articles_idx',
+			];
+			const partial = schema({ tasks: tables.tasks }, undefined, undefined, {
+				enums: { status: ['queued', 'active', 'held', 'done'] },
+			});
+			await expect(
+				migrate(target, { schema: partial }, { mode: 'check' }),
+			).rejects.toThrow('readable managed declaration for "history"');
+			database.exec(`CREATE TABLE ambiguous (phase TEXT,
+				CONSTRAINT "dbsp_enum:status:phase" CHECK ("phase" IN ('queued', 'active', 'done')),
+				CONSTRAINT "dbsp_enum:status:phase" CHECK ("phase" IN ('queued', 'active', 'done'))
+			)`);
+			await expect(
+				migrate(target, { schema: next }, { mode: 'check' }),
+			).rejects.toThrow('readable managed declaration for "ambiguous"');
+			database.exec('DROP TABLE ambiguous');
+			for (const labels of [
+				['active', 'queued', 'done'],
+				['queued', 'done'],
+				['queued', 'running', 'done'],
+				['held', 'queued', 'active', 'done'],
+			]) {
+				await expect(
+					migrate(target, { schema: model(labels) }),
+				).rejects.toThrow('only add one enum label after an existing label');
+			}
+			const check = await migrate(target, { schema: next }, { mode: 'check' });
+			if (check.kind !== 'would-apply')
+				throw new Error('Expected two enum replacements');
+			expect(
+				check.steps.map((step) => [
+					step.kind,
+					'table' in step ? step.table : undefined,
+				]),
+			).toStrictEqual([
+				['rebuild_table', 'tasks'],
+				['rebuild_table', 'history'],
+			]);
+			expect(catalogue(database)).toStrictEqual(before);
+			database.exec(`
+				PRAGMA ignore_check_constraints = ON;
+				INSERT INTO history VALUES (11, 'outside');
+				PRAGMA ignore_check_constraints = OFF;
+			`);
+			await expect(migrate(target, { schema: next })).rejects.toThrow(
+				'SQLite rebuild of "history" failed during copy and verify rows: CHECK constraint failed: dbsp_enum:status:phase',
+			);
+			expect(catalogue(database)).toStrictEqual(before);
+			const rows = (table: 'tasks' | 'history') =>
+				database
+					.prepare(
+						table === 'tasks'
+							? 'SELECT id, phase FROM tasks ORDER BY id'
+							: 'SELECT id, phase FROM history ORDER BY id',
+					)
+					.all()
+					.map(({ id, phase }) => [id, phase]);
+			expect(rows('tasks')).toStrictEqual([
+				[1, 'active'],
+				[2, null],
+			]);
+			expect(rows('history')).toStrictEqual([
+				[10, 'queued'],
+				[11, 'outside'],
+			]);
+			database.exec('DELETE FROM history WHERE id = 11');
+			expect(await migrate(target, { schema: next })).toStrictEqual({
+				kind: 'applied',
+				applied: ['rebuild_table:tasks', 'rebuild_table:history'],
+				unmanagedTables,
+			});
+			const observed = introspect(database);
+			expect(observed.enums).toStrictEqual(
+				new Map([
+					[
+						'status',
+						{ name: 'status', values: ['queued', 'active', 'held', 'done'] },
+					],
+				]),
+			);
+			for (const table of ['tasks', 'history']) {
+				expect(observed.sqlite.get(table)?.storageChecks).toStrictEqual(
+					new Map([
+						[
+							'dbsp_id_type',
+							`CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))`,
+						],
+						[
+							table === 'tasks'
+								? 'dbsp_enum:status:Phase'
+								: 'dbsp_enum:status:phase',
+							table === 'tasks'
+								? `CHECK ("Phase" IN ('queued', 'active', 'held', 'done'))`
+								: `CHECK ("phase" IN ('queued', 'active', 'held', 'done'))`,
+						],
+					]),
+				);
+			}
+			database.exec(
+				"INSERT INTO tasks VALUES (3, 'held'); INSERT INTO history (id) VALUES (12)",
+			);
+			expect(rows('tasks')).toStrictEqual([
+				[1, 'active'],
+				[2, null],
+				[3, 'held'],
+			]);
+			expect(rows('history')).toStrictEqual([
+				[10, 'queued'],
+				[12, 'done'],
+			]);
+			expect(
+				observed.getTable('tasks')?.columns.map(({ name }) => name),
+			).toStrictEqual(['id', 'phase']);
+			expect(
+				database
+					.prepare("SELECT body FROM articles WHERE articles MATCH 'docs'")
+					.all()
+					.map(({ body }) => body),
+			).toStrictEqual(['docs']);
+			expect(await migrate(target, { schema: next })).toStrictEqual({
+				kind: 'no-drift',
+				applied: [],
+				unmanagedTables,
+			});
+		},
+	);
+
 	const oldName = {
 		type: 'string',
 		dbType: 'varchar(50)',
