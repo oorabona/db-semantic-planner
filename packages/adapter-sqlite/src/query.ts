@@ -1956,6 +1956,7 @@ function lowerReadOrdering(
 	const partition = generalRank
 		? distinctOnSourcePartitions(
 				logical,
+				statement.sortClause,
 				outputs,
 				column,
 				rootQualifier,
@@ -2006,6 +2007,7 @@ function requireSqliteDistinctOnKey(declaration: ColumnIR): void {
 
 function distinctOnSourcePartitions(
 	statement: SelectStatement,
+	ordering: SelectStatement['sortClause'],
 	outputs: SqliteReadProjection['outputs'],
 	column: ColumnLookup,
 	rootQualifier: string,
@@ -2016,7 +2018,10 @@ function distinctOnSourcePartitions(
 			foldSqliteIdentifier(qualifier),
 			foldSqliteIdentifier(name),
 		]);
-	const groups = new Map<string, SqlNode>();
+	const groups = new Map<
+		string,
+		{ node: SqlNode; labels: readonly string[] }
+	>();
 	for (const node of statement.distinctClause ?? []) {
 		const fields = referenceFields(node);
 		const name = outputName(fields?.at(-1));
@@ -2051,20 +2056,34 @@ function distinctOnSourcePartitions(
 					);
 			}
 		}
-		groups.set(
-			key,
-			sqlColumnRef(queryLocal(declaration.name), queryLocal(range)),
-		);
+		groups.set(key, {
+			node: sqlColumnRef(queryLocal(declaration.name), queryLocal(range)),
+			labels: [declaration.name, `${range}.${declaration.name}`].map(
+				foldSqliteIdentifier,
+			),
+		});
 	}
 	const remaining = new Set(groups.keys());
-	for (const node of statement.sortClause ?? []) {
+	for (const [index, node] of (statement.sortClause ?? []).entries()) {
 		if (remaining.size === 0) break;
 		if (!('SortBy' in node)) return deferredRead('Expression ordering');
 		const fields = referenceFields(node.SortBy.node);
 		const name = outputName(fields?.at(-1));
 		const qualifier = outputName(fields?.at(-2)) ?? rootQualifier;
 		const key = name === undefined ? undefined : identity(qualifier, name);
-		if (key === undefined || !groups.has(key)) {
+		const sortedGroup = key === undefined ? undefined : groups.get(key);
+		const authored = ordering?.[index];
+		const authoredFields = referenceFields(
+			authored && 'SortBy' in authored ? authored.SortBy.node : undefined,
+		);
+		const alias =
+			authoredFields?.length === 1 ? outputName(authoredFields[0]) : undefined;
+		const label = alias && foldSqliteIdentifier(alias);
+		const redirects =
+			label &&
+			!sortedGroup?.labels.includes(label) &&
+			[...groups.values()].some(({ labels }) => labels.includes(label));
+		if (key === undefined || !sortedGroup || redirects) {
 			throw new InvalidOperationError(
 				'distinctOn()',
 				'Place the DISTINCT ON columns first in ORDER BY. Qualify both the keys and the matching ORDER BY columns by their source. Use orderBy(exprRef(...)) to bypass an output alias.',
@@ -2072,7 +2091,7 @@ function distinctOnSourcePartitions(
 		}
 		remaining.delete(key);
 	}
-	return [...groups.values()];
+	return [...groups.values()].map(({ node }) => node);
 }
 
 function distinctOnPartitions(
