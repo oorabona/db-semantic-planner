@@ -193,11 +193,16 @@ export function rankSqliteSelect(
 	} = statement;
 	const rankedName = '__dbsp_ranked';
 	const ranked = queryLocal(rankedName);
-	const foldedOutputs = publicOutputs?.map(foldSqliteIdentifier);
+	const foldedOutputs = new Set(publicOutputs?.map(foldSqliteIdentifier));
+	const sort = sortClause ?? [];
 	let prefix = '__dbsp_';
-	while (foldedOutputs?.some((name) => name.startsWith(prefix))) prefix += '_';
+	while (
+		foldedOutputs.has(`${prefix}rank`) ||
+		sort.some((_, index) => foldedOutputs.has(`${prefix}order_${index}`))
+	)
+		prefix += '_';
 	const rank = queryLocal(`${prefix}rank`);
-	const order = (sortClause ?? []).map((node, index) => {
+	const order = sort.map((node, index) => {
 		if (!('SortBy' in node) || !node.SortBy.node)
 			throw new Error('Missing SQLite DISTINCT ON sort expression.');
 		const key = queryLocal(`${prefix}order_${index}`);
@@ -206,7 +211,7 @@ export function rankSqliteSelect(
 			sort: { SortBy: { ...node.SortBy, node: sqlColumnRef(key, ranked) } },
 		};
 	});
-	// Prefix the private fields so a physical wildcard column cannot claim their labels.
+	// Composed reads publish only the declared outputs and keep rank and sort names private.
 	const candidates: SqlNode = {
 		SelectStmt: {
 			...filtered,

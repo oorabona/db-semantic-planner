@@ -2269,10 +2269,10 @@ function sqliteBatchBinding(batch: BatchValuesJoinPayload): ReadBinding {
 	);
 }
 
-function requireSqliteNamedColumn(name: string): void {
+function requireSqliteNamedColumn(name: string, operation = 'withCte'): void {
 	if (!name || !isWellFormedText(name))
 		throw new InvalidOperationError(
-			'withCte',
+			operation,
 			'Use nonempty, well-formed named columns without NUL characters.',
 		);
 }
@@ -2326,32 +2326,15 @@ function refuseRankedWildcard(): never {
 	);
 }
 
-function checkSqliteRankedProjection(
-	intent: QueryIntent,
-	hasColumn: (name: string) => boolean,
-): void {
+function checkSqliteRankedProjection(intent: QueryIntent): void {
 	const { select } = intent;
-	if (!select || select.type === 'all') refuseRankedWildcard();
-	const checkField = (name: string) => {
-		if (name === '*' || (name.endsWith('.*') && !hasColumn(name)))
-			refuseRankedWildcard();
-	};
-	if (select.type === 'expressions') {
-		if (!select.columns.length) refuseRankedWildcard();
-		for (const expression of select.columns) {
-			if (expression.kind === 'star') refuseRankedWildcard();
-			if (
-				expression.kind === 'column' ||
-				expression.kind === 'columnAlias' ||
-				expression.kind === 'ref'
-			)
-				checkField(expression.column);
-		}
-	} else {
-		if (select.type === 'fields' && select.fields.length === 0)
-			refuseRankedWildcard();
-		select.fields?.forEach(checkField);
-	}
+	if (
+		!select ||
+		select.type === 'all' ||
+		(select.type === 'expressions' && !select.columns.length) ||
+		(select.type === 'fields' && !select.fields.length)
+	)
+		refuseRankedWildcard();
 	const projectionSize = (input: QueryIntent['select']) => {
 		if (!input || input.type === 'all') return 0;
 		if (input.type === 'expressions') return input.columns.length;
@@ -2384,7 +2367,7 @@ function prepareSqliteRead(
 		decimalWhere = decimalReads,
 		ordinaryIncludes = false,
 		expandReceiverWildcard = false,
-		composedRank = false,
+		rankedComposition,
 		recursiveArm,
 		cursorRead,
 	}: {
@@ -2392,7 +2375,7 @@ function prepareSqliteRead(
 		readonly decimalWhere?: boolean;
 		readonly ordinaryIncludes?: boolean;
 		readonly expandReceiverWildcard?: boolean;
-		readonly composedRank?: boolean;
+		readonly rankedComposition?: 'withCte' | 'unionAll';
 		readonly recursiveArm?: RecursiveArm;
 		readonly cursorRead?: CursorRead;
 	} = {},
@@ -2439,7 +2422,7 @@ function prepareSqliteRead(
 		bindingOutput(range, field)?.column ??
 		enclosingDialect?.localColumn?.(source, field, range);
 	const distinctOn = (intent.distinctOn?.length ?? 0) > 0;
-	const namedRankOutputs = distinctOn && composedRank;
+	const rankOperation = distinctOn ? rankedComposition : undefined;
 	const aggregateRead =
 		!!intent.groupBy?.length ||
 		intent.having !== undefined ||
@@ -2541,23 +2524,7 @@ function prepareSqliteRead(
 		);
 	}
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
-	if (namedRankOutputs) {
-		checkSqliteRankedProjection(intent, (name) => {
-			if (table.columns.some((column) => column.name === name)) return true;
-			for (const range of ranges.values()) {
-				const prefix = `${range.alias}.`;
-				if (!name.startsWith(prefix)) continue;
-				const field = name.slice(prefix.length);
-				if (
-					bindingOutput(range, field) ||
-					(range.source === 'declared' &&
-						deps.declaredNames?.column(range.table, field))
-				)
-					return true;
-			}
-			return false;
-		});
-	}
+	if (rankOperation) checkSqliteRankedProjection(intent);
 	const rankSources: RankedReadSources | undefined = generalDistinctOn
 		? {
 				root: rootQualifier,
@@ -2904,7 +2871,7 @@ function prepareSqliteRead(
 				if (!inner || !('SelectStmt' in inner))
 					throw new Error('Missing SQLite counted read source.');
 				if (
-					namedRankOutputs &&
+					rankOperation &&
 					inner.SelectStmt.targetList?.some((target) => {
 						const field = referenceFields(
 							'ResTarget' in target ? target.ResTarget.val : undefined,
@@ -3046,11 +3013,12 @@ function prepareSqliteRead(
 					recursiveArm !== undefined,
 				);
 				projection = { table, outputs };
-				const publicRankOutputs = namedRankOutputs
+				const publicRankOutputs = rankOperation
 					? explicitSqliteReadOutputs(
 							projection,
 							statement.targetList,
 							'composed ranked read',
+							rankOperation,
 						).map(({ output }) => output)
 					: undefined;
 				const { ordered, partition, privatePrefix, wildcardPrivatePrefix } =
@@ -3210,7 +3178,8 @@ export function compileSqliteRead<T>(
 				enclosingDialect,
 				{
 					ordinaryIncludes: ordinaryIncludes && read === plan,
-					composedRank: composedRank && read === plan,
+					...(composedRank &&
+						read === plan && { rankedComposition: 'unionAll' }),
 					...(read === plan && cursorRead && { cursorRead }),
 				},
 			),
@@ -3228,6 +3197,7 @@ function explicitSqliteReadOutputs(
 	projection: SqliteReadProjection,
 	targets: SelectStatement['targetList'],
 	context: 'named read producer' | 'composed ranked read',
+	operation = 'withCte',
 ) {
 	const names = new Set<string>();
 	return projection.outputs.map((output, index) => {
@@ -3247,7 +3217,7 @@ function explicitSqliteReadOutputs(
 				`Unnamed expression in a ${context}`,
 				'Give the expression a column alias.',
 			);
-		requireSqliteNamedColumn(output.output);
+		requireSqliteNamedColumn(output.output, operation);
 		requireSqliteNestedOutputName(output.output);
 		const folded = foldSqliteIdentifier(output.output);
 		if (names.has(folded))
@@ -3518,8 +3488,10 @@ export function prepareSqliteNamedReads(
 					{
 						decimalReads,
 						decimalWhere,
-						composedRank:
-							allowRankedNamed && (producers.has(read) || read === receiver),
+						...(allowRankedNamed &&
+							(producers.has(read) || read === receiver) && {
+								rankedComposition: 'withCte',
+							}),
 						...(recursive && { recursiveArm: recursive.arm }),
 						expandReceiverWildcard:
 							read === receiver ||
