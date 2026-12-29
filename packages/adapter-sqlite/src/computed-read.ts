@@ -29,6 +29,16 @@ type Scalar = {
 	readonly columnName?: string | undefined;
 };
 
+function commonValueColumn(values: readonly Scalar[]): string | undefined {
+	const columnName = values.find(({ type }) => type !== 'null')?.columnName;
+	return columnName !== undefined &&
+		values.every(
+			(value) => value.type === 'null' || value.columnName === columnName,
+		)
+		? columnName
+		: undefined;
+}
+
 const comparisons = new Set(['=', '<>', '!=', '<', '>', '<=', '>=']);
 const arithmetic = new Set(['+', '-', '*']);
 const computedFunctions = new Set([
@@ -430,19 +440,13 @@ export function sqliteComputedRead(
 				return refuse(
 					'Give a Boolean CASE one branch with a Boolean column or SQL literal.',
 				);
-			const columns = new Set(
-				values.flatMap(({ columnName }) =>
-					columnName === undefined ? [] : [columnName],
-				),
-			);
 			return {
 				node: {
 					CaseExpr: { ...node.CaseExpr, args, ...(defresult && { defresult }) },
 				},
 				type,
 				...(type === 'integer' && { integerBits: 32 }),
-				columnName:
-					columns.size === 1 ? columns.values().next().value : undefined,
+				columnName: commonValueColumn(values),
 			};
 		}
 		if ('FuncCall' in node && callName(node) === 'mod') {
@@ -523,10 +527,6 @@ export function sqliteComputedRead(
 					`Use a Boolean column or SQL literal in ${name}() to type its Boolean arguments.`,
 				);
 			const [first] = values;
-			const columnSource =
-				name === 'coalesce'
-					? values.find((value) => value.type !== 'null')
-					: first;
 			return {
 				node:
 					first && values.length === 1
@@ -537,7 +537,8 @@ export function sqliteComputedRead(
 							),
 				type,
 				...(type === 'integer' && { integerBits: 32 }),
-				columnName: columnSource?.columnName,
+				columnName:
+					name === 'coalesce' ? commonValueColumn(values) : first?.columnName,
 			};
 		}
 		if (options.allowAggregateOperands) {

@@ -8134,23 +8134,29 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 	database.exec(
 		'CREATE INDEX employees_units_plus_one_ix ON employees (units + 1)',
 	);
+	const unguardedPlan = database
+		.prepare('EXPLAIN QUERY PLAN SELECT id FROM employees WHERE units + 1 = 4')
+		.all();
+	expect(unguardedPlan.map(({ detail }) => detail)).toStrictEqual([
+		'SEARCH employees USING INDEX employees_units_plus_one_ix (<expr>=?)',
+	]);
 	const indexed = sqlite.select('employees').columns(['id']);
 	const checked = indexed.where(
 		op('+', exprRef('units'), literal(1)).eq(param(4)),
 	);
 	const plain = indexed.where(eq('units', 3));
-	for (const [query, sql, params, seeks] of [
+	for (const [query, sql, params, planDetail] of [
 		[
 			checked,
 			`SELECT "employees"."id" FROM "main"."employees" WHERE "dbsp_int32_result"("employees"."units" + 1, 'units') = $1`,
 			[4n],
-			false,
+			'SCAN main.employees USING COVERING INDEX employees_units_ix',
 		],
 		[
 			plain,
 			'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."units" = $1',
 			[3n],
-			true,
+			'SEARCH main.employees USING COVERING INDEX employees_units_ix (units=?)',
 		],
 	] as const) {
 		const dump = query.dump();
@@ -8158,9 +8164,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 		const plan = database
 			.prepare(`EXPLAIN QUERY PLAN ${dump.sql}`)
 			.all({ $1: params[0] });
-		expect(
-			plan.some(({ detail }) => String(detail).startsWith('SEARCH ')),
-		).toBe(seeks);
+		expect(plan.map(({ detail }) => detail)).toStrictEqual([planDetail]);
 		expect(await query.all()).toStrictEqual([{ id: 1 }]);
 	}
 	for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
@@ -8517,6 +8521,54 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 			['Nested', postgresMode ? 1 : 1n, 'ops'],
 		);
 		expect(await nested.execute()).toStrictEqual([{ id: 1, label: 'Nested' }]);
+		const correlatedMember = orm
+			.update('teams')
+			.set({ label: 'Membership' })
+			.where(
+				inSubquery(
+					'id',
+					subquery('employees')
+						.select('id')
+						.where(eq('id', outerRef('id')))
+						.where(fn('lower', exprRef('label')).eq(param('nested')))
+						.where(op('-', exprRef('units'), literal(1)).gt(param(0))),
+				),
+			)
+			.returning(['id', 'label']);
+		expectDump(
+			correlatedMember.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.teams SET label = $1 WHERE teams.id = ANY (SELECT employees_subq_0.id FROM pg_temp.employees AS employees_subq_0 WHERE employees_subq_0.id = teams.id AND lower(employees_subq_0.label) = $2 AND (employees_subq_0.units - 1) > $3) RETURNING teams.id AS id, teams.label AS label'
+				: 'UPDATE "main"."teams" SET "label" = $1 WHERE "teams"."id" IN (SELECT "employees_subq_0"."id" FROM "main"."employees" AS "employees_subq_0" WHERE "employees_subq_0"."id" = "teams"."id" AND "lower"("employees_subq_0"."label") = $2 AND "dbsp_int32_result"("employees_subq_0"."units" - 1, \'units\') > $3) RETURNING "teams"."id" AS "id", "teams"."label" AS "label"',
+			['Membership', 'nested', postgresMode ? 0 : 0n],
+		);
+		expect(await correlatedMember.execute()).toStrictEqual([
+			{ id: 1, label: 'Membership' },
+		]);
+		expect(
+			await orm.select('teams').columns(['id', 'label']).orderBy('id').all(),
+		).toStrictEqual([
+			{ id: 1, label: 'Membership' },
+			{ id: 3, label: 'Third' },
+			{ id: 4, label: 'Fourth' },
+			{ id: 5, label: 'Fifth' },
+		]);
+		const nullDistinct = orm
+			.update('employees')
+			.set({ label: null })
+			.where(inArray('id', [1, 3]))
+			.where(isDistinctFrom(fn('lower', exprRef('label')), param('nested')))
+			.returning(['id', 'label']);
+		expectDump(
+			nullDistinct.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.employees SET label = NULL WHERE employees.id = ANY ($1) AND lower(employees.label) IS DISTINCT FROM $2 RETURNING employees.id AS id, employees.label AS label'
+				: 'UPDATE "main"."employees" SET "label" = NULL WHERE "employees"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) AND "lower"("employees"."label") IS DISTINCT FROM $2 RETURNING "employees"."id" AS "id", "employees"."label" AS "label"',
+			postgresMode ? [[1, 3], 'nested'] : ['["1","3"]', 'nested'],
+		);
+		expect(await nullDistinct.execute()).toStrictEqual([
+			{ id: 3, label: null },
+		]);
 		const nullableUnits = subquery('employees')
 			.select('units')
 			.where(fn('lower', exprRef('label')).eq(param('ops')));
@@ -8552,10 +8604,13 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 			{ id: 5, label: 'Ops' },
 		];
 		const readStored = () => read.columns(['id', 'label']).orderBy('id').all();
-		const expectOverflow = async (result: Promise<unknown>) => {
+		const expectOverflow = async (result: Promise<unknown>, named = true) => {
 			if (postgresMode)
 				await expect(result).rejects.toMatchObject({ code: '22003' });
-			else await expect(result).rejects.toThrow('integer out of range (units)');
+			else
+				await expect(result).rejects.toThrow(
+					named ? /^integer out of range \(units\)$/ : /^integer out of range$/,
+				);
 			expect(await readStored()).toStrictEqual(stored);
 		};
 		const increment = op('+', exprRef('units'), literal(1));
@@ -8583,7 +8638,7 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 			.set({ label: 'Overflow' })
 			.where(coalesced.gt(param(0)))
 			.returning(['id']);
-		await expectOverflow(coalescedUpdate.execute());
+		await expectOverflow(coalescedUpdate.execute(), false);
 		const units = exprRef('units');
 		const firstValue = op(
 			'+',
@@ -8592,7 +8647,7 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 		);
 		const checkedBranch = op(
 			'+',
-			caseWhen(eq('id', 3), units).else(literal(1)),
+			caseWhen(eq('id', 3), units).else(literal(null)),
 			literal(1),
 		);
 		const rightValue = op('+', literal(1), units);
@@ -8622,10 +8677,44 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 			.where(checkedBranch.gt(param(1)));
 		expectDump(
 			branchDelete.dump(),
-			`DELETE FROM ${relation} WHERE ${guarded(`CASE WHEN ${id} = $1 THEN ${unitsSql} ELSE 1 END + 1`)} > $2`,
+			`DELETE FROM ${relation} WHERE ${guarded(`CASE WHEN ${id} = $1 THEN ${unitsSql} ELSE NULL END + 1`)} > $2`,
 			[postgresMode ? 3 : 3n, threshold],
 		);
 		await expectOverflow(branchDelete.affectedRows());
+		const nestedIncrement = op('+', exprRef('units'), literal(1));
+		const nestedOverflow = orm
+			.update('employees')
+			.set({ label: 'Overflow' })
+			.where(
+				existsSubquery(
+					subquery('employees')
+						.where(eq('id', outerRef('id')))
+						.where(op('-', nestedIncrement, literal(1)).gt(param(1))),
+				),
+			)
+			.returning(['id']);
+		expectDump(
+			nestedOverflow.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.employees SET label = $1 WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq.id = employees.id AND ((employees_sq.units + 1) - 1) > $2) RETURNING employees.id AS id'
+				: 'UPDATE "main"."employees" SET "label" = $1 WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."id" = "employees"."id" AND "dbsp_int32_result"("dbsp_int32_result"("employees_sq"."units" + 1, \'units\') - 1, \'units\') > $2) RETURNING "employees"."id" AS "id"',
+			['Overflow', threshold],
+		);
+		await expectOverflow(nestedOverflow.execute());
+		for (const [operand, added, employeeId, named] of [
+			[fn('nullif', units, literal(0)), 1, 3, true],
+			[fn('mod', units, literal(2)), 2147483647, 3, true],
+			[fn('coalesce', units, literal(2147483647)), 1, 5, false],
+			[caseWhen(eq('id', 3), units).else(literal(2147483647)), 1, 5, false],
+		] as const) {
+			await expectOverflow(
+				read
+					.columns([op('+', operand, literal(added)).as('result')])
+					.where(eq('id', employeeId))
+					.all(),
+				named,
+			);
+		}
 		for (const [aggregate, name] of [
 			[min('units'), 'min'],
 			[max('units'), 'max'],
