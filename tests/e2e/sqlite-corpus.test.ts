@@ -3549,6 +3549,208 @@ it('executes typed writes and membership above the SQLite host parameter limit',
 	}
 }, 25_000);
 
+it('computes chained JSONB text in reads and write filters on both engines', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `CREATE TABLE accounts(id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+		CREATE TABLE documents(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts, payload JSONB);
+		INSERT INTO accounts VALUES (1,'old'),(2,'old'),(3,'old'),(4,'old');
+		INSERT INTO documents VALUES
+			(11,1,'{"child":{"label":"Nested","n":900719925474099300001.0010},"items":[{"label":"Nested"}],"words":["FIRST","NESTED"]}'),
+			(22,2,'{"child":{"label":null},"items":[]}'),
+			(33,3,NULL),(44,4,'{"child":{"label":"Other"},"items":[{"label":"Other"}]}');`;
+	await client.query(setup.replaceAll('CREATE TABLE', 'CREATE TEMP TABLE'));
+	database.exec(setup.replace('payload JSONB', 'payload jsonb_text'));
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema({
+		accounts: { id, status: 'text' },
+		documents: {
+			id,
+			account_id: ref('accounts'),
+			payload: { type: 'jsonb', nullable: true },
+		},
+	});
+	const payload = exprRef('payload');
+	const child = op('->', payload, param('child'));
+	const label = op('->>', child, param('label'));
+	const matches = fn('lower', label).eq(param('nested'));
+	const correlated = existsSubquery(
+		subquery('documents').where(and(eq('account_id', outerRef('id')), matches)),
+	);
+	for (const [postgres, adapter] of [
+		[
+			true,
+			createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+		],
+		[false, createSqliteAdapter(database)],
+	] as const) {
+		const orm = createOrm({ schema: definition, adapter });
+		const docs = orm.select('documents').columns(['id']).orderBy('id');
+		const accounts = orm.select('accounts').columns(['id']).orderBy('id');
+		const documentsSql = postgres ? 'pg_temp.documents' : '"main"."documents"';
+		const documentId = postgres ? 'documents.id' : '"documents"."id"';
+		const order = postgres ? 'ASC' : 'ASC NULLS LAST';
+		const orderedDocuments = `FROM ${documentsSql} ORDER BY ${documentId} ${order}`;
+		const lowerSql = postgres
+			? 'lower((payload -> $1) ->> $2)'
+			: '"lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("payload", $1), $2))';
+		const upperSql = postgres
+			? 'upper((payload -> $1) ->> $2)'
+			: '"upper"("dbsp_jsonb_text"("dbsp_jsonb_extract"("payload", $1), $2))';
+		const valueAlias = postgres ? 'value' : '"value"';
+		const projectedDocument = `SELECT ${documentId}, ${lowerSql} AS ${valueAlias} FROM ${documentsSql} WHERE ${documentId} = $3 ORDER BY ${documentId} ${order}`;
+		const arrayLabel = op(
+			'->>',
+			op('->', op('->', payload, literal('items')), literal(0)),
+			literal('label'),
+		);
+		const arrayTerminal = op(
+			'->>',
+			op('->', payload, literal('words')),
+			literal(-1),
+		);
+		const selectDocs = `SELECT ${documentId} FROM ${documentsSql}`;
+		const whereMatches = postgres
+			? 'lower((documents.payload -> $1) ->> $2) = $3'
+			: '"lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents"."payload", $1), $2)) = $3';
+		for (const [query, sql, params, expected] of [
+			[
+				docs.columns(['id', fn('lower', label).as('value')]),
+				`SELECT ${documentId}, ${lowerSql} AS ${valueAlias} ${orderedDocuments}`,
+				['child', 'label'],
+				[
+					{ id: 11, value: 'nested' },
+					{ id: 22, value: null },
+					{ id: 33, value: null },
+					{ id: 44, value: 'other' },
+				],
+			],
+			[
+				docs.columns(['id', fn('upper', label).as('value')]),
+				`SELECT ${documentId}, ${upperSql} AS ${valueAlias} ${orderedDocuments}`,
+				['child', 'label'],
+				[
+					{ id: 11, value: 'NESTED' },
+					{ id: 22, value: null },
+					{ id: 33, value: null },
+					{ id: 44, value: 'OTHER' },
+				],
+			],
+			[
+				docs
+					.where(eq('id', 11))
+					.columns([
+						'id',
+						fn('lower', op('->>', child, param('absent'))).as('value'),
+					]),
+				projectedDocument,
+				['child', 'absent', postgres ? 11 : 11n],
+				[{ id: 11, value: null }],
+			],
+			[
+				docs
+					.where(eq('id', 11))
+					.columns([
+						'id',
+						fn('lower', op('->>', child, param(null))).as('value'),
+					]),
+				projectedDocument,
+				['child', null, postgres ? 11 : 11n],
+				[{ id: 11, value: null }],
+			],
+			[
+				docs.where(matches),
+				`${selectDocs} WHERE ${whereMatches} ORDER BY ${documentId} ${order}`,
+				['child', 'label', 'nested'],
+				[{ id: 11 }],
+			],
+			[
+				docs.where(fn('lower', arrayLabel).eq(param('nested'))),
+				`${selectDocs} WHERE ${postgres ? "lower(((documents.payload -> 'items') -> 0) ->> 'label')" : `"lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("dbsp_jsonb_extract"("documents"."payload", 'items'), 0), 'label'))`} = $1 ORDER BY ${documentId} ${order}`,
+				['nested'],
+				[{ id: 11 }],
+			],
+			[
+				docs.where(fn('lower', arrayTerminal).eq(param('nested'))),
+				`${selectDocs} WHERE ${postgres ? "lower((documents.payload -> 'words') ->> -1)" : `"lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents"."payload", 'words'), -1))`} = $1 ORDER BY ${documentId} ${order}`,
+				['nested'],
+				[{ id: 11 }],
+			],
+			[
+				docs.where(
+					fn('lower', op('->>', child, literal('n'))).eq(
+						param('900719925474099300001.0010'),
+					),
+				),
+				`${selectDocs} WHERE ${postgres ? "lower((documents.payload -> $1) ->> 'n')" : `"lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents"."payload", $1), 'n'))`} = $2 ORDER BY ${documentId} ${order}`,
+				['child', '900719925474099300001.0010'],
+				[{ id: 11 }],
+			],
+			[
+				accounts.where(correlated),
+				postgres
+					? 'SELECT accounts.id FROM pg_temp.accounts WHERE EXISTS (SELECT 1 FROM pg_temp.documents AS documents_sq WHERE documents_sq.account_id = accounts.id AND lower((documents_sq.payload -> $1) ->> $2) = $3) ORDER BY accounts.id ASC'
+					: 'SELECT "accounts"."id" FROM "main"."accounts" WHERE EXISTS (SELECT 1 FROM "main"."documents" AS "documents_sq" WHERE "documents_sq"."account_id" = "accounts"."id" AND "lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents_sq"."payload", $1), $2)) = $3) ORDER BY "accounts"."id" ASC NULLS LAST',
+				['child', 'label', 'nested'],
+				[{ id: 1 }],
+			],
+			[
+				orm
+					.select('accounts')
+					.join('accounts', {
+						as: 'owner',
+						on: eq('accounts.id', exprRef('owner.id')),
+					})
+					.columns([exprRef('accounts.id').as('id')])
+					.where(correlated)
+					.orderBy('accounts.id'),
+				postgres
+					? 'SELECT accounts.id AS id FROM pg_temp.accounts JOIN pg_temp.accounts AS owner ON accounts.id = owner.id WHERE EXISTS (SELECT 1 FROM pg_temp.documents AS documents_sq WHERE documents_sq.account_id = accounts.id AND lower((documents_sq.payload -> $1) ->> $2) = $3) ORDER BY accounts.id ASC'
+					: 'SELECT "accounts"."id" AS "id" FROM "main"."accounts" JOIN "main"."accounts" AS "owner" ON "accounts"."id" = "owner"."id" WHERE EXISTS (SELECT 1 FROM "main"."documents" AS "documents_sq" WHERE "documents_sq"."account_id" = "accounts"."id" AND "lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents_sq"."payload", $1), $2)) = $3) ORDER BY "accounts"."id" ASC NULLS LAST',
+				['child', 'label', 'nested'],
+				[{ id: 1 }],
+			],
+		] as const) {
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
+			expect(await query.all()).toStrictEqual(expected);
+		}
+		const changed = orm
+			.update('accounts')
+			.set({ status: 'changed' })
+			.where(correlated)
+			.returning(['id']);
+		const updateDump = changed.dump();
+		expect([updateDump.sql, updateDump.params]).toStrictEqual([
+			postgres
+				? 'UPDATE pg_temp.accounts SET status = $1 WHERE EXISTS (SELECT 1 FROM pg_temp.documents AS documents_sq WHERE documents_sq.account_id = accounts.id AND lower((documents_sq.payload -> $2) ->> $3) = $4) RETURNING accounts.id AS id'
+				: 'UPDATE "main"."accounts" SET "status" = $1 WHERE EXISTS (SELECT 1 FROM "main"."documents" AS "documents_sq" WHERE "documents_sq"."account_id" = "accounts"."id" AND "lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents_sq"."payload", $2), $3)) = $4) RETURNING "accounts"."id" AS "id"',
+			['changed', 'child', 'label', 'nested'],
+		]);
+		expect(await changed.execute()).toStrictEqual([{ id: 1 }]);
+		expect(await accounts.columns(['id', 'status']).all()).toStrictEqual([
+			{ id: 1, status: 'changed' },
+			{ id: 2, status: 'old' },
+			{ id: 3, status: 'old' },
+			{ id: 4, status: 'old' },
+		]);
+		const deletion = orm.delete('documents').where(matches).returning(['id']);
+		const deleteDump = deletion.dump();
+		expect([deleteDump.sql, deleteDump.params]).toStrictEqual([
+			`DELETE FROM ${documentsSql} WHERE ${whereMatches} RETURNING ${documentId} AS ${postgres ? 'id' : '"id"'}`,
+			['child', 'label', 'nested'],
+		]);
+		expect(await deletion.execute()).toStrictEqual([{ id: 11 }]);
+		expect(await docs.all()).toStrictEqual([
+			{ id: 22 },
+			{ id: 33 },
+			{ id: 44 },
+		]);
+	}
+});
+
 it('preserves typed JSONB and list predicates across both engines', async (test) => {
 	const definition = schema({
 		document_archive: { id: 'integer', document: 'jsonb' },
