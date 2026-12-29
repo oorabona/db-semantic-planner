@@ -207,7 +207,7 @@ it('runs the JSONB and DISTINCT ON README example using the package exports', ()
 
 it('runs the typed JSONB and list filter README example', () => {
 	expect(runReadmeExample('Filter typed JSONB and lists')).toStrictEqual([
-		{ id: 2 },
+		{ id: 2, name: 'guide' },
 	]);
 });
 
