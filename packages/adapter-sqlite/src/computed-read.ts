@@ -13,6 +13,7 @@ import {
 	referenceFields,
 	sqliteAggregate,
 } from './aggregate-read.js';
+import { sqliteInt32Result } from './dialect.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeInteger } from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
@@ -336,7 +337,11 @@ export function sqliteComputedRead(
 				queryLocal(qualifier ?? rootQualifier),
 			);
 			if (type.kind === 'integer' && (comparison || type.bits === 32))
-				return { node: reference, type: 'integer', integerBits: type.bits };
+				return {
+					node: reference,
+					type: 'integer',
+					integerBits: type.bits,
+				};
 			if (type.kind === 'text' || type.kind === 'boolean')
 				return { node: reference, type: type.kind };
 			return refuse(
@@ -562,7 +567,9 @@ export function sqliteComputedRead(
 						'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
 					);
 				return {
-					node: binaryExpr(name, left.node, right.node),
+					node: funcCall(sqliteInt32Result, [
+						binaryExpr(name, left.node, right.node),
+					]),
 					type: 'integer',
 					integerBits: 32,
 				};

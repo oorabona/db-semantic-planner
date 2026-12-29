@@ -1630,8 +1630,8 @@ function resolvedMutationWhere(
 		);
 	}
 	deps.validateMutationWhere?.(resolved, root);
-	return (ctx, state) =>
-		compileResolvedCondition(
+	return (ctx, state) => {
+		const predicate = compileResolvedCondition(
 			resolved,
 			sourceProjection === undefined && !deps.deferWriteSourceTypes
 				? ctx
@@ -1650,6 +1650,14 @@ function resolvedMutationWhere(
 					},
 			state,
 		);
+		return (
+			ctx.compilerDialect?.lowerPredicateBody?.(
+				root,
+				predicate,
+				state.parameters,
+			) ?? predicate
+		);
+	};
 }
 
 function resolvedWriteSourceWhere(

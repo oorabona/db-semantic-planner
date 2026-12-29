@@ -4938,7 +4938,7 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 			['short', 2, true, 1],
 		],
 		[
-			`SELECT "employees"."id", "employees"."title" AS "one", COALESCE("lower"("employees"."title"), NULL, 'fallback') AS "label", "upper"("employees"."title") AS "raised", "nullif"("dbsp_jsonb_text"("detail", $1), '') AS "detailText", CASE WHEN "employees"."id" = $2 THEN $3 ELSE "employees"."enabled" END AS "visible", ("employees"."units" + $4) * -2 AS "product" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`,
+			`SELECT "employees"."id", "employees"."title" AS "one", COALESCE("lower"("employees"."title"), NULL, 'fallback') AS "label", "upper"("employees"."title") AS "raised", "nullif"("dbsp_jsonb_text"("detail", $1), '') AS "detailText", CASE WHEN "employees"."id" = $2 THEN $3 ELSE "employees"."enabled" END AS "visible", "dbsp_int32_result"("dbsp_int32_result"("employees"."units" + $4) * -2) AS "product" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`,
 			['short', 2n, 1n, 1n],
 		],
 		[
@@ -5336,7 +5336,7 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 			[0, 4, true],
 		],
 		[
-			'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "employees"."departmentId" AND "employees_sq"."units" < 2 AND (("employees_sq"."units" + $2) > 4) = $3) ORDER BY "employees"."id" ASC NULLS LAST',
+			`SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "employees"."departmentId" AND "employees_sq"."units" < 2 AND ("dbsp_int32_result"("employees_sq"."units" + $2) > 4) = $3) ORDER BY "employees"."id" ASC NULLS LAST`,
 			[0n, 4n, 1n],
 		],
 		[{ id: 1 }, { id: 2 }],
@@ -5359,7 +5359,7 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 			[0, 8, true, 4, true],
 		],
 		[
-			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_exists_0" WHERE "departments"."id" = "employees_exists_0"."departmentId" AND (("employees_exists_0"."units" + $4) > 4) = $5 AND (("employees_exists_0"."units" + $2) < 10) = $3) ORDER BY "departments"."id" ASC NULLS LAST',
+			`SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_exists_0" WHERE "departments"."id" = "employees_exists_0"."departmentId" AND ("dbsp_int32_result"("employees_exists_0"."units" + $4) > 4) = $5 AND ("dbsp_int32_result"("employees_exists_0"."units" + $2) < 10) = $3) ORDER BY "departments"."id" ASC NULLS LAST`,
 			[0n, 8n, 1n, 4n, 1n],
 		],
 		[{ id: 1 }],
@@ -5379,7 +5379,7 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 			[0, 8, 4, true],
 		],
 		[
-			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND "departments"."id" IN (SELECT "employees_subq_0"."departmentId" FROM "main"."employees" AS "employees_subq_0" WHERE ("employees_subq_0"."units" + $2) < 10 AND (("employees_subq_0"."units" + $3) > 4) = $4) ORDER BY "departments"."id" ASC NULLS LAST',
+			`SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND "departments"."id" IN (SELECT "employees_subq_0"."departmentId" FROM "main"."employees" AS "employees_subq_0" WHERE "dbsp_int32_result"("employees_subq_0"."units" + $2) < 10 AND ("dbsp_int32_result"("employees_subq_0"."units" + $3) > 4) = $4) ORDER BY "departments"."id" ASC NULLS LAST`,
 			[0n, 8n, 4n, 1n],
 		],
 		[{ id: 1 }],
@@ -5412,12 +5412,12 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 		[
 			'exists',
 			'SELECT departments.id FROM pg_temp.departments WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = departments.id AND ((COALESCE(employees_sq.units) + $1) > 4) = $2) ORDER BY departments.id ASC',
-			'SELECT "departments"."id" FROM "main"."departments" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "departments"."id" AND (("employees_sq"."units" + $1) > 4) = $2) ORDER BY "departments"."id" ASC NULLS LAST',
+			`SELECT "departments"."id" FROM "main"."departments" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "departments"."id" AND ("dbsp_int32_result"("employees_sq"."units" + $1) > 4) = $2) ORDER BY "departments"."id" ASC NULLS LAST`,
 		],
 		[
 			'in',
 			'SELECT departments.id FROM pg_temp.departments WHERE departments.id = ANY (SELECT employees_subq_0."departmentId" FROM pg_temp.employees AS employees_subq_0 WHERE ((COALESCE(employees_subq_0.units) + $1) > 4) = $2) ORDER BY departments.id ASC',
-			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" IN (SELECT "employees_subq_0"."departmentId" FROM "main"."employees" AS "employees_subq_0" WHERE (("employees_subq_0"."units" + $1) > 4) = $2) ORDER BY "departments"."id" ASC NULLS LAST',
+			`SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" IN (SELECT "employees_subq_0"."departmentId" FROM "main"."employees" AS "employees_subq_0" WHERE ("dbsp_int32_result"("employees_subq_0"."units" + $1) > 4) = $2) ORDER BY "departments"."id" ASC NULLS LAST`,
 		],
 	] as const) {
 		await compare(
@@ -5444,12 +5444,18 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 		);
 	}
 	const realIntermediate = op('*', op('*', literal(2147483647), 2147483647), 3);
-	for (const [expression, sql] of [
-		[op('*', literal(2147483647), 2), '2147483647 * 2'],
-		[realIntermediate, '(2147483647 * 2147483647) * 3'],
+	const checkedIntermediate = `"dbsp_int32_result"("dbsp_int32_result"(2147483647 * 2147483647) * 3)`;
+	for (const [expression, sql, sqliteSql] of [
+		[
+			op('*', literal(2147483647), 2),
+			'2147483647 * 2',
+			'"dbsp_int32_result"(2147483647 * 2)',
+		],
+		[realIntermediate, '(2147483647 * 2147483647) * 3', checkedIntermediate],
 		[
 			op('-', realIntermediate, realIntermediate),
 			'((2147483647 * 2147483647) * 3) - ((2147483647 * 2147483647) * 3)',
+			`"dbsp_int32_result"(${checkedIntermediate} - ${checkedIntermediate})`,
 		],
 	] as const) {
 		const pg = employees(postgres)
@@ -5463,13 +5469,11 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 			params: [1],
 		});
 		expect(lite.dump()).toMatchObject({
-			sql: `SELECT ${sql} AS "product" FROM "main"."employees" WHERE "employees"."id" = $1`,
+			sql: `SELECT ${sqliteSql} AS "product" FROM "main"."employees" WHERE "employees"."id" = $1`,
 			params: [1n],
 		});
 		await expect(pg.all()).rejects.toMatchObject({ code: '22003' });
-		await expect(lite.all()).rejects.toThrow(
-			'Invalid SQLite integer storage for "employees.product".',
-		);
+		await expect(lite.all()).rejects.toThrow('integer out of range');
 	}
 	const roundedComparison = (orm: typeof sqlite) =>
 		employees(orm)
@@ -5479,14 +5483,14 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 	const liteOverflow = roundedComparison(sqlite);
 	const pgOverflow = roundedComparison(postgres);
 	expect(liteOverflow.dump()).toMatchObject({
-		sql: 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1 AND ((2147483647 * 2147483647) * 3) = (((2147483647 * 2147483647) * 3) + 1)',
+		sql: `SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1 AND ${checkedIntermediate} = "dbsp_int32_result"(${checkedIntermediate} + 1)`,
 		params: [1n],
 	});
 	expect(pgOverflow.dump()).toMatchObject({
 		sql: 'SELECT employees.id FROM pg_temp.employees WHERE employees.id = $1 AND ((2147483647 * 2147483647) * 3) = (((2147483647 * 2147483647) * 3) + 1)',
 		params: [1],
 	});
-	expect(await liteOverflow.all()).toStrictEqual([{ id: 1 }]);
+	await expect(liteOverflow.all()).rejects.toThrow('integer out of range');
 	await expect(pgOverflow.all()).rejects.toMatchObject({ code: '22003' });
 });
 
@@ -5500,12 +5504,11 @@ it('matches typed named sources in reads, inserts and upserts', async (test) => 
 	test.onTestFinished(() => client.release(true));
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
-	const createArchive = `archive(id INT PRIMARY KEY, label TEXT CHECK (label <> 'reject'))`;
 	await client.query(
-		`CREATE TEMP TABLE employees(id INT PRIMARY KEY); CREATE TEMP TABLE ${createArchive}`,
+		'CREATE TEMP TABLE employees(id INT PRIMARY KEY); CREATE TEMP TABLE archive(id INT PRIMARY KEY, label TEXT UNIQUE)',
 	);
 	database.exec(
-		`CREATE TABLE employees(id INT PRIMARY KEY); CREATE TABLE ${createArchive}`,
+		'CREATE TABLE employees(id INT PRIMARY KEY); CREATE TABLE archive(id INT PRIMARY KEY, label TEXT UNIQUE ON CONFLICT FAIL)',
 	);
 	const seed = `INSERT INTO employees VALUES (1), (2), (3); INSERT INTO archive VALUES (2, 'old')`;
 	await client.query(seed);
@@ -5618,21 +5621,19 @@ it('matches typed named sources in reads, inserts and upserts', async (test) => 
 		expect(await empty.all()).toStrictEqual([]);
 		const earlier = orm
 			.withCte('prior')
-			.as(orm.select('employees').columns(['id']))
+			.as(orm.select('employees').columns(['id']).where(gt('id', 1)))
 			.withCte('employees')
 			.fromUnnest({ id: [9] }, { id: 'int4' })
 			.query((db) => db.select('prior').orderBy('id'));
 		expect(earlier.dump().sql).toBe(
 			sqlite
-				? `WITH "prior" AS (SELECT "employees"."id" FROM "main"."employees"), "employees" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") SELECT "prior"."id" FROM "prior" ORDER BY "prior"."id" ASC NULLS LAST`
-				: 'WITH prior AS (SELECT employees.id FROM pg_temp.employees), employees AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT prior.* FROM prior ORDER BY prior.id ASC',
+				? `WITH "prior" AS (SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1), "employees" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "temp"."json_each"($2) AS "__dbsp_batch_rows") SELECT "prior"."id" FROM "prior" ORDER BY "prior"."id" ASC NULLS LAST`
+				: 'WITH prior AS (SELECT employees.id FROM pg_temp.employees WHERE employees.id > $1), employees AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS t) SELECT prior.* FROM prior ORDER BY prior.id ASC',
 		);
-		expect(earlier.dump().params).toStrictEqual(sqlite ? ['[["9"]]'] : [[9]]);
-		expect(await earlier.all()).toStrictEqual([
-			{ id: 1 },
-			{ id: 2 },
-			{ id: 3 },
-		]);
+		expect(earlier.dump().params).toStrictEqual(
+			sqlite ? [1n, '[["9"]]'] : [1, [9]],
+		);
+		expect(await earlier.all()).toStrictEqual([{ id: 2 }, { id: 3 }]);
 		const activeEmployees = orm
 			.withCte('input')
 			.fromUnnest(
@@ -5711,13 +5712,13 @@ it('matches typed named sources in reads, inserts and upserts', async (test) => 
 		const rejected = orm
 			.withCte('input')
 			.fromUnnest(
-				{ id: [4, 5], label: ['valid', 'reject'] },
+				{ id: [4, 5], label: ['valid', 'updated'] },
 				{ id: 'int4', label: 'text' },
 			)
 			.query((db) =>
 				db.insert('archive').from('input', { columns: ['id', 'label'] }),
 			);
-		await expect(rejected.execute()).rejects.toThrow(/check constraint/i);
+		await expect(rejected.execute()).rejects.toThrow(/unique constraint/i);
 		expect(await orm.select('archive').orderBy('id').all()).toStrictEqual([
 			{ id: 2, label: 'updated' },
 			{ id: 3, label: 'new' },
@@ -9110,7 +9111,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				[1, 'A'],
 			],
 			sqlite: [
-				'SELECT "employees"."id", CASE WHEN "employees"."units" < (("employees"."ending" - "employees"."starting") + $1) AND "employees"."team" = $2 THEN 1 ELSE 0 END AS "priority" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+				`SELECT "employees"."id", CASE WHEN "employees"."units" < "dbsp_int32_result"("dbsp_int32_result"("employees"."ending" - "employees"."starting") + $1) AND "employees"."team" = $2 THEN 1 ELSE 0 END AS "priority" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`,
 				[1n, 'A'],
 			],
 			rows: [
@@ -9148,7 +9149,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				[1, 1, 2, 1],
 			],
 			sqlite: [
-				'SELECT "employees"."id", ("employees"."ending" - "employees"."starting") + $1 AS "span" FROM "main"."employees" WHERE (("employees"."ending" - "employees"."starting") + $2) >= $3 ORDER BY ("employees"."ending" - "employees"."starting") + $4 DESC NULLS FIRST',
+				`SELECT "employees"."id", "dbsp_int32_result"("dbsp_int32_result"("employees"."ending" - "employees"."starting") + $1) AS "span" FROM "main"."employees" WHERE "dbsp_int32_result"("dbsp_int32_result"("employees"."ending" - "employees"."starting") + $2) >= $3 ORDER BY "dbsp_int32_result"("dbsp_int32_result"("employees"."ending" - "employees"."starting") + $4) DESC NULLS FIRST`,
 				[1n, 1n, 2n, 1n],
 			],
 			rows: [
@@ -9163,7 +9164,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				[1, 3, true],
 			],
 			sqlite: [
-				'SELECT "employees"."id" FROM "main"."employees" WHERE ((("employees"."ending" - "employees"."starting") + $1) >= $2) = $3 ORDER BY "employees"."id" ASC NULLS LAST',
+				`SELECT "employees"."id" FROM "main"."employees" WHERE ("dbsp_int32_result"("dbsp_int32_result"("employees"."ending" - "employees"."starting") + $1) >= $2) = $3 ORDER BY "employees"."id" ASC NULLS LAST`,
 				[1n, 3n, 1n],
 			],
 			rows: [{ id: 1 }, { id: 2 }],
@@ -9207,7 +9208,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				[],
 			],
 			sqlite: [
-				'SELECT "employees"."id" AS "id", "peer"."units" + 1 AS "increment" FROM "main"."employees" JOIN "main"."employees" AS "peer" ON "peer"."id" = "employees"."ending" ORDER BY "employees"."id" ASC NULLS LAST',
+				`SELECT "employees"."id" AS "id", "dbsp_int32_result"("peer"."units" + 1) AS "increment" FROM "main"."employees" JOIN "main"."employees" AS "peer" ON "peer"."id" = "employees"."ending" ORDER BY "employees"."id" ASC NULLS LAST`,
 				[],
 			],
 			rows: [
@@ -9222,7 +9223,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				[1],
 			],
 			sqlite: [
-				'SELECT "employees"."team", "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."units" < (("employees"."ending" - "employees"."starting") + $1) GROUP BY "employees"."team" ORDER BY "employees"."team" ASC NULLS LAST',
+				`SELECT "employees"."team", "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."units" < "dbsp_int32_result"("dbsp_int32_result"("employees"."ending" - "employees"."starting") + $1) GROUP BY "employees"."team" ORDER BY "employees"."team" ASC NULLS LAST`,
 				[1n],
 			],
 			rows: [{ team: 'A', n: 2n }],
@@ -9233,7 +9234,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				[1, 3],
 			],
 			sqlite: [
-				'SELECT "employees"."starting", "employees"."ending", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."starting", "employees"."ending" HAVING (("employees"."ending" - "employees"."starting") + $1) >= $2 ORDER BY "employees"."starting" ASC NULLS LAST',
+				`SELECT "employees"."starting", "employees"."ending", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."starting", "employees"."ending" HAVING "dbsp_int32_result"("dbsp_int32_result"("employees"."ending" - "employees"."starting") + $1) >= $2 ORDER BY "employees"."starting" ASC NULLS LAST`,
 				[1n, 3n],
 			],
 			rows: [
@@ -9247,7 +9248,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				[],
 			],
 			sqlite: [
-				'SELECT "employees"."starting", "min"("employees"."ending") AS "lo" FROM "main"."employees" GROUP BY "employees"."starting" HAVING "min"("employees"."ending") < ("employees"."starting" + 3) ORDER BY "employees"."starting" ASC NULLS LAST',
+				`SELECT "employees"."starting", "min"("employees"."ending") AS "lo" FROM "main"."employees" GROUP BY "employees"."starting" HAVING "min"("employees"."ending") < "dbsp_int32_result"("employees"."starting" + 3) ORDER BY "employees"."starting" ASC NULLS LAST`,
 				[],
 			],
 			rows: [
@@ -9261,7 +9262,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				[],
 			],
 			sqlite: [
-				'SELECT "employees"."units", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."units" HAVING "count"(*) < ("employees"."units" + 1) ORDER BY "employees"."units" ASC NULLS LAST',
+				`SELECT "employees"."units", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."units" HAVING "count"(*) < "dbsp_int32_result"("employees"."units" + 1) ORDER BY "employees"."units" ASC NULLS LAST`,
 				[],
 			],
 			rows: [
@@ -9327,7 +9328,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				['A', 0, 1],
 			],
 			sqlite: [
-				'SELECT CASE WHEN "employees"."team" = $1 THEN \'Ada\'\'s \\ team\' WHEN "employees"."units" > $2 THEN \'positive\' END, ("employees"."ending" - "employees"."starting") + $3, "employees"."units" % 2 FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST LIMIT 1',
+				`SELECT CASE WHEN "employees"."team" = $1 THEN 'Ada''s \\ team' WHEN "employees"."units" > $2 THEN 'positive' END, "dbsp_int32_result"("dbsp_int32_result"("employees"."ending" - "employees"."starting") + $3), "employees"."units" % 2 FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST LIMIT 1`,
 				['A', 0n, 1n],
 			],
 			rows: [{ case: "Ada's \\ team", '?column?': 5, mod: 1 }],
@@ -9340,6 +9341,42 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 	expect(directPlan).toStrictEqual([
 		'SEARCH main.employees USING COVERING INDEX employees_units_ix (units>?)',
 	]);
+	database.exec(
+		'CREATE INDEX employees_units_plus_one_ix ON employees (units + 1)',
+	);
+	const unguardedPlan = database
+		.prepare('EXPLAIN QUERY PLAN SELECT id FROM employees WHERE units + 1 = 4')
+		.all();
+	expect(unguardedPlan.map(({ detail }) => detail)).toStrictEqual([
+		'SEARCH employees USING INDEX employees_units_plus_one_ix (<expr>=?)',
+	]);
+	const indexed = sqlite.select('employees').columns(['id']);
+	const checked = indexed.where(
+		op('+', exprRef('units'), literal(1)).eq(param(4)),
+	);
+	const plain = indexed.where(eq('units', 3));
+	for (const [query, sql, params, planDetail] of [
+		[
+			checked,
+			`SELECT "employees"."id" FROM "main"."employees" WHERE "dbsp_int32_result"("employees"."units" + 1) = $1`,
+			[4n],
+			'SCAN main.employees USING COVERING INDEX employees_units_ix',
+		],
+		[
+			plain,
+			'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."units" = $1',
+			[3n],
+			'SEARCH main.employees USING COVERING INDEX employees_units_ix (units=?)',
+		],
+	] as const) {
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
+		const plan = database
+			.prepare(`EXPLAIN QUERY PLAN ${dump.sql}`)
+			.all({ $1: params[0] });
+		expect(plan.map(({ detail }) => detail)).toStrictEqual([planDetail]);
+		expect(await query.all()).toStrictEqual([{ id: 1 }]);
+	}
 	for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
 		for (const [engine, query] of [
 			['pg', pgCases[key]],
@@ -9358,6 +9395,29 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 		"INSERT INTO employees VALUES (5,'C',0,2147483647,2147483647), (7,'D',0,-2147483648,-2147483648)";
 	await client.query(bounds);
 	database.exec(bounds);
+	for (const orm of [postgres, sqlite]) {
+		const projected = orm
+			.select('employees')
+			.columns(['id', op('+', exprRef('units'), literal(0)).as('checked')])
+			.where(inArray('id', [5, 7]))
+			.orderBy('id');
+		const dump = projected.dump();
+		expect([dump.sql, dump.params]).toStrictEqual(
+			orm === postgres
+				? [
+						'SELECT employees.id, units + 0 AS checked FROM pg_temp.employees WHERE employees.id = ANY ($1) ORDER BY employees.id ASC',
+						[[5, 7]],
+					]
+				: [
+						`SELECT "employees"."id", "dbsp_int32_result"("employees"."units" + 0) AS "checked" FROM "main"."employees" WHERE "employees"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) ORDER BY "employees"."id" ASC NULLS LAST`,
+						['["5","7"]'],
+					],
+		);
+		expect(await projected.all()).toStrictEqual([
+			{ id: 5, checked: 2147483647 },
+			{ id: 7, checked: -2147483648 },
+		]);
+	}
 	const oneMore = op('+', exprRef('units'), 1);
 	const boundary = (orm: typeof sqlite) => {
 		const read = orm.select('employees');
@@ -9426,12 +9486,12 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 		for (const [query, sql, params] of [
 			[
 				reads.output,
-				'SELECT "employees"."units" + 1 AS "units" FROM "main"."employees" WHERE "employees"."id" = $1',
+				`SELECT "dbsp_int32_result"("employees"."units" + 1) AS "units" FROM "main"."employees" WHERE "employees"."id" = $1`,
 				[5n],
 			],
 			[
 				reads.underflow,
-				'SELECT "employees"."units" - 1 AS "units" FROM "main"."employees" WHERE "employees"."id" = $1',
+				`SELECT "dbsp_int32_result"("employees"."units" - 1) AS "units" FROM "main"."employees" WHERE "employees"."id" = $1`,
 				[7n],
 			],
 		] as const) {
@@ -9439,54 +9499,440 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				sql,
 				params,
 			]);
-			await expect(query.all()).rejects.toThrow(
-				'Invalid SQLite integer storage for "employees.units".',
-			);
+			await expect(query.all()).rejects.toThrow(/^integer out of range$/);
 		}
 		const real = tx
 			.select('employees')
 			.columns([span.as('span')])
 			.where(eq('id', 6));
 		expect([real.dump().sql, real.dump().params]).toStrictEqual([
-			'SELECT ("employees"."ending" - "employees"."starting") + $1 AS "span" FROM "main"."employees" WHERE "employees"."id" = $2',
+			`SELECT "dbsp_int32_result"("dbsp_int32_result"("employees"."ending" - "employees"."starting") + $1) AS "span" FROM "main"."employees" WHERE "employees"."id" = $2`,
 			[1n, 6n],
 		]);
-		await expect(real.all()).rejects.toThrow(
-			'Invalid SQLite integer storage for "employees.span".',
-		);
-		for (const [query, sql, params, rows] of [
+		await expect(real.all()).rejects.toThrow(/^integer out of range$/);
+		for (const [query, sql, params] of [
 			[
 				reads.filter,
-				'SELECT "employees"."id" FROM "main"."employees" WHERE ("employees"."units" + 1) > $1 ORDER BY "employees"."id" ASC NULLS LAST',
+				`SELECT "employees"."id" FROM "main"."employees" WHERE "dbsp_int32_result"("employees"."units" + 1) > $1 ORDER BY "employees"."id" ASC NULLS LAST`,
 				[2147483647n],
-				[{ id: 5 }],
 			],
 			[
 				reads.sort,
-				'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."team" = $1 ORDER BY "employees"."units" + 1 DESC NULLS FIRST LIMIT 1',
+				`SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."team" = $1 ORDER BY "dbsp_int32_result"("employees"."units" + 1) DESC NULLS FIRST LIMIT 1`,
 				['C'],
-				[{ id: 5 }],
 			],
 			[
 				reads.intermediate,
-				'SELECT ("employees"."units" + 1) - 1 AS "units" FROM "main"."employees" WHERE "employees"."id" = $1',
+				`SELECT "dbsp_int32_result"("dbsp_int32_result"("employees"."units" + 1) - 1) AS "units" FROM "main"."employees" WHERE "employees"."id" = $1`,
 				[5n],
-				[{ units: 2147483647 }],
 			],
 			[
 				reads.having,
-				'SELECT "employees"."units", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."units" HAVING ("employees"."units" + 1) > $1',
+				`SELECT "employees"."units", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."units" HAVING "dbsp_int32_result"("employees"."units" + 1) > $1`,
 				[2147483647n],
-				[{ units: 2147483647, n: 1n }],
 			],
 		] as const) {
 			expect([query.dump().sql, query.dump().params]).toStrictEqual([
 				sql,
 				params,
 			]);
-			expect(await query.all()).toStrictEqual(rows);
+			await expect(query.all()).rejects.toThrow(/^integer out of range$/);
 		}
 	});
+});
+
+it('matches computed update and delete filters and rolls back an overflowing update', async () => {
+	const definition = schema(
+		{
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				label: { type: 'text', nullable: true },
+				units: { type: 'integer', nullable: true },
+				details: { type: 'jsonb', nullable: true },
+			},
+			teams: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+		},
+		undefined,
+		{
+			defaultFilters: {
+				employees: fn('lower', exprRef('label')).eq(param('ops')),
+			},
+		},
+	);
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const setup = `CREATE TEMP TABLE employees(id INTEGER PRIMARY KEY, label TEXT COLLATE "C", units INTEGER, details JSONB);
+		CREATE TEMP TABLE teams(id INTEGER PRIMARY KEY, label TEXT);
+		INSERT INTO employees VALUES (1,'Ada',2,'{"team":"OPS"}'), (2,'BO',4,'{"team":"SALES"}'),
+			(3,NULL,2147483647,NULL), (4,'aDA',-1,'{"team":"OPS"}'), (5,'aDa',NULL,'{"team":"OPS"}');
+		INSERT INTO teams VALUES (1,'First'), (3,'Third'), (4,'Fourth'), (5,'Fifth');`;
+	await client.query(setup);
+	database.exec(
+		setup
+			.replaceAll('TEMP ', '')
+			.replace('COLLATE "C"', 'COLLATE BINARY')
+			.replace('details JSONB', 'details jsonb_text'),
+	);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	for (const filteredOrm of [postgres, sqlite]) {
+		const orm = filteredOrm.withoutDefaultFilters();
+		const postgresMode = filteredOrm === postgres;
+		const expectDump = (
+			dump: { sql: string; params: readonly unknown[] },
+			sql: string,
+			params: readonly unknown[],
+		) => expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
+		const relation = postgresMode ? 'pg_temp.employees' : '"main"."employees"';
+		const id = postgresMode ? 'employees.id' : '"employees"."id"';
+		const label = postgresMode ? 'employees.label' : '"employees"."label"';
+		const target = postgresMode ? 'label' : '"label"';
+		const lower = postgresMode ? 'lower' : '"lower"';
+		const returning = postgresMode
+			? 'employees.id AS id, employees.label AS label'
+			: '"employees"."id" AS "id", "employees"."label" AS "label"';
+		const read = orm.select('employees');
+		const matches = fn('lower', exprRef('label')).eq(param('ada'));
+		expect(
+			await read.columns(['id']).where(matches).orderBy('id').all(),
+		).toStrictEqual([{ id: 1 }, { id: 4 }, { id: 5 }]);
+		const update = orm
+			.update('employees')
+			.set({ label: 'Selected' })
+			.where(matches)
+			.returning(['id', 'label']);
+		expectDump(
+			update.dump(),
+			`UPDATE ${relation} SET ${target} = $1 WHERE ${lower}(${label}) = $2 RETURNING ${returning}`,
+			['Selected', 'ada'],
+		);
+		expect((await update.execute()).sort((a, b) => a.id - b.id)).toStrictEqual([
+			{ id: 1, label: 'Selected' },
+			{ id: 4, label: 'Selected' },
+			{ id: 5, label: 'Selected' },
+		]);
+		const nonselected = not(
+			fn('lower', exprRef('label')).eq(param('selected')),
+		);
+		expect(
+			await read.columns(['id']).where(nonselected).orderBy('id').all(),
+		).toStrictEqual([{ id: 2 }]);
+		const remove = orm
+			.delete('employees')
+			.where(nonselected)
+			.returning(['id', 'label']);
+		expectDump(
+			remove.dump(),
+			`DELETE FROM ${relation} WHERE NOT (${lower}(${label}) = $1) RETURNING ${returning}`,
+			['selected'],
+		);
+		expect(await remove.execute()).toStrictEqual([{ id: 2, label: 'BO' }]);
+		const extract = orm
+			.update('employees')
+			.set({ label: 'Ops' })
+			.where(
+				fn('lower', op('->>', exprRef('details'), literal('team'))).eq(
+					param('ops'),
+				),
+			)
+			.returning(['id', 'label']);
+		const extracted = postgresMode
+			? "employees.details ->> 'team'"
+			: `"dbsp_jsonb_text"("employees"."details", 'team')`;
+		expectDump(
+			extract.dump(),
+			`UPDATE ${relation} SET ${target} = $1 WHERE ${lower}(${extracted}) = $2 RETURNING ${returning}`,
+			['Ops', 'ops'],
+		);
+		expect((await extract.execute()).sort((a, b) => a.id - b.id)).toStrictEqual(
+			[
+				{ id: 1, label: 'Ops' },
+				{ id: 4, label: 'Ops' },
+				{ id: 5, label: 'Ops' },
+			],
+		);
+		const boundExtract = orm
+			.update('employees')
+			.set({ label: 'Ops' })
+			.where(
+				fn('lower', op('->>', exprRef('details'), param('team'))).eq(
+					param('ops'),
+				),
+			)
+			.returning(['id', 'label']);
+		expectDump(
+			boundExtract.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.employees SET label = $1 WHERE lower(employees.details ->> $2) = $3 RETURNING employees.id AS id, employees.label AS label'
+				: 'UPDATE "main"."employees" SET "label" = $1 WHERE "lower"("dbsp_jsonb_text"("employees"."details", $2)) = $3 RETURNING "employees"."id" AS "id", "employees"."label" AS "label"',
+			['Ops', 'team', 'ops'],
+		);
+		expect(
+			(await boundExtract.execute()).sort((a, b) => a.id - b.id),
+		).toStrictEqual([
+			{ id: 1, label: 'Ops' },
+			{ id: 4, label: 'Ops' },
+			{ id: 5, label: 'Ops' },
+		]);
+		const sameEmployee = filteredOrm
+			.select('employees')
+			.where(eq('id', outerRef('id')));
+		const correlated = filteredOrm
+			.update('teams')
+			.set({ label: 'Nested' })
+			.where(lt('id', op('+', literal(3), literal(1))))
+			.where(existsSubquery(sameEmployee))
+			.returning(['id', 'label']);
+		expectDump(
+			correlated.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.teams SET label = $1 WHERE teams.id < (3 + 1) AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq.id = teams.id AND lower(employees_sq.label) = $2) RETURNING teams.id AS id, teams.label AS label'
+				: 'UPDATE "main"."teams" SET "label" = $1 WHERE "teams"."id" < "dbsp_int32_result"(3 + 1) AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."id" = "teams"."id" AND "lower"("employees_sq"."label") = $2) RETURNING "teams"."id" AS "id", "teams"."label" AS "label"',
+			['Nested', 'ops'],
+		);
+		expect(await correlated.execute()).toStrictEqual([
+			{ id: 1, label: 'Nested' },
+		]);
+		expect(
+			await orm.select('teams').columns(['id', 'label']).orderBy('id').all(),
+		).toStrictEqual([
+			{ id: 1, label: 'Nested' },
+			{ id: 3, label: 'Third' },
+			{ id: 4, label: 'Fourth' },
+			{ id: 5, label: 'Fifth' },
+		]);
+		const nested = orm
+			.update('employees')
+			.set({ label: 'Nested' })
+			.where(eq('id', 1))
+			.where(
+				existsSubquery(
+					subquery('employees').where(
+						fn('lower', exprRef('label')).eq(param('ops')),
+					),
+				),
+			)
+			.returning(['id', 'label']);
+		const alias = postgresMode ? 'employees_sq' : '"employees_sq"';
+		expectDump(
+			nested.dump(),
+			`UPDATE ${relation} SET ${target} = $1 WHERE ${id} = $2 AND EXISTS (SELECT 1 FROM ${relation} AS ${alias} WHERE ${lower}(${alias}.${target}) = $3) RETURNING ${returning}`,
+			['Nested', postgresMode ? 1 : 1n, 'ops'],
+		);
+		expect(await nested.execute()).toStrictEqual([{ id: 1, label: 'Nested' }]);
+		const correlatedMember = orm
+			.update('teams')
+			.set({ label: 'Membership' })
+			.where(
+				inSubquery(
+					'id',
+					subquery('employees')
+						.select('id')
+						.where(eq('id', outerRef('id')))
+						.where(fn('lower', exprRef('label')).eq(param('nested')))
+						.where(op('-', exprRef('units'), literal(1)).gt(param(0))),
+				),
+			)
+			.returning(['id', 'label']);
+		expectDump(
+			correlatedMember.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.teams SET label = $1 WHERE teams.id = ANY (SELECT employees_subq_0.id FROM pg_temp.employees AS employees_subq_0 WHERE employees_subq_0.id = teams.id AND lower(employees_subq_0.label) = $2 AND (employees_subq_0.units - 1) > $3) RETURNING teams.id AS id, teams.label AS label'
+				: 'UPDATE "main"."teams" SET "label" = $1 WHERE "teams"."id" IN (SELECT "employees_subq_0"."id" FROM "main"."employees" AS "employees_subq_0" WHERE "employees_subq_0"."id" = "teams"."id" AND "lower"("employees_subq_0"."label") = $2 AND "dbsp_int32_result"("employees_subq_0"."units" - 1) > $3) RETURNING "teams"."id" AS "id", "teams"."label" AS "label"',
+			['Membership', 'nested', postgresMode ? 0 : 0n],
+		);
+		expect(await correlatedMember.execute()).toStrictEqual([
+			{ id: 1, label: 'Membership' },
+		]);
+		expect(
+			await orm.select('teams').columns(['id', 'label']).orderBy('id').all(),
+		).toStrictEqual([
+			{ id: 1, label: 'Membership' },
+			{ id: 3, label: 'Third' },
+			{ id: 4, label: 'Fourth' },
+			{ id: 5, label: 'Fifth' },
+		]);
+		const nullDistinct = orm
+			.update('employees')
+			.set({ label: null })
+			.where(inArray('id', [1, 3]))
+			.where(isDistinctFrom(fn('lower', exprRef('label')), param('nested')))
+			.returning(['id', 'label']);
+		expectDump(
+			nullDistinct.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.employees SET label = NULL WHERE employees.id = ANY ($1) AND lower(employees.label) IS DISTINCT FROM $2 RETURNING employees.id AS id, employees.label AS label'
+				: 'UPDATE "main"."employees" SET "label" = NULL WHERE "employees"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) AND "lower"("employees"."label") IS DISTINCT FROM $2 RETURNING "employees"."id" AS "id", "employees"."label" AS "label"',
+			postgresMode ? [[1, 3], 'nested'] : ['["1","3"]', 'nested'],
+		);
+		expect(await nullDistinct.execute()).toStrictEqual([
+			{ id: 3, label: null },
+		]);
+		const nullableUnits = subquery('employees')
+			.select('units')
+			.where(fn('lower', exprRef('label')).eq(param('ops')));
+		const outsideUnits = not(inSubquery('id', nullableUnits));
+		const checkedDelete = orm
+			.delete('employees')
+			.where(outsideUnits)
+			.returning(['id']);
+		const membershipAlias = postgresMode
+			? 'employees_subq_0'
+			: '"employees_subq_0"';
+		const unitsName = postgresMode ? 'units' : '"units"';
+		const member = `SELECT ${membershipAlias}.${unitsName} FROM ${relation} AS ${membershipAlias} WHERE ${lower}(${membershipAlias}.${target}) = $1`;
+		const membership = postgresMode
+			? `${id} = ANY (${member})`
+			: `${id} IN (${member})`;
+		const returnId = postgresMode
+			? 'employees.id AS id'
+			: '"employees"."id" AS "id"';
+		expectDump(
+			checkedDelete.dump(),
+			`DELETE FROM ${relation} WHERE NOT (${membership}) RETURNING ${returnId}`,
+			['ops'],
+		);
+		expect(await read.columns(['id']).where(outsideUnits).all()).toStrictEqual(
+			[],
+		);
+		expect(await checkedDelete.execute()).toStrictEqual([]);
+		const stored = [
+			{ id: 1, label: 'Nested' },
+			{ id: 3, label: null },
+			{ id: 4, label: 'Ops' },
+			{ id: 5, label: 'Ops' },
+		];
+		const readStored = () => read.columns(['id', 'label']).orderBy('id').all();
+		const expectOverflow = async (result: Promise<unknown>) => {
+			if (postgresMode)
+				await expect(result).rejects.toMatchObject({ code: '22003' });
+			else await expect(result).rejects.toThrow(/^integer out of range$/);
+			expect(await readStored()).toStrictEqual(stored);
+		};
+		const increment = op('+', exprRef('units'), literal(1));
+		const overflow = orm
+			.update('employees')
+			.set({ label: 'Overflow' })
+			.where(increment.gt(param(0)))
+			.returning(['id']);
+		const incrementSql = postgresMode
+			? '(employees.units + 1)'
+			: `"dbsp_int32_result"("employees"."units" + 1)`;
+		expectDump(
+			overflow.dump(),
+			`UPDATE ${relation} SET ${target} = $1 WHERE ${incrementSql} > $2 RETURNING ${returnId}`,
+			['Overflow', postgresMode ? 0 : 0n],
+		);
+		await expectOverflow(overflow.execute());
+		const coalesced = op(
+			'+',
+			fn('coalesce', exprRef('units'), literal(0)),
+			literal(1),
+		);
+		const coalescedUpdate = orm
+			.update('employees')
+			.set({ label: 'Overflow' })
+			.where(coalesced.gt(param(0)))
+			.returning(['id']);
+		await expectOverflow(coalescedUpdate.execute());
+		const units = exprRef('units');
+		const checkedBranch = op(
+			'+',
+			caseWhen(eq('id', 3), units).else(literal(null)),
+			literal(1),
+		);
+		const rightValue = op('+', literal(1), units);
+		const unitsSql = postgresMode ? 'employees.units' : '"employees"."units"';
+		const guarded = (expression: string) =>
+			postgresMode ? `(${expression})` : `"dbsp_int32_result"(${expression})`;
+		const threshold = postgresMode ? 1 : 1n;
+		const noReturning = orm
+			.update('employees')
+			.set({ label: 'Overflow' })
+			.where(rightValue.gt(param(1)));
+		expectDump(
+			noReturning.dump(),
+			`UPDATE ${relation} SET ${target} = $1 WHERE ${guarded(`1 + ${unitsSql}`)} > $2`,
+			['Overflow', threshold],
+		);
+		await expectOverflow(noReturning.affectedRows());
+		const branchDelete = orm
+			.delete('employees')
+			.where(checkedBranch.gt(param(1)));
+		expectDump(
+			branchDelete.dump(),
+			`DELETE FROM ${relation} WHERE ${guarded(`CASE WHEN ${id} = $1 THEN ${unitsSql} ELSE NULL END + 1`)} > $2`,
+			[postgresMode ? 3 : 3n, threshold],
+		);
+		await expectOverflow(branchDelete.affectedRows());
+		const nestedIncrement = op('+', exprRef('units'), literal(1));
+		const nestedOverflow = orm
+			.update('employees')
+			.set({ label: 'Overflow' })
+			.where(
+				existsSubquery(
+					subquery('employees')
+						.where(eq('id', outerRef('id')))
+						.where(op('-', nestedIncrement, literal(1)).gt(param(1))),
+				),
+			)
+			.returning(['id']);
+		expectDump(
+			nestedOverflow.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.employees SET label = $1 WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq.id = employees.id AND ((employees_sq.units + 1) - 1) > $2) RETURNING employees.id AS id'
+				: 'UPDATE "main"."employees" SET "label" = $1 WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."id" = "employees"."id" AND "dbsp_int32_result"("dbsp_int32_result"("employees_sq"."units" + 1) - 1) > $2) RETURNING "employees"."id" AS "id"',
+			['Overflow', threshold],
+		);
+		await expectOverflow(nestedOverflow.execute());
+		for (const [aggregate, name] of [
+			[min('units'), 'min'],
+			[max('units'), 'max'],
+		] as const) {
+			const sqlName = postgresMode ? name : `"${name}"`;
+			const countSql = postgresMode ? 'count(*) AS n' : '"count"(*) AS "n"';
+			const grouped = read
+				.columns(['id', count().as('n')])
+				.groupBy(['id'])
+				.having(op('+', aggregate, literal(1)).gt(param(1)));
+			expectDump(
+				grouped.dump(),
+				`SELECT ${id}, ${countSql} FROM ${relation} GROUP BY ${id} HAVING ${guarded(`${sqlName}(${unitsSql}) + 1`)} > $1`,
+				[threshold],
+			);
+			await expectOverflow(grouped.all());
+		}
+		expect(
+			await read
+				.where(eq('id', 5))
+				.columns([
+					increment.as('next'),
+					op('-', increment, literal(1)).as('same'),
+				])
+				.all(),
+		).toStrictEqual([{ next: null, same: null }]);
+		expect(await readStored()).toStrictEqual(stored);
+		await orm
+			.update('employees')
+			.set({ units: 4 })
+			.where(eq('id', 5))
+			.execute();
+		expect(
+			(await checkedDelete.execute()).sort((a, b) => a.id - b.id),
+		).toStrictEqual([{ id: 1 }, { id: 3 }, { id: 5 }]);
+		expect(await readStored()).toStrictEqual([{ id: 4, label: 'Ops' }]);
+	}
 });
 
 it('matches PostgreSQL integer operand types in computed HAVING comparisons', async () => {
@@ -9536,7 +9982,7 @@ it('matches PostgreSQL integer operand types in computed HAVING comparisons', as
 				[true],
 			],
 			sqlite: [
-				'SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (("min"("employees"."small") > 32768) = (("employees"."units" + 1) > 2)) = $1 ORDER BY "employees"."units" ASC NULLS LAST',
+				`SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (("min"("employees"."small") > 32768) = ("dbsp_int32_result"("employees"."units" + 1) > 2)) = $1 ORDER BY "employees"."units" ASC NULLS LAST`,
 				[1n],
 			],
 			rows: [{ units: 1 }],
@@ -9548,7 +9994,7 @@ it('matches PostgreSQL integer operand types in computed HAVING comparisons', as
 				[2147483648, true],
 			],
 			sqlite: [
-				'SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (("max"("employees"."whole") > $1) = (("employees"."units" + 1) > 2)) = $2 ORDER BY "employees"."units" ASC NULLS LAST',
+				`SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (("max"("employees"."whole") > $1) = ("dbsp_int32_result"("employees"."units" + 1) > 2)) = $2 ORDER BY "employees"."units" ASC NULLS LAST`,
 				[2147483648n, 1n],
 			],
 			rows: [{ units: 3 }],
@@ -9560,7 +10006,7 @@ it('matches PostgreSQL integer operand types in computed HAVING comparisons', as
 				[2147483648n, true],
 			],
 			sqlite: [
-				'SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (($1 < "max"("employees"."whole")) = (("employees"."units" + 1) > 2)) = $2 ORDER BY "employees"."units" ASC NULLS LAST',
+				`SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (($1 < "max"("employees"."whole")) = ("dbsp_int32_result"("employees"."units" + 1) > 2)) = $2 ORDER BY "employees"."units" ASC NULLS LAST`,
 				[2147483648n, 1n],
 			],
 			rows: [{ units: 3 }],
@@ -9572,7 +10018,7 @@ it('matches PostgreSQL integer operand types in computed HAVING comparisons', as
 				[true],
 			],
 			sqlite: [
-				'SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (("max"("employees"."whole") > 2147483648) = (("employees"."units" + 1) > 2)) = $1 ORDER BY "employees"."units" ASC NULLS LAST',
+				`SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (("max"("employees"."whole") > 2147483648) = ("dbsp_int32_result"("employees"."units" + 1) > 2)) = $1 ORDER BY "employees"."units" ASC NULLS LAST`,
 				[1n],
 			],
 			rows: [{ units: 3 }],

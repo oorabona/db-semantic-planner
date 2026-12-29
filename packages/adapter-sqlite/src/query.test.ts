@@ -2455,6 +2455,23 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 			[
 				orm
 					.withCte('input')
+					.fromUnnest({ id: [1], ID: [2] }, { id: 'int4', ID: 'int4' })
+					.query((db) => db.select('input')),
+				'Invalid withCte: Column "ID" collides with another output of "input"',
+			],
+			[
+				orm
+					.withCte('input')
+					.fromUnnest(
+						{ 'id\uD800': [1], 'id\uD801': [2] },
+						{ 'id\uD800': 'int4', 'id\uD801': 'int4' },
+					)
+					.query((db) => db.select('input')),
+				'Use nonempty, well-formed named columns without NUL characters',
+			],
+			[
+				orm
+					.withCte('input')
 					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query((db) =>
 						db
@@ -2474,6 +2491,36 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 							.join('input', { on: eq('employees.id', exprRef('input.id')) })
 							.columns(['id']),
 					),
+				'Ambiguous column reference "id"',
+			],
+			[
+				orm
+					.withCte('input')
+					.fromUnnest(
+						{ id: [99], employeeId: [1], label: ['X'] },
+						{ id: 'int4', employeeId: 'int4', label: 'text' },
+					)
+					.query((db) =>
+						db
+							.select('employees')
+							.join('input', {
+								on: eq('employees.id', exprRef('input.employeeId')),
+							})
+							.columns(['id', exprRef('input.label').as('sourceLabel')]),
+					),
+				'Ambiguous column reference "id"',
+			],
+			[
+				orm
+					.withCte('joined')
+					.as(
+						employees
+							.join('departments', {
+								on: eq('employees.departmentId', exprRef('departments.id')),
+							})
+							.columns(['id']),
+					)
+					.query((db) => db.select('joined')),
 				'Ambiguous column reference "id"',
 			],
 			[
@@ -3374,9 +3421,9 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 			.update('invoices')
 			.set({ label: 'Changed' })
 			.where(computed);
-		expect(() => update.dump()).toThrow('Use a declared-column predicate here');
+		expect(() => update.dump()).toThrow('Use one type, int32, text or Boolean');
 		await expect(update.execute()).rejects.toThrow(
-			'Use a declared-column predicate here',
+			'Use one type, int32, text or Boolean',
 		);
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await orm.select('invoices').all()).toStrictEqual([
@@ -4470,6 +4517,13 @@ test('keeps the target and batch source aliases distinct under SQLite identifier
 		.update('T')
 		.batchSet('id', [{ id: 1, label: 'new' }])
 		.returning(['id', 'label']);
+	expect(() =>
+		orm
+			.update('T')
+			.batchSet('id', [{ id: 1, label: 'new' }])
+			.where(fn('lower', exprRef('label')).eq(param('old')))
+			.dump(),
+	).toThrow('Computed predicate in this filter');
 	const { sql, params } = update.dump();
 	expect([sql, params]).toStrictEqual([
 		'UPDATE "main"."T" SET "label" = "t1"."label" FROM (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "t1" WHERE "T"."id" = "t1"."id" RETURNING "T"."id" AS "id", "T"."label" AS "label"',

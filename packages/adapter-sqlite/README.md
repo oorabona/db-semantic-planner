@@ -813,11 +813,14 @@ integer aggregate in `HAVING`. An integer literal keeps its own width.
 Use computed predicates in the outer query or in a membership or presence
 subquery over a declared table. Compute from columns of the inner table
 and use ordinary column comparisons to correlate with the outer query.
+Ordinary UPDATE and DELETE accept the same computed filters.
 `cast(count(), 'int')` returns a JavaScript number for each explicit or
-implicit group. SQLite can carry an arithmetic intermediate past the point
-where PostgreSQL raises an int32 overflow error. An intermediate beyond
-SQLite's integer range can become a rounded REAL, which a predicate can
-observe. The adapter requires an integer in range for a projected int32.
+implicit group. Each int32 arithmetic result, including an intermediate,
+raises `integer out of range` outside the signed 32-bit range. NULL passes
+through the check. A failed operation leaves the statement's writes unapplied.
+Checked arithmetic cannot seek a handcrafted index on its expression, so
+rewrite `units + 1 = $1` as `units = $1` with an adjusted binding only when
+every evaluated addition and the adjusted bound are guaranteed to fit int32.
 
 ```js
 import { caseWhen, createOrm, eq, exprRef, fn, literal, op, schema } from '@dbsp/core';
@@ -825,11 +828,13 @@ import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const database = openSqliteDatabase();
 try {
-  database.exec("CREATE TABLE employees (id INTEGER, team TEXT, starting INTEGER, ending INTEGER); INSERT INTO employees VALUES (1, 'sales', 2, 5), (2, 'support', 3, 3)");
+  database.exec("CREATE TABLE employees (id INTEGER, team TEXT, starting INTEGER, ending INTEGER); INSERT INTO employees VALUES (1, 'Prospects', 2, 5), (2, 'support', 3, 3)");
   const definition = schema({
     employees: { id: 'integer', team: 'text', starting: 'integer', ending: 'integer' },
   });
   const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  await orm.update('employees').set({ team: 'sales' })
+    .where(fn('lower', exprRef('team')).eq('prospects')).execute();
   const span = op('*', op('-', exprRef('ending'), exprRef('starting')), 2);
   const label = caseWhen(eq('team', 'sales'), fn('lower', literal('CLIENT'))).else(literal('internal'));
   const rows = await orm.select('employees')
@@ -1245,7 +1250,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Joined, grouped or computed `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the resolved source before reducing. Today, sort candidate rows and select the first per key in the application | Refused |
 | `caseWhen()` text, int32 and Boolean | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available by type |
 | Wider CASE families | CASE with PostgreSQL common-type resolution | Require matching SQLite storage and decoding and a compatible common SQL type | Refused |
-| `op('+')`, `op('-')`, `op('*')`, `fn('mod')`, `cast(count(), 'int')` | Integer operators, `mod(units, 2)`, `CAST(count(*) AS int)` | INTEGER operations, `%`, `CAST("count"(*) AS int)`. Int32 projected bounds are checked. Intermediate overflow can differ | Available for int32 |
+| `op('+')`, `op('-')`, `op('*')`, `fn('mod')`, `cast(count(), 'int')` | Integer operators, `mod(units, 2)`, `CAST(count(*) AS int)` | INTEGER operations with a range check at each int32 arithmetic step, `%` and `CAST("count"(*) AS int)` | Available for int32 |
 | Division and further arithmetic | Native arithmetic, including width and integer division behavior | Division requires its own zero and overflow rules | Refused |
 | `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | Native forms with a common text, int32 or Boolean result type. A single COALESCE argument is its value | Available by type |
 | `fn('lower', …)`, `fn('upper', …)` | `lower(text)`, `upper(text)` under selected collation | Native ASCII case folding, with the same folding as PostgreSQL under the `C` collation | Available for text |
@@ -1263,7 +1268,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Relations `exists`, `some`, `none`, `every` | Correlated `EXISTS` / `NOT EXISTS` | Same witness and SQL NULL rules for the admitted direct relations | Direct forms available |
 | `existsSubquery`, `inSubquery`, `outerRef` | `EXISTS (SELECT …)` / `IN (SELECT …)` | Same forms over declared ranges with scope and typed parameter checks | Available by body |
 | Computed filters inside membership/presence queries | Computed predicates in correlated or detached subqueries | Typed scalar predicates on the body's own declared table, with ordinary column correlations | Available by body |
-| Computed membership/presence filters in writes | Computed predicates in mutation subqueries | Use a declared-column predicate in the write's subquery body | Refused |
+| Computed membership/presence filters in writes | Computed predicates in mutation subqueries | Typed predicates on the body's declared table, with ordinary column correlations | Available in ordinary UPDATE and DELETE by body |
 | Scalar subqueries | Scalar aggregate or named `SELECT`. Multi-row scalar input can raise | Scoped aggregate reads. SQLite takes the first row of a general scalar query, so admitting one requires a cardinality proof or explicit enforcement | Aggregate scalar subset available |
 | `withCte()` and derived joins | `WITH name AS (SELECT …)` with CTE output names | Chains of typed named reads and sources, with qualified named outputs in ordinary INNER and LEFT JOINs | Available for admitted reads |
 | JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |

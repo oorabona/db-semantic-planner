@@ -24,6 +24,7 @@ import {
 	max,
 	min,
 	NotYetSupportedError,
+	op,
 	outerRef,
 	param,
 	type QueryHookContext,
@@ -2185,6 +2186,44 @@ test.each(['direct', 'worker'] as const)(
 			.where(document.eq(cast(param('[2.0,1.00]'), 'jsonb')));
 		expect(await read.all()).toStrictEqual([
 			{ id: 2, result: { document: [2, 1], matched: true } },
+		]);
+	},
+);
+
+test.each(['direct', 'worker'] as const)(
+	'checks int32 intermediates on a %s connection',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) => {
+			database.exec(`CREATE TABLE employees (id INTEGER, units INTEGER);
+				INSERT INTO employees VALUES (1, 2147483647), (2, NULL), (3, 5);`);
+		});
+		onTestFinished(() => fixture.dispose());
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: 'integer',
+					units: { type: 'integer', nullable: true },
+				},
+			}),
+			adapter: fixture.adapter,
+		});
+		const signatures = await orm
+			.sql<{ narg: bigint; flags: bigint }>(
+				'SELECT narg, flags FROM pragma_function_list WHERE name = ?',
+				['dbsp_int32_result'],
+			)
+			.all();
+		expect(
+			signatures.map(({ narg, flags }) => [narg, flags & 0x800n]),
+		).toStrictEqual([[1n, 0x800n]]);
+		const result = op('-', op('+', exprRef('units'), 1), 1).as('same');
+		const read = orm.select('employees').columns([result]);
+		await expect(read.where(eq('id', 1)).all()).rejects.toThrow(
+			/^integer out of range$/,
+		);
+		expect(await read.where(gt('id', 1)).orderBy('id').all()).toStrictEqual([
+			{ same: null },
+			{ same: 5 },
 		]);
 	},
 );
