@@ -2138,14 +2138,14 @@ try {
 | Proxy/compile-only adapter | PostgreSQL compile-only and proxy surfaces | `createSqliteCompileOnlyAdapter()` generates SQL and binds offline | Compile-only available |
 | `orm.sql()` raw SQL | Native PostgreSQL SQL, parameters and explicit outputs | Native SQLite SQL with `?` or `?NNN` binds, native rows and the ORM transaction queue | Available outside managed migrations |
 | Typed `.stream()` | PostgreSQL cursor/FETCH and checked transaction cleanup | Statement iterator with bounded pulls, positional decoding and cancellation between native steps | Available for admitted reads |
-| Raw SQL streaming | PostgreSQL raw cursor/stream path | Iterator ownership and cancellation on the managed SQLite handle | Refused |
+| Raw SQL streaming | PostgreSQL raw cursor/stream path | Read the complete raw result with `.all()`. Use typed `.stream()` for supported reads. | No raw stream API |
 
 ### Command line
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
 | CLI generation, drift checks and migration commands | PostgreSQL-oriented dbsp CLI using public adapter/schema APIs | `generate ddl --dialect sqlite`, `verify --db sqlite:<path>`, `introspect --db sqlite:<path>` and `migrate --db sqlite:<path>` use the linked private adapter. | Generation, verification, introspection and migration available |
-| CLI export/import and REPL `COPY` | PostgreSQL `COPY`, CLI export and REPL execution | Validated file export/import using typed SQLite statements and a format parser. No PostgreSQL server `COPY` transport | Separate tool |
+| CLI export/import and REPL `COPY` | PostgreSQL `COPY`, CLI export and REPL execution | Use the native SQLite shell for file import and export. | No SQLite `COPY` command |
 
 ### PostgreSQL features and SQLite alternatives
 
@@ -2160,7 +2160,8 @@ try {
 | PostgreSQL range types and exclusion constraints | Native range operators and exclusion constraints | Explicit interval fields and a writer-guarded overlap check with stated NULL/unbounded policy | No direct equivalent |
 | General `nextval()` / sequences | Nontransactional PostgreSQL sequences | A rowid identity covers one key. An application counter can offer a transactional allocation with a different rollback contract | PostgreSQL-specific |
 | ParadeDB Boolean search, fields, ranking and BM25 indexes | ParadeDB operators, tokenizer and index-backed scoring | Native FTS5 search and `bm25()` on an enabled build. SQLite scoring and query grammar differ | SQLite has a search counterpart |
-| pgvector distance and approximate HNSW/IVFFlat | PostgreSQL extension operators and index classes | Canonical values and exact distance callback or independently proven SQLite extension. Approximate indexes are provider-specific | No matching native contract |
+| `l2Distance()`, `rawDistance()` and `cosineDistance()` | Exact Euclidean distance, cosine distance and cosine similarity through pgvector | [Typed exact scores](#search-by-vector-distance) over declared float32 vectors with application-installed sqlite-vec | Available for exact search |
+| pgvector inner product and approximate HNSW/IVFFlat | Inner-product operator and approximate index classes | The typed adapter refuses `innerProduct()`. Applications can create and query native sqlite-vec `vec0` tables through raw SQL. | PostgreSQL-specific operator and index classes |
 | Server driver parser registration, binary formats and notifications | PostgreSQL wire types, parser registration, LISTEN/NOTIFY | Embedded typed statements and application notifications where needed. No server transport | PostgreSQL-specific |
 | PostgreSQL extensions and configuration | Server extension ABI, raw operators and connection/pool health options | SQLite functions, aggregates and virtual tables have a separate ABI and ownership contract. Embedded diagnostics can report handle/database readiness | Engine-specific |
 | Transition claims, observations, authorization journal, persistent run IDs and recovery | PostgreSQL exported ledger and managed recovery APIs | Native SQLite migration is one writer transaction with rollback on failure. No separate journal is needed for the delivered operation | PostgreSQL-specific |
