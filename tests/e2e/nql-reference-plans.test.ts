@@ -633,6 +633,11 @@ function rowMultiset(rows: readonly unknown[]): unknown[] {
 async function openReferenceScalars(test: TestContext) {
 	const definition = schema({
 		users: { id: 'bigint' },
+		documents: {
+			id: { type: 'integer', primaryKey: true },
+			data: { type: 'json', dbType: 'jsonb' },
+		},
+		copies: { id: 'integer', extracted: 'text' },
 		employees: {
 			id: 'integer',
 			salary: { type: 'decimal', nullable: true },
@@ -797,7 +802,8 @@ describe('SQLite NQL reference guide reads', () => {
 	});
 
 	it('projects declared JSONB arrows with bound text keys in order', async (test) => {
-		const { postgres, sqlite } = await openReferenceScalars(test);
+		const { client, database, postgres, sqlite } =
+			await openReferenceScalars(test);
 		const arrows = nqlRaw(
 			"employees | where id <= 6 | select id, details -> 'ip' as document, details ->> 'ip' as textValue | order by id",
 		);
@@ -881,6 +887,50 @@ describe('SQLite NQL reference guide reads', () => {
 			expect(await pgOrdered.all()).toStrictEqual(projected);
 			expect(await liteOrdered.all()).toStrictEqual(projected);
 		}
+
+		const seedDocuments = `INSERT INTO documents VALUES (1,'{"label":"B"}'), (2,'{"label":"A"}'), (3,'{}');`;
+		await client.query(`CREATE TEMP TABLE documents (id INTEGER PRIMARY KEY, data JSONB);
+			CREATE TEMP TABLE copies (id INTEGER, extracted TEXT); ${seedDocuments}`);
+		database.exec(`CREATE TABLE documents (id INTEGER PRIMARY KEY, data TEXT);
+			CREATE TABLE copies (id INTEGER, extracted TEXT); ${seedDocuments}`);
+		const copyFirst = (orm: typeof postgres) => {
+			const sorted = orm
+				.select('documents')
+				.columns([
+					'id',
+					op('->>', exprRef('data'), literal('label')).as('extracted'),
+				])
+				.orderBy('extracted')
+				.limit(1);
+			return orm
+				.withCte('picked')
+				.as(sorted)
+				.query((db) =>
+					db.insert('copies').from('picked', { columns: ['id', 'extracted'] }),
+				)
+				.returning(['id', 'extracted']);
+		};
+		const pgCopy = copyFirst(postgres);
+		const liteCopy = copyFirst(sqlite);
+		expect(pgCopy.dump()).toMatchObject({
+			sql: "INSERT INTO pg_temp.copies (id, extracted) WITH picked AS (SELECT documents.id, data ->> 'label' AS extracted FROM pg_temp.documents ORDER BY extracted ASC LIMIT 1) SELECT picked.id, picked.extracted FROM picked RETURNING copies.id AS id, copies.extracted AS extracted",
+			params: [],
+		});
+		expect(liteCopy.dump()).toMatchObject({
+			sql: [
+				'INSERT INTO "main"."copies" ("id", "extracted") SELECT "__dbsp_input"."id" AS "id", ',
+				`CASE WHEN "__dbsp_input"."extracted" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."extracted", 'extracted', 'text', 'required') ELSE "__dbsp_input"."extracted" END AS "extracted" `,
+				`FROM (WITH "picked" AS (SELECT "documents"."id", "dbsp_jsonb_text"("data", 'label') AS "extracted" FROM "main"."documents" ORDER BY "dbsp_jsonb_text"("data", 'label') ASC NULLS LAST LIMIT 1) `,
+				'SELECT "picked"."id", "picked"."extracted" FROM "picked") AS "__dbsp_input" ',
+				'RETURNING "copies"."id" AS "id", "copies"."extracted" AS "extracted"',
+			].join(''),
+			params: [],
+		});
+		const copied = [{ id: 2, extracted: 'A' }];
+		expect(await pgCopy.execute()).toStrictEqual(copied);
+		expect(await liteCopy.execute()).toStrictEqual(copied);
+		expect(await postgres.select('copies').all()).toStrictEqual(copied);
+		expect(await sqlite.select('copies').all()).toStrictEqual(copied);
 	});
 
 	it('uses exact scalar decimal predicates in projected CASE', async (test) => {

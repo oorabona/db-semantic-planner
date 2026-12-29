@@ -122,10 +122,10 @@ The private SQLite workspace adapter supports NQL reads with the same typed sche
 | Ordinary `SELECT` | Uses the typed read compiler, including bound tag values, direct `:name` values and bound root `LIMIT` or `OFFSET`. |
 | Declared relation reads and includes | Supports the admitted typed relation shapes, including recursive includes on a declared self-reference. A recursive include whose target has an active default filter is refused. |
 | Projected scalar literals | Preserve the text, Boolean, NULL, integer or exact decimal result. A projected range literal is normalized by NQL and returned as text. |
-| Projected JSON extraction | Supports `->` and `->>` on a declared root JSONB column in an ungrouped read without joins. A selected text extract can be sorted by its alias. |
+| Projected JSON extraction | Supports `->` and `->>` on a declared root JSONB column in an ungrouped read without joins. To sort an ordinary NQL read by a selected text extract, use an alias that also names a declared source column. The fluent builder also accepts an alias defined only in the projection. |
 | Decimal predicates in ordinary reads | Supports existing scalar decimal predicates in directly projected `CASE` conditions, and ordinary `WHERE` comparisons of a declared decimal column with a checked int32 computation. |
 | JSON extraction on a plain text column, in a joined read or in a grouped projection | Refused. Select the declared JSONB column from a single root table without grouping. |
-| `DISTINCT` on a decimal or JSONB output, or with a literal output as the sort key | Refused. A text extraction supports `DISTINCT` and ordering by the selected result. |
+| `DISTINCT` on a decimal or JSONB output, or with a literal output as the sort key | Refused. A text extraction supports `DISTINCT` and follows the alias rules above when used for ordering. |
 | Decimal arithmetic and mixed decimal predicates with a bare int32 field or `IS DISTINCT FROM` | Refused. Compare the decimal column with a checked int32 computation using an ordinary comparison. |
 | Mixed decimal computations in writes or nested scopes and decimal `CASE` in a filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
 | PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
