@@ -1703,6 +1703,28 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 		expect(compiled.params).toEqual([rawTextOperand]);
 	});
 
+	it.each(['x', null])(
+		'binds an authored JSON existence key of %s',
+		(value) => {
+			const key = { kind: 'param', value } as const;
+			const keyed = where({ kind: 'jsonExists', field: 'data', key });
+			expect([keyed.sql, keyed.params]).toStrictEqual([
+				select('categories.data ? $1'),
+				[value],
+			]);
+			const contained = where({
+				kind: 'jsonContains',
+				field: 'data',
+				value: key,
+				reversed: false,
+			});
+			expect([contained.sql, contained.params]).toStrictEqual([
+				select('categories.data @> $1'),
+				[key],
+			]);
+		},
+	);
+
 	it('keeps the factory parameter payload opaque in helper and manual lists', () => {
 		const wrapped = param(outerRef('id'));
 		for (const condition of [

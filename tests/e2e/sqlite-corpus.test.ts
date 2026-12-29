@@ -1891,6 +1891,18 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 	const keyRequest = `EXISTS (SELECT 1 FROM "temp"."json_each"($1) AS "__dbsp_document_key" WHERE "__dbsp_document_key"."type" = 'text' AND`;
 	const keyValue = '"__dbsp_document_key"."value"';
 	const extracted = `"dbsp_jsonb_extract"(${docSql}, 'child')`;
+	const nqlKey = pg.nql`documents | where document ? ${'a.b'} | select id | order by id`;
+	expect(nqlKey.dump()).toMatchObject({
+		sql: 'SELECT documents.id FROM pg_temp.documents WHERE documents.document ? $1 ORDER BY documents.id ASC',
+		params: ['a.b'],
+	});
+	expect(await nqlKey.all()).toStrictEqual(rows(1, 2, 3, 6, 7, 8, 9));
+	const nqlPath = pg.nql`documents | where id = 5 | select json_path_text(document, ${'child'}, ${'a.b'}) as value`;
+	expect(nqlPath.dump()).toMatchObject({
+		sql: 'SELECT documents.document #>> $1 AS value FROM pg_temp.documents WHERE documents.id = $2',
+		params: [['child', 'a.b'], 5],
+	});
+	expect(await nqlPath.all()).toStrictEqual([{ value: '2' }]);
 	expect(
 		database.prepare('SELECT id FROM documents WHERE document = ?').all(exact),
 	).toEqual([]);
@@ -1951,6 +1963,30 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 				['a.b'],
 				['a.b'],
 				rows(1, 2, 3, 6, 7, 8, 9),
+			],
+			[
+				{
+					kind: 'jsonExists',
+					field: 'document',
+					key: { kind: 'param', value: 'a.b' },
+				} as const,
+				'documents.document ? $1',
+				nullable(docSql, '$1', documentMatch(docSql, '$1')),
+				['a.b'],
+				['a.b'],
+				rows(1, 2, 3, 6, 7, 8, 9),
+			],
+			[
+				not({
+					kind: 'jsonExists',
+					field: 'document',
+					key: { kind: 'param', value: null },
+				}),
+				'NOT (documents.document ? $1)',
+				`NOT (${nullable(docSql, '$1', documentMatch(docSql, '$1'))})`,
+				[null],
+				[null],
+				[],
 			],
 			[
 				keyed,

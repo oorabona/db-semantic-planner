@@ -2427,8 +2427,25 @@ export function resolveConditionContext(
 					value: parameter(node.value),
 					reversed: node.reversed,
 				};
-			case 'jsonExists':
-				return { kind: 'jsonExists', left: left(), key: parameter(node.key) };
+			case 'jsonExists': {
+				const key = node.key;
+				// This text-only position also accepts an authored parameter cell.
+				const value: unknown =
+					typeof key === 'object' &&
+					key !== null &&
+					Reflect.ownKeys(key).length === 2 &&
+					Object.getOwnPropertyDescriptor(key, 'kind')?.value === 'param'
+						? Object.getOwnPropertyDescriptor(key, 'value')?.value
+						: undefined;
+				return {
+					kind: 'jsonExists',
+					left: left(),
+					key:
+						typeof value === 'string' || value === null
+							? { ...parameter(value), bound: true }
+							: parameter(key),
+				};
+			}
 			case 'existsSubquery':
 			case 'notExistsSubquery':
 				if (subqueryRefusal || mode?.include) {
