@@ -394,7 +394,8 @@ export function compileSqliteSetOperation<T>(
 		const ast = shiftParameters(arm.ast, parameters.length);
 		for (const value of arm.query.parameters) parameters.push(value);
 		const operand = { ast, outputs, flatUnionAll: true, hasTail: false };
-		return ranked ? { ...operand, ast: wrap(operand) } : operand;
+		const ordered = 'SelectStmt' in ast && !!ast.SelectStmt.sortClause?.length;
+		return ranked || ordered ? { ...operand, ast: wrap(operand) } : operand;
 	};
 	const compile = (
 		operand: QueryIntent | SetOperationIntent,

@@ -2,11 +2,14 @@ import { forEachIntentNode } from '@dbsp/core/internal';
 import {
 	type CompiledNqlQuery,
 	type DeleteIntent,
+	type InsertFromIntent,
 	type InsertIntent,
+	type MutationIntent,
 	NotYetSupportedError,
 	type QueryIntent,
 	type SetOperationIntent,
 	type UpdateIntent,
+	type UpsertFromIntent,
 	type UpsertIntent,
 } from '@dbsp/types';
 import {
@@ -20,9 +23,21 @@ import {
 import { deferredRead, deferredWrite } from './query.js';
 
 type NqlReadBundle = Omit<CompiledNqlQuery, 'mutation'>;
+export type NqlBindingWrite = InsertFromIntent | UpsertFromIntent;
 type SqliteNqlBundle = NqlReadBundle & {
-	readonly mutation?: InsertIntent | UpdateIntent | DeleteIntent | UpsertIntent;
+	readonly mutation?:
+		| InsertIntent
+		| UpdateIntent
+		| DeleteIntent
+		| UpsertIntent
+		| NqlBindingWrite;
 };
+
+export function isNqlBindingWrite(
+	mutation: MutationIntent,
+): mutation is NqlBindingWrite {
+	return mutation.type === 'insert_from' || mutation.type === 'upsert_from';
+}
 
 function invalidSequence(): never {
 	return deferredWrite('NQL read program with inconsistent bindings');
@@ -106,7 +121,7 @@ function checkQuery(
 
 function checkSet(
 	operand: QueryIntent | SetOperationIntent,
-	bindings: ReadonlyMap<string, QueryIntent> | undefined,
+	bindings: ReadonlyMap<string, QueryIntent> | ReadonlySet<string> | undefined,
 	bodies: ReadonlySet<QueryIntent>,
 ): void {
 	if ('kind' in operand) {
@@ -139,6 +154,7 @@ export function prepareSqliteNqlBundle(
 		}
 	}
 	if (mutation !== undefined) {
+		const sourceWrite = isNqlBindingWrite(mutation);
 		if (
 			query ||
 			cteQuery ||
@@ -151,10 +167,14 @@ export function prepareSqliteNqlBundle(
 					original.mutationBindings?.size ||
 					original.runtimeBindings?.size)) ||
 			original.nqlProgramSequence?.length ||
-			(mutation.type !== 'insert' &&
-				mutation.type !== 'update' &&
-				mutation.type !== 'delete' &&
-				mutation.type !== 'upsert')
+			(sourceWrite
+				? !step ||
+					mutation.sourceKind === undefined ||
+					mutation.sourceKind === 'declared'
+				: mutation.type !== 'insert' &&
+					mutation.type !== 'update' &&
+					mutation.type !== 'delete' &&
+					mutation.type !== 'upsert')
 		)
 			deferredWrite('NQL outside a standalone mutation');
 		return original as SqliteNqlBundle;
@@ -182,12 +202,12 @@ export function prepareSqliteNqlBundle(
 		for (const cte of cteQuery.ctes) {
 			if (cte.kind !== 'simpleCte')
 				deferredWrite('NQL WITH containing a non-query producer');
-			checkQuery(cte.query, bindings);
+			checkQuery(cte.query, local ?? bindings);
 		}
-		checkQuery(cteQuery.query, bindings);
+		checkQuery(cteQuery.query, local ?? bindings);
 	}
 	if (setOperation)
-		checkSet(setOperation, bindings, new Set(bindings?.values()));
+		checkSet(setOperation, local ?? bindings, new Set(bindings?.values()));
 	if (query) checkQuery(query, local ?? bindings);
 	return bundle;
 }
@@ -195,17 +215,13 @@ export function prepareSqliteNqlBundle(
 export function validateSqliteNqlProgram(
 	original: CompiledNqlQuery,
 ): CompiledNqlQuery {
-	const steps = original.nqlProgramSequence;
 	const composed = issuedValueMark(original, NQL_PROGRAM_STATEMENTS) as
 		| NqlProgramStatements
 		| undefined;
-	if (composed?.before.some(({ kind }) => kind === 'mutation'))
-		deferredWrite('NQL mutation program with a composed final read');
+	const steps = composed?.before ?? original.nqlProgramSequence;
 	if (!steps?.some(({ kind }) => kind === 'mutation')) {
 		return prepareSqliteNqlBundle(original);
 	}
-	if (original.setOperation || original.cteQuery)
-		deferredWrite('NQL mutation program with a composed final read');
 	const consumed = new Set(
 		steps.flatMap(
 			(step) =>
@@ -216,7 +232,11 @@ export function validateSqliteNqlProgram(
 	for (const step of steps) {
 		if (step.kind === 'mutation') {
 			const { type } = step.mutation;
-			if (
+			if (isNqlBindingWrite(step.mutation)) {
+				const { sourceKind } = step.mutation;
+				if (sourceKind === undefined || sourceKind === 'declared')
+					deferredWrite('NQL write from a declared table');
+			} else if (
 				type !== 'insert' &&
 				type !== 'update' &&
 				type !== 'delete' &&
@@ -232,6 +252,7 @@ export function validateSqliteNqlProgram(
 				deferredWrite('NQL binding with an unnamed RETURNING column');
 		}
 	}
+	if (composed) return original;
 	const last = steps.at(-1);
 	if (last?.kind === 'query' && last.bindName !== undefined) {
 		const bindings = new Map(original.bindings);

@@ -843,7 +843,7 @@ export class NqlCompiler {
 		openPhysicalStar = false,
 	): NqlBindingOutputSchema | undefined {
 		try {
-			const outputSchema = getQueryOutputSchema(
+			const projection = getQueryOutputSchema(
 				query,
 				this.ctx,
 				bindName,
@@ -854,6 +854,9 @@ export class NqlCompiler {
 				// typed schema instead of staying untypeable.
 				bindingOutputSchemas,
 			);
+			const outputSchema: NqlBindingOutputSchema = openPhysicalStar
+				? { ...projection, openPhysicalWildcard: true }
+				: projection;
 			bindingOutputSchemas.set(bindName, outputSchema);
 			this.ctx.bindingOutputColumns.set(
 				bindName,
