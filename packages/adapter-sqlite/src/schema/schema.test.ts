@@ -54,6 +54,26 @@ it.each([null, { sql: 'NULL' }] as const)(
 			migrateSqlite(database, { schema: nonnullable }),
 		).rejects.toThrow('NULL default requires a nullable SQLite enum column');
 		expect(introspect(database).tables.has('tasks')).toBe(false);
+		const inferredKey = schema(
+			{
+				tasks: {
+					id: {
+						type: 'text',
+						dbType: { enum: 'status' },
+						default: defaultValue,
+						nullable: true,
+					},
+					caption: 'text',
+				},
+			},
+			undefined,
+			undefined,
+			{ enums: { status: ['queued', 'done'] } },
+		);
+		await expect(
+			migrateSqlite(database, { schema: inferredKey }),
+		).rejects.toThrow('NULL default requires a nullable SQLite enum column');
+		expect(introspect(database).tables.has('tasks')).toBe(false);
 		const nullable = declare(true);
 		await migrateSqlite(database, { schema: nullable });
 		const orm = createOrm({

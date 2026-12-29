@@ -40,7 +40,10 @@ export function readDefault(
 	return { sql };
 }
 
-export function renderDefault(column: ColumnIR): string {
+export function renderDefault(
+	column: ColumnIR,
+	nullable = column.nullable,
+): string {
 	const value = column.default;
 	const explicitSql =
 		typeof value === 'object' && value !== null && 'sql' in value;
@@ -50,7 +53,7 @@ export function renderDefault(column: ColumnIR): string {
 				? keyDefaultLiteral(value.sql)
 				: value;
 		const encoded = encodeSqliteValue(column, label);
-		if (encoded === null && column.nullable) return 'NULL';
+		if (encoded === null && nullable) return 'NULL';
 		if (encoded === null)
 			throw new TypeError(
 				'NULL default requires a nullable SQLite enum column',

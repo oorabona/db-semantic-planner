@@ -349,12 +349,13 @@ function renderColumn(
 	defaultSql?: string,
 ): string {
 	const storage = columnStorage(type, column.name);
+	const nullable = column.nullable && !primary;
 	let result = `${quoteIdentifier(column.name)} ${storage.declaration}`;
-	if (!column.nullable || primary) result += ' NOT NULL';
+	if (!nullable) result += ' NOT NULL';
 	if (column.unique) result += ` ${named(column.uniqueConstraintName)}UNIQUE`;
 	if (column.default !== undefined) {
 		try {
-			result += ` DEFAULT ${defaultSql ?? renderDefault(column)}`;
+			result += ` DEFAULT ${defaultSql ?? renderDefault(column, nullable)}`;
 		} catch (error) {
 			throw new Error(
 				`SQLite table ${JSON.stringify(table)}, column ${JSON.stringify(column.name)}: ${errorText(error)}`,
