@@ -1635,7 +1635,14 @@ export function nestedSelectCompiler(
 		);
 		if (envelope.ast === undefined)
 			throw new Error('A nested select produced no AST.');
-		return { ast: envelope.ast, parameters: envelope.parameters };
+		return {
+			ast:
+				parent.compilerDialect?.lowerScalarSubquery?.(
+					envelope.ast,
+					select.intent,
+				) ?? envelope.ast,
+			parameters: envelope.parameters,
+		};
 	};
 }
 
