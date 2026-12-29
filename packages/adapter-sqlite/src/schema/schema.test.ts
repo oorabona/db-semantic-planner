@@ -44,7 +44,7 @@ it('round-trips the SQLite vector declaration, length guard and static defaults'
 		});
 	const definition = declare([0.123456789, -0.5]);
 	const ddl = generateDDL(definition.model);
-	expect(ddl).toStrictEqual([
+	const expected = [
 		[
 			'CREATE TABLE "main"."vectors" (',
 			'  "id" INT NOT NULL,',
@@ -54,7 +54,8 @@ it('round-trips the SQLite vector declaration, length guard and static defaults'
 			`  CONSTRAINT "dbsp_embedding_type" CHECK ("embedding" IS NULL OR (typeof("embedding") = 'blob' AND length("embedding") = 8))`,
 			');',
 		].join('\n'),
-	]);
+	];
+	expect(ddl).toStrictEqual(expected);
 	for (const statement of ddl)
 		database.exec(
 			statement.replace("X'ead6fc3d000000bf'", "X'EAD6FC3D000000BF'"),
@@ -72,7 +73,7 @@ it('round-trips the SQLite vector declaration, length guard and static defaults'
 	});
 	expect(
 		generateDDL(declare({ sql: "X'EAD6FC3D000000BF'" }).model),
-	).toStrictEqual(generateDDL(definition.model));
+	).toStrictEqual(expected);
 	const orm = createOrm({
 		schema: definition,
 		adapter: createSqliteAdapter(database),
@@ -96,13 +97,54 @@ it('round-trips the SQLite vector declaration, length guard and static defaults'
 	const insert = database.prepare('INSERT INTO vectors VALUES (3, ?)');
 	for (const value of ['12345678', Buffer.from('0000803f', 'hex')])
 		expect(() => insert.run(value)).toThrow('dbsp_embedding_type');
-	expect(() => generateDDL(declare({ sql: 'zeroblob(4)' }).model)).toThrow(
-		'fixed vector default',
-	);
+	for (const sql of ['zeroblob(4)', "X'0000803F'", "X'0000C07F00000000'"])
+		expect(() => generateDDL(declare({ sql }).model)).toThrow(
+			'fixed vector default',
+		);
 	expect(() => generateDDL(declare([1]).model)).toThrow('vector(2) assignment');
 	expect(generateDDL(declare(null).model)[0]).toContain(
 		'vector_blob(2) DEFAULT NULL',
 	);
+});
+
+it('reads the native SQLite vector modifier and checks the declared width bounds', async (test) => {
+	const database = open(test);
+	const declare = (width: number) =>
+		schema({
+			vectors: {
+				id: { type: 'integer', primaryKey: true },
+				embedding: { type: 'json', dbType: `vector(${width})` },
+			},
+		});
+	const wanted = declare(1);
+	for (const statement of generateDDL(wanted.model))
+		database.exec(statement.replace('vector_blob(1)', 'vector_blob( + 1 )'));
+	const observed = introspect(database);
+	expect(observed.tables.get('vectors')?.columns[1]).toMatchObject({
+		name: 'embedding',
+		type: 'json',
+		originalDbType: 'vector(1)',
+		nullable: false,
+	});
+	expect(compareSchemata(wanted.model, observed)).toMatchObject({
+		changes: [],
+		refusals: [],
+	});
+	const orm = createOrm({
+		schema: wanted,
+		adapter: createSqliteAdapter(database),
+	});
+	await orm
+		.insert('vectors')
+		.values({ id: 1, embedding: [1] })
+		.execute();
+	expect(await orm.select('vectors').all()).toStrictEqual([
+		{ id: 1, embedding: [1] },
+	]);
+	for (const width of [0, 16_001])
+		expect(() => generateDDL(declare(width).model)).toThrow(
+			`Unsupported SQLite type vector(${width})`,
+		);
 });
 
 it.each([null, { sql: 'NULL' }] as const)(

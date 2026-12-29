@@ -5,7 +5,7 @@ export function vectorDimensions(
 	stored = false,
 ): number | undefined {
 	const pattern = stored
-		? /^vector_blob\s*\(\s*(\d+)\s*\)$/i
+		? /^vector_blob\s*\(\s*(?:\+\s*)?(\d+)\s*\)$/i
 		: /^vector\s*\(\s*(\d+)\s*\)$/i;
 	const match = pattern.exec(declaration);
 	if (!match) return;

@@ -1,6 +1,6 @@
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { constants, DatabaseSync } from 'node:sqlite';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
@@ -116,13 +116,31 @@ test('loads SQLite libraries during worker startup and leaves their functions av
 				{ extensions: [library] },
 			]),
 		).toThrow('on the borrowed connection');
+		expect(() =>
+			Reflect.apply(built.createSqliteAdapter, undefined, [
+				borrowed,
+				{ extensions: [] },
+			]),
+		).toThrow('on the borrowed connection');
 	} finally {
 		borrowed.close();
 	}
-	for (const relativePath of ['', './vec0', 'C:vec0.dll', 'bad\0path'])
+	for (const invalidPath of [
+		'',
+		'./vec0',
+		'C:vec0.dll',
+		join(directory, 'bad\0path'),
+		directory + sep,
+	])
 		expect(() =>
-			built.createSqliteAdapter(':memory:', { extensions: [relativePath] }),
+			built.createSqliteAdapter(':memory:', { extensions: [invalidPath] }),
 		).toThrow('absolute local paths');
+	expect(() =>
+		Reflect.apply(built.createSqliteAdapter, undefined, [
+			':memory:',
+			{ extensions: { 0: library, length: 1 } },
+		]),
+	).toThrow('list of library paths');
 	if (process.platform === 'win32')
 		expect(() =>
 			built.createSqliteAdapter(':memory:', { extensions: ['\\vec0.dll'] }),
@@ -134,6 +152,9 @@ test('loads SQLite libraries during worker startup and leaves their functions av
 		'\\\\?\\C:\\SQLite\\vec0.dll',
 		'C:\\SQLite\\vec<0>.dll',
 		'C:\\SQLite\\vec\n0.dll',
+		'C:\\',
+		'C:\\SQLite\\',
+		'C:\\SQLite\\NUL.dll',
 	])
 		expect(() => ownedExtensionPaths([malformed], 'win32')).toThrow(
 			'absolute local paths',
@@ -155,17 +176,21 @@ test('rejects queued writes when a configured SQLite library fails during startu
 		);
 		const missing = join(directory, 'missing-first-library');
 		const other = join(directory, 'missing-second-library');
-		const reversedIterator = [missing, other];
-		reversedIterator[Symbol.iterator] = () => [other, missing].values();
-		const failures = [[getLoadablePath(), missing], reversedIterator];
-		for (const extensions of failures) {
+		const reversedIterator = [other, missing];
+		reversedIterator[Symbol.iterator] = () => [missing, other].values();
+		const failures = [
+			{ extensions: [getLoadablePath(), missing], first: missing },
+			{ extensions: [missing, other], first: missing },
+			{ extensions: reversedIterator, first: other },
+		];
+		for (const { extensions, first } of failures) {
 			const adapter = openOwned(path, { extensions });
 			try {
 				await expect(
 					adapter.executeRaw('INSERT INTO documents VALUES (1)'),
-				).rejects.toThrow('missing-first-library');
+				).rejects.toThrow(basename(first));
 			} finally {
-				await expect(adapter.close()).rejects.toThrow('missing-first-library');
+				await expect(adapter.close()).rejects.toThrow(basename(first));
 			}
 		}
 		expect(database.prepare('SELECT id FROM documents').all()).toStrictEqual(
@@ -173,6 +198,36 @@ test('rejects queued writes when a configured SQLite library fails during startu
 		);
 	} finally {
 		database.close();
+	}
+});
+
+test('preserves both SQLite library loading and connection cleanup errors', () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-open-cleanup-'));
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+	const nativeClose = DatabaseSync.prototype.close;
+	const close = vi
+		.spyOn(DatabaseSync.prototype, 'close')
+		.mockImplementation(function (this: DatabaseSync) {
+			nativeClose.call(this);
+			throw new Error('injected close error');
+		});
+	try {
+		expect(() =>
+			openNativeDatabase(':memory:', 0, [join(directory, 'missing-library')]),
+		).toThrow(
+			expect.objectContaining({
+				name: 'AggregateError',
+				errors: [
+					expect.objectContaining({
+						message: expect.stringContaining('missing-library'),
+					}),
+					expect.objectContaining({ message: 'injected close error' }),
+				],
+			}),
+		);
+		expect(close).toHaveBeenCalledTimes(1);
+	} finally {
+		close.mockRestore();
 	}
 });
 

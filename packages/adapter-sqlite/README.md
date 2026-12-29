@@ -895,11 +895,15 @@ try {
 | `rawDistance()` | Cosine distance | Ascending |
 | `cosineDistance()` | Cosine similarity | Descending |
 
-Use the helpers to select or sort scores in a standalone ungrouped read. The
-normal expression return type applies to the score alias. A missing vector or
-an undefined cosine score returns SQL `NULL`. `NULLS LAST` sorts these rows
-after defined scores. The PostgreSQL `innerProduct()` helper is unavailable on
-SQLite with sqlite-vec 0.1.9. Use native SQL for `vec0` lifecycle and queries.
+Use the helpers to select scores in a standalone read without grouping or
+aggregates. Sort by score in reads without `DISTINCT` or `DISTINCT ON`, and use
+a declared scalar column as a cursor key. Sort by the projected alias to reuse
+its score. The normal expression return type applies to the score alias. A
+missing vector or an undefined cosine score returns SQL `NULL`. The cosine
+score is also `NULL` when the float32 norm calculation underflows. `NULLS LAST`
+sorts these rows after defined scores. SQLite with sqlite-vec 0.1.9 rejects the
+PostgreSQL `innerProduct()` helper. Use native SQL for `vec0` lifecycle and
+queries.
 
 One exact L2 comparison on an AMD EPYC 9V74 host used the same deterministic
 100,000 384-coordinate float32 vectors in both databases. It selected 20 rows

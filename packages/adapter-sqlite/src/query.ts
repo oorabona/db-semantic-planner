@@ -2837,10 +2837,15 @@ function prepareSqliteRead(
 				}
 			: undefined;
 	const resolveVectorColumn: VectorColumnResolver | undefined = vectorRead
-		? (field, qualifier, helper) => {
-				const range = ranges.get(
-					foldSqliteIdentifier(qualifier ?? rootQualifier),
-				);
+		? ({ field, qualifier, table }, helper) => {
+				const range =
+					table === null
+						? ranges.get(foldSqliteIdentifier(qualifier ?? rootQualifier))
+						: execution &&
+							resolveReadWhereColumn(execution, deps.model, {
+								table,
+								column: field,
+							})?.range;
 				if (range?.source !== 'declared')
 					throw new InvalidOperationError(
 						helper,
@@ -3085,7 +3090,7 @@ function prepareSqliteRead(
 							expression.args.length === 4) ||
 							(vectorRead &&
 								isVectorDistanceFunction(expression.name) &&
-								expression.args.length === 2)) &&
+								expression.args.length === 3)) &&
 						expression.filter === undefined &&
 						!expression.distinct &&
 						!expression.aggOrderBy?.length,
@@ -3688,12 +3693,7 @@ export function compileSqliteRead<T>(
 				{
 					ordinaryRead: ordinaryRead && read === plan,
 					fts5Read: ordinaryRead && read === plan && !named && !composedRank,
-					vectorRead:
-						ordinaryRead &&
-						read === plan &&
-						!named &&
-						!composedRank &&
-						!cursorRead,
+					vectorRead: ordinaryRead && read === plan && !named && !composedRank,
 					expandReceiverWildcard: named !== undefined,
 					...(composedRank &&
 						read === plan && { rankedComposition: 'unionAll' }),

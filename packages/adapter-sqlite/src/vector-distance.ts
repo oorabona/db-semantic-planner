@@ -10,9 +10,10 @@ import {
 	ExpressionRef,
 	fn,
 	InvalidOperationError,
+	literal,
 	param,
 } from '@dbsp/core';
-import { coerceReference } from '@dbsp/core/internal';
+import { coerceReference, directColumnReference } from '@dbsp/core/internal';
 import { outputName, referenceFields } from './aggregate-read.js';
 import { decodeSqliteVector, encodeSqliteVector } from './values/vector.js';
 
@@ -55,9 +56,16 @@ function distance(
 			helper,
 			'Use a nonempty dense array of finite float32 values.',
 		);
+	const issued =
+		typeof column === 'string'
+			? undefined
+			: directColumnReference(column, helper);
 	return fn(
 		distanceFunctions[helper],
-		new ExpressionRef(coerceReference(column, helper)),
+		issued
+			? literal(issued.column)
+			: new ExpressionRef(coerceReference(column, helper)),
+		literal(issued?.table ?? null),
 		param(bytes),
 	).as(helper === 'cosineDistance' ? 'similarity' : 'distance');
 }
@@ -87,8 +95,11 @@ export function cosineDistance(
 }
 
 export type VectorColumnResolver = (
-	field: string,
-	qualifier: string | undefined,
+	key: {
+		readonly field: string;
+		readonly qualifier: string | undefined;
+		readonly table: string | null;
+	},
 	helper: DistanceHelper,
 ) => {
 	readonly field: string;
@@ -106,19 +117,30 @@ export function lowerVectorDistance(
 	const helper =
 		call.funcname?.length === 1 && distanceHelper(outputName(call.funcname[0]));
 	if (!helper) return;
-	const [column, argument] = call.args ?? [];
+	const [column, declaring, argument] = call.args ?? [];
+	const table =
+		declaring && 'A_Const' in declaring
+			? declaring.A_Const.isnull
+				? null
+				: declaring.A_Const.sval?.sval
+			: undefined;
 	const fields = referenceFields(column);
-	const field = outputName(fields?.at(-1));
+	const field =
+		table === null
+			? outputName(fields?.at(-1))
+			: column && 'A_Const' in column
+				? column.A_Const.sval?.sval
+				: undefined;
 	if (
-		call.args?.length !== 2 ||
+		call.args?.length !== 3 ||
 		call.agg_filter ||
 		call.agg_distinct ||
 		call.agg_order?.length ||
 		call.agg_star ||
 		call.agg_within_group ||
 		call.over ||
-		!fields ||
-		fields.length > 2 ||
+		table === undefined ||
+		(fields && fields.length > 2) ||
 		!field ||
 		!argument ||
 		!('ParamRef' in argument)
@@ -127,7 +149,10 @@ export function lowerVectorDistance(
 			helper,
 			'Use a plain distance call with a declared vector column and a bound vector.',
 		);
-	const resolved = resolveColumn(field, outputName(fields.at(-2)), helper);
+	const resolved = resolveColumn(
+		{ field, qualifier: outputName(fields?.at(-2)), table },
+		helper,
+	);
 	const bytes = parameters[(argument.ParamRef.number ?? 0) - 1];
 	if (!decodeSqliteVector(bytes, resolved.dimensions))
 		throw new InvalidOperationError(
@@ -142,6 +167,18 @@ export function lowerVectorDistance(
 		helper === 'l2Distance' ? 'vec_distance_l2' : 'vec_distance_cosine',
 		[reference, argument],
 	);
+	// An underflowed or overflowed norm can produce a native infinite cosine.
+	// Remove it before using the score in ORDER BY or calculating similarity.
+	const distance =
+		helper === 'l2Distance'
+			? native
+			: funcCall('nullif', [
+					funcCall('nullif', [
+						native,
+						{ A_Const: { fval: { fval: '1e999' } } },
+					]),
+					{ A_Const: { fval: { fval: '-1e999' } } },
+				]);
 	const similarity = helper === 'cosineDistance';
 	return {
 		defaultAlias: similarity ? 'similarity' : 'distance',
@@ -154,8 +191,8 @@ export function lowerVectorDistance(
 								NullTest: { arg: reference, nulltesttype: 'IS_NOT_NULL' },
 							},
 							result: similarity
-								? binaryExpr('-', { A_Const: { ival: { ival: 1 } } }, native)
-								: native,
+								? binaryExpr('-', { A_Const: { ival: { ival: 1 } } }, distance)
+								: distance,
 						},
 					},
 				],

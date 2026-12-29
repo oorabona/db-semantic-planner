@@ -48,19 +48,27 @@ export function ownedExtensionPaths(
 			!isWellFormedText(path) ||
 			!(platform === 'win32'
 				? isWindowsLibraryPath(path)
-				: posix.isAbsolute(path))
+				: posix.isAbsolute(path) && isLibraryFilename(path.split('/').at(-1)))
 		)
 			throw new TypeError('Use absolute local paths for SQLite extensions.');
 		return path;
 	});
 }
 
+function isLibraryFilename(component: string | undefined): boolean {
+	return Boolean(component) && component !== '.' && component !== '..';
+}
+
 function isWindowsLibraryPath(path: string): boolean {
 	const components = path.slice(3);
+	const parts = components.split(/[\\/]/);
+	const device = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
 	return (
 		/^[a-z]:[\\/]/i.test(path) &&
+		isLibraryFilename(parts.at(-1)) &&
 		!/[<>:"|?*]/.test(components) &&
-		![...components].some((character) => character.charCodeAt(0) < 32)
+		![...components].some((character) => character.charCodeAt(0) < 32) &&
+		!parts.some((part) => device.test(part))
 	);
 }
 

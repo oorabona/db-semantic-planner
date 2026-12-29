@@ -207,7 +207,14 @@ test('preserves SQLite vector bytes through assignments, batch writes and nested
 			.batchSet('embedding', [{ embedding: [0.123456789, -0.5], team: 'b' }])
 			.execute(),
 	).rejects.toThrow(/match on a scalar column/i);
-	for (const invalid of [[1], [1e39, 0], new Array<number>(2)]) {
+	for (const invalid of [
+		[1],
+		[1e39, 0],
+		[Infinity, 0],
+		[Number.NaN, 0],
+		['1', 0],
+		new Array<number>(2),
+	]) {
 		await expect(
 			orm
 				.update('documents')
@@ -236,12 +243,17 @@ test('orders exact SQLite vector distances with bound float32 values and defined
 			{ id: 4, team: 'a', embedding: null },
 			{ id: 5, team: 'a', embedding: [0, 0] },
 			{ id: 6, team: 'huge', embedding: [0, 1e30] },
+			{ id: 7, team: 'tiny', embedding: [1e-30, 0] },
+			{ id: 8, team: 'tiny', embedding: [-1e-30, 0] },
 		])
 		.execute();
+	const finiteCosine =
+		'"nullif"("nullif"("vec_distance_cosine"("documents"."embedding", $1), 1e999), -1e999)';
 	const expected = [
 		[
 			l2Distance,
 			'asc',
+			'"vec_distance_l2"("documents"."embedding", $1)',
 			[
 				{ id: 1, score: 0 },
 				{ id: 2, score: 1 },
@@ -253,6 +265,7 @@ test('orders exact SQLite vector distances with bound float32 values and defined
 		[
 			rawDistance,
 			'asc',
+			finiteCosine,
 			[
 				{ id: 1, score: 0 },
 				{ id: 3, score: 0.051316700875759125 },
@@ -264,6 +277,7 @@ test('orders exact SQLite vector distances with bound float32 values and defined
 		[
 			cosineDistance,
 			'desc',
+			`1 - ${finiteCosine}`,
 			[
 				{ id: 1, score: 1 },
 				{ id: 3, score: 0.9486832991242409 },
@@ -274,7 +288,7 @@ test('orders exact SQLite vector distances with bound float32 values and defined
 		],
 	] as const;
 	const base = orm.select('documents');
-	for (const [helper, direction, rows] of expected) {
+	for (const [helper, direction, expression, rows] of expected) {
 		const input = [1, 0];
 		const score = helper(orm.tables.documents.embedding, input);
 		input[0] = 0;
@@ -285,13 +299,38 @@ test('orders exact SQLite vector distances with bound float32 values and defined
 			.orderBy([{ column: 'score', direction, nulls: 'last' }])
 			.orderBy('id')
 			.limit(6);
-		if (helper === l2Distance) {
-			expect(read.dump()).toMatchObject({
-				sql: 'SELECT "documents"."id", CASE WHEN "documents"."embedding" IS NOT NULL THEN "vec_distance_l2"("documents"."embedding", $1) ELSE NULL END AS "score" FROM "main"."documents" WHERE "documents"."team" = $2 ORDER BY "score" ASC NULLS LAST, "documents"."id" ASC NULLS LAST LIMIT 6',
-				params: [Buffer.from('0000803f00000000', 'hex'), 'a'],
-			});
-		}
+		const { sql, params } = read.dump();
+		expect({ sql, params }).toStrictEqual({
+			sql: `SELECT "documents"."id", CASE WHEN "documents"."embedding" IS NOT NULL THEN ${expression} ELSE NULL END AS "score" FROM "main"."documents" WHERE "documents"."team" = $2 ORDER BY "score" ${direction.toUpperCase()} NULLS LAST, "documents"."id" ASC NULLS LAST LIMIT 6`,
+			params: [Buffer.from('0000803f00000000', 'hex'), 'a'],
+		});
 		expect(await read.all()).toStrictEqual(rows);
+		expect(
+			await base
+				.columns(['id'])
+				.where(eq('team', 'a'))
+				.orderBy([{ column: score, direction, nulls: 'last' }])
+				.orderBy('id')
+				.limit(6)
+				.all(),
+		).toStrictEqual(rows.map(({ id }) => ({ id })));
+	}
+	for (const [helper, direction, first] of [
+		[rawDistance, 'asc', 0],
+		[cosineDistance, 'desc', 1],
+	] as const) {
+		const read = base
+			.columns(['id', helper('embedding', [1, 0]).as('score')])
+			.where(inArray('id', [1, 7, 8]))
+			.orderBy([{ column: 'score', direction, nulls: 'last' }])
+			.orderBy('id');
+		await expect(read.limit(1).all()).resolves.toStrictEqual([
+			{ id: 1, score: first },
+		]);
+		await expect(read.limit(2).offset(1).all()).resolves.toStrictEqual([
+			{ id: 7, score: null },
+			{ id: 8, score: null },
+		]);
 	}
 	expect(
 		await base
@@ -313,6 +352,51 @@ test('orders exact SQLite vector distances with bound float32 values and defined
 	expect(await dual.all()).toStrictEqual([
 		{ near: 0, far: 1.4142135381698608 },
 	]);
+});
+
+test('projects SQLite vector scores on an ordinary cursor keyed by id', async (test) => {
+	const { orm } = vectorFixture(test, true);
+	await orm
+		.insert('documents')
+		.values([
+			{ id: 1, team: 'a', embedding: [1, 0] },
+			{ id: 2, team: 'a', embedding: [1, 1] },
+			{ id: 3, team: 'a', embedding: [3, 1] },
+			{ id: 4, team: 'a', embedding: null },
+		])
+		.execute();
+	const base = orm.select('documents');
+	const distance = l2Distance('embedding', [1, 0]);
+	const byId = base.columns(['id', distance.as('score')]).orderBy('id');
+	const page = await byId.cursorPaginate({ limit: 2 });
+	expect(page.data).toStrictEqual([
+		{ id: 1, score: 0 },
+		{ id: 2, score: 1 },
+	]);
+	await expect(
+		byId.cursorPaginate({ limit: 2, cursor: page.nextCursor }),
+	).resolves.toMatchObject({
+		data: [
+			{ id: 3, score: 2.2360680103302 },
+			{ id: 4, score: null },
+		],
+	});
+	await expect(
+		base
+			.columns(['id'])
+			.orderBy(distance)
+			.orderBy('id')
+			.cursorPaginate({ limit: 2 }),
+	).rejects.toThrow('requires a source column order');
+	await expect(
+		base
+			.columns(['id', distance.as('team')])
+			.orderBy('team')
+			.orderBy('id')
+			.cursorPaginate({ limit: 2 }),
+	).rejects.toThrow(
+		"ORDER BY 'team' does not sort the requested source column",
+	);
 });
 
 test('resolves SQLite vector distances to the requested joined range and guards scores from wildcard aliases', async (test) => {
@@ -348,6 +432,33 @@ test('resolves SQLite vector distances to the requested joined range and guards 
 				.orderBy('rank')
 				.all(),
 		).toStrictEqual([{ id: 1, rank: 0 }]);
+	const shadowed = orm
+		.select('notes')
+		.join('document', { as: 'parent' })
+		.join('notes', {
+			as: 'documents',
+			on: eq('notes.id', exprRef('documents.id')),
+		});
+	const issuedRank = shadowed
+		.columns([
+			'id',
+			l2Distance(orm.tables.documents.embedding, [1, 0]).as('rank'),
+		])
+		.orderBy('rank')
+		.limit(1);
+	const { sql, params } = issuedRank.dump();
+	expect({ sql, params }).toStrictEqual({
+		sql: 'SELECT "notes"."id", CASE WHEN "parent"."embedding" IS NOT NULL THEN "vec_distance_l2"("parent"."embedding", $1) ELSE NULL END AS "rank" FROM "main"."notes" JOIN "main"."documents" AS "parent" ON "notes"."documentId" = "parent"."id" JOIN "main"."notes" AS "documents" ON "notes"."id" = "documents"."id" ORDER BY "rank" ASC NULLS LAST LIMIT 1',
+		params: [Buffer.from('0000803f00000000', 'hex')],
+	});
+	await expect(issuedRank.all()).resolves.toStrictEqual([{ id: 1, rank: 0 }]);
+	await expect(
+		shadowed
+			.columns(['id', l2Distance('documents.embedding', [1, 0]).as('rank')])
+			.orderBy('rank')
+			.limit(1)
+			.all(),
+	).resolves.toStrictEqual([{ id: 2, rank: 0 }]);
 	database.exec(
 		'ALTER TABLE documents ADD COLUMN "Rank" INTEGER; UPDATE documents SET "Rank" = -id',
 	);
@@ -363,6 +474,13 @@ test('resolves SQLite vector distances to the requested joined range and guards 
 
 test('refuses unsupported typed SQLite vector distances and preserves native raw errors', async (test) => {
 	const { database, orm } = vectorFixture(test);
+	await orm
+		.insert('documents')
+		.values([
+			{ id: 1, team: 'a', embedding: [1, 0] },
+			{ id: 2, team: 'b', embedding: null },
+		])
+		.execute();
 	const documents = orm.select('documents');
 	const score = l2Distance('embedding', [1, 0]);
 	const prepare = vi.spyOn(database, 'prepare');
@@ -385,6 +503,13 @@ test('refuses unsupported typed SQLite vector distances and preserves native raw
 	await expect(
 		documents.columns([count('id').as('n'), score.as('rank')]).all(),
 	).rejects.toThrow('grouped or aggregate read');
+	await expect(
+		documents
+			.columns(['id', score.as('rank')])
+			.distinct()
+			.orderBy('rank')
+			.all(),
+	).rejects.toThrow('Computed ordering with DISTINCT');
 	await expect(
 		documents
 			.columns([
@@ -419,7 +544,7 @@ test('refuses unsupported typed SQLite vector distances and preserves native raw
 	});
 	expect(
 		await documents.columns(['id']).where(isNull('embedding')).all(),
-	).toStrictEqual([]);
+	).toStrictEqual([{ id: 2 }]);
 });
 
 function fts5Fixture(test: { onTestFinished(callback: () => void): void }) {
