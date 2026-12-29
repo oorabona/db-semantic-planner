@@ -1131,6 +1131,64 @@ describe('SQLite schema comparison', () => {
 		});
 	});
 
+	it('ignores CHECK delimiter padding and preserves spaces in the predicate', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE inventory (sku TEXT NOT NULL,
+				CONSTRAINT "Present" CHECK ( 	 sku <> 'out  of stock'
+				 ));
+		`);
+		const observed = introspect(database);
+		const inventory = (expression: string) =>
+			schema(
+				{ inventory: { sku: { type: 'text' } } },
+				{
+					inventory: {
+						primaryKey: false,
+						checkConstraints: [{ name: 'present', expression }],
+					},
+				},
+			).model;
+		const aligned = compareSchemata(
+			inventory("sku <> 'out  of stock'"),
+			observed,
+		);
+		expect(aligned.refusals).toStrictEqual([]);
+		expect(aligned.changes).toStrictEqual([]);
+
+		const changed = compareSchemata(
+			inventory("sku <> 'out of stock'"),
+			observed,
+		);
+		expect(changed.refusals).toStrictEqual([]);
+		expect(changed.changes).toStrictEqual([
+			{
+				kind: 'drop_check_constraint',
+				table: 'inventory',
+				destructive: true,
+				details: 'Drop CHECK constraint "Present" (expression changed)',
+				meta: {
+					check: {
+						name: 'Present',
+						expression: "CHECK ( \t sku <> 'out  of stock'\n\t\t\t\t )",
+					},
+				},
+			},
+			{
+				kind: 'add_check_constraint',
+				table: 'inventory',
+				destructive: true,
+				details: `Add CHECK constraint "Present" CHECK (sku <> 'out of stock')`,
+				meta: {
+					check: {
+						name: 'Present',
+						expression: "CHECK (sku <> 'out of stock')",
+					},
+				},
+			},
+		]);
+	});
+
 	it('identifies an owned guard under ASCII case, adds a missing guard and refuses a native collision', (test) => {
 		const database = open(test);
 		database.exec(`

@@ -208,14 +208,11 @@ export function compareSqliteCatalogue(
 			);
 			continue;
 		}
-		const regularNames = new Map([
-			...liveGuards,
-			...namesOf(
-				found?.checkConstraints
-					?.filter(({ name }) => !facts?.anonymousChecks.has(name))
-					.map(({ name }) => name) ?? [],
-			),
-		]);
+		const liveChecks = new Map(
+			found?.checkConstraints
+				?.filter(({ name }) => !facts?.anonymousChecks.has(name))
+				.map((check) => [sqliteName(check.name), check]),
+		);
 		wanted.set(
 			address.name,
 			projectDesired(
@@ -224,11 +221,20 @@ export function compareSqliteCatalogue(
 				indexes.get(table.name) ?? [],
 				current.get(address.name),
 				[
-					...(table.checkConstraints ?? []).map((check) => ({
-						...check,
-						name: regularNames.get(sqliteName(check.name)) ?? check.name,
-						expression: renderCheck(check.expression),
-					})),
+					...(table.checkConstraints ?? []).map((check) => {
+						const key = sqliteName(check.name);
+						const liveCheck = liveChecks.get(key);
+						const expression = renderCheck(check.expression);
+						return {
+							...check,
+							name: liveCheck?.name ?? liveGuards.get(key) ?? check.name,
+							expression:
+								liveCheck &&
+								checkBody(liveCheck.expression) === checkBody(expression)
+									? liveCheck.expression
+									: expression,
+						};
+					}),
 					...checks.map((check) => ({
 						...check,
 						name: liveGuards.get(sqliteName(check.name)) ?? check.name,
@@ -670,6 +676,11 @@ function retainedLookups(
 			selected.set(column, { index, ordinal });
 	}
 	return [...selected.values()].map(({ index }) => index);
+}
+
+function checkBody(expression: string): string {
+	// The catalogue reader and renderCheck both produce CHECK (...).
+	return trimSqliteWhitespace(expression.slice('CHECK ('.length, -1));
 }
 
 function projectObserved(
