@@ -160,6 +160,277 @@ test('prepares raw SQL verbatim and returns native SQLite values', async (test) 
 	]);
 });
 
+test.each(['direct', 'worker'] as const)(
+	'executes one complete SQLite DDL statement on a %s connection',
+	async (mode) => {
+		const { adapter, dispose } = await connectionFixture(mode, (database) => {
+			createTable(database);
+			database.exec('CREATE TABLE audit (id INTEGER)');
+		});
+		onTestFinished(dispose);
+		await adapter.executeDDL?.(
+			'\uFEFF;; /* before */ CREATE TABLE "élèves" ("key;🔑" INTEGER); -- after\n;',
+		);
+		await adapter.executeDDL?.(`CREATE TRIGGER employee_audit AFTER INSERT ON employees BEGIN
+			INSERT INTO audit VALUES (new.id);
+			UPDATE audit SET id = id + 10;
+		END; /* end of input`);
+		await adapter.executeRaw(
+			"INSERT INTO employees (id, name) VALUES (2, 'Ada')",
+		);
+		expect(await adapter.executeRaw('SELECT id FROM audit')).toEqual([
+			{ id: 12n },
+		]);
+		await expect(
+			adapter.executeDDL?.(
+				'CREATE TABLE unexpected (id INTEGER); PRAGMA foreign_keys = OFF;',
+			),
+		).rejects.toThrow('accepts one schema statement');
+		await expect(
+			adapter.executeDDL?.('/* before */ PRAGMA foreign_keys = OFF'),
+		).rejects.toThrow('Use CREATE, ALTER or DROP');
+		await expect(
+			adapter.executeDDL?.('CREATE TABLE unexpected (id INTEGER); /*'),
+		).rejects.toThrow('accepts one schema statement');
+		await expect(
+			adapter.transaction(async (scoped) => {
+				await scoped.executeDDL?.('DROP TABLE "élèves"');
+				throw new Error('rollback after DDL');
+			}),
+		).rejects.toThrow('rollback after DDL');
+		expect(await adapter.executeRaw('PRAGMA foreign_keys')).toEqual([
+			{ foreign_keys: 1n },
+		]);
+		expect(
+			await adapter.executeRaw(
+				"SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY name",
+			),
+		).toEqual([{ name: 'audit' }, { name: 'employees' }, { name: 'élèves' }]);
+	},
+);
+
+test('reads, sizes and drops SQLite indexes through table helpers', async () => {
+	const { adapter, database, path, dispose } = await connectionFixture(
+		'worker',
+		(database) => {
+			database.exec(`PRAGMA page_size = 4096;
+			CREATE TABLE orders (id TEXT PRIMARY KEY NOT NULL, code TEXT UNIQUE, note TEXT) WITHOUT ROWID;
+			CREATE TABLE shipments (id INTEGER PRIMARY KEY, code TEXT);
+			CREATE INDEX shipment_code ON shipments(code);
+			INSERT INTO orders VALUES ('a', 'ABC', 'first');`);
+		},
+	);
+	onTestFinished(dispose);
+	const definition = schema({
+		orders: {
+			id: { type: 'text', primaryKey: true },
+			code: 'text',
+			note: 'text',
+		},
+	});
+	const orm = createOrm({ schema: definition, adapter });
+	const { indexes, storageSize } = orm.tables.orders;
+	const create = {
+		name: 'Orders_Code',
+		columns: [{ expression: 'lower(code)' }],
+		ifNotExists: true,
+	};
+	expect(adapter.generateCreateIndex('orders', 'main', create)).toBe(
+		'CREATE INDEX IF NOT EXISTS "main"."Orders_Code" ON "orders" ((lower(code)));',
+	);
+	await indexes.create(create);
+	await indexes.create(create);
+	await expect(indexes.create({ ...create, columns: [] })).rejects.toThrow(
+		'at least one',
+	);
+	await expect(
+		indexes.create({ ...create, dialectOptions: { concurrently: true } }),
+	).rejects.toThrow('does not support dialect options');
+	const listed = await indexes.list();
+	expect(listed).toStrictEqual([
+		{
+			id: expect.any(String),
+			name: 'Orders_Code',
+			definition: 'CREATE INDEX "Orders_Code" ON "orders" ((lower(code)))',
+			unique: false,
+			method: 'btree',
+		},
+		{
+			id: expect.any(String),
+			name: 'sqlite_autoindex_orders_2',
+			definition: '',
+			unique: true,
+			method: 'btree',
+		},
+	]);
+	const [initial, implicit] = listed;
+	if (!initial || !implicit) throw new Error('Expected both live indexes.');
+	expect(await indexes.list({ namePattern: 'Orders\\_%' })).toStrictEqual([
+		initial,
+	]);
+	expect(await indexes.list({ namePattern: 'orders%' })).toStrictEqual([]);
+	expect(await indexes.exists('orders_code')).toBe(true);
+	expect(await indexes.exists('shipment_code')).toBe(false);
+	expect(await storageSize()).toBe(12288);
+	await expect(
+		indexes.drop('shipment_code', { ifExists: true }),
+	).rejects.toThrow('belongs to table "shipments"');
+	await expect(indexes.drop(implicit)).rejects.toThrow(
+		'belongs to a constraint',
+	);
+	await indexes.drop('absent', { ifExists: true });
+
+	const external = openSqliteDatabase(path);
+	onTestFinished(() => external.close());
+	external.exec('CREATE TABLE dbstat (name TEXT)');
+	expect(await storageSize()).toBe(12288);
+	await adapter.executeDDL?.('CREATE TEMP VIEW dbstat AS SELECT 1 AS shadow');
+	await expect(storageSize()).rejects.toThrow(
+		'Rename the dbstat table or view',
+	);
+	await adapter.executeDDL?.('DROP VIEW temp.dbstat');
+	external.exec(
+		'DROP INDEX Orders_Code; CREATE INDEX "Orders_Code" ON "orders" (note)',
+	);
+	await expect(indexes.drop(initial)).rejects.toThrow(
+		'Call indexes.list() again',
+	);
+	expect(await indexes.exists('Orders_Code')).toBe(true);
+	external.exec(
+		'DROP INDEX Orders_Code; CREATE INDEX "Orders_Code" ON "orders" ((lower(code))); CREATE TABLE unrelated (id INTEGER)',
+	);
+	await indexes.drop(initial);
+	expect(await indexes.list()).toStrictEqual([implicit]);
+	await orm.ddl.dropIndex('shipment_code');
+	expect(
+		database
+			.prepare(
+				"SELECT name FROM main.sqlite_schema WHERE name IN ('Orders_Code', 'shipment_code')",
+			)
+			.all(),
+	).toStrictEqual([]);
+});
+
+test('truncates and verifies SQLite nullability through table helpers', async () => {
+	const { database, adapter, dispose } = await connectionFixture(
+		'direct',
+		(database) => {
+			database.exec(`CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT, guarded TEXT NOT NULL ON CONFLICT IGNORE);
+			CREATE TABLE redundant (id INTEGER PRIMARY KEY, code TEXT NOT NULL NOT NULL);
+			CREATE TABLE related (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES related(id) ON DELETE RESTRICT);
+			INSERT INTO related VALUES (1, NULL), (2, 1);
+			INSERT INTO orders (note, guarded) VALUES ('first', 'ok');`);
+		},
+	);
+	onTestFinished(dispose);
+	const definition = schema({
+		orders: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			note: { type: 'text', nullable: true },
+			guarded: 'text',
+		},
+		redundant: { id: { type: 'integer', primaryKey: true }, code: 'text' },
+		related: {
+			id: { type: 'integer', primaryKey: true },
+			owner: { type: 'integer', nullable: true },
+		},
+	});
+	const orm = createOrm({ schema: definition, adapter });
+	const orders = orm.tables.orders;
+	database.setAuthorizer((_action, name) =>
+		name === 'table_list' ? constants.SQLITE_DENY : constants.SQLITE_OK,
+	);
+	try {
+		await expect(orders.storageSize()).rejects.toThrow(
+			'did not expose the live table list',
+		);
+	} finally {
+		database.setAuthorizer(null);
+	}
+	await orders.alterColumn('guarded', { setNotNull: true });
+	database.exec("INSERT INTO orders (note, guarded) VALUES ('ignored', NULL)");
+	expect(await orm.select('orders').all()).toStrictEqual([
+		{ id: 1, note: 'first', guarded: 'ok' },
+	]);
+	await orders.alterColumn('note', { setNotNull: true });
+	await expect(
+		orm.insert('orders').values({ note: null, guarded: 'ok' }).execute(),
+	).rejects.toThrow('NOT NULL constraint failed');
+	await orders.alterColumn('note', { setNotNull: false });
+	await orm.insert('orders').values({ note: null, guarded: 'ok' }).execute();
+	await expect(
+		orders.alterColumn('note', { setNotNull: true }),
+	).rejects.toThrow('constraint failed');
+	expect(
+		database
+			.prepare('PRAGMA main.table_xinfo(orders)')
+			.all()
+			.map(({ name, notnull }) => [name, notnull]),
+	).toStrictEqual([
+		['id', 0],
+		['note', 0],
+		['guarded', 1],
+	]);
+	await expect(
+		orm.tables.redundant.alterColumn('code', { setNotNull: false }),
+	).rejects.toThrow('could not change the nullability');
+	expect(() =>
+		database.exec('INSERT INTO redundant (id, code) VALUES (1, NULL)'),
+	).toThrow('NOT NULL constraint failed');
+	await expect(orm.tables.related.truncate()).rejects.toThrow(
+		'foreign key from "related"',
+	);
+	await expect(orders.vacuum()).rejects.toThrow('Use executeRaw() with VACUUM');
+	await expect(orders.truncate({ cascade: true })).rejects.toThrow(
+		'explicit DELETE',
+	);
+
+	database.exec(
+		'CREATE TABLE dependent (id INTEGER PRIMARY KEY REFERENCES orders(id))',
+	);
+	await expect(orders.truncate()).rejects.toThrow(
+		'foreign key from "dependent"',
+	);
+	database.exec(
+		'DROP TABLE dependent; CREATE TEMP TRIGGER deny_truncate AFTER DELETE ON main.orders BEGIN SELECT 1; END',
+	);
+	await expect(orders.truncate()).rejects.toThrow(
+		'DELETE trigger "deny_truncate"',
+	);
+	database.exec('DROP TRIGGER temp.deny_truncate');
+	const before = await orm.select('orders').orderBy('id').all();
+	await expect(
+		orm.transaction((scoped) => scoped.tables.orders.truncate(), {
+			readOnly: true,
+		}),
+	).rejects.toThrow('readonly database');
+	expect(await orm.select('orders').orderBy('id').all()).toStrictEqual(before);
+	await expect(
+		orm.transaction(async (scoped) => {
+			await scoped.tables.orders.truncate({ restartIdentity: true });
+			expect(await scoped.select('orders').all()).toStrictEqual([]);
+			throw new Error('rollback after truncate');
+		}),
+	).rejects.toThrow('rollback after truncate');
+	expect(await orm.select('orders').orderBy('id').all()).toStrictEqual(before);
+	await orders.truncate();
+	await orm
+		.insert('orders')
+		.values({ note: 'continued', guarded: 'ok' })
+		.execute();
+	expect(await orm.select('orders').all()).toStrictEqual([
+		{ id: 4, note: 'continued', guarded: 'ok' },
+	]);
+	await orders.truncate({ restartIdentity: true });
+	await orm
+		.insert('orders')
+		.values({ note: 'restarted', guarded: 'ok' })
+		.execute();
+	expect(await orm.select('orders').all()).toStrictEqual([
+		{ id: 1, note: 'restarted', guarded: 'ok' },
+	]);
+});
+
 const rawTransactionEndings = [
 	{
 		sql: 'ROLLBACK',

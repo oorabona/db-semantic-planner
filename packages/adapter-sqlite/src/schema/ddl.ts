@@ -2,6 +2,7 @@ import { shouldEmitAutoFkIndex } from '@dbsp/adapter-pgsql/internal';
 import { readForeignKeyName } from '@dbsp/core/internal';
 import type {
 	ColumnIR,
+	CreateIndexOptions,
 	ForeignKeyIR,
 	IndexIR,
 	ModelIR,
@@ -562,13 +563,51 @@ function renderIndex(
 	}
 	validateKeys(table, types, index.columns, name);
 	try {
-		return `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX "main".${quoteIdentifier(name)} ON ${quoteIdentifier(table.name)} (${keys(index.columns)})${index.where === undefined ? '' : ` WHERE ${expressionSql(index.where)}`};`;
+		return renderIndexSql(table.name, name, keys(index.columns), index);
 	} catch (error) {
 		throw new Error(
 			`SQLite table ${JSON.stringify(table.name)}, index ${JSON.stringify(name)}: ${errorText(error)}`,
 			{ cause: error },
 		);
 	}
+}
+
+function renderIndexSql(
+	table: string,
+	name: string,
+	terms: string,
+	options: { unique?: boolean; ifNotExists?: boolean; where?: string },
+): string {
+	const unique = options.unique ? 'UNIQUE ' : '';
+	const ifNotExists = options.ifNotExists ? 'IF NOT EXISTS ' : '';
+	const where =
+		options.where === undefined ? '' : ` WHERE ${expressionSql(options.where)}`;
+	return `CREATE ${unique}INDEX ${ifNotExists}"main".${quoteIdentifier(name)} ON ${quoteIdentifier(table)} (${terms})${where};`;
+}
+
+export function generateTableIndex(
+	table: string,
+	schema: string,
+	options: CreateIndexOptions,
+): string {
+	requireMain({ schema });
+	if (options.columns.length === 0)
+		throw new Error(
+			'Declare at least one column or expression for the SQLite index.',
+		);
+	if (options.dialectOptions !== undefined)
+		throw new Error(
+			'SQLite indexes.create() does not support dialect options.',
+		);
+	const terms = options.columns.map((term) => {
+		if (typeof term === 'string') return quoteIdentifier(term);
+		if (term.dialectOptions !== undefined)
+			throw new Error(
+				'SQLite index expressions do not support dialect options.',
+			);
+		return `(${expressionSql(term.expression)})`;
+	});
+	return renderIndexSql(table, options.name, terms.join(', '), options);
 }
 
 function registerObject(

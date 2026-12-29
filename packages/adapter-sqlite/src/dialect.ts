@@ -229,7 +229,7 @@ function globLiteral(character: string): string {
 		: character;
 }
 
-function likePattern(
+export function sqliteLikePattern(
 	pattern: unknown,
 	escapeCharacter: unknown,
 	caseInsensitive: boolean,
@@ -554,7 +554,7 @@ export const sqliteCompilerDialect: CompilerDialect = {
 		bind,
 	) {
 		return funcCall('glob', [
-			bind(likePattern(pattern, escapeCharacter, caseInsensitive)),
+			bind(sqliteLikePattern(pattern, escapeCharacter, caseInsensitive)),
 			caseInsensitive ? funcCall(unicodeLowerName, [left]) : left,
 		]);
 	},
