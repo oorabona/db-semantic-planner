@@ -1693,7 +1693,10 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				);
 			};
 			const submit = async (value: string) => {
-				terminal.stdin.write(value);
+				const paste = value.startsWith('\x1b[200~')
+					? value
+					: `\x1b[200~${value}\x1b[201~`;
+				terminal.stdin.write(paste);
 				await delay(60);
 				terminal.stdin.write('\r');
 			};
