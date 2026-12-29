@@ -57,6 +57,7 @@ interface SqliteIncludedRows {
 		{ column: ColumnIR; type: SqliteColumnType }
 	>;
 	readonly children: ReadonlyMap<string, SqliteIncludedRows>;
+	readonly privateFields?: readonly string[];
 }
 
 export function sqliteIncludedRows(
@@ -83,6 +84,9 @@ export function sqliteIncludedRows(
 				sqliteIncludedRows(child, model),
 			]),
 		),
+		...(shape.privateFields && {
+			privateFields: shape.privateFields.map(({ jsonKey }) => jsonKey),
+		}),
 	};
 }
 
@@ -324,7 +328,7 @@ function decodeIncludedRows(
 				`Invalid SQLite include record for "${include.table}".`,
 			);
 		const record = row as Record<string, unknown>;
-		return Object.fromEntries([
+		const decoded = Object.fromEntries([
 			...Array.from(include.fields, ([key, { column, type }]) => [
 				key,
 				readValue(
@@ -341,6 +345,10 @@ function decodeIncludedRows(
 				decodeIncludedRows(record[key], child),
 			]),
 		]);
+		if (include.privateFields) {
+			for (const key of include.privateFields) decoded[key] = record[key];
+		}
+		return decoded;
 	});
 }
 

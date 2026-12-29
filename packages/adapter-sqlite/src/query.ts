@@ -42,6 +42,7 @@ import {
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
 	type SelectExecution,
+	toColumnList,
 	type UnnestCteIntent,
 	type WindowIntent,
 } from '@dbsp/types';
@@ -304,13 +305,22 @@ function checkRelationKeys(
 	from: ResolvedRange,
 	to: ResolvedRange,
 	resolveColumn: ResolveColumn,
+	recursiveRelation?: string,
 ): void {
 	for (const { fromColumn, toColumn } of pairs) {
-		checkColumnComparison(
-			resolveColumn({ kind: 'column', range: from, column: fromColumn }),
-			resolveColumn({ kind: 'column', range: to, column: toColumn }),
-			false,
-		);
+		const left = resolveColumn({
+			kind: 'column',
+			range: from,
+			column: fromColumn,
+		});
+		const right = resolveColumn({
+			kind: 'column',
+			range: to,
+			column: toColumn,
+		});
+		if (recursiveRelation === undefined)
+			checkColumnComparison(left, right, false);
+		else checkRecursiveIncludeKey(left, right, recursiveRelation);
 	}
 }
 
@@ -1164,7 +1174,6 @@ function lowerSqliteIncludes(
 		parentRange?: ResolvedRange,
 		emptyParent = false,
 	): ResolvedIncludeNode => {
-		if (include.recursion) deferredRead('Recursive include');
 		if (include.strategy !== 'lateral')
 			return {
 				...include,
@@ -1199,6 +1208,14 @@ function lowerSqliteIncludes(
 		};
 	};
 	const includes = execution.includes.map((include) => visit(include));
+	if (
+		includes.some(({ recursion }) => recursion) &&
+		includes.some(({ strategy }) => strategy === 'join')
+	)
+		deferredRead(
+			'Recursive include with a sibling JOIN include',
+			'Read the JOIN include in a separate typed SELECT.',
+		);
 	if (!lowered.size) return;
 	return {
 		execution: { ...execution, includes },
@@ -1215,6 +1232,29 @@ function lowerSqliteIncludes(
 				: decision,
 		),
 	};
+}
+
+function checkRecursiveIncludeKey(
+	left: ColumnIR,
+	right: ColumnIR,
+	relation: string,
+): void {
+	const leftStorage = classifySqliteColumn(left);
+	const rightStorage = classifySqliteColumn(right);
+	if (
+		(leftStorage.kind === 'integer' &&
+			rightStorage.kind === 'integer' &&
+			leftStorage.bits === rightStorage.bits) ||
+		(leftStorage.kind === 'text' &&
+			rightStorage.kind === 'text' &&
+			!unsupportedCollation(left.collation) &&
+			!unsupportedCollation(right.collation))
+	)
+		return;
+	deferredRead(
+		`Recursive include "${relation}" with these relation keys`,
+		'Use matching signed integer keys or binary text keys.',
+	);
 }
 
 function checkReadConditions(
@@ -1275,16 +1315,33 @@ function checkReadConditions(
 		for (const include of includes) {
 			const scope =
 				include.strategy === 'json_agg' ? new Map(visible) : visible;
-			addQualifier(scope, include.targetRange);
+			if (!include.recursion) addQualifier(scope, include.targetRange);
 			for (const [index, { pairs }] of include.path.hops.entries()) {
 				const hop = include.hopRanges[index];
-				if (hop) checkRelationKeys(pairs, hop.from, hop.to, resolveColumn);
+				if (hop)
+					checkRelationKeys(
+						pairs,
+						hop.from,
+						hop.to,
+						resolveColumn,
+						include.recursion ? include.relationPath : undefined,
+					);
 			}
-			if (include.strategy === 'json_agg' || include.limit !== undefined) {
-				const sort = new Set([
-					...(include.ordering.authored ?? []).map(({ field }) => field),
-					...include.ordering.fallback,
-				]);
+			if (
+				include.strategy === 'json_agg' ||
+				include.recursion ||
+				include.limit !== undefined
+			) {
+				const sort = new Set(
+					include.recursion
+						? toColumnList(
+								model.getTable(include.targetRange.table)?.primaryKey,
+							)
+						: [
+								...(include.ordering.authored ?? []).map(({ field }) => field),
+								...include.ordering.fallback,
+							],
+				);
 				for (const column of sort) {
 					const declaration = resolveColumn({
 						column,
@@ -1297,6 +1354,24 @@ function checkReadConditions(
 					)
 						checkDecimalCollation(declaration);
 					else checkComparison(declaration, true);
+				}
+			}
+			const recursive = include.recursiveRanges;
+			if (recursive) {
+				for (const [range, condition] of [
+					[include.targetRange, recursive.anchorDefaultFilter],
+					[recursive.next, recursive.stepDefaultFilter],
+				] as const) {
+					if (!condition) continue;
+					checkCondition(
+						condition,
+						resolveColumn,
+						new Map([[foldSqliteIdentifier(range.alias), range]]),
+						range.id,
+						true,
+						{ ...subqueries, computedRange: range },
+						true,
+					);
 				}
 			}
 			if (include.defaultFilter)
@@ -2550,7 +2625,7 @@ function prepareSqliteRead(
 	const jsonTextOperand = { isJsonText: (node: SqlNode) => jsonText.has(node) };
 	const includeOutputs = new Map<string, NamedReadOutput>();
 	const collectInclude = (shape: IncludePayloadShape) => {
-		if (shape.strategy === 'json_agg') {
+		if (shape.strategy === 'json_agg' || shape.recursive) {
 			includeOutputs.set(shape.outputLabel, {
 				kind: 'value',
 				output: shape.outputLabel,

@@ -343,6 +343,12 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			throw new Error(
 				'SQLite stream() requires a read compiled by this adapter.',
 			);
+		if (
+			prepared.projection.outputs.some(
+				(output) => output.kind === 'value' && output.included?.privateFields,
+			)
+		)
+			throw new Error('Use all() or first() with a recursive SQLite include.');
 		const wildcardGuard = sqliteWildcardGuard(prepared.projection);
 		return streamSqliteRows<T>(
 			connection,

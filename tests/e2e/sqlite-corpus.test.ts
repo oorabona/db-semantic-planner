@@ -1651,6 +1651,314 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 	}
 });
 
+it('matches typed recursive includes for multiple roots, folded names and role bounds', async (test) => {
+	const definition = schema(
+		{
+			Tree_Walk: {
+				id: { type: 'bigint', primaryKey: true },
+				parentId: ref('Tree_Walk', {
+					nullable: true,
+					roles: {
+						parent: 'parent',
+						children: 'children',
+						descendants: 'tree',
+					},
+				}),
+				__DEPTH: 'text',
+				visible: 'boolean',
+			},
+		},
+		undefined,
+		{ defaultFilters: { Tree_Walk: eq('visible', true) } },
+	);
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	await client.query(
+		`CREATE TEMP TABLE "Tree_Walk" (id BIGINT PRIMARY KEY, "parentId" BIGINT, "__DEPTH" TEXT, visible BOOLEAN NOT NULL)`,
+	);
+	database.exec(
+		`CREATE TABLE "Tree_Walk" (id INTEGER PRIMARY KEY, "parentId" INTEGER, "__DEPTH" TEXT, visible INTEGER NOT NULL)`,
+	);
+	const fixture = `INSERT INTO "Tree_Walk" VALUES
+		(1,NULL,'root',TRUE),(2,1,'hidden',FALSE),(3,2,'hidden child',TRUE),
+		(9007199254740992,1,'first wide key',TRUE),(9007199254740993,9007199254740992,'second wide key',TRUE),
+		(201,NULL,'second root',TRUE),(202,201,'second branch',TRUE),
+		(203,202,'hidden grandchild',FALSE),(204,203,'hidden grandchild branch',TRUE),
+		(101,NULL,'long root',TRUE),(102,101,'',TRUE),(103,102,'',TRUE),(104,103,'',TRUE),
+		(105,104,'',TRUE),(106,105,'',TRUE),(107,106,'',TRUE),(108,107,'',TRUE),
+		(109,108,'',TRUE),(110,109,'',TRUE),(111,110,'',TRUE),(112,111,'',TRUE)`;
+	await client.query(fixture);
+	database.exec(fixture);
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const expected = [
+		{
+			id: 1n,
+			tree: [
+				{
+					id: 9007199254740992n,
+					__DEPTH: 'first wide key',
+					depth: 1,
+					tree: [
+						{
+							id: 9007199254740993n,
+							__DEPTH: 'second wide key',
+							depth: 2,
+							tree: [],
+						},
+					],
+				},
+			],
+		},
+		{
+			id: 201n,
+			tree: [{ id: 202n, __DEPTH: 'second branch', depth: 1, tree: [] }],
+		},
+	];
+	const nested = (orm: typeof pg) =>
+		orm
+			.select('Tree_Walk')
+			.columns(['id'])
+			.where(inArray('id', [1n, 201n]))
+			.include('tree', {
+				recursive: true,
+				direction: 'descendants',
+				omitSelf: true,
+				includeDepth: true,
+				select: { type: 'fields', fields: ['id', '__DEPTH'] },
+			})
+			.orderBy('id');
+	const sqliteSql = [
+		`SELECT "Tree_Walk"."id", COALESCE((WITH RECURSIVE "tree_walk_1" AS (SELECT "__n"."id" AS "id", "__n"."__DEPTH" AS "__DEPTH", "__n"."parentId" AS "parentId", 1 AS "__depth_1",`,
+		`(CASE WHEN "Tree_Walk"."id" IS NOT NULL THEN ('|' || "hex"("Tree_Walk"."id")) || '|' ELSE '|' END || "hex"("__n"."id")) || '|' AS "__visited",`,
+		`CAST("__n"."id" AS text) AS "__node_text", CAST("__n"."parentId" AS text) AS "__parent_text"`,
+		`FROM "main"."Tree_Walk" AS "__n" WHERE "__n"."parentId" = "Tree_Walk"."id" AND "__n"."id" IS DISTINCT FROM "Tree_Walk"."id" AND "__n"."id" IS NOT NULL AND "__n"."visible" = $3`,
+		`UNION ALL SELECT "__n"."id" AS "id", "__n"."__DEPTH" AS "__DEPTH", "__n"."parentId" AS "parentId", "tree_walk_1"."__depth_1" + 1 AS "__depth_1",`,
+		`("tree_walk_1"."__visited" || "hex"("__n"."id")) || '|' AS "__visited", CAST("__n"."id" AS text) AS "__node_text", CAST("__n"."parentId" AS text) AS "__parent_text"`,
+		`FROM "tree_walk_1" JOIN "main"."Tree_Walk" AS "__n" ON "__n"."parentId" = "tree_walk_1"."id"`,
+		`WHERE "tree_walk_1"."__depth_1" < 10 AND "__n"."id" IS NOT NULL AND "instr"("tree_walk_1"."__visited", ('|' || "hex"("__n"."id")) || '|') = 0 AND "__n"."visible" = $4)`,
+		`SELECT "json_group_array"("json_object"('id', CASE "typeof"("tree_walk_1"."id") WHEN 'null' THEN "tree_walk_1"."id" WHEN 'integer' THEN CAST("tree_walk_1"."id" AS text) ELSE "json_array"() END,`,
+		`'__DEPTH', "tree_walk_1"."__DEPTH", '__dbsp_node', "tree_walk_1"."__node_text", '__dbsp_parent', "tree_walk_1"."__parent_text", '__dbsp_depth', "tree_walk_1"."__depth_1")`,
+		`ORDER BY "tree_walk_1"."__depth_1" NULLS LAST, "tree_walk_1"."id" NULLS LAST) FROM "tree_walk_1"), '[]') AS "tree_json"`,
+		`FROM "main"."Tree_Walk" WHERE "Tree_Walk"."visible" = $1 AND "Tree_Walk"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($2)) ORDER BY "Tree_Walk"."id" ASC NULLS LAST`,
+	].join(' ');
+	const pgSql = [
+		`SELECT "Tree_Walk".id, COALESCE((WITH RECURSIVE tree_walk_1 AS (SELECT __n.id AS id, __n."__DEPTH" AS "__DEPTH", __n."parentId" AS "parentId", 1 AS __depth,`,
+		`array_remove(ARRAY["Tree_Walk".id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text`,
+		`FROM "Tree_Walk" AS __n WHERE __n."parentId" = "Tree_Walk".id AND __n.id IS DISTINCT FROM "Tree_Walk".id AND __n.id IS NOT NULL AND __n.visible = $3`,
+		`UNION ALL SELECT __n.id AS id, __n."__DEPTH" AS "__DEPTH", __n."parentId" AS "parentId", tree_walk_1.__depth + 1 AS __depth,`,
+		`tree_walk_1.__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text`,
+		`FROM tree_walk_1 JOIN "Tree_Walk" AS __n ON __n."parentId" = tree_walk_1.id WHERE tree_walk_1.__depth < 10 AND __n.id <> ALL (tree_walk_1.__visited) AND __n.visible = $4)`,
+		`SELECT json_agg(json_build_object('id', CAST(tree_walk_1.id AS text), '__DEPTH', tree_walk_1."__DEPTH", '__dbsp_node', tree_walk_1.__node_text, '__dbsp_parent', tree_walk_1.__parent_text, '__dbsp_depth', tree_walk_1.__depth)`,
+		`ORDER BY tree_walk_1.__depth, tree_walk_1.id) FROM tree_walk_1), '[]'::json) AS tree_json`,
+		`FROM "Tree_Walk" WHERE "Tree_Walk".visible = $1 AND "Tree_Walk".id = ANY ($2) ORDER BY "Tree_Walk".id ASC`,
+	].join(' ');
+	const executed = vi.fn();
+	const prepare = database.prepare.bind(database);
+	const prepared = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+		const statement = prepare(sql);
+		const all = statement.all.bind(statement);
+		vi.spyOn(statement, 'all').mockImplementation((...parameters) => {
+			executed(sql, parameters);
+			return Reflect.apply(all, undefined, parameters);
+		});
+		return statement;
+	});
+	expect(await nested(sqlite).all()).toStrictEqual(expected);
+	const firstExecution = executed.mock.calls.slice();
+	expect(await nested(pg).all()).toStrictEqual(expected);
+	expect(await nested(sqlite).first()).toStrictEqual(expected[0]);
+	for (const orm of [pg, sqlite]) {
+		const implicit = orm
+			.select('Tree_Walk')
+			.columns(['id'])
+			.where(eq('id', 201n))
+			.include('tree', { select: { type: 'fields', fields: ['id'] } });
+		expect(await implicit.first()).toStrictEqual({
+			id: 201n,
+			tree: [{ id: 201n, tree: [{ id: 202n, tree: [] }] }],
+		});
+		const flat = orm
+			.select('Tree_Walk')
+			.columns(['id'])
+			.where(eq('id', 101n))
+			.include('tree', {
+				recursive: true,
+				direction: 'descendants',
+				flat: true,
+				omitSelf: true,
+				select: { type: 'fields', fields: ['id'] },
+			});
+		expect(await flat.all()).toStrictEqual([
+			{
+				id: 101n,
+				tree: [
+					{ id: 102n, depth: 1 },
+					{ id: 103n, depth: 2 },
+					{ id: 104n, depth: 3 },
+					{ id: 105n, depth: 4 },
+					{ id: 106n, depth: 5 },
+					{ id: 107n, depth: 6 },
+					{ id: 108n, depth: 7 },
+					{ id: 109n, depth: 8 },
+					{ id: 110n, depth: 9 },
+					{ id: 111n, depth: 10 },
+				],
+			},
+		]);
+		const unfiltered = orm
+			.withoutDefaultFilters()
+			.select('Tree_Walk')
+			.columns(['id'])
+			.where(eq('id', 201n))
+			.include('tree', {
+				recursive: true,
+				direction: 'descendants',
+				flat: true,
+				omitSelf: true,
+				select: { type: 'fields', fields: ['id'] },
+			});
+		expect(await unfiltered.all()).toStrictEqual([
+			{
+				id: 201n,
+				tree: [
+					{ id: 202n, depth: 1 },
+					{ id: 203n, depth: 2 },
+					{ id: 204n, depth: 3 },
+				],
+			},
+		]);
+	}
+	expect(nested(sqlite).dump()).toMatchObject({
+		sql: sqliteSql,
+		params: [1n, '["1","201"]', 1n, 1n],
+	});
+	expect(nested(pg).dump()).toMatchObject({
+		sql: pgSql,
+		params: [true, [1n, 201n], true, true],
+	});
+	expect(firstExecution).toStrictEqual([
+		[sqliteSql, [{ $1: 1n, $2: '["1","201"]', $3: 1n, $4: 1n }]],
+	]);
+	prepared.mockClear();
+	await expect(nested(sqlite).stream().next()).rejects.toThrow(
+		'Use all() or first() with a recursive SQLite include.',
+	);
+	expect(prepared).not.toHaveBeenCalled();
+});
+
+it('matches recursive cycle rows, nullable keys and traversal filter errors', async (test) => {
+	const roles = { parent: 'parent', children: 'children' } as const;
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema(
+		{
+			walk_nodes: {
+				id,
+				parentId: ref('walk_nodes', { nullable: true, roles }),
+				score: 'integer',
+			},
+			tags: {
+				id,
+				code: { type: 'text', unique: true, nullable: true },
+				parentCode: ref('tags', {
+					references: ['code'],
+					nullable: true,
+					roles,
+				}),
+			},
+		},
+		undefined,
+		{
+			defaultFilters: {
+				walk_nodes: gt(op('+', exprRef('score'), literal(1)), 0),
+			},
+		},
+	);
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const fixture = `INSERT INTO walk_nodes VALUES
+		(1,NULL,0),(2,1,1),(3,2,2147483647),(201,202,0),(202,203,0),(203,202,0),(301,301,0);
+		INSERT INTO tags VALUES (1,'',NULL),(2,'1',''),(3,'11','1'),(4,'é','11'),(7,NULL,'é');`;
+	await client.query(`CREATE TEMP TABLE walk_nodes (id INT PRIMARY KEY, "parentId" INT, score INT);
+		CREATE TEMP TABLE tags (id INT PRIMARY KEY, code TEXT COLLATE "C" UNIQUE, "parentCode" TEXT COLLATE "C");
+		${fixture}`);
+	database.exec(`CREATE TABLE walk_nodes (id INTEGER PRIMARY KEY, "parentId" INTEGER, score INTEGER);
+		CREATE TABLE tags (id INTEGER PRIMARY KEY, code TEXT COLLATE BINARY UNIQUE, "parentCode" TEXT COLLATE BINARY);
+		${fixture}`);
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const climbing = {
+		recursive: true,
+		direction: 'ancestors',
+		flat: true,
+		maxDepth: 5,
+		select: { type: 'fields', fields: ['id'] },
+	} as const;
+	for (const orm of [pg, sqlite]) {
+		const ancestors = orm
+			.withoutDefaultFilters()
+			.select('walk_nodes')
+			.columns(['id'])
+			.where(inArray('id', [201, 301]))
+			.include('parent', climbing)
+			.orderBy('id');
+		expect(await ancestors.all()).toStrictEqual([
+			{
+				id: 201,
+				parent: [
+					{ id: 201, depth: 0 },
+					{ id: 202, depth: 1 },
+					{ id: 203, depth: 2 },
+				],
+			},
+			{ id: 301, parent: [{ id: 301, depth: 0 }] },
+		]);
+		const nullable = orm
+			.select('tags')
+			.columns(['id'])
+			.where(eq('id', 7))
+			.include('parent', { ...climbing, omitSelf: true });
+		expect(await nullable.all()).toStrictEqual([
+			{
+				id: 7,
+				parent: [
+					{ id: 4, depth: 1 },
+					{ id: 3, depth: 2 },
+					{ id: 2, depth: 3 },
+					{ id: 1, depth: 4 },
+				],
+			},
+		]);
+		const overflow = orm
+			.select('walk_nodes')
+			.columns(['id'])
+			.where(eq('id', 1))
+			.include('children', {
+				...climbing,
+				direction: 'descendants',
+				omitSelf: true,
+				maxDepth: 2,
+			});
+		await expect(overflow.all()).rejects.toThrow('integer out of range');
+	}
+});
+
 it('matches include predicates and reserves presence markers without changing selected values', async (test) => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const tables = {
