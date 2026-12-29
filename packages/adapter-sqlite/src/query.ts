@@ -1953,12 +1953,17 @@ function lowerReadOrdering(
 		);
 	});
 	const logical = sortClause ? { ...statement, sortClause } : statement;
-	const partition =
-		distinctOn === 'general'
-			? distinctOnSourcePartitions(logical, column, rootQualifier, checkGrouped)
-			: distinctOn === 'plain'
-				? distinctOnPartitions(logical, projection, column, rootQualifier)
-				: undefined;
+	const partition = generalRank
+		? distinctOnSourcePartitions(
+				logical,
+				outputs,
+				column,
+				rootQualifier,
+				checkGrouped,
+			)
+		: distinctOn === 'plain'
+			? distinctOnPartitions(logical, projection, column, rootQualifier)
+			: undefined;
 	if (materialize)
 		return materializeSqliteOrdering(
 			logical,
@@ -2001,6 +2006,7 @@ function requireSqliteDistinctOnKey(declaration: ColumnIR): void {
 
 function distinctOnSourcePartitions(
 	statement: SelectStatement,
+	outputs: SqliteReadProjection['outputs'],
 	column: ColumnLookup,
 	rootQualifier: string,
 	checkGrouped?: CheckGrouped,
@@ -2021,8 +2027,32 @@ function distinctOnSourcePartitions(
 		requireSqliteDistinctOnKey(declaration);
 		checkGrouped?.(name, qualifier);
 		const range = qualifier ?? rootQualifier;
+		const key = identity(range, declaration.name);
+		if (qualifier === undefined) {
+			for (const [index, output] of outputs.entries()) {
+				if (
+					output.kind !== 'value' ||
+					foldSqliteIdentifier(output.output) !== foldSqliteIdentifier(name)
+				)
+					continue;
+				const target = statement.targetList?.[index];
+				const source = referenceFields(
+					target && 'ResTarget' in target ? target.ResTarget.val : undefined,
+				);
+				const sourceName = outputName(source?.at(-1));
+				const sourceRange = outputName(source?.at(-2)) ?? rootQualifier;
+				if (
+					sourceName === undefined ||
+					identity(sourceRange, sourceName) !== key
+				)
+					throw new InvalidOperationError(
+						'distinctOn()',
+						'Qualify the DISTINCT ON key that shares an output name and use orderBy(exprRef(...)) for its matching source column.',
+					);
+			}
+		}
 		groups.set(
-			identity(range, declaration.name),
+			key,
 			sqlColumnRef(queryLocal(declaration.name), queryLocal(range)),
 		);
 	}
@@ -2037,7 +2067,7 @@ function distinctOnSourcePartitions(
 		if (key === undefined || !groups.has(key)) {
 			throw new InvalidOperationError(
 				'distinctOn()',
-				'Place the DISTINCT ON columns first in ORDER BY. Qualify both the keys and the matching ORDER BY columns by their source.',
+				'Place the DISTINCT ON columns first in ORDER BY. Qualify both the keys and the matching ORDER BY columns by their source. Use orderBy(exprRef(...)) to bypass an output alias.',
 			);
 		}
 		remaining.delete(key);

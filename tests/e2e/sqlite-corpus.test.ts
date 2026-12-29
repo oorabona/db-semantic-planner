@@ -6227,6 +6227,10 @@ it('ranks complete joined, windowed and grouped reads before paging representati
 			.columns(['id', rowNumber().orderBy('id').as('team')])
 			.distinctOn('events.team')
 			.orderBy('team');
+		const shadowedKey = events
+			.columns(['id', rowNumber().orderBy('id').as('team')])
+			.distinctOn('team')
+			.orderBy('events.team');
 		await expect(ungrouped.all()).rejects.toThrow(
 			sqlite
 				? /Include "team" in groupBy/
@@ -6240,10 +6244,15 @@ it('ranks complete joined, windowed and grouped reads before paging representati
 				? /Qualify both the keys and the matching ORDER BY columns/
 				: /must match initial ORDER BY/,
 		);
+		await expect(shadowedKey.all()).rejects.toThrow(
+			sqlite
+				? /Qualify the DISTINCT ON key that shares an output name/
+				: /must match initial ORDER BY/,
+		);
 		const qualifiedWindowKey = events
-			.columns(['id', rowNumber().orderBy('id').as('team')])
+			.columns(['id', rowNumber().orderBy('id').as('events.team')])
 			.distinctOn('events.team')
-			.orderBy('events.team')
+			.orderBy(exprRef('events.team'))
 			.orderBy('id');
 		const qualifiedWindowSql = sqlite
 			? ranked(
@@ -6253,15 +6262,15 @@ it('ranks complete joined, windowed and grouped reads before paging representati
 						[2, asc],
 						[0, asc],
 					],
-					['id', 'team'],
+					['id', 'events.team'],
 				)
-			: 'SELECT DISTINCT ON (events.team) events.id, row_number() OVER (ORDER BY events.id ASC) AS team FROM pg_temp.events ORDER BY events.team ASC, events.id ASC';
+			: 'SELECT DISTINCT ON (events.team) events.id, row_number() OVER (ORDER BY events.id ASC) AS "events.team" FROM pg_temp.events ORDER BY events.team ASC, events.id ASC';
 		const dump = qualifiedWindowKey.dump();
 		expect([dump.sql, dump.params]).toStrictEqual([qualifiedWindowSql, []]);
 		await expect(qualifiedWindowKey.all()).resolves.toStrictEqual([
-			{ id: 1, team: 1n },
-			{ id: 4, team: 4n },
-			{ id: 7, team: 7n },
+			{ id: 1, 'events.team': 1n },
+			{ id: 4, 'events.team': 4n },
+			{ id: 7, 'events.team': 7n },
 		]);
 		await expect(countedJoin.cursorPaginate({ limit: 1 })).rejects.toThrow(
 			/DISTINCT ON cannot preserve representatives/,
