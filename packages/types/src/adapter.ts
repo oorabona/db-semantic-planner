@@ -610,8 +610,9 @@ export interface IncludeStrategyDecision {
  * Compiling adapter - can compile plans to SQL queries.
  */
 export interface CompilingAdapter extends BaseAdapter {
-	/** Validate the original NQL bundle before any planning or execution. */
-	validateNqlBundle?(bundle: CompiledNqlQuery): void;
+	/** Validate the original NQL bundle and optionally return its normalized form. */
+	// biome-ignore lint/suspicious/noConfusingVoidType: An adapter may validate the bundle without replacing it.
+	validateNqlBundle?(bundle: CompiledNqlQuery): CompiledNqlQuery | void;
 
 	/**
 	 * Choose how to realize an ordinary include. The compiler emits the chosen

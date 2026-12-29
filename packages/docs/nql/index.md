@@ -115,7 +115,7 @@ Each operator transforms the query progressively. The final result compiles to a
 
 ## SQLite Compatibility
 
-The private SQLite workspace adapter supports the NQL tag for a single ordinary read. Use the same typed schema as for a fluent query.
+The private SQLite workspace adapter supports NQL reads with the same typed schema as a fluent query.
 
 | NQL form | SQLite behavior |
 |----------|-----------------|
@@ -123,7 +123,10 @@ The private SQLite workspace adapter supports the NQL tag for a single ordinary 
 | Declared relation reads and includes | Supports the admitted typed relation shapes, including recursive includes on a declared self-reference. A recursive include whose target has an active default filter is refused. |
 | PostgreSQL range types and recursive relation predicates | Refused before SQL execution. |
 | Decimal comparisons in the documented `CASE` and mixed computed `WHERE` examples, JSON extraction or a literal in a projected field, and a flat include with a per-parent limit | Refused. The integer `CASE` and the correlated comparison of two declared decimal columns are supported. |
-| `WITH`, set operations, consumed bindings, and mutations or multi-statement programs | Refused before a query or transaction begins. Use an ordinary NQL read or the corresponding supported fluent query. |
+| `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
+| A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
+| Mutations, mutation bindings and read snapshots | Refused before a query or transaction begins. |
+| Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
 | `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
 | `FOR SHARE` | Refused. SQLite cannot acquire two writer locks for concurrent shared reads of the same row. |
 | `FOR NO KEY UPDATE` | Refused. SQLite's writer lock prevents the concurrent foreign-key insert that PostgreSQL permits. |
@@ -1448,8 +1451,8 @@ active_users | select *
 ```nql
 with
   active_users as (users | where active = true),
-  granted_roles as (userRoles | where grantedAt > '2026-01-01')
-granted_roles | where userId in (active_users | select id)
+  granted_roles as (userRoles | where grantedAt > '2026-01-01T00:00:00Z')
+granted_roles | where userId in (active_users | select id) | select userId, roleId, grantedAt
 ```
 
 ### CTE with pipe clauses

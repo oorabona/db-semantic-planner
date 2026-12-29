@@ -19,7 +19,11 @@ export {
 	prepareBatchSelect,
 	validateMutationRowCount,
 } from './adapter-compiler-mutations.js';
-export { compileCteQueryEnvelope } from './adapter-compiler-recursive.js';
+export {
+	compileCteDefinitions,
+	compileCteQueryEnvelope,
+	createPlanReportForCteQuery,
+} from './adapter-compiler-recursive.js';
 export {
 	batchValuesElementType,
 	compileSelect,
@@ -103,7 +107,11 @@ export { finalizeEnvelope } from './projection-envelope.js';
 export { resultProjectionFor } from './result-projection.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
 export { queryLocal } from './sql-identifier.js';
-export { setOperationStatement, shiftParameters } from './statement-ast.js';
+export {
+	setOperationStatement,
+	shiftParameters,
+	withLeadingCtes,
+} from './statement-ast.js';
 export type {
 	PgApplicationStepTx,
 	PgMigrateApplicationStep,
