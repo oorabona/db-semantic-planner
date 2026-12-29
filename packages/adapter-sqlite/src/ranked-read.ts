@@ -71,7 +71,6 @@ export function materializeSqliteOrdering(
 			: undefined;
 	const selected: SqlNode[] = [];
 	let wildcardIndex = -1;
-	let projectWildcardAliases = false;
 	const names = projection.outputs.map((output, index) => {
 		const target = targetList[index];
 		if (!target || !('ResTarget' in target))
@@ -83,15 +82,13 @@ export function materializeSqliteOrdering(
 		}
 		const slot = rank?.projections[index];
 		const existing = slot && (wildcardSlot(slot) ?? slots.get(slot.key));
-		if (existing) {
-			projectWildcardAliases ||= hasStar;
-			return existing;
-		}
+		if (existing) return existing;
 		const name = queryLocal(`${prefix}${index}`);
 		if (slot) slots.set(slot.key, name);
 		selected.push({ ResTarget: { ...target.ResTarget, name } });
 		return name;
 	});
+	const projectWildcardAliases = hasStar && selected.length < names.length;
 	const hiddenTargets: SqlNode[] = [];
 	const staged = (node: SqlNode, column?: RankedColumnSlot): SqlNode => {
 		if (column) {
