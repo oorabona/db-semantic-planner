@@ -2893,7 +2893,19 @@ test('validates composed rank names, output shapes and owners before preparing S
 		],
 		[
 			closed.query((from) =>
-				from.select('picked').columns(['picked.*']).distinctOn('id'),
+				from
+					.select('picked')
+					.columns(['picked.*' as never])
+					.distinctOn('id'),
+			),
+			namedProjection,
+		],
+		[
+			closed.query((from) =>
+				from
+					.select('picked')
+					.columns([exprRef('picked.*')])
+					.distinctOn('id'),
 			),
 			namedProjection,
 		],
@@ -2907,6 +2919,10 @@ test('validates composed rank names, output shapes and owners before preparing S
 		[nodes.distinctOn('id').unionAll(ids), namedProjection],
 		[keyword.unionAll(keyword), 'Boolean keyword "true" as a named output'],
 		[duplicate.unionAll(duplicate), 'collides after folding'],
+		[
+			ids.columns(['id', 'id']).distinctOn('id').unionAll(ids),
+			'collides after folding',
+		],
 		[unnamed.unionAll(unnamed), 'Unnamed expression in a composed ranked read'],
 		[
 			ids.unionAll(ids.orderBy('id')),
@@ -2949,6 +2965,54 @@ test('validates composed rank names, output shapes and owners before preparing S
 		),
 	).toThrow(forbiddenEquality);
 	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('preserves literal SQLite columns ending in a wildcard spelling', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE scores (id INTEGER, "metric.*" INTEGER, points INTEGER);
+		INSERT INTO scores VALUES (1, 21, 5), (2, 22, 6);`);
+	const orm = createOrm({
+		schema: schema({
+			scores: { id: 'integer', 'metric.*': 'integer', points: 'integer' },
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const scores = orm.select('scores');
+	const literal = scores.columns(['metric.*']);
+	await expect(literal.orderBy('points').all()).resolves.toStrictEqual([
+		{ 'metric.*': 21 },
+		{ 'metric.*': 22 },
+	]);
+	await expect(
+		literal
+			.distinctOn('points')
+			.orderBy('points')
+			.unionAll(literal)
+			.orderBy('metric.*')
+			.all(),
+	).resolves.toStrictEqual([
+		{ 'metric.*': 21 },
+		{ 'metric.*': 21 },
+		{ 'metric.*': 22 },
+		{ 'metric.*': 22 },
+	]);
+	const joined = scores
+		.join('scores', { as: 'peer', on: eq('scores.id', exprRef('peer.id')) })
+		.columns([exprRef('peer.metric.*').as('metric')]);
+	await expect(
+		joined
+			.distinctOn('scores.id')
+			.orderBy('scores.id')
+			.unionAll(joined)
+			.orderBy('metric')
+			.all(),
+	).resolves.toStrictEqual([
+		{ metric: 21 },
+		{ metric: 21 },
+		{ metric: 22 },
+		{ metric: 22 },
+	]);
 });
 
 test('refuses unsupported authored recursive arms before preparing SQL', async (test) => {

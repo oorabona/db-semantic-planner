@@ -2311,19 +2311,54 @@ function sqliteUnnestBatch(cte: UnnestCteIntent): BatchValuesJoinPayload {
 	return { alias: cte.name, columns, data, types, ordinality: false };
 }
 
-function selectsSqliteWildcard(select: QueryIntent['select']): boolean {
-	return (
-		!select ||
-		select.type === 'all' ||
-		(select.type === 'fields' &&
-			(select.fields.length === 0 ||
-				select.fields.some(
-					(field) => field === '*' || field.endsWith('.*'),
-				))) ||
-		(select.type === 'expressions' &&
-			(select.columns.length === 0 ||
-				select.columns.some(({ kind }) => kind === 'star')))
+function refuseRankedWildcard(): never {
+	return deferredRead(
+		'Wildcard in a composed ranked read',
+		'List the named columns with .columns([...]).',
 	);
+}
+
+function checkSqliteRankedProjection(
+	select: QueryIntent['select'],
+	hasColumn: (name: string) => boolean,
+): void {
+	if (!select || select.type === 'all') refuseRankedWildcard();
+	const fieldName = (name: string) => {
+		if (name === '*' || (name.endsWith('.*') && !hasColumn(name)))
+			refuseRankedWildcard();
+		return name;
+	};
+	const names =
+		select.type === 'expressions'
+			? select.columns.map((expression) => {
+					if (expression.kind === 'star') refuseRankedWildcard();
+					if (expression.kind === 'columnAlias') {
+						fieldName(expression.column);
+						return expression.alias;
+					}
+					if (expression.kind === 'column' || expression.kind === 'ref') {
+						const field = fieldName(expression.column);
+						return 'as' in expression && typeof expression.as === 'string'
+							? expression.as
+							: field;
+					}
+					return 'as' in expression ? expression.as : undefined;
+				})
+			: (select.fields ?? []).map(fieldName);
+	if (!names.length && select.type !== 'aggregate') refuseRankedWildcard();
+	if (select.type === 'aggregate')
+		names.push(...select.aggregates.map(({ as }) => as));
+	const used = new Set<string>();
+	for (const name of names) {
+		if (typeof name !== 'string') continue;
+		const folded = foldSqliteIdentifier(name);
+		if (used.has(folded))
+			deferredRead(
+				`Output "${name}" collides after folding`,
+				'Choose distinctly spelled column aliases.',
+			);
+		used.add(folded);
+	}
 }
 
 function prepareSqliteRead(
@@ -2394,11 +2429,6 @@ function prepareSqliteRead(
 		enclosingDialect?.localColumn?.(source, field, range);
 	const distinctOn = (intent.distinctOn?.length ?? 0) > 0;
 	const namedRankOutputs = distinctOn && composedRank;
-	if (namedRankOutputs && selectsSqliteWildcard(intent.select))
-		deferredRead(
-			'Wildcard in a composed ranked read',
-			'List the named columns with .columns([...]).',
-		);
 	const aggregateRead =
 		!!intent.groupBy?.length ||
 		intent.having !== undefined ||
@@ -2500,6 +2530,23 @@ function prepareSqliteRead(
 		);
 	}
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
+	if (namedRankOutputs) {
+		checkSqliteRankedProjection(intent.select, (name) => {
+			if (table.columns.some((column) => column.name === name)) return true;
+			for (const range of ranges.values()) {
+				const prefix = `${range.alias}.`;
+				if (!name.startsWith(prefix)) continue;
+				const field = name.slice(prefix.length);
+				if (
+					bindingOutput(range, field) ||
+					(range.source === 'declared' &&
+						deps.declaredNames?.column(range.table, field))
+				)
+					return true;
+			}
+			return false;
+		});
+	}
 	const rankSources: RankedReadSources | undefined = generalDistinctOn
 		? {
 				root: rootQualifier,
@@ -2844,6 +2891,16 @@ function prepareSqliteRead(
 				const inner = intent.countWrap ? countSource?.subquery : node;
 				if (!inner || !('SelectStmt' in inner))
 					throw new Error('Missing SQLite counted read source.');
+				if (
+					namedRankOutputs &&
+					inner.SelectStmt.targetList?.some((target) => {
+						const field = referenceFields(
+							'ResTarget' in target ? target.ResTarget.val : undefined,
+						)?.at(-1);
+						return field && 'A_Star' in field;
+					})
+				)
+					refuseRankedWildcard();
 				const statement =
 					expandReceiverWildcard && binding && inner.SelectStmt.targetList
 						? {

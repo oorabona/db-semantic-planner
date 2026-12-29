@@ -7363,12 +7363,10 @@ it('preserves local ranks, global bounds and first-arm types when combining repr
 			? '1 ASC NULLS LAST, 2 ASC NULLS LAST'
 			: 'team ASC, id ASC';
 		const ordered = [{ column: 'team' }, { column: 'id' }] as const;
-		const query = left
-			.unionAll(right)
-			.orderBy([...ordered])
-			.offset(1)
-			.limit(2);
-		const sql = `${leftSql} UNION ALL ${rightSql} ORDER BY ${order} LIMIT 2 OFFSET 1`;
+		const combined = left.unionAll(right).orderBy([...ordered]);
+		const query = combined.offset(1).limit(2);
+		const combinedSql = `${leftSql} UNION ALL ${rightSql} ORDER BY ${order}`;
+		const sql = `${combinedSql} LIMIT 2 OFFSET 1`;
 		const params = sqlite ? [1n, 9n] : [1, 9];
 		const dump = query.dump();
 		expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
@@ -7379,10 +7377,21 @@ it('preserves local ranks, global bounds and first-arm types when combining repr
 		]);
 		if (sqlite)
 			expect(
-				prepares.mock.calls.filter(([statement]) =>
-					/^SELECT\b/.test(statement),
+				prepares.mock.calls.filter(
+					([statement]) => statement !== 'PRAGMA encoding',
 				),
 			).toStrictEqual([[sql]]);
+		const unbounded = combined.dump();
+		expect([unbounded.sql, unbounded.params]).toStrictEqual([
+			combinedSql,
+			params,
+		]);
+		await expect(combined.all()).resolves.toStrictEqual([
+			{ team: 1, id: 2, exact: 9007199254741004n },
+			{ team: 2, id: 4, exact: 9007199254740993n },
+			{ team: 2, id: 4, exact: 9007199254740993n },
+			{ team: 3, id: 9, exact: 9007199254741001n },
+		]);
 		const reversed = right.unionAll(left).dump();
 		expect([reversed.sql, reversed.params]).toStrictEqual([
 			`${rightSql.replace('$2', '$1')} UNION ALL ${leftSql.replace('$1', '$2')}`,
