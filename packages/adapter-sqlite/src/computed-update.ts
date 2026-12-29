@@ -27,7 +27,7 @@ import { encodeDecimal } from './values/decimal.js';
 import { encodeInteger } from './values/encode.js';
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
-type NumericType = 'int32' | 'int64' | 'decimal';
+type NumericType = 'int16' | 'int32' | 'int64' | 'decimal';
 type NumericValue = {
 	node: SqlNode;
 	type: NumericType | 'unknown' | 'null';
@@ -113,8 +113,7 @@ export function lowerSqliteUpdateAssignment(
 				lookup(name, outputName(fields?.at(-2))).column,
 			);
 			if (source.kind === 'decimal') return { node, type: 'decimal' };
-			if (source.kind === 'integer' && source.bits !== 16)
-				return { node, type: source.bits === 32 ? 'int32' : 'int64' };
+			if (source.kind === 'integer') return { node, type: `int${source.bits}` };
 			return numericError();
 		}
 		if ('A_Expr' in node) {
@@ -134,7 +133,9 @@ export function lowerSqliteUpdateAssignment(
 			const type = types.includes('decimal') ? 'decimal' : 'int32';
 			if (
 				type === 'int32' &&
-				(types.includes('int64') || !types.includes('int32'))
+				(types.includes('int16') ||
+					types.includes('int64') ||
+					!types.includes('int32'))
 			)
 				return numericError();
 			const left = contextual(leftOperand, type);
@@ -153,11 +154,16 @@ export function lowerSqliteUpdateAssignment(
 				type,
 			};
 		}
-		if (
-			'FuncCall' in node &&
-			outputName(node.FuncCall.funcname?.at(-1)) === 'mod'
-		) {
+		const call =
+			'CoalesceExpr' in node
+				? 'coalesce'
+				: 'FuncCall' in node
+					? outputName(node.FuncCall.funcname?.at(-1))
+					: undefined;
+		if (call === 'mod' || call === 'nullif' || call === 'coalesce') {
 			const lowered = computed.assignment(node);
+			if (lowered.type !== 'integer' || lowered.integerBits !== 32)
+				return numericError();
 			return { node: lowered.node, type: 'int32' };
 		}
 		const literal = literalValue(node);
@@ -216,5 +222,7 @@ function encodedIntegerNode(value: bigint, int32: boolean): SqlNode {
 }
 
 function decimalOperand({ node, type }: NumericValue): SqlNode {
-	return type === 'int32' || type === 'int64' ? typeCast(node, 'text') : node;
+	return type === 'int16' || type === 'int32' || type === 'int64'
+		? typeCast(node, 'text')
+		: node;
 }

@@ -1312,8 +1312,10 @@ An ordinary UPDATE can add, subtract and multiply exact decimals and signed
 32-bit integers. Each assignment reads the row before the update. A declared
 decimal destination applies its precision and scale after the expression is
 evaluated. Each integer operation checks its own bounds. Text assignments can
-use `lower`, `upper` and compatible `coalesce`. Fluent updates also support
-`mod` with a nonzero int32 literal divisor and `nullif` with compatible text.
+use `lower`, `upper` and compatible `coalesce`. An exact decimal operation can
+take a declared `smallint` column directly or an int32 result from `coalesce`.
+Fluent updates also support compatible `nullif` and `mod` with a nonzero int32
+literal divisor, including their int32 results in a decimal operation.
 Use `ref('column')` to copy a declared column into a compatible destination.
 
 ```js
