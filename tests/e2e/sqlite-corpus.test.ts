@@ -6918,7 +6918,8 @@ it('shares the completed view values across the rank, ordering and public projec
 		expect(Object.fromEntries(calls)).toStrictEqual(expectedCalls);
 		if (query === aliasedWildcard) {
 			calls.clear();
-			const streamed = await Array.fromAsync(query.stream());
+			const streamed = [];
+			for await (const row of query.stream()) streamed.push(row);
 			expect(streamed).toStrictEqual(rows);
 			expect(Object.keys(streamed[0] ?? {})).toStrictEqual([
 				'namedKey',
