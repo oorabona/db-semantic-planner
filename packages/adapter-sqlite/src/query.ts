@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
 	type AdapterCompilerDeps,
 	type CompilerDialect,
+	type CursorOrder,
 	compileCteQueryEnvelope,
 	compileSelect,
 	defaultFkDerivation,
@@ -39,9 +40,12 @@ import {
 	type SelectExecution,
 	type WindowIntent,
 } from '@dbsp/types';
-import type {
-	ResolvedIncludeNode,
-	ResolvedRelationPath,
+import {
+	type CursorRead,
+	cursorReadRequested,
+	type ResolvedIncludeNode,
+	type ResolvedRelationPath,
+	recordCursorSlots,
 } from '@dbsp/types/internal';
 import {
 	type ColumnLookup,
@@ -63,6 +67,7 @@ import {
 	literalValue,
 	sqliteComputedRead,
 } from './computed-read.js';
+import { checkSqliteCursorKeys, lowerSqliteCursorPage } from './cursor-read.js';
 import {
 	exactDecimalOperand,
 	orderSqliteDecimal,
@@ -1905,10 +1910,12 @@ function prepareSqliteRead(
 		decimalReads = true,
 		decimalWhere = decimalReads,
 		ordinaryIncludes = false,
+		cursorRead,
 	}: {
 		readonly decimalReads?: boolean;
 		readonly decimalWhere?: boolean;
 		readonly ordinaryIncludes?: boolean;
+		readonly cursorRead?: CursorRead;
 	} = {},
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
 	const { intent, execution } = plan;
@@ -1999,7 +2006,7 @@ function prepareSqliteRead(
 		);
 	if (aggregateRead && distinctOn)
 		deferredRead('DISTINCT ON over grouped rows');
-	if (intent.existsWrap || intent.countWrap) {
+	if (intent.existsWrap || (intent.countWrap && !statementRead)) {
 		deferredRead('Derived read');
 	}
 	if (intent.where && !execution?.where) deferredRead('Unresolved condition');
@@ -2121,6 +2128,7 @@ function prepareSqliteRead(
 	}
 	let projection: SqliteReadProjection | undefined;
 	let lowered: SqlNode | undefined;
+	let cursorOrder: readonly CursorOrder[] | undefined;
 	const jsonText = new WeakSet<SqlNode>();
 	const jsonExtraction = new WeakMap<
 		SqlNode,
@@ -2193,6 +2201,26 @@ function prepareSqliteRead(
 		},
 		dialect: {
 			...sqliteCompilerDialect,
+			...(cursorRead && {
+				cursor: {
+					transport(node, column) {
+						const { kind } = classifySqliteColumn(column);
+						if (kind === 'decimal' && decimalReads)
+							checkDecimalCollation(column);
+						else checkComparison(column, true);
+						if (kind === 'bytes') return;
+						return {
+							node,
+							encoding: 'scalar',
+							...(kind !== 'decimal' && { keepsDistinctness: true }),
+						};
+					},
+					recordOrder(keys) {
+						checkSqliteCursorKeys(keys);
+						cursorOrder = keys;
+					},
+				},
+			}),
 			...(decimalWhere && { encodeComparison: sqlitePredicateComparison }),
 			...jsonPredicates,
 			compileBatchRange: compileSqliteBatchRange,
@@ -2293,7 +2321,17 @@ function prepareSqliteRead(
 			},
 			render(node, parameters = []) {
 				if (!('SelectStmt' in node)) return deferredRead('Derived read');
-				const statement = node.SelectStmt;
+				const counted = intent.countWrap
+					? node.SelectStmt.fromClause?.[0]
+					: undefined;
+				const countSource =
+					counted && 'RangeSubselect' in counted
+						? counted.RangeSubselect
+						: undefined;
+				const inner = intent.countWrap ? countSource?.subquery : node;
+				if (!inner || !('SelectStmt' in inner))
+					throw new Error('Missing SQLite counted read source.');
+				const statement = inner.SelectStmt;
 				const checkGrouped = aggregateRead
 					? groupedColumns(
 							statement.groupClause ?? [],
@@ -2441,6 +2479,45 @@ function prepareSqliteRead(
 					};
 					lowered = ranked.ast;
 				}
+				if (cursorRead && cursorOrder) {
+					lowered = {
+						SelectStmt: lowerSqliteCursorPage(
+							ordered,
+							cursorOrder,
+							cursorRead.boundary,
+							windows.size > 0,
+							parameters,
+						),
+					};
+					projection = {
+						...projection,
+						privatePrefix: cursorOrder.length,
+						cursor: cursorOrder.map(({ slot, declaration }) => ({
+							slot,
+							declaration,
+						})),
+					};
+				}
+				if (countSource) {
+					lowered = {
+						SelectStmt: {
+							...node.SelectStmt,
+							fromClause: [
+								{ RangeSubselect: { ...countSource, subquery: lowered } },
+							],
+						},
+					};
+					projection = {
+						table,
+						outputs: [
+							{
+								kind: 'value',
+								output: '_count',
+								column: { name: '_count', type: 'bigint', nullable: false },
+							},
+						],
+					};
+				}
 				return sqliteCompilerDialect.render(lowered);
 			},
 		},
@@ -2448,6 +2525,7 @@ function prepareSqliteRead(
 			if (!projection || !lowered)
 				throw new Error('Missing compiled SQLite read projection.');
 			if (
+				!intent.countWrap &&
 				intent.select?.type === 'expressions' &&
 				intent.select.columns.some(
 					(column) => 'js' in column && column.js !== undefined,
@@ -2476,6 +2554,7 @@ export function compileSqliteRead<T>(
 } {
 	checkSqliteCompileSchema(options?.schemaName);
 	const deps = compilerDeps(options);
+	const cursorRead = cursorReadRequested(options);
 	let lowered:
 		| { projection: SqliteReadProjection; ast: { SelectStmt: SelectStatement } }
 		| undefined;
@@ -2492,10 +2571,18 @@ export function compileSqliteRead<T>(
 						lowered = { projection, ast };
 				},
 				enclosingDialect,
-				{ ordinaryIncludes: ordinaryIncludes && read === plan },
+				{
+					ordinaryIncludes: ordinaryIncludes && read === plan,
+					...(read === plan && cursorRead && { cursorRead }),
+				},
 			),
 	});
 	if (!lowered) throw new Error('Missing compiled SQLite read projection.');
+	if (lowered.projection.cursor)
+		recordCursorSlots(
+			query,
+			lowered.projection.cursor.map(({ slot }) => slot),
+		);
 	return { query, ...lowered, requiresWriter: plan.intent?.lock !== undefined };
 }
 

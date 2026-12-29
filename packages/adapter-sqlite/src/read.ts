@@ -3,14 +3,20 @@ import type {
 	StatementColumnMetadata,
 	StatementSync,
 } from 'node:sqlite';
-import type { resultProjectionFor } from '@dbsp/adapter-pgsql/internal';
+import type {
+	CursorOrder,
+	resultProjectionFor,
+} from '@dbsp/adapter-pgsql/internal';
 import type {
 	ColumnIR,
 	IncludePayloadShape,
 	ModelIR,
 	TableIR,
 } from '@dbsp/types';
-import { convertDeclaredNumericReadValue } from '@dbsp/types/internal';
+import {
+	convertDeclaredNumericReadValue,
+	recordCursorCells,
+} from '@dbsp/types/internal';
 import { foldSqliteIdentifier } from './names.js';
 import {
 	classifySqliteColumn,
@@ -92,7 +98,9 @@ interface SqliteOutputLayout<
 export type SqliteReadProjection = SqliteOutputLayout<
 	ColumnIR,
 	Extract<SqliteReadOutput, NamedOutput>
->;
+> & {
+	readonly cursor?: readonly Pick<CursorOrder, 'slot' | 'declaration'>[];
+};
 export type SqliteWildcardGuard = SqliteOutputLayout<
 	Pick<ColumnIR, 'name'>,
 	NamedOutput
@@ -451,6 +459,11 @@ export function sqliteRowDecoder<T>(
 ): (row: unknown) => T {
 	const hasWildcard = projection.outputs.some(({ kind }) => kind === 'star');
 	const prefix = projection.privatePrefix ?? 0;
+	const cursor = projection.cursor?.map(({ slot, declaration }) => ({
+		slot,
+		declaration,
+		type: classifySqliteColumn(declaration),
+	}));
 	const decoders = sqliteOutputs(columns, projection).map((item) => ({
 		output: item.output,
 		column: item.column,
@@ -470,7 +483,7 @@ export function sqliteRowDecoder<T>(
 					: 'SQLite returned an unexpected positional row.',
 			);
 		}
-		return Object.fromEntries(
+		const result = Object.fromEntries(
 			decoders.map(
 				(
 					{ column, js, type, output, sourceTable, included, windowOutput },
@@ -498,6 +511,32 @@ export function sqliteRowDecoder<T>(
 					];
 				},
 			),
-		) as T;
+		);
+		if (cursor) {
+			recordCursorCells(
+				result,
+				cursor.map(({ slot, declaration, type }, index) => {
+					const value: unknown = row[index];
+					const decoded = readValue(
+						projection.table.name,
+						declaration,
+						type,
+						slot.key,
+						undefined,
+						value,
+					);
+					switch (type.kind) {
+						case 'date':
+						case 'time':
+						case 'timestamp':
+						case 'timestamptz':
+							return value;
+						default:
+							return decoded;
+					}
+				}),
+			);
+		}
+		return result as T;
 	};
 }

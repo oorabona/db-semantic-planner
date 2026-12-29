@@ -27,6 +27,7 @@ import type {
 	UpsertIntent,
 	UpsertSelectIntent,
 } from '@dbsp/types';
+import { enableCountReads, enableCursorReads } from '@dbsp/types/internal';
 import {
 	borrowSqliteConnection,
 	SqliteConnection,
@@ -111,7 +112,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		private readonly scope?: SqliteScope,
 		private readonly statements = new WeakMap<CompiledQuery, BoundStatement>(),
 		private readonly allowRaw = true,
-	) {}
+	) {
+		enableCountReads(this);
+		enableCursorReads(this);
+	}
 
 	get connectionAvailability() {
 		return this.connection ? available : compileOnly;

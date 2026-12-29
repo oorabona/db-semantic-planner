@@ -40,7 +40,8 @@ export {
 	stringConstNode,
 	typeCast,
 } from './ast-helpers.js';
-export type { CompilerDialect } from './compiler-dialect.js';
+export { compileCursorSeek } from './compiler.js';
+export type { CompilerDialect, CursorOrder } from './compiler-dialect.js';
 export {
 	type GenerateDDLOptions,
 	generateDDL,
