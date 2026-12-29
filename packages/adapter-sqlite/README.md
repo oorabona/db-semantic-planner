@@ -715,6 +715,9 @@ an FTS5 table in `main`. In an ungrouped, non-aggregate read, `fts5Score()`
 selects or sorts by SQLite's `bm25()` score. Bind an FTS5 query string and give
 each helper the integer key that maps to the index's `rowid`. Choose a name
 other than `rowid` for the FTS5 table.
+Use a declared `ColumnRef` for a key whose qualified spelling could refer to
+multiple columns. A qualified string can also name a visible join alias and
+its column.
 Sort the projected score in ascending order to put the best matches first.
 The default score alias is `score`. A missing match gives a NULL score.
 Score ordering requires a read without `DISTINCT` or `DISTINCT ON`. Use

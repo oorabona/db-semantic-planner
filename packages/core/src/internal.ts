@@ -52,6 +52,7 @@ export {
 	assertCompatibleValue,
 	coerceReference,
 	coerceValue,
+	directColumnReference,
 	hasReservedValueMark,
 	isValueExpression,
 	leafKind,

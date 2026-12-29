@@ -388,13 +388,14 @@ test('refuses invalid FTS5 inputs and legacy search expressions before preparing
 				fn(
 					'dbsp_fts5_score',
 					literal('docs.search'),
-					exprRef('id'),
+					literal(null),
+					literal('id'),
 					param('trail'),
 					param(1),
 				).as('rank'),
 			])
 			.all(),
-	).rejects.toThrow('exactly three arguments');
+	).rejects.toThrow('Use the FTS5 helper');
 	await expect(
 		documents
 			.columns([count('id').as('n'), fts5Score(options).as('rank')])
@@ -675,6 +676,66 @@ test('uses smallint and exact bigint FTS5 keys from declared columns', async (te
 		{ id: 1, score: null },
 		{ id: 2, score: -0.000001 },
 	]);
+});
+
+test('keeps an issued FTS5 key on its declared table when a join can also parse the name', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`
+		CREATE TABLE "app.documents" (id INTEGER PRIMARY KEY, categoryId INTEGER NOT NULL, body TEXT NOT NULL);
+		CREATE TABLE categories (id INTEGER PRIMARY KEY, "documents.id" INTEGER NOT NULL);
+		INSERT INTO "app.documents" VALUES (1, 1, 'ridge trail'), (2, 2, 'lake shore');
+		INSERT INTO categories VALUES (1, 2), (2, 1);
+		CREATE VIRTUAL TABLE idx USING fts5(body, content='app.documents', content_rowid='id');
+		INSERT INTO idx(idx) VALUES ('rebuild');
+	`);
+	const definition = schema({
+		'app.documents': {
+			id: { type: 'integer', primaryKey: true },
+			categoryId: ref('categories', { as: 'category' }),
+			body: 'text',
+		},
+		categories: {
+			id: { type: 'integer', primaryKey: true },
+			'documents.id': 'integer',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const options = {
+		table: 'idx',
+		key: orm.tables['app.documents'].id,
+		query: 'trail',
+	};
+	const root = orm.select('app.documents').columns(['id']);
+	const joined = orm
+		.select('app.documents')
+		.join('category', { as: 'app' })
+		.columns(['id']);
+	const match = joined.where(fts5Match(options));
+	expect(match.dump()).toMatchObject({
+		sql: 'SELECT "app.documents"."id" FROM "main"."app.documents" JOIN "main"."categories" AS "app" ON "app.documents"."categoryId" = "app"."id" WHERE "app.documents"."id" IS NOT NULL AND "app.documents"."id" IN (SELECT "idx"."rowid" AS "rowid" FROM "main"."idx" WHERE "idx" MATCH $1)',
+		params: ['trail'],
+	});
+	expect(await match.all()).toStrictEqual([{ id: 1 }]);
+	expect(
+		await joined
+			.columns(['id', fts5Score(options)])
+			.orderBy('id')
+			.all(),
+	).toStrictEqual([
+		{ id: 1, score: -0.000001 },
+		{ id: 2, score: null },
+	]);
+	expect(await root.where(fts5Match(options)).all()).toStrictEqual([{ id: 1 }]);
+	expect(
+		await root.where(fts5Match({ ...options, key: 'app.documents.id' })).all(),
+	).toStrictEqual([{ id: 1 }]);
+	await expect(
+		joined.where(fts5Match({ ...options, key: 'app.documents.id' })).all(),
+	).rejects.toThrow('FTS5 key is ambiguous');
 });
 
 test('runs FTS5 through query hooks and the native authorizer', async (test) => {

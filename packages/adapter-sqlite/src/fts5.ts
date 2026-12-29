@@ -11,15 +11,15 @@ import {
 	type AliasedExprColumn,
 	boolFn,
 	type ColumnRef,
-	ExpressionRef,
+	type ExpressionRef,
 	fn,
 	InvalidOperationError,
 	literal,
 	type PredicateExpressionRef,
 	param,
 } from '@dbsp/core';
-import { coerceReference } from '@dbsp/core/internal';
-import { outputName, referenceFields } from './aggregate-read.js';
+import { directColumnReference } from '@dbsp/core/internal';
+import { outputName } from './aggregate-read.js';
 import { foldSqliteIdentifier } from './names.js';
 import { isWellFormedText } from './values/json.js';
 
@@ -49,9 +49,14 @@ function searchArguments(
 			helper,
 			'Use well-formed FTS5 query text without NUL.',
 		);
+	const reference =
+		typeof key === 'string'
+			? { table: null, column: key }
+			: directColumnReference(key, helper);
 	return [
 		literal(table),
-		new ExpressionRef(coerceReference(key, helper)),
+		literal(reference.table),
+		literal(reference.column),
 		param(query),
 	] as const;
 }
@@ -96,9 +101,12 @@ function scopeInput(
 	const { funcname, args } = call;
 	if (funcname?.length !== 1 || outputName(funcname[0]) !== name) return;
 	const helper = name === fts5MatchFunction ? 'fts5Match()' : 'fts5Score()';
-	if (args?.length !== 3)
-		throw new InvalidOperationError(helper, 'Use exactly three arguments.');
-	const [tableNode, key, query] = args;
+	if (args?.length !== 4)
+		throw new InvalidOperationError(
+			helper,
+			'Use the FTS5 helper to supply the index, key and query.',
+		);
+	const [tableNode, keyTable, keyColumn, query] = args;
 	if (
 		call.agg_filter ||
 		call.agg_distinct ||
@@ -113,13 +121,21 @@ function scopeInput(
 			? tableNode.A_Const.sval?.sval
 			: undefined;
 	checkTableName(table, helper);
-	const fields = referenceFields(key);
-	const field = outputName(fields?.at(-1));
-	const qualifier = outputName(fields?.at(-2));
+	const field =
+		keyColumn && 'A_Const' in keyColumn
+			? keyColumn.A_Const.sval?.sval
+			: undefined;
+	const declaredTable =
+		keyTable && 'A_Const' in keyTable
+			? keyTable.A_Const.isnull
+				? null
+				: keyTable.A_Const.sval?.sval
+			: undefined;
 	if (
 		!field ||
-		!fields ||
-		fields.length > 2 ||
+		!isWellFormedText(field) ||
+		(declaredTable !== null &&
+			(!declaredTable || !isWellFormedText(declaredTable))) ||
 		!query ||
 		!('ParamRef' in query)
 	)
@@ -133,12 +149,11 @@ function scopeInput(
 			helper,
 			'Use well-formed FTS5 query text without NUL.',
 		);
-	return { table, field, qualifier, query, helper };
+	return { table, key: { table: declaredTable, column: field }, query, helper };
 }
 
 export type Fts5KeyResolver = (
-	field: string,
-	qualifier: string | undefined,
+	key: { readonly table: string | null; readonly column: string },
 	helper: string,
 ) => {
 	readonly field: string;
@@ -194,7 +209,7 @@ export function lowerFts5Match(
 		};
 	const match = scopeInput(node, fts5MatchFunction, parameters);
 	if (!match) return node;
-	const key = resolveKey(match.field, match.qualifier, match.helper);
+	const key = resolveKey(match.key, match.helper);
 	const reference = sqlColumnRef(
 		queryLocal(key.field),
 		queryLocal(key.qualifier),
@@ -219,7 +234,7 @@ export function lowerFts5Score(
 ): Node | undefined {
 	const score = scopeInput(node, fts5ScoreFunction, parameters);
 	if (!score) return;
-	const key = resolveKey(score.field, score.qualifier, score.helper);
+	const key = resolveKey(score.key, score.helper);
 	// The local score relation must not shadow the one outer column reference.
 	const alias =
 		foldSqliteIdentifier(key.qualifier) === 'dbsp_fts5_scores'
