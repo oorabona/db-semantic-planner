@@ -5,9 +5,9 @@
  */
 
 import { makeTable } from '@oclif/table';
-import { Box, Text as InkText } from 'ink';
-import React from 'react';
-import { config } from '../config.js';
+import { Box, Text as InkText, useApp } from 'ink';
+import React, { createContext, useContext, useEffect, useState } from 'react';
+import { config, type TableConfig } from '../config.js';
 import { terminalText } from '../utils/output.js';
 import { Text } from './components/Text.js';
 import type { ExecutionResult } from './db-connection.js';
@@ -17,6 +17,7 @@ import { presentSqliteTerminalCell } from './sqlite-presentation.js';
 
 /** Rows the interactive table shows. This limit does not apply to exports and batch reports. */
 export const MAX_DISPLAYED_ROWS = 100;
+export const ResultTableWidth = createContext<number | undefined>(undefined);
 
 /** Format a cell value for display */
 function formatValue(value: unknown): string {
@@ -169,6 +170,43 @@ export function ExecutionResultDisplay({
 }
 
 function PostgresResultTable({ result }: { result: ExecutionResult }) {
+	const options = config.getTable();
+	const width = useContext(ResultTableWidth);
+	const { exit } = useApp();
+	const [prepared, setPrepared] = useState<{
+		result: ExecutionResult;
+		options: TableConfig;
+		width: number | undefined;
+		text: string;
+	}>();
+	useEffect(() => {
+		// makeTable renders with Ink. Run it outside this app's render and effects.
+		const task = setImmediate(() => {
+			try {
+				setPrepared({
+					result,
+					options,
+					width,
+					text: formatPostgresTable(result, options, width),
+				});
+			} catch (error) {
+				exit(error instanceof Error ? error : new Error(String(error)));
+			}
+		});
+		return () => clearImmediate(task);
+	}, [result, options, width, exit]);
+	return prepared?.result === result &&
+		prepared.options === options &&
+		prepared.width === width ? (
+		<InkText>{prepared.text}</InkText>
+	) : null;
+}
+
+function formatPostgresTable(
+	result: ExecutionResult,
+	tableConfig: TableConfig,
+	width: number | undefined,
+): string {
 	const { repeated, texts, types } = result;
 	const shown = <T,>(rows: T[]) => rows.slice(0, MAX_DISPLAYED_ROWS);
 	const { columns, rows } = printedTable({
@@ -180,9 +218,6 @@ function PostgresResultTable({ result }: { result: ExecutionResult }) {
 			repeated: { rows: shown(repeated.rows), texts: shown(repeated.texts) },
 		}),
 	});
-
-	// Get table configuration
-	const tableConfig = config.getTable();
 
 	// Format data for @oclif/table
 	const formattedData = rows.map((row) =>
@@ -205,15 +240,14 @@ function PostgresResultTable({ result }: { result: ExecutionResult }) {
 			? (h: string) => h
 			: tableConfig.headerFormatter;
 
-	const tableOutput = makeTable({
+	return makeTable({
 		data: formattedData,
 		columns: columnConfig,
+		...(width !== undefined && { maxWidth: width }),
 		borderStyle: tableConfig.borderStyle,
 		headerOptions: {
 			formatter: headerFormatter,
 		},
 		padding: tableConfig.padding,
 	});
-
-	return <InkText>{tableOutput}</InkText>;
 }

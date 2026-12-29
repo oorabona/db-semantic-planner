@@ -1,35 +1,120 @@
 import nodeConsole from 'node:console';
-import { renderToString } from 'ink';
+import { PassThrough } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
+import { render } from 'ink';
 import { createElement } from 'react';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { config } from '../config.js';
 import type { ExecutionResult } from './db-connection.js';
-import { ExecutionResultDisplay } from './result-formatter.js';
+import {
+	ExecutionResultDisplay,
+	ResultTableWidth,
+} from './result-formatter.js';
 
 // Ink builds its own console, which the console of the test runner does not allow.
 beforeAll(() => vi.stubGlobal('console', nodeConsole));
 afterAll(() => vi.unstubAllGlobals());
 
-function display(result: Partial<ExecutionResult>): string {
-	return renderToString(
-		createElement(ExecutionResultDisplay, {
-			result: {
-				rows: [],
-				columns: [],
-				rowCount: 0,
-				executionTimeMs: 5,
-				...result,
-			},
+function resultView(result: ExecutionResult, width?: number) {
+	return createElement(
+		ResultTableWidth,
+		{ value: width },
+		createElement(ExecutionResultDisplay, { result }),
+	);
+}
+
+function renderResult(view: ReturnType<typeof resultView>) {
+	const stdout = new PassThrough();
+	let text = '';
+	stdout.setEncoding('utf8');
+	stdout.on('data', (chunk: string) => {
+		text += chunk;
+	});
+	const terminal = render(view, {
+		stdout: stdout as unknown as NodeJS.WriteStream,
+		patchConsole: false,
+		debug: true,
+	});
+	const exited = terminal.waitUntilExit();
+	return {
+		async output() {
+			await terminal.waitUntilRenderFlush();
+			await setImmediate();
+			await terminal.waitUntilRenderFlush();
+			return text;
+		},
+		rerender: terminal.rerender,
+		async close() {
+			terminal.unmount();
+			await exited;
+		},
+	};
+}
+
+async function display(result: Partial<ExecutionResult>): Promise<string> {
+	const terminal = renderResult(
+		resultView({
+			rows: [],
+			columns: [],
+			rowCount: 0,
+			executionTimeMs: 5,
+			...result,
 		}),
 	);
+	try {
+		return await terminal.output();
+	} finally {
+		await terminal.close();
+	}
 }
 
 const rowsOf = (length: number) =>
 	Array.from({ length }, (_, i) => ({ code: `row-${i + 1}.` }));
 
 describe('ExecutionResultDisplay', () => {
-	it('shows the first 100 rows of a larger result and says so', () => {
-		const output = display({
+	it('replaces a PostgreSQL table when the result, style or width changes', async () => {
+		const first = {
+			rows: [{ a: 'before' }],
+			columns: ['a'],
+			rowCount: 1,
+			executionTimeMs: 5,
+		};
+		const second = {
+			rows: [{ a: 'abcdefghijklmno' }],
+			columns: ['a'],
+			rowCount: 1,
+			executionTimeMs: 5,
+		};
+		const style = vi.spyOn(config, 'getTable');
+		const options = { ...config.getTable(), borderStyle: 'all' as const };
+		style.mockReturnValue({ ...options, padding: 1, overflow: 'wrap' });
+		const terminal = renderResult(resultView(first, 40));
+		try {
+			const before = await terminal.output();
+			expect(before).toContain('│ before │');
+			terminal.rerender(resultView(second, 40));
+			const updated = await terminal.output();
+			expect(updated.slice(before.length)).toContain('│ abcdefghijklmno │');
+			expect(updated.slice(before.length)).not.toContain('│ before │');
+
+			style.mockReturnValue({ ...options, padding: 2, overflow: 'wrap' });
+			terminal.rerender(resultView(second, 40));
+			const padded = await terminal.output();
+			expect(padded.slice(updated.length)).toContain('│  abcdefghijklmno  │');
+
+			terminal.rerender(resultView(second, 14));
+			const narrowed = (await terminal.output()).slice(padded.length);
+			expect(narrowed).toContain('┌────────────┐');
+			expect(narrowed).toContain('│  abcdefgh  │');
+			expect(narrowed).toContain('│  ijklmno   │');
+		} finally {
+			style.mockRestore();
+			await terminal.close();
+		}
+	});
+
+	it('shows the first 100 rows of a larger result and says so', async () => {
+		const output = await display({
 			rows: rowsOf(101),
 			columns: ['code'],
 			rowCount: 101,
@@ -40,14 +125,14 @@ describe('ExecutionResultDisplay', () => {
 		expect(output).toContain('101 rows (5ms) (truncated, showing first 100)');
 	});
 
-	it('says so when only the first 100 rows were kept', () => {
+	it('says so when only the first 100 rows were kept', async () => {
 		expect(
-			display({ rows: rowsOf(100), columns: ['code'], rowCount: 150 }),
+			await display({ rows: rowsOf(100), columns: ['code'], rowCount: 150 }),
 		).toContain('150 rows (5ms) (truncated, showing first 100)');
 	});
 
-	it('shows a result of 100 rows whole', () => {
-		const output = display({
+	it('shows a result of 100 rows whole', async () => {
+		const output = await display({
 			rows: rowsOf(100),
 			columns: ['code'],
 			rowCount: 100,
@@ -58,8 +143,8 @@ describe('ExecutionResultDisplay', () => {
 		expect(output).not.toContain('truncated');
 	});
 
-	it('writes the control characters of a value, a name and an error', () => {
-		const table = display({
+	it('writes the control characters of a value, a name and an error', async () => {
+		const table = await display({
 			rows: [{ 'n\u009b8m': 'v\u001b[8m' }],
 			columns: ['n\u009b8m'],
 			rowCount: 1,
@@ -67,25 +152,25 @@ describe('ExecutionResultDisplay', () => {
 		expect(table).toContain('n\\u009b8m');
 		expect(table).toContain('v\\u001b[8m');
 		// A table that cuts its lines would leave the carriage return alone.
-		vi.spyOn(config, 'getTable').mockReturnValueOnce({
+		const style = vi.spyOn(config, 'getTable').mockReturnValue({
 			...config.getTable(),
 			overflow: 'truncate',
 		});
-		const lines = display({
+		const lines = await display({
 			rows: [{ 'c\r\nd': 'a\r\nb' }, { 'c\r\nd': 'a wide value' }],
 			columns: ['c\r\nd'],
 			rowCount: 2,
-		});
+		}).finally(() => style.mockRestore());
 		expect(lines).toContain('c d');
 		expect(lines).toContain('a b');
 		expect(lines).not.toContain('\r');
-		expect(display({ error: 'e\u001b[8m\u0007' })).toContain(
+		expect(await display({ error: 'e\u001b[8m\u0007' })).toContain(
 			'e\\u001b[8m\\u0007',
 		);
 	});
 
-	it('shows each of the columns that have the same name (#2055)', () => {
-		const output = display({
+	it('shows each of the columns that have the same name (#2055)', async () => {
+		const output = await display({
 			rows: Array(101).fill(Object.fromEntries([['__proto__', 2]])),
 			texts: Array(101).fill(Object.fromEntries([['__proto__', '2']])),
 			repeated: {
@@ -107,8 +192,8 @@ describe('ExecutionResultDisplay', () => {
 		expect(cells).not.toContainEqual(['infinity', '101', '2']);
 	});
 
-	it('shows the text of PostgreSQL where JavaScript cannot print the value', () => {
-		const output = display({
+	it('shows the text of PostgreSQL where JavaScript cannot print the value', async () => {
+		const output = await display({
 			rows: [
 				{ hired: new Date('2026-01-01T23:00:00Z'), badge: Buffer.from([0]) },
 				{ hired: Number.POSITIVE_INFINITY, badge: null },
@@ -130,8 +215,8 @@ describe('ExecutionResultDisplay', () => {
 		expect(cells).toContain('{2026-01-02} NULL');
 	});
 
-	it('shows the numbers inside a JSON value as PostgreSQL wrote them (#2075)', () => {
-		const output = display({
+	it('shows the numbers inside a JSON value as PostgreSQL wrote them (#2075)', async () => {
+		const output = await display({
 			rows: [{ note: { n: 9007199254740992 }, amount: -9007199254740992 }],
 			texts: [
 				{ note: '{"n":9007199254740993}', amount: '-9007199254740993.50' },
