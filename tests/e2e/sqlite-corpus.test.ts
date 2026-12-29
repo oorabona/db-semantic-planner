@@ -8131,6 +8131,38 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 	expect(directPlan).toStrictEqual([
 		'SEARCH main.employees USING COVERING INDEX employees_units_ix (units>?)',
 	]);
+	database.exec(
+		'CREATE INDEX employees_units_plus_one_ix ON employees (units + 1)',
+	);
+	const indexed = sqlite.select('employees').columns(['id']);
+	const checked = indexed.where(
+		op('+', exprRef('units'), literal(1)).eq(param(4)),
+	);
+	const plain = indexed.where(eq('units', 3));
+	for (const [query, sql, params, seeks] of [
+		[
+			checked,
+			`SELECT "employees"."id" FROM "main"."employees" WHERE "dbsp_int32_result"("employees"."units" + 1, 'units') = $1`,
+			[4n],
+			false,
+		],
+		[
+			plain,
+			'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."units" = $1',
+			[3n],
+			true,
+		],
+	] as const) {
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
+		const plan = database
+			.prepare(`EXPLAIN QUERY PLAN ${dump.sql}`)
+			.all({ $1: params[0] });
+		expect(
+			plan.some(({ detail }) => String(detail).startsWith('SEARCH ')),
+		).toBe(seeks);
+		expect(await query.all()).toStrictEqual([{ id: 1 }]);
+	}
 	for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
 		for (const [engine, query] of [
 			['pg', pgCases[key]],
@@ -8149,6 +8181,29 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 		"INSERT INTO employees VALUES (5,'C',0,2147483647,2147483647), (7,'D',0,-2147483648,-2147483648)";
 	await client.query(bounds);
 	database.exec(bounds);
+	for (const orm of [postgres, sqlite]) {
+		const projected = orm
+			.select('employees')
+			.columns(['id', op('+', exprRef('units'), literal(0)).as('checked')])
+			.where(inArray('id', [5, 7]))
+			.orderBy('id');
+		const dump = projected.dump();
+		expect([dump.sql, dump.params]).toStrictEqual(
+			orm === postgres
+				? [
+						'SELECT employees.id, units + 0 AS checked FROM pg_temp.employees WHERE employees.id = ANY ($1) ORDER BY employees.id ASC',
+						[[5, 7]],
+					]
+				: [
+						`SELECT "employees"."id", "dbsp_int32_result"("employees"."units" + 0, 'units') AS "checked" FROM "main"."employees" WHERE "employees"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) ORDER BY "employees"."id" ASC NULLS LAST`,
+						['["5","7"]'],
+					],
+		);
+		expect(await projected.all()).toStrictEqual([
+			{ id: 5, checked: 2147483647 },
+			{ id: 7, checked: -2147483648 },
+		]);
+	}
 	const oneMore = op('+', exprRef('units'), 1);
 	const boundary = (orm: typeof sqlite) => {
 		const read = orm.select('employees');
@@ -8273,25 +8328,36 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 });
 
 it('matches computed update and delete filters and rolls back an overflowing update', async () => {
-	const definition = schema({
-		employees: {
-			id: { type: 'integer', primaryKey: true },
-			label: { type: 'text', nullable: true },
-			units: { type: 'integer', nullable: true },
-			details: { type: 'jsonb', nullable: true },
+	const definition = schema(
+		{
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				label: { type: 'text', nullable: true },
+				units: { type: 'integer', nullable: true },
+				details: { type: 'jsonb', nullable: true },
+			},
+			teams: { id: { type: 'integer', primaryKey: true }, label: 'text' },
 		},
-	});
+		undefined,
+		{
+			defaultFilters: {
+				employees: fn('lower', exprRef('label')).eq(param('ops')),
+			},
+		},
+	);
 	const database = openSqliteDatabase();
 	onTestFinished(() => database.close());
 	const client = await (await getTestPool()).connect();
 	onTestFinished(() => client.release(true));
 	const setup = `CREATE TEMP TABLE employees(id INTEGER PRIMARY KEY, label TEXT COLLATE "C", units INTEGER, details JSONB);
+		CREATE TEMP TABLE teams(id INTEGER PRIMARY KEY, label TEXT);
 		INSERT INTO employees VALUES (1,'Ada',2,'{"team":"OPS"}'), (2,'BO',4,'{"team":"SALES"}'),
-			(3,NULL,2147483647,NULL), (4,'aDA',-1,'{"team":"OPS"}'), (5,'aDa',NULL,'{"team":"OPS"}');`;
+			(3,NULL,2147483647,NULL), (4,'aDA',-1,'{"team":"OPS"}'), (5,'aDa',NULL,'{"team":"OPS"}');
+		INSERT INTO teams VALUES (1,'First'), (3,'Third'), (4,'Fourth'), (5,'Fifth');`;
 	await client.query(setup);
 	database.exec(
 		setup
-			.replace('TEMP ', '')
+			.replaceAll('TEMP ', '')
 			.replace('COLLATE "C"', 'COLLATE BINARY')
 			.replace('details JSONB', 'details jsonb_text'),
 	);
@@ -8306,22 +8372,22 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 		schema: definition,
 		adapter: createSqliteAdapter(database),
 	});
-	for (const orm of [postgres, sqlite]) {
+	for (const filteredOrm of [postgres, sqlite]) {
+		const orm = filteredOrm.withoutDefaultFilters();
+		const postgresMode = filteredOrm === postgres;
 		const expectDump = (
 			dump: { sql: string; params: readonly unknown[] },
 			sql: string,
 			params: readonly unknown[],
 		) => expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
-		const relation =
-			orm === postgres ? 'pg_temp.employees' : '"main"."employees"';
-		const id = orm === postgres ? 'employees.id' : '"employees"."id"';
-		const label = orm === postgres ? 'employees.label' : '"employees"."label"';
-		const target = orm === postgres ? 'label' : '"label"';
-		const lower = orm === postgres ? 'lower' : '"lower"';
-		const returning =
-			orm === postgres
-				? 'employees.id AS id, employees.label AS label'
-				: '"employees"."id" AS "id", "employees"."label" AS "label"';
+		const relation = postgresMode ? 'pg_temp.employees' : '"main"."employees"';
+		const id = postgresMode ? 'employees.id' : '"employees"."id"';
+		const label = postgresMode ? 'employees.label' : '"employees"."label"';
+		const target = postgresMode ? 'label' : '"label"';
+		const lower = postgresMode ? 'lower' : '"lower"';
+		const returning = postgresMode
+			? 'employees.id AS id, employees.label AS label'
+			: '"employees"."id" AS "id", "employees"."label" AS "label"';
 		const read = orm.select('employees');
 		const matches = fn('lower', exprRef('label')).eq(param('ada'));
 		expect(
@@ -8367,10 +8433,9 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 				),
 			)
 			.returning(['id', 'label']);
-		const extracted =
-			orm === postgres
-				? "employees.details ->> 'team'"
-				: `"dbsp_jsonb_text"("employees"."details", 'team')`;
+		const extracted = postgresMode
+			? "employees.details ->> 'team'"
+			: `"dbsp_jsonb_text"("employees"."details", 'team')`;
 		expectDump(
 			extract.dump(),
 			`UPDATE ${relation} SET ${target} = $1 WHERE ${lower}(${extracted}) = $2 RETURNING ${returning}`,
@@ -8383,6 +8448,56 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 				{ id: 5, label: 'Ops' },
 			],
 		);
+		const boundExtract = orm
+			.update('employees')
+			.set({ label: 'Ops' })
+			.where(
+				fn('lower', op('->>', exprRef('details'), param('team'))).eq(
+					param('ops'),
+				),
+			)
+			.returning(['id', 'label']);
+		expectDump(
+			boundExtract.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.employees SET label = $1 WHERE lower(employees.details ->> $2) = $3 RETURNING employees.id AS id, employees.label AS label'
+				: 'UPDATE "main"."employees" SET "label" = $1 WHERE "lower"("dbsp_jsonb_text"("employees"."details", $2)) = $3 RETURNING "employees"."id" AS "id", "employees"."label" AS "label"',
+			['Ops', 'team', 'ops'],
+		);
+		expect(
+			(await boundExtract.execute()).sort((a, b) => a.id - b.id),
+		).toStrictEqual([
+			{ id: 1, label: 'Ops' },
+			{ id: 4, label: 'Ops' },
+			{ id: 5, label: 'Ops' },
+		]);
+		const sameEmployee = filteredOrm
+			.select('employees')
+			.where(eq('id', outerRef('id')));
+		const correlated = filteredOrm
+			.update('teams')
+			.set({ label: 'Nested' })
+			.where(lt('id', op('+', literal(3), literal(1))))
+			.where(existsSubquery(sameEmployee))
+			.returning(['id', 'label']);
+		expectDump(
+			correlated.dump(),
+			postgresMode
+				? 'UPDATE pg_temp.teams SET label = $1 WHERE teams.id < (3 + 1) AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq.id = teams.id AND lower(employees_sq.label) = $2) RETURNING teams.id AS id, teams.label AS label'
+				: 'UPDATE "main"."teams" SET "label" = $1 WHERE "teams"."id" < "dbsp_int32_result"(3 + 1, NULL) AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."id" = "teams"."id" AND "lower"("employees_sq"."label") = $2) RETURNING "teams"."id" AS "id", "teams"."label" AS "label"',
+			['Nested', 'ops'],
+		);
+		expect(await correlated.execute()).toStrictEqual([
+			{ id: 1, label: 'Nested' },
+		]);
+		expect(
+			await orm.select('teams').columns(['id', 'label']).orderBy('id').all(),
+		).toStrictEqual([
+			{ id: 1, label: 'Nested' },
+			{ id: 3, label: 'Third' },
+			{ id: 4, label: 'Fourth' },
+			{ id: 5, label: 'Fifth' },
+		]);
 		const nested = orm
 			.update('employees')
 			.set({ label: 'Nested' })
@@ -8395,11 +8510,11 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 				),
 			)
 			.returning(['id', 'label']);
-		const alias = orm === postgres ? 'employees_sq' : '"employees_sq"';
+		const alias = postgresMode ? 'employees_sq' : '"employees_sq"';
 		expectDump(
 			nested.dump(),
 			`UPDATE ${relation} SET ${target} = $1 WHERE ${id} = $2 AND EXISTS (SELECT 1 FROM ${relation} AS ${alias} WHERE ${lower}(${alias}.${target}) = $3) RETURNING ${returning}`,
-			['Nested', orm === postgres ? 1 : 1n, 'ops'],
+			['Nested', postgresMode ? 1 : 1n, 'ops'],
 		);
 		expect(await nested.execute()).toStrictEqual([{ id: 1, label: 'Nested' }]);
 		const nullableUnits = subquery('employees')
@@ -8410,14 +8525,17 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 			.delete('employees')
 			.where(outsideUnits)
 			.returning(['id']);
-		const membershipAlias =
-			orm === postgres ? 'employees_subq_0' : '"employees_subq_0"';
-		const unitsName = orm === postgres ? 'units' : '"units"';
+		const membershipAlias = postgresMode
+			? 'employees_subq_0'
+			: '"employees_subq_0"';
+		const unitsName = postgresMode ? 'units' : '"units"';
 		const member = `SELECT ${membershipAlias}.${unitsName} FROM ${relation} AS ${membershipAlias} WHERE ${lower}(${membershipAlias}.${target}) = $1`;
-		const membership =
-			orm === postgres ? `${id} = ANY (${member})` : `${id} IN (${member})`;
-		const returnId =
-			orm === postgres ? 'employees.id AS id' : '"employees"."id" AS "id"';
+		const membership = postgresMode
+			? `${id} = ANY (${member})`
+			: `${id} IN (${member})`;
+		const returnId = postgresMode
+			? 'employees.id AS id'
+			: '"employees"."id" AS "id"';
 		expectDump(
 			checkedDelete.dump(),
 			`DELETE FROM ${relation} WHERE NOT (${membership}) RETURNING ${returnId}`,
@@ -8427,27 +8545,34 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 			[],
 		);
 		expect(await checkedDelete.execute()).toStrictEqual([]);
+		const stored = [
+			{ id: 1, label: 'Nested' },
+			{ id: 3, label: null },
+			{ id: 4, label: 'Ops' },
+			{ id: 5, label: 'Ops' },
+		];
+		const readStored = () => read.columns(['id', 'label']).orderBy('id').all();
+		const expectOverflow = async (result: Promise<unknown>) => {
+			if (postgresMode)
+				await expect(result).rejects.toMatchObject({ code: '22003' });
+			else await expect(result).rejects.toThrow('integer out of range (units)');
+			expect(await readStored()).toStrictEqual(stored);
+		};
 		const increment = op('+', exprRef('units'), literal(1));
 		const overflow = orm
 			.update('employees')
 			.set({ label: 'Overflow' })
 			.where(increment.gt(param(0)))
 			.returning(['id']);
-		const incrementSql =
-			orm === postgres
-				? '(employees.units + 1)'
-				: `"dbsp_int32_result"("employees"."units" + 1, 'units')`;
+		const incrementSql = postgresMode
+			? '(employees.units + 1)'
+			: `"dbsp_int32_result"("employees"."units" + 1, 'units')`;
 		expectDump(
 			overflow.dump(),
 			`UPDATE ${relation} SET ${target} = $1 WHERE ${incrementSql} > $2 RETURNING ${returnId}`,
-			['Overflow', orm === postgres ? 0 : 0n],
+			['Overflow', postgresMode ? 0 : 0n],
 		);
-		if (orm === postgres)
-			await expect(overflow.execute()).rejects.toMatchObject({ code: '22003' });
-		else
-			await expect(overflow.execute()).rejects.toThrow(
-				'integer out of range (units)',
-			);
+		await expectOverflow(overflow.execute());
 		const coalesced = op(
 			'+',
 			fn('coalesce', exprRef('units'), literal(0)),
@@ -8458,14 +8583,66 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 			.set({ label: 'Overflow' })
 			.where(coalesced.gt(param(0)))
 			.returning(['id']);
-		if (orm === postgres)
-			await expect(coalescedUpdate.execute()).rejects.toMatchObject({
-				code: '22003',
-			});
-		else
-			await expect(coalescedUpdate.execute()).rejects.toThrow(
-				'integer out of range (units)',
+		await expectOverflow(coalescedUpdate.execute());
+		const units = exprRef('units');
+		const firstValue = op(
+			'+',
+			fn('coalesce', literal(null), units),
+			literal(1),
+		);
+		const checkedBranch = op(
+			'+',
+			caseWhen(eq('id', 3), units).else(literal(1)),
+			literal(1),
+		);
+		const rightValue = op('+', literal(1), units);
+		const unitsSql = postgresMode ? 'employees.units' : '"employees"."units"';
+		const guarded = (expression: string) =>
+			postgresMode
+				? `(${expression})`
+				: `"dbsp_int32_result"(${expression}, 'units')`;
+		const threshold = postgresMode ? 1 : 1n;
+		for (const [computed, expression] of [
+			[firstValue, `COALESCE(NULL, ${unitsSql}) + 1`],
+			[rightValue, `1 + ${unitsSql}`],
+		] as const) {
+			const noReturning = orm
+				.update('employees')
+				.set({ label: 'Overflow' })
+				.where(computed.gt(param(1)));
+			expectDump(
+				noReturning.dump(),
+				`UPDATE ${relation} SET ${target} = $1 WHERE ${guarded(expression)} > $2`,
+				['Overflow', threshold],
 			);
+			await expectOverflow(noReturning.affectedRows());
+		}
+		const branchDelete = orm
+			.delete('employees')
+			.where(checkedBranch.gt(param(1)));
+		expectDump(
+			branchDelete.dump(),
+			`DELETE FROM ${relation} WHERE ${guarded(`CASE WHEN ${id} = $1 THEN ${unitsSql} ELSE 1 END + 1`)} > $2`,
+			[postgresMode ? 3 : 3n, threshold],
+		);
+		await expectOverflow(branchDelete.affectedRows());
+		for (const [aggregate, name] of [
+			[min('units'), 'min'],
+			[max('units'), 'max'],
+		] as const) {
+			const sqlName = postgresMode ? name : `"${name}"`;
+			const countSql = postgresMode ? 'count(*) AS n' : '"count"(*) AS "n"';
+			const grouped = read
+				.columns(['id', count().as('n')])
+				.groupBy(['id'])
+				.having(op('+', aggregate, literal(1)).gt(param(1)));
+			expectDump(
+				grouped.dump(),
+				`SELECT ${id}, ${countSql} FROM ${relation} GROUP BY ${id} HAVING ${guarded(`${sqlName}(${unitsSql}) + 1`)} > $1`,
+				[threshold],
+			);
+			await expectOverflow(grouped.all());
+		}
 		expect(
 			await read
 				.where(eq('id', 5))
@@ -8475,14 +8652,16 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 				])
 				.all(),
 		).toStrictEqual([{ next: null, same: null }]);
+		expect(await readStored()).toStrictEqual(stored);
+		await orm
+			.update('employees')
+			.set({ units: 4 })
+			.where(eq('id', 5))
+			.execute();
 		expect(
-			await read.columns(['id', 'label']).orderBy('id').all(),
-		).toStrictEqual([
-			{ id: 1, label: 'Nested' },
-			{ id: 3, label: null },
-			{ id: 4, label: 'Ops' },
-			{ id: 5, label: 'Ops' },
-		]);
+			(await checkedDelete.execute()).sort((a, b) => a.id - b.id),
+		).toStrictEqual([{ id: 1 }, { id: 3 }, { id: 5 }]);
+		expect(await readStored()).toStrictEqual([{ id: 4, label: 'Ops' }]);
 	}
 });
 

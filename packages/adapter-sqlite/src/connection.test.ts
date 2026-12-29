@@ -1745,6 +1745,15 @@ test.each(['direct', 'worker'] as const)(
 			}),
 			adapter: fixture.adapter,
 		});
+		const signatures = await orm
+			.sql<{ narg: bigint; flags: bigint }>(
+				'SELECT narg, flags FROM pragma_function_list WHERE name = ?',
+				['dbsp_int32_result'],
+			)
+			.all();
+		expect(
+			signatures.map(({ narg, flags }) => [narg, flags & 0x800n]),
+		).toStrictEqual([[2n, 0x800n]]);
 		const result = op('-', op('+', exprRef('units'), 1), 1).as('same');
 		const read = orm.select('employees').columns([result]);
 		await expect(read.where(eq('id', 1)).all()).rejects.toThrow(

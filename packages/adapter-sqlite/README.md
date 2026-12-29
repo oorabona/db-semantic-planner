@@ -747,9 +747,9 @@ Ordinary UPDATE and DELETE accept the same computed filters.
 implicit group. Each int32 arithmetic result, including an intermediate,
 raises `integer out of range` outside the signed 32-bit range. NULL passes
 through the check. A failed operation leaves the statement's writes unapplied.
-Checked arithmetic cannot seek a handcrafted index on its expression, so for
-`units + 1 = $1` subtract one before binding the value for `units = $1` on
-the indexed column.
+Checked arithmetic cannot seek a handcrafted index on its expression, so
+rewrite `units + 1 = $1` as `units = $1` with an adjusted binding only when
+every evaluated addition and the adjusted bound are guaranteed to fit int32.
 
 ```js
 import { caseWhen, createOrm, eq, exprRef, fn, literal, op, schema } from '@dbsp/core';

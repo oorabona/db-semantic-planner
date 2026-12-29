@@ -4396,6 +4396,13 @@ test('keeps the target and batch source aliases distinct under SQLite identifier
 		.update('T')
 		.batchSet('id', [{ id: 1, label: 'new' }])
 		.returning(['id', 'label']);
+	expect(() =>
+		orm
+			.update('T')
+			.batchSet('id', [{ id: 1, label: 'new' }])
+			.where(fn('lower', exprRef('label')).eq(param('old')))
+			.dump(),
+	).toThrow('Computed predicate in this filter');
 	const { sql, params } = update.dump();
 	expect([sql, params]).toStrictEqual([
 		'UPDATE "main"."T" SET "label" = "t1"."label" FROM (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "t1" WHERE "T"."id" = "t1"."id" RETURNING "T"."id" AS "id", "T"."label" AS "label"',

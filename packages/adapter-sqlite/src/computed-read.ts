@@ -430,12 +430,19 @@ export function sqliteComputedRead(
 				return refuse(
 					'Give a Boolean CASE one branch with a Boolean column or SQL literal.',
 				);
+			const columns = new Set(
+				values.flatMap(({ columnName }) =>
+					columnName === undefined ? [] : [columnName],
+				),
+			);
 			return {
 				node: {
 					CaseExpr: { ...node.CaseExpr, args, ...(defresult && { defresult }) },
 				},
 				type,
 				...(type === 'integer' && { integerBits: 32 }),
+				columnName:
+					columns.size === 1 ? columns.values().next().value : undefined,
 			};
 		}
 		if ('FuncCall' in node && callName(node) === 'mod') {
@@ -516,6 +523,10 @@ export function sqliteComputedRead(
 					`Use a Boolean column or SQL literal in ${name}() to type its Boolean arguments.`,
 				);
 			const [first] = values;
+			const columnSource =
+				name === 'coalesce'
+					? values.find((value) => value.type !== 'null')
+					: first;
 			return {
 				node:
 					first && values.length === 1
@@ -526,19 +537,26 @@ export function sqliteComputedRead(
 							),
 				type,
 				...(type === 'integer' && { integerBits: 32 }),
-				columnName: first?.columnName,
+				columnName: columnSource?.columnName,
 			};
 		}
 		if (options.allowAggregateOperands) {
 			const aggregate = sqliteAggregate(node, column);
 			if (aggregate) {
 				const type = classifySqliteColumn(aggregate.result);
-				if (type.kind === 'integer')
+				if (type.kind === 'integer') {
+					const { name } = aggregate.result;
+					const input =
+						(name === 'min' || name === 'max') && 'FuncCall' in aggregate.node
+							? aggregate.node.FuncCall.args?.[0]
+							: undefined;
 					return {
 						node: aggregate.node,
 						type: 'integer',
 						integerBits: type.bits,
+						columnName: outputName(referenceFields(input)?.at(-1)),
 					};
+				}
 				if (type.kind === 'text') return { node: aggregate.node, type: 'text' };
 				return refuse(
 					'Compare a computed value with an aggregate of the same supported type.',
