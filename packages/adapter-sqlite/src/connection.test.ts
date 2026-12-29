@@ -4225,12 +4225,18 @@ test.each(['direct', 'worker'] as const)(
 		});
 		onTestFinished(() => fixture.dispose());
 		const received = vi.fn();
+		let effectiveZero = false;
 		const orm = createOrm({
 			schema: definition,
 			adapter: fixture.adapter,
-			hooks: createHookManager().afterQuery((_context, rows) => {
-				received(rows);
-			}),
+			hooks: createHookManager()
+				.beforeQuery((context) => {
+					if (effectiveZero)
+						return { ...context, intent: { ...context.intent, limit: 0 } };
+				})
+				.afterQuery((_context, rows) => {
+					received(rows);
+				}),
 		});
 		const query = orm.select('parents').orderBy('id').include('children');
 		const zero = await query.where(eq('id', 2)).cursorPaginate({ limit: 0 });
@@ -4248,6 +4254,19 @@ test.each(['direct', 'worker'] as const)(
 			},
 		);
 		expect(received.mock.calls).toStrictEqual([[[]], [[]]]);
+		received.mockClear();
+		effectiveZero = true;
+		for (const limit of [0, 2]) {
+			expect(await query.cursorPaginate({ limit })).toStrictEqual({
+				data: [],
+				hasPrevPage: false,
+				hasNextPage: false,
+				prevCursor: null,
+				nextCursor: null,
+			});
+		}
+		expect(received.mock.calls).toStrictEqual([[[]], [[]]]);
+		effectiveZero = false;
 		received.mockClear();
 		const first = await query.cursorPaginate({ limit: 1 });
 		expect(first).toStrictEqual({

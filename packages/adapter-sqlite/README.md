@@ -577,6 +577,8 @@ values after computing the full window. Types supported for cursor order include
 integers, Booleans, finite floats, text, UUID, exact decimals and supported
 temporal columns. Cursor keys add private columns to the SELECT. Use a narrower
 projection when the result reaches SQLite's column limit.
+SQLite evaluates the SQL projection for the extra row used to detect another
+page. Only retained rows are decoded and passed to the hooks.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';
