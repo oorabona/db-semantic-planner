@@ -1,12 +1,21 @@
 import { forEachIntentNode } from '@dbsp/core/internal';
 import {
 	type CompiledNqlQuery,
+	type DeleteIntent,
+	type InsertIntent,
 	NotYetSupportedError,
 	type QueryIntent,
 	type SetOperationIntent,
+	type UpdateIntent,
+	type UpsertIntent,
 } from '@dbsp/types';
 import { getTrustedNqlRelationFilterFields } from '@dbsp/types/internal';
 import { deferredRead, deferredWrite } from './query.js';
+
+type NqlReadBundle = Omit<CompiledNqlQuery, 'mutation'>;
+type SqliteNqlBundle = NqlReadBundle & {
+	readonly mutation?: InsertIntent | UpdateIntent | DeleteIntent | UpsertIntent;
+};
 
 function invalidSequence(): never {
 	return deferredWrite('NQL read program with inconsistent bindings');
@@ -22,7 +31,7 @@ function refuseBindingRelation(): never {
 	throw error;
 }
 
-function withoutTerminalBinding(bundle: CompiledNqlQuery): CompiledNqlQuery {
+function withoutTerminalBinding(bundle: NqlReadBundle): NqlReadBundle {
 	const steps = bundle.nqlProgramSequence;
 	if (!steps?.length) return bundle;
 	const last = steps.at(-1);
@@ -108,14 +117,33 @@ function checkSet(
 
 export function prepareSqliteNqlBundle(
 	original: CompiledNqlQuery,
-): CompiledNqlQuery {
-	const { query, cteQuery, setOperation } = original;
+): SqliteNqlBundle {
+	const { query, cteQuery, setOperation, mutation } = original;
+	if (mutation !== undefined) {
+		if (
+			query ||
+			cteQuery ||
+			setOperation ||
+			original.plan ||
+			original.returning?.length ||
+			original.bindings?.size ||
+			original.bindingOutputSchemas?.size ||
+			original.mutationBindings?.size ||
+			original.runtimeBindings?.size ||
+			original.nqlProgramSequence?.length ||
+			(mutation.type !== 'insert' &&
+				mutation.type !== 'update' &&
+				mutation.type !== 'delete' &&
+				mutation.type !== 'upsert')
+		)
+			deferredWrite('NQL outside a standalone mutation');
+		return { ...original, mutation };
+	}
 	if (
 		Number(query !== undefined) +
 			Number(cteQuery !== undefined) +
 			Number(setOperation !== undefined) !==
 			1 ||
-		original.mutation ||
 		original.returning?.length ||
 		original.mutationBindings?.size ||
 		original.runtimeBindings?.size

@@ -1206,6 +1206,30 @@ them. A one-row `.values()` insert without `RETURNING` uses SQLite's native
 statement rollback behavior. In a borrowed schema, an AFTER INSERT trigger
 that raises `FAIL` can leave that row stored.
 
+The NQL tag also supports a standalone insert, update, delete or upsert.
+End the write with `| select` to return columns from the written rows.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, migrateSqlite } from '@dbsp/adapter-sqlite';
+
+const definition = schema({
+  employees: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+});
+const adapter = createSqliteAdapter(':memory:');
+try {
+  await migrateSqlite(adapter, { schema: definition });
+  const orm = createOrm({ schema: definition, adapter });
+  const name = 'Ada';
+  const rows = await orm.nql`
+    insert into employees set id = ${1}, name = ${name} | select id as written, name
+  `.all();
+  console.log(rows); // [{ written: 1, name: 'Ada' }]
+} finally {
+  await adapter.close();
+}
+```
+
 ```js
 import { createOrm, eq, schema } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';

@@ -24,6 +24,7 @@ import type {
 import {
 	batchValues,
 	caseWhen,
+	createHookManager,
 	createOrm,
 	eq,
 	exprRef,
@@ -39,6 +40,7 @@ import {
 	op,
 	POSTGRESQL_CAPABILITIES,
 	plan,
+	ref,
 	schema,
 } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
@@ -1268,7 +1270,7 @@ describe('SQLite NQL reference guide reads', () => {
 		if (!assignment) throw new Error('Expected an NQL mutation.');
 		expect(() =>
 			liteAdapter.compile({ ...bundle, mutation: assignment }, options),
-		).toThrow('NQL outside a read-only query');
+		).toThrow('NQL outside a standalone mutation');
 
 		const selectPage = (orm: typeof postgres) => orm.nql`posts
 			| where id = ANY(${[1, 2, 3]})
@@ -1604,6 +1606,276 @@ describe('SQLite NQL reference guide reads', () => {
 			}
 		});
 	}
+});
+
+describe('SQLite NQL reference guide writes', () => {
+	const definition = schema(
+		{
+			categories: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				name: 'text',
+				slug: { type: 'text', unique: true },
+				sortOrder: 'integer',
+			},
+			products: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				sku: { type: 'text', unique: true },
+				name: 'text',
+				price: 'decimal',
+				stock: 'integer',
+				categoryId: ref('categories'),
+				active: 'boolean',
+				createdAt: { type: 'timestamp', default: 'now()' },
+			},
+			orders: { id: { type: 'integer', primaryKey: true }, status: 'text' },
+		},
+		undefined,
+		{ defaultFilters: { products: eq('active', true) } },
+	);
+	const existing = { id: 1, name: 'Existing', slug: 'existing', sortOrder: 0 };
+	const createdAt = new Date('2026-01-02T03:04:05.123Z');
+	const widget = {
+		id: 1,
+		sku: 'WIDGET-001',
+		name: 'Widget',
+		price: '8.5',
+		stock: 2,
+		categoryId: 1,
+		active: false,
+		createdAt,
+	};
+	const other = {
+		id: 2,
+		sku: 'WIDGET-002',
+		name: 'Other',
+		price: '22.4',
+		stock: 0,
+		categoryId: 1,
+		active: true,
+		createdAt,
+	};
+	const added = {
+		id: 3,
+		sku: 'WIDGET-NEW',
+		name: 'New Widget',
+		price: '19.99',
+		stock: 0,
+		categoryId: 1,
+		active: true,
+		createdAt,
+	};
+	const bulkCategories = [
+		existing,
+		{ id: 2, name: 'Toys', slug: 'toys', sortOrder: 0 },
+		{ id: 3, name: 'Sports', slug: 'sports', sortOrder: 0 },
+	];
+	const upsert =
+		"upsert into products on sku set name = 'New Widget', sku = 'WIDGET-NEW', price = 19.99, categoryId = 1, active = true";
+	const expected = new Map<
+		string,
+		{
+			table: 'categories' | 'products' | 'orders';
+			rows: readonly unknown[];
+			sqliteRefusal?: readonly unknown[];
+		}
+	>([
+		[
+			"insert into categories set name = 'Accessories', slug = 'accessories'",
+			{
+				table: 'categories',
+				rows: [
+					existing,
+					{ id: 2, name: 'Accessories', slug: 'accessories', sortOrder: 0 },
+				],
+			},
+		],
+		[
+			"update products set price = 29.99 where sku = 'WIDGET-001'",
+			{ table: 'products', rows: [{ ...widget, price: '29.99' }, other] },
+		],
+		[
+			'update products set price = price * 1.1, name = upper(name) where stock > 0',
+			{
+				table: 'products',
+				rows: [{ ...widget, price: '9.35', name: 'WIDGET' }, other],
+				sqliteRefusal: [widget, other],
+			},
+		],
+		[
+			"delete from orders where status = 'cancelled'",
+			{ table: 'orders', rows: [{ id: 2, status: 'paid' }] },
+		],
+		[upsert, { table: 'products', rows: [widget, other, added] }],
+		[
+			`${upsert} where active = true`,
+			{ table: 'products', rows: [widget, other, added] },
+		],
+		[
+			"insert into categories values (name = 'Toys', slug = 'toys'), (name = 'Sports', slug = 'sports')",
+			{ table: 'categories', rows: bulkCategories },
+		],
+		[
+			"insert into categories set name = 'Toys', slug = 'toys' | set name = 'Sports', slug = 'sports'",
+			{ table: 'categories', rows: bulkCategories },
+		],
+	]);
+	const written = allBlocks.filter(
+		({ schema, type }) => schema === 'ecommerce' && type === 'mutation',
+	);
+
+	it('has a result for each standalone write fence', () => {
+		expect(written.map(({ nql }) => nql).sort()).toStrictEqual(
+			[...expected.keys()].sort(),
+		);
+	});
+
+	it.for(written)(
+		'runs the write on line $lineNumber',
+		async ({ nql }, test) => {
+			const result = expected.get(nql);
+			if (!result) throw new Error(`Missing expected write result for ${nql}`);
+			const client = await (await getTestPool()).connect();
+			test.onTestFinished(() => client.release(true));
+			const database = openSqliteDatabase();
+			test.onTestFinished(() => database.close());
+			const pgAdapter = createPgAdapter(client, {
+				borrowedClient: true,
+				schemaName: 'pg_temp',
+			});
+			const sqliteAdapter = createSqliteAdapter(database);
+			const postgres = createOrm({ schema: definition, adapter: pgAdapter });
+			const sqlite = createOrm({ schema: definition, adapter: sqliteAdapter });
+			const fixture = (pg: boolean) => {
+				const table = pg ? 'CREATE TEMP TABLE' : 'CREATE TABLE';
+				const id = pg ? 'SERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY';
+				const timestamp = pg
+					? "TIMESTAMPTZ NOT NULL DEFAULT '2026-01-02 03:04:05.123456+00'"
+					: "TEXT NOT NULL DEFAULT '2026-01-02T03:04:05.123456Z'";
+				return `${table} categories(id ${id}, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, "sortOrder" INTEGER NOT NULL DEFAULT 0);
+				${table} products(id ${id}, sku TEXT UNIQUE NOT NULL, name TEXT NOT NULL, price ${pg ? 'NUMERIC' : 'TEXT'} NOT NULL,
+					stock INTEGER NOT NULL DEFAULT 0, "categoryId" INTEGER NOT NULL REFERENCES categories(id),
+					active ${pg ? 'BOOLEAN' : 'INTEGER'} NOT NULL, "createdAt" ${timestamp});
+				${table} orders(id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+				INSERT INTO categories(name,slug) VALUES ('Existing','existing');
+				INSERT INTO products(sku,name,price,stock,"categoryId",active) VALUES
+					('WIDGET-001','Widget',8.5,2,1,${pg ? 'false' : '0'}),
+					('WIDGET-002','Other',22.4,0,1,${pg ? 'true' : '1'});
+				INSERT INTO orders VALUES (1,'cancelled'),(2,'paid');`;
+			};
+			await client.query(fixture(true));
+			database.exec(fixture(false));
+			expect(await postgres.nql`${nqlRaw(nql)}`.all()).toStrictEqual([]);
+			expect(
+				await postgres
+					.withoutDefaultFilters()
+					.select(result.table)
+					.orderBy('id')
+					.all(),
+			).toStrictEqual(result.rows);
+			const query = sqlite.nql`${nqlRaw(nql)}`;
+			if (result.sqliteRefusal) {
+				const prepare = vi.spyOn(database, 'prepare');
+				try {
+					await expect(query.all()).rejects.toThrow(
+						'Invalid SQLite assignment',
+					);
+					expect(prepare).not.toHaveBeenCalled();
+				} finally {
+					prepare.mockRestore();
+				}
+			} else {
+				expect(await query.all()).toStrictEqual([]);
+			}
+			expect(
+				await sqlite
+					.withoutDefaultFilters()
+					.select(result.table)
+					.orderBy('id')
+					.all(),
+			).toStrictEqual(result.sqliteRefusal ?? result.rows);
+		},
+	);
+
+	it('compiles the tag example without writing and executes it with mutation hooks', async (test) => {
+		const users = schema({
+			users: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				name: 'text',
+				email: { type: 'text', unique: true },
+			},
+		});
+		const client = await (await getTestPool()).connect();
+		test.onTestFinished(() => client.release(true));
+		const database = openSqliteDatabase();
+		test.onTestFinished(() => database.close());
+		await client.query(
+			'CREATE TEMP TABLE users(id SERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL)',
+		);
+		database.exec(
+			'CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL)',
+		);
+		const postgres = createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		});
+		const sqlite = createSqliteAdapter(database);
+		for (const [adapter, sql] of [
+			[postgres, 'INSERT INTO pg_temp.users (name, email) VALUES ($1, $2)'],
+			[sqlite, 'INSERT INTO "main"."users" ("name", "email") VALUES ($1, $2)'],
+		] as const) {
+			const before = vi.fn();
+			const after = vi.fn();
+			const orm = createOrm({
+				schema: users,
+				adapter,
+				hooks: createHookManager()
+					.beforeMutation(({ operation, table }) => {
+						before(operation, table);
+					})
+					.afterMutation(({ operation, table, affectedRows }, rows) => {
+						after(operation, table, affectedRows, rows);
+					}),
+			});
+			const params = ['Alice', 'alice@example.com'];
+			const created = orm.nql`
+				insert into users set name = ${'Alice'}, email = ${'alice@example.com'}
+			`.dump();
+			expect(created).toMatchObject({ sql, params });
+			expect(before).not.toHaveBeenCalled();
+			expect(after).not.toHaveBeenCalled();
+			expect(await orm.select('users').all()).toStrictEqual([]);
+			const named = compile(
+				'insert into users set name = :name, email = :email | select id as written',
+				users.model,
+				undefined,
+				{ params: { name: 'Bob', email: 'bob@example.com' } },
+			);
+			if (!named.ast?.mutation) throw new Error('Expected named mutation');
+			const query = adapter.compile(named.ast, { model: users.model });
+			const returning =
+				adapter === postgres
+					? 'users.id AS written'
+					: '"users"."id" AS "written"';
+			expect(query).toMatchObject({
+				sql: `${sql} RETURNING ${returning}`,
+				parameters: ['Bob', 'bob@example.com'],
+			});
+			expect(await adapter.execute(query)).toStrictEqual([{ written: 1 }]);
+			expect(
+				await orm.nql`
+					insert into users set name = ${'Alice'}, email = ${'alice@example.com'} | select id
+				`.all(),
+			).toStrictEqual([{ id: 2 }]);
+			expect(before).toHaveBeenCalledExactlyOnceWith('insert', 'users');
+			expect(after).toHaveBeenCalledExactlyOnceWith('insert', 'users', 1, [
+				{ id: 2 },
+			]);
+			expect(await orm.select('users').orderBy('id').all()).toStrictEqual([
+				{ id: 1, name: 'Bob', email: 'bob@example.com' },
+				{ id: 2, name: 'Alice', email: 'alice@example.com' },
+			]);
+		}
+	});
 });
 
 // Group by schema

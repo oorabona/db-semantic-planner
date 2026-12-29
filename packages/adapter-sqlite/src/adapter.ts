@@ -195,7 +195,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery<T> {
 		if (!('rootTable' in plan)) {
-			return this.compileNql<T>(prepareSqliteNqlBundle(plan), options);
+			const bundle = prepareSqliteNqlBundle(plan);
+			if (bundle.mutation)
+				return this.compileWrite(bundle.mutation, options) as CompiledQuery<T>;
+			return this.compileNql<T>(bundle, options);
 		}
 		const { query, projection, requiresWriter } = compileSqliteRead<T>(
 			plan,

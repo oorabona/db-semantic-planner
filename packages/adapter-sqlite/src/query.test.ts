@@ -3719,6 +3719,118 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 	}
 });
 
+test('executes a standalone NQL write with typed returning columns', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		'CREATE TABLE employees(id INTEGER PRIMARY KEY, active INTEGER NOT NULL)',
+	);
+	const before = vi.fn();
+	const after = vi.fn();
+	const adapter = createSqliteAdapter(database);
+	const orm = createOrm({
+		schema: schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				active: 'boolean',
+			},
+		}),
+		adapter,
+		hooks: createHookManager()
+			.beforeMutation(({ operation, cardinality }) => {
+				before(operation, cardinality);
+			})
+			.afterMutation(({ sql, parameters, affectedRows }, rows) => {
+				after(sql, parameters, affectedRows, rows);
+			}),
+	});
+	const query = orm.nql`insert into employees set id = ${1}, active = ${true}
+		| select id as written, active | bind unused`;
+	const sql =
+		'INSERT INTO "main"."employees" ("id", "active") VALUES ($1, $2) RETURNING "employees"."id" AS "written", "employees"."active" AS "active"';
+	const prepare = vi.spyOn(database, 'prepare');
+	expect(query.dump()).toMatchObject({ sql, params: [1n, 1n] });
+	expect(prepare).not.toHaveBeenCalled();
+	expect(before).not.toHaveBeenCalled();
+	expect(after).not.toHaveBeenCalled();
+	expect(await orm.select('employees').all()).toStrictEqual([]);
+	expect(await query.all()).toStrictEqual([{ written: 1, active: true }]);
+	expect(before).toHaveBeenCalledExactlyOnceWith('insert', 'single');
+	expect(after).toHaveBeenCalledExactlyOnceWith(sql, [1n, 1n], 1, [
+		{ written: 1, active: true },
+	]);
+	expect(await orm.select('employees').all()).toStrictEqual([
+		{ id: 1, active: true },
+	]);
+	const first =
+		await orm.nql`insert into employees values (id = 2, active = true),
+		(id = 3, active = false) | select id`.first();
+	expect([{ id: 2 }, { id: 3 }]).toContainEqual(first);
+	expect(
+		await orm.nql`update employees set active = false where id = 1`.run(),
+	).toBeUndefined();
+	expect(after).toHaveBeenLastCalledWith(
+		'UPDATE "main"."employees" SET "active" = $1 WHERE "employees"."id" = $2',
+		[0n, 1n],
+		1,
+		[],
+	);
+	expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+		{ id: 1, active: false },
+		{ id: 2, active: true },
+		{ id: 3, active: false },
+	]);
+});
+
+test('reports whether a standalone NQL upsert changed a row before result hooks', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE employees(id INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL);
+		INSERT INTO employees VALUES (1,'Inactive',0),(2,'Active',1);`);
+	const after = vi.fn();
+	const orm = createOrm({
+		schema: schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				name: 'text',
+				active: 'boolean',
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+		hooks: createHookManager().afterMutation(({ affectedRows }, rows) => {
+			after(affectedRows, rows);
+			if (affectedRows === 0) return [{ written: 0 } as (typeof rows)[number]];
+		}),
+	});
+	const upsert = (id: number) => orm.nql`
+		upsert into employees on id set id = ${id}, name = ${'New'}, active = ${false}
+		where active = true | select id as written
+	`;
+	expect(upsert(1).dump()).toMatchObject({
+		sql: 'INSERT INTO "main"."employees" ("id", "name", "active") VALUES ($1, $2, $3) ON CONFLICT ("id") DO UPDATE SET "id" = $4, "name" = $5, "active" = $6 WHERE "employees"."active" = $7 RETURNING "employees"."id" AS "written"',
+		params: [1n, 'New', 0n, 1n, 'New', 0n, 1n],
+	});
+	expect(await upsert(1).all()).toStrictEqual([{ written: 0 }]);
+	expect(await upsert(2).all()).toStrictEqual([{ written: 2 }]);
+	expect(await upsert(3).all()).toStrictEqual([{ written: 3 }]);
+	expect(after.mock.calls).toStrictEqual([
+		[0, []],
+		[1, [{ written: 2 }]],
+		[1, [{ written: 3 }]],
+	]);
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		orm.nql`insert into employees values (id = 4, name = 'Fixed', active = true),
+			(id = 5, name = 'Omitted')`.all(),
+	).rejects.toThrow('Use the same fields in each row');
+	expect(prepare).not.toHaveBeenCalled();
+	expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+		{ id: 1, name: 'Inactive', active: false },
+		{ id: 2, name: 'New', active: false },
+		{ id: 3, name: 'New', active: false },
+	]);
+});
+
 test('admits ordinary NQL reads and refuses write programs before opening a transaction', async () => {
 	const database = openSqliteDatabase();
 	try {
@@ -3738,10 +3850,10 @@ test('admits ordinary NQL reads and refuses write programs before opening a tran
 				.beforeQuery(beforeRead)
 				.beforeMutation(beforeWrite),
 		});
-		const refusal =
-			'NQL outside a read-only query in a SQLite operation is not supported yet (#2223).';
+		const refusal = 'in a SQLite operation is not supported yet (#2223).';
 		const programs = [
-			orm.nql`update employees set id = 2 where id = 1`,
+			orm.nql`employees | select id | bind unused
+				update employees set id = 2 where id = 1`,
 			orm.nql`update employees set id = 2 where id = 1 | select id | bind written
 				employees | select id`,
 		];
