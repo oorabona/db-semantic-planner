@@ -63,12 +63,40 @@ export function materializeSqliteOrdering(
 		node: SqlNode;
 		name: ReturnType<typeof queryLocal>;
 	}[] = [];
+	const root = rankedRoot && foldSqliteIdentifier(rankedRoot);
+	const rootColumns =
+		rankedRoot === undefined
+			? undefined
+			: new Set(
+					projection.table.columns.map(({ name }) =>
+						foldSqliteIdentifier(name),
+					),
+				);
+	const directIdentity = (node: SqlNode | undefined) => {
+		if (root === undefined) return undefined;
+		const fields = referenceFields(node);
+		const column = outputName(fields?.at(-1));
+		if (!fields || fields.length > 2 || column === undefined) return undefined;
+		const name = foldSqliteIdentifier(column);
+		const qualifier = outputName(fields.at(-2));
+		if (qualifier === undefined && !rootColumns?.has(name)) return undefined;
+		return JSON.stringify([
+			qualifier === undefined ? root : foldSqliteIdentifier(qualifier),
+			name,
+		]);
+	};
+	const sameCandidate = (left: SqlNode | undefined, right: SqlNode) => {
+		const identity = directIdentity(right);
+		return identity === undefined
+			? isDeepStrictEqual(left, right)
+			: identity === directIdentity(left);
+	};
 	const staged = (node: SqlNode): SqlNode => {
 		const position = targetList.findIndex(
 			(target, index) =>
 				names[index] !== undefined &&
 				'ResTarget' in target &&
-				isDeepStrictEqual(target.ResTarget.val, node),
+				sameCandidate(target.ResTarget.val, node),
 		);
 		const name = names[position];
 		if (name) return sqlColumnRef(name, materialized);
@@ -86,7 +114,7 @@ export function materializeSqliteOrdering(
 		const shared =
 			rankedRoot === undefined
 				? undefined
-				: hiddenTargets.find((target) => isDeepStrictEqual(target.node, node));
+				: hiddenTargets.find((target) => sameCandidate(target.node, node));
 		if (shared) return sqlColumnRef(shared.name, materialized);
 		const hidden = queryLocal(
 			`${prefix}${names.length + hiddenTargets.length}`,

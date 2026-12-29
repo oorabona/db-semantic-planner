@@ -6276,6 +6276,43 @@ it('ranks complete joined, windowed and grouped reads before paging representati
 			/DISTINCT ON cannot preserve representatives/,
 		);
 		if (sqlite) {
+			for (const alias of ['team', 'events.team']) {
+				const shadow = joined
+					.columns(['id', exprRef('bucket').as(alias)])
+					.where(inArray('events.id', [2, 4]))
+					.distinctOn('events.team', 'events.bucket');
+				await expect(
+					shadow
+						.orderBy(alias)
+						.orderBy(exprRef('events.team'))
+						.orderBy('events.id')
+						.limit(1)
+						.all(),
+				).rejects.toThrow(/Use orderBy\(exprRef/);
+				const explicit = shadow
+					.orderBy(exprRef('events.team'))
+					.orderBy(exprRef('events.bucket'))
+					.orderBy('events.id')
+					.limit(1);
+				const dump = explicit.dump();
+				const sql = ranked(
+					`SELECT "events"."team" AS "__dbsp_order_value_2", "events"."id" AS "__dbsp_order_value_0", "events"."bucket" AS "__dbsp_order_value_1" ${sqliteJoin} WHERE "events"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1))`,
+					[2, 1],
+					[
+						[2, asc],
+						[1, asc],
+						[0, asc],
+					],
+					['id', alias],
+				);
+				expect([dump.sql, dump.params]).toStrictEqual([
+					`${sql} LIMIT 1`,
+					['["2","4"]'],
+				]);
+				await expect(explicit.all()).resolves.toStrictEqual([
+					{ id: 2, [alias]: 1 },
+				]);
+			}
 			const streamed = [];
 			const onStart = vi.fn();
 			for await (const row of labels.stream({ chunkSize: 1, onStart }))
@@ -6419,6 +6456,94 @@ it('shares the completed view values across the rank, ordering and public projec
 		expect([dump.sql, dump.params]).toStrictEqual([sql, []]);
 		await expect(query.all()).resolves.toStrictEqual(rows);
 		expect(Object.fromEntries(calls)).toStrictEqual(expectedCalls);
+	}
+});
+
+it('reuses the selected root cell for equivalent bare and qualified ranking references', async () => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const calls = new Map<number, number>();
+	database.function('probe_rank_value', (value, mode) => {
+		const id = Number(value);
+		const ordinal = (calls.get(id) ?? 0) + 1;
+		calls.set(id, ordinal);
+		if (mode === 'group') return ordinal === 1 ? (BigInt(id) + 1n) / 2n : 0n;
+		return BigInt(ordinal === 1 ? id : -id);
+	});
+	database.exec(`CREATE TABLE raw (id INTEGER); INSERT INTO raw VALUES (1), (2), (3), (4);
+		CREATE VIEW observed AS SELECT id, probe_rank_value(id, 'group') AS k FROM raw;
+		CREATE TABLE participants (id INTEGER, team INTEGER); INSERT INTO participants VALUES (1, 1), (2, 1);
+		CREATE VIEW scored AS SELECT id, team, probe_rank_value(id, 'score') AS k FROM participants;`);
+	const definition = schema({
+		observed: { id: 'integer', k: 'integer' },
+		scored: { id: 'integer', team: 'integer', k: 'integer' },
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const grouped = orm
+		.select('observed')
+		.columns([exprRef('k').as('key'), count().as('n')])
+		.groupBy(['k']);
+	await expect(grouped.all()).resolves.toStrictEqual([
+		{ key: 1, n: 2n },
+		{ key: 2, n: 2n },
+	]);
+	const ranked = grouped.distinctOn('k').orderBy('k').orderBy('n');
+	const sorted = orm
+		.select('scored')
+		.columns(['id', 'team', exprRef('k').as('shown'), count().as('n')])
+		.groupBy(['id', 'team', 'k'])
+		.distinctOn('team')
+		.orderBy('team')
+		.orderBy('scored.k', 'desc');
+	for (const [query, sql, rows, observed] of [
+		[
+			ranked,
+			stagedDistinctOnSql(
+				'SELECT "k" AS "__dbsp_order_value_0", "count"(*) AS "__dbsp_order_value_1" FROM "main"."observed" GROUP BY "observed"."k"',
+				[0],
+				[
+					[0, 'ASC NULLS LAST'],
+					[1, 'ASC NULLS LAST'],
+				],
+				['key', 'n'],
+			),
+			[
+				{ key: 1, n: 2n },
+				{ key: 2, n: 2n },
+			],
+			[
+				[1, 1],
+				[2, 1],
+				[3, 1],
+				[4, 1],
+			],
+		],
+		[
+			sorted,
+			stagedDistinctOnSql(
+				'SELECT "scored"."id" AS "__dbsp_order_value_0", "scored"."team" AS "__dbsp_order_value_1", "k" AS "__dbsp_order_value_2", "count"(*) AS "__dbsp_order_value_3" FROM "main"."scored" GROUP BY "scored"."id", "scored"."team", "scored"."k"',
+				[1],
+				[
+					[1, 'ASC NULLS LAST'],
+					[2, 'DESC NULLS FIRST'],
+				],
+				['id', 'team', 'shown', 'n'],
+			),
+			[{ id: 2, team: 1, shown: 2, n: 1n }],
+			[
+				[1, 1],
+				[2, 1],
+			],
+		],
+	] as const) {
+		calls.clear();
+		await expect(query.all()).resolves.toStrictEqual(rows);
+		expect([...calls]).toStrictEqual(observed);
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([sql, []]);
 	}
 });
 
