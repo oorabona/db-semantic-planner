@@ -480,7 +480,8 @@ export async function startRepl(config: ReplConfig): Promise<void> {
 				forcedExit = true;
 			}}
 		/>,
-		config.sqlite ? { exitOnCtrlC: false } : undefined,
+		// The PostgreSQL table renderer temporarily patches the same console.
+		config.sqlite ? { exitOnCtrlC: false } : { patchConsole: false },
 	);
 	await instance.waitUntilExit();
 	if (forcedExit) {

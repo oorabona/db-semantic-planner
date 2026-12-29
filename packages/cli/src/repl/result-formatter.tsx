@@ -5,9 +5,9 @@
  */
 
 import { makeTable } from '@oclif/table';
-import { Box, Text as InkText } from 'ink';
-import React from 'react';
-import { config } from '../config.js';
+import { Box, Text as InkText, useApp } from 'ink';
+import React, { useEffect, useState } from 'react';
+import { config, type TableConfig } from '../config.js';
 import { terminalText } from '../utils/output.js';
 import { Text } from './components/Text.js';
 import type { ExecutionResult } from './db-connection.js';
@@ -169,6 +169,37 @@ export function ExecutionResultDisplay({
 }
 
 function PostgresResultTable({ result }: { result: ExecutionResult }) {
+	const options = config.getTable();
+	const { exit } = useApp();
+	const [prepared, setPrepared] = useState<{
+		result: ExecutionResult;
+		options: TableConfig;
+		text: string;
+	}>();
+	useEffect(() => {
+		// makeTable renders with Ink. Run it outside this app's render and effects.
+		const task = setImmediate(() => {
+			try {
+				setPrepared({
+					result,
+					options,
+					text: formatPostgresTable(result, options),
+				});
+			} catch (error) {
+				exit(error instanceof Error ? error : new Error(String(error)));
+			}
+		});
+		return () => clearImmediate(task);
+	}, [result, options, exit]);
+	return prepared?.result === result && prepared.options === options ? (
+		<InkText>{prepared.text}</InkText>
+	) : null;
+}
+
+function formatPostgresTable(
+	result: ExecutionResult,
+	tableConfig: TableConfig,
+): string {
 	const { repeated, texts, types } = result;
 	const shown = <T,>(rows: T[]) => rows.slice(0, MAX_DISPLAYED_ROWS);
 	const { columns, rows } = printedTable({
@@ -180,9 +211,6 @@ function PostgresResultTable({ result }: { result: ExecutionResult }) {
 			repeated: { rows: shown(repeated.rows), texts: shown(repeated.texts) },
 		}),
 	});
-
-	// Get table configuration
-	const tableConfig = config.getTable();
 
 	// Format data for @oclif/table
 	const formattedData = rows.map((row) =>
@@ -205,7 +233,7 @@ function PostgresResultTable({ result }: { result: ExecutionResult }) {
 			? (h: string) => h
 			: tableConfig.headerFormatter;
 
-	const tableOutput = makeTable({
+	return makeTable({
 		data: formattedData,
 		columns: columnConfig,
 		borderStyle: tableConfig.borderStyle,
@@ -214,6 +242,4 @@ function PostgresResultTable({ result }: { result: ExecutionResult }) {
 		},
 		padding: tableConfig.padding,
 	});
-
-	return <InkText>{tableOutput}</InkText>;
 }
