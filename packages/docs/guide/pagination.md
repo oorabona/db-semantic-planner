@@ -213,6 +213,9 @@ orm.select('users').orderBy('createdAt', 'desc').orderBy('id', 'desc').cursorPag
 ```
 :::
 
+A matching composite index can bound a direct resumed page when the ordered
+columns are non-null, use native comparisons and sort in the same direction.
+
 On PostgreSQL, the cursor never removes rows from the input of a window function in the projection, so `rowNumber()` continues from one page to the next instead of restarting. Three points to know:
 
 - Give the window an order without ties, for example `rowNumber().orderBy('score').orderBy('id')`. PostgreSQL may number tied rows differently from one page to the next.
