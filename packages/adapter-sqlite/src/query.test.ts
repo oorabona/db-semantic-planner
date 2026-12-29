@@ -2326,6 +2326,27 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 		});
 		const cases = [
 			[
+				departments.columns([
+					employees.columns(['id']).distinct().asExpr('person'),
+				]),
+				'Scalar field subquery with unsupported read modifiers',
+			],
+			[
+				departments.columns([
+					count().as('groups'),
+					correlated.select('id').asExpr('person'),
+				]),
+				'Correlated scalar projection in an aggregating read',
+			],
+			[
+				departments.where(lt('id', subquery('employees').select('id'))),
+				'Scalar field subquery in this comparison',
+			],
+			[
+				departments.where(eq('id', subquery('employees').select('label'))),
+				'Columns "id" and "label" use different SQLite value types',
+			],
+			[
 				departments.columns([employees.columns([count().as('n')]).asExpr('n')]),
 				'Scalar subquery with an expression projection',
 			],
@@ -2997,10 +3018,10 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 	try {
 		database.exec(`CREATE TABLE departments (id INTEGER PRIMARY KEY);
 			CREATE TABLE employees (id INTEGER, "departmentId" INTEGER REFERENCES departments);
-			CREATE TABLE labels (name TEXT);
+			CREATE TABLE labels (name TEXT, extra TEXT);
 			INSERT INTO departments VALUES (1);
 			INSERT INTO employees VALUES (1, 1), (2, 1);
-			INSERT INTO labels VALUES ('1');`);
+			INSERT INTO labels (name) VALUES ('1');`);
 		const adapter = createSqliteAdapter(database);
 		const prepare = vi.spyOn(database, 'prepare');
 		const execute = vi.spyOn(adapter, 'execute');
@@ -3052,9 +3073,9 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 
 		const projection = orm
 			.select('departments')
-			.columns(['id', subquery('employees').select('id').asExpr('firstId')]);
+			.columns(['id', subquery('labels').select('*').asExpr('label')]);
 		const scalarRefusal =
-			'Scalar subquery without a declared aggregate in a SQLite read is not supported yet (#2222). SQLite takes the first row if the body returns several. Run a separate read or compute the minimum or maximum of the matching rows.';
+			'Scalar subquery without one known output in a SQLite read is not supported yet (#2222). Select one field explicitly.';
 		expect(() => projection.dump()).toThrow(scalarRefusal);
 		const membership = inSubquery(
 			'id',

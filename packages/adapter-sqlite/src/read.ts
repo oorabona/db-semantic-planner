@@ -143,7 +143,13 @@ export function withSqliteReadOptions(
 			const target = result.targets[index];
 			if (!target || 'range' in target)
 				throw new Error('Missing SQLite column read options.');
-			if (!target.requestedRead) return output;
+			if (
+				!target.requestedRead ||
+				(output.computed === 'scalar' &&
+					output.js &&
+					target.requestedRead.option !== 'written')
+			)
+				return output;
 			const type = classifySqliteColumn(output.column);
 			if (
 				(output.computed === 'aggregate' ||

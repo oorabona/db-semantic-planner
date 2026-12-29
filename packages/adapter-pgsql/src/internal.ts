@@ -23,6 +23,7 @@ export { compileCteQueryEnvelope } from './adapter-compiler-recursive.js';
 export {
 	batchValuesElementType,
 	compileSelect,
+	deduplicateRootProjection,
 } from './adapter-compiler-select.js';
 export { defaultFkDerivation } from './assert-field.js';
 export {

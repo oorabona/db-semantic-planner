@@ -4,6 +4,7 @@ import {
 	type CompilerDialect,
 	deparseSqlite,
 	funcCall,
+	integerNode,
 	notExpr,
 	queryLocal,
 	selectStmt,
@@ -45,6 +46,7 @@ import {
 type Node = Parameters<CompilerDialect['render']>[0];
 
 const unicodeLowerName = 'dbsp_unicode_lower';
+const scalarCardinalityError = 'dbsp_many_rows';
 export const sqliteDecimalAtScale = 'dbsp_decimal_at_scale';
 export const sqliteInt32Result = 'dbsp_int32_result';
 export const sqliteBatchAssignment = 'dbsp_batch_assignment';
@@ -59,6 +61,14 @@ export const sqliteJsonbFunctions = {
 
 export function registerSqliteReadFunctions(database: DatabaseSync): void {
 	const functions = {
+		[scalarCardinalityError]: () => {
+			throw Object.assign(
+				new Error(
+					'The scalar subquery returned more than one row. Filter it to one row, or use limit(1) with an order.',
+				),
+				{ code: '21000' },
+			);
+		},
 		[unicodeLowerName]: (value: unknown) => {
 			if (value === null) return null;
 			if (typeof value !== 'string')
@@ -293,7 +303,80 @@ function typedIncludeCell(value: Node, storage: string, encoded: Node): Node {
 	};
 }
 
+const lowerScalarSubquery: NonNullable<
+	CompilerDialect['lowerScalarSubquery']
+> = (statement, intent) => {
+	if (
+		intent.select?.type === 'aggregate' ||
+		intent.limit === 0 ||
+		intent.limit === 1
+	)
+		return statement;
+	const targets =
+		'SelectStmt' in statement ? statement.SelectStmt.targetList : undefined;
+	const node = targets?.length === 1 ? targets[0] : undefined;
+	const target = node && 'ResTarget' in node ? node.ResTarget : undefined;
+	const field =
+		target?.val && 'ColumnRef' in target.val
+			? target.val.ColumnRef.fields?.at(-1)
+			: undefined;
+	const name =
+		target?.name ??
+		(field && 'String' in field ? field.String.sval : undefined);
+	if (!name)
+		throw new Error('A SQLite scalar body must select one named column.');
+
+	const value = sqlColumnRef(queryLocal(name));
+	const cardinality =
+		foldSqliteIdentifier(name) === '__dbsp_scalar_count'
+			? '__dbsp_scalar_count_1'
+			: '__dbsp_scalar_count';
+	const capped = selectStmt({
+		targetList: [sqlResTarget(value)],
+		from: [{ RangeSubselect: { subquery: statement } }],
+		limit: integerNode(2),
+	});
+	const counted = selectStmt({
+		targetList: [
+			sqlResTarget(value),
+			sqlResTarget(
+				{
+					FuncCall: {
+						funcname: [{ String: { sval: 'count' } }],
+						agg_star: true,
+						over: {},
+					},
+				},
+				queryLocal(cardinality),
+			),
+		],
+		from: [{ RangeSubselect: { subquery: capped } }],
+	});
+	return selectStmt({
+		targetList: [sqlResTarget(value)],
+		from: [{ RangeSubselect: { subquery: counted } }],
+		where: {
+			CaseExpr: {
+				args: [
+					{
+						CaseWhen: {
+							expr: binaryExpr(
+								'>',
+								sqlColumnRef(queryLocal(cardinality)),
+								integerNode(1),
+							),
+							result: funcCall(scalarCardinalityError),
+						},
+					},
+				],
+				defresult: integerNode(1),
+			},
+		},
+	});
+};
+
 export const sqliteCompilerDialect: CompilerDialect = {
+	lowerScalarSubquery,
 	render: deparseSqlite,
 	foldIdentifier: foldSqliteIdentifier,
 	includeJson: {

@@ -19,6 +19,7 @@ import {
 	gt,
 	gte,
 	inSubquery,
+	isNull,
 	literal,
 	manyToMany,
 	max,
@@ -4035,6 +4036,58 @@ test.each(['direct', 'worker'] as const)(
 			]);
 			expect(await statement).toStrictEqual({ total: 500000500000n });
 			expect(first).toBe(mode === 'worker' ? 'timer' : 'statement');
+		} finally {
+			await fixture.dispose();
+		}
+	},
+);
+
+test.each(['direct', 'worker'] as const)(
+	'releases a %s stream when a later scalar subquery returns two NULL rows',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) =>
+			database.exec(`
+			CREATE TABLE departments(id INTEGER PRIMARY KEY);
+			CREATE TABLE employees(id INTEGER PRIMARY KEY, dep INT, slot INT, score INT, UNIQUE (dep, slot));
+			INSERT INTO departments VALUES (1), (2);
+			INSERT INTO employees VALUES (1, 1, NULL, 7), (2, 2, NULL, NULL), (3, 2, NULL, NULL);
+		`),
+		);
+		try {
+			const orm = createOrm({
+				schema: schema({
+					departments: { id: { type: 'integer', primaryKey: true } },
+					employees: {
+						id: 'integer',
+						dep: 'integer',
+						slot: { type: 'integer', nullable: true },
+						score: { type: 'integer', nullable: true },
+					},
+				}),
+				adapter: fixture.adapter,
+			});
+			const score = subquery('employees')
+				.select('score')
+				.where(eq('dep', outerRef('id')))
+				.where(isNull('slot'))
+				.asExpr('score');
+			const query = orm
+				.select('departments')
+				.columns(['id', score])
+				.orderBy('id');
+			const stream = query.stream({ chunkSize: 1 });
+			try {
+				expect(await stream.next()).toStrictEqual({
+					done: false,
+					value: { id: 1, score: 7 },
+				});
+				await expect(stream.next()).rejects.toMatchObject({ code: '21000' });
+				expect(
+					await orm.select('departments').columns(['id']).orderBy('id').all(),
+				).toStrictEqual([{ id: 1 }, { id: 2 }]);
+			} finally {
+				await stream.return?.();
+			}
 		} finally {
 			await fixture.dispose();
 		}
