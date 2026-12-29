@@ -1751,6 +1751,12 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				await submit('!SELECT 99 AS second, 10 + 423 AS scoped\u00a0');
 				await waitForText('second | scoped\\u00a0');
 				await waitForText('433');
+				await submit('!SELECT 1 AS "last, first", 2 AS id WHERE 0');
+				await waitForText('Columns: "last, first", id');
+				await submit(
+					'\x1b[200~# first line\r!SELECT 4100 + 15 AS recovered\x1b[201~',
+				);
+				await waitForText('4115');
 				await submit('\x1b[200~.sql\nSELECT 112000 + 23\x1b[201~');
 				await waitForText('Submit SQLite terminal commands one at a time.');
 				expect(output).not.toContain('112023');
@@ -1801,7 +1807,7 @@ describe('SQLite NQL batches in dbsp repl', () => {
 					'Waiting for the current statement. Press Ctrl-C again to stop now.',
 				);
 				expect(terminal.exitCode).toBeNull();
-				terminal.stdin.write('\x03');
+				terminal.stdin.write('x\x03');
 				await waitForText('Terminal input mode restored');
 				await vi.waitFor(
 					() => expect(terminal.exitCode, output.slice(-8000)).toBe(130),

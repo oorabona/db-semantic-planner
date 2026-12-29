@@ -87,6 +87,7 @@ export function EnhancedTextInput({
 	isDisabled = false,
 	isFocused = true,
 }: EnhancedTextInputProps) {
+	const sqliteEditor = isRawSqlInput !== undefined;
 	const [internalValue, setInternalValue] = useState(defaultValue);
 	const [cursorOffset, setCursor] = useState(defaultValue.length);
 
@@ -132,13 +133,13 @@ export function EnhancedTextInput({
 
 	// Reset when defaultValue changes (for history navigation)
 	useEffect(() => {
-		if (controlledValue === undefined) {
+		if (controlledValue === undefined && !sqliteEditor) {
 			setInternalValue(defaultValue);
 			setCursor(defaultValue.length);
 			valueRef.current = defaultValue;
 			cursorRef.current = defaultValue.length;
 		}
-	}, [defaultValue, controlledValue]);
+	}, [defaultValue, controlledValue, sqliteEditor]);
 
 	const updateValue = (newValue: string, newCursor?: number) => {
 		const nc = newCursor ?? newValue.length;
@@ -157,7 +158,7 @@ export function EnhancedTextInput({
 		const val = valueRef.current;
 		const cur = cursorRef.current;
 		const fullText = val.slice(0, cur) + input + val.slice(cur);
-		if (!/[\n\r]/.test(input) || isRawSqlInput !== undefined) {
+		if (!/[\n\r]/.test(input) || sqliteEditor) {
 			updateValue(fullText, cur + input.length);
 			return;
 		}
@@ -172,7 +173,7 @@ export function EnhancedTextInput({
 	};
 
 	usePaste(insertInput, {
-		isActive: isRawSqlInput !== undefined && isFocused && !isDisabled,
+		isActive: sqliteEditor && isFocused && !isDisabled,
 	});
 
 	useInput(
@@ -200,7 +201,7 @@ export function EnhancedTextInput({
 				// Normal Enter → submit, then reset refs immediately so next
 				// pasted line starts fresh (before React re-renders)
 				const submitted = val;
-				if (isRawSqlInput !== undefined) updateValue('', 0);
+				if (sqliteEditor) updateValue('', 0);
 				else {
 					valueRef.current = '';
 					cursorRef.current = 0;
@@ -364,9 +365,14 @@ export function EnhancedTextInput({
 
 	// Escape the display only, including the text before the cursor.
 	const display = (input: string) =>
-		isRawSqlInput === undefined
+		!sqliteEditor
 			? input
-			: terminalText(input.replaceAll('\r', '\\r').replaceAll('\t', '\\t'));
+			: terminalText(
+					input
+						.replaceAll('\\', '\\\\')
+						.replaceAll('\r', '\\r')
+						.replaceAll('\t', '\\t'),
+				);
 	const value = display(inputValue);
 	const cursor = display(inputValue.slice(0, cursorOffset)).length;
 	// Render the input with cursor (supports multiline)

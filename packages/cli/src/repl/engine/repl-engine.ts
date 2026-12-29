@@ -16,6 +16,7 @@ import {
 } from '../../config.js';
 import {
 	dropLeadingComments,
+	dropLeadingSqliteComments,
 	NO_LINE,
 	trimSqliteSql,
 	unfinishedStatementError,
@@ -283,7 +284,9 @@ export class ReplEngine {
 	 */
 	async submit(input: string): Promise<void> {
 		const trim = this.sqlite ? trimSqliteSql : undefined;
-		const statement = dropLeadingComments(input, trim);
+		const statement = this.sqlite
+			? dropLeadingSqliteComments(input)
+			: dropLeadingComments(input);
 		if (!statement) return;
 		if (this.sqlite) {
 			await this.init();

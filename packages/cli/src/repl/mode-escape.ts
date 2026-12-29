@@ -7,7 +7,7 @@
  */
 
 import { NqlLexer } from '@dbsp/nql';
-import { dropLeadingComments, trimSqliteSql } from './batch-internals.js';
+import { dropLeadingSqliteComments, trimSqliteSql } from './batch-internals.js';
 import type { QueryMode } from './types.js';
 
 export interface ModeEscapeResult {
@@ -47,7 +47,7 @@ export function parseInputMode(
 }
 
 export function isRawSqlInput(input: string, mode: QueryMode): boolean {
-	const statement = dropLeadingComments(input, trimSqliteSql);
+	const statement = dropLeadingSqliteComments(input);
 	return (
 		!!statement &&
 		!statement.startsWith('.') &&

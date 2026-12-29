@@ -36,21 +36,30 @@ function joinContinuation(pending: string, line: string): string {
  * Remove the blank lines and the `#` lines that precede a statement.
  * The result is empty when the text holds nothing else.
  */
-export function dropLeadingComments(
-	text: string,
-	trim = (value: string) => value.trim(),
-): string {
-	const lines = trim(text).split('\n');
+export function dropLeadingComments(text: string): string {
+	const lines = text.trim().split('\n');
 	const first = lines.findIndex((line) => {
-		const trimmed = trim(line);
+		const trimmed = line.trim();
 		return trimmed !== '' && !trimmed.startsWith('#');
 	});
-	return first === -1 ? '' : trim(lines.slice(first).join('\n'));
+	return first === -1 ? '' : lines.slice(first).join('\n').trim();
 }
 
 /** SQLite can use other Unicode space characters inside unquoted identifiers. */
 export function trimSqliteSql(sql: string): string {
-	return sql.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+	const whitespace = '\t\n\f\r ';
+	let start = 0;
+	let end = sql.length;
+	while (start < end && whitespace.includes(sql.charAt(start))) start++;
+	while (end > start && whitespace.includes(sql.charAt(end - 1))) end--;
+	return sql.slice(start, end);
+}
+
+/** Skip REPL comment lines without changing line endings inside native SQL. */
+export function dropLeadingSqliteComments(sql: string): string {
+	const statement = trimSqliteSql(sql);
+	const comments = /(?:#[^\r\n]*(?:\r\n|[\r\n]|$)[\t\n\f\r ]*)*/y;
+	return statement.slice(comments.exec(statement)?.[0].length ?? 0);
 }
 
 /** Whether the statement ends the batch. */

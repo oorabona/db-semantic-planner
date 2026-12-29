@@ -134,7 +134,14 @@ export function ExecutionResultDisplay({
 				</Text>
 				{result.dialect === 'sqlite' && result.columns.length > 0 && (
 					<Text color="gray">
-						Columns: {result.columns.map(sqliteCellText).join(', ')}
+						Columns:{' '}
+						{result.columns
+							.map((name) =>
+								!name || /[",]/.test(name)
+									? JSON.stringify(sqliteCellText(name))
+									: sqliteCellText(name),
+							)
+							.join(', ')}
 					</Text>
 				)}
 			</Box>

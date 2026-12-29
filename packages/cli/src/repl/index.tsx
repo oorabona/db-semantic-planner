@@ -261,15 +261,12 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 		}
 	};
 	useInput((inputChar, key) => {
-		const groupedInterrupts =
-			sqlite &&
-			inputChar.length > 1 &&
-			Array.from(inputChar).every((character) => character === '\x03');
-		if ((key.ctrl && inputChar === 'c') || groupedInterrupts) {
+		const embeddedInterrupts = sqlite ? inputChar.split('\x03').length - 1 : 0;
+		if ((key.ctrl && inputChar === 'c') || embeddedInterrupts > 0) {
 			const waitingAfterFirst =
 				exitState.current === 'open' && isProcessingRef.current;
 			interrupt();
-			if (groupedInterrupts && waitingAfterFirst) interrupt();
+			if (embeddedInterrupts > 1 && waitingAfterFirst) interrupt();
 			return;
 		}
 		// Escape closes panel
