@@ -9,6 +9,7 @@ import type {
 	SqliteRequest,
 } from './driver.js';
 import { readDriverError } from './driver-errors.js';
+import { isWellFormedText } from './values/json.js';
 
 interface PendingCall {
 	readonly command: SqliteCommand;
@@ -32,6 +33,21 @@ function ownedDatabasePath(path: string): string {
 	const directory = process.cwd();
 	// Let SQLite and the filesystem resolve symlinks before parent segments.
 	return (directory.endsWith('/') ? directory : `${directory}/`) + path;
+}
+
+function ownedExtensionPaths(paths: readonly string[]): readonly string[] {
+	if (!Array.isArray(paths))
+		throw new TypeError('SQLite extensions must be a list of library paths.');
+	return Array.from(paths, (path: unknown) => {
+		if (
+			typeof path !== 'string' ||
+			!isWellFormedText(path) ||
+			!isAbsolute(path) ||
+			(process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(path))
+		)
+			throw new TypeError('Use absolute local paths for SQLite extensions.');
+		return path;
+	});
 }
 
 function pendingOutcome(
@@ -65,14 +81,15 @@ export class SqliteWorkerPort implements SqlitePort {
 	private closing = false;
 	failure: Error | undefined;
 
-	constructor(path: string) {
+	constructor(path: string, extensions: readonly string[] = []) {
 		const database = ownedDatabasePath(path);
+		const libraries = ownedExtensionPaths(extensions);
 		let worker: Worker;
 		try {
 			// A file worker cannot inherit flags such as --input-type=module.
 			worker = new Worker(workerUrl, {
 				execArgv: [],
-				workerData: { path: database },
+				workerData: { path: database, libraries },
 			});
 		} catch (error) {
 			this.ended = Promise.resolve();

@@ -28,6 +28,7 @@ export {
 	type SqliteMigrationLoss,
 } from './schema/migration-types.js';
 export type { SqliteSchemaOptions } from './schema/sql.js';
+export { cosineDistance, l2Distance, rawDistance } from './vector-distance.js';
 
 /** Open a database that the caller owns and closes. */
 export function openSqliteDatabase(path = ':memory:'): DatabaseSync {
@@ -38,4 +39,5 @@ export {
 	createSqliteAdapter,
 	createSqliteCompileOnlyAdapter,
 	type OwnedSqliteAdapter,
+	type OwnedSqliteAdapterOptions,
 } from './adapter.js';

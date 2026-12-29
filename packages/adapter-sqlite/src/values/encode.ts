@@ -4,6 +4,7 @@ import { classifySqliteColumn, type SqliteColumnType } from './column-type.js';
 import { encodeDecimal } from './decimal.js';
 import { encodeJson, isWellFormedText } from './json.js';
 import { encodeTemporal } from './temporal.js';
+import { encodeSqliteVector } from './vector.js';
 
 export type SqliteValue = null | bigint | number | string | Uint8Array;
 
@@ -132,6 +133,8 @@ function encodeNonNull(
 			return encodeJson(value, type.kind === 'jsonb');
 		case 'list':
 			return encodeList(type.element, value);
+		case 'vector':
+			return encodeSqliteVector(value, type.dimensions);
 		case 'decimal':
 			return encodeDecimal(value, type.precision, type.scale);
 		case 'date':
@@ -153,6 +156,8 @@ const assignmentShapes = {
 	json: 'valid JSON document text or plain JSON data',
 	jsonb: 'valid JSONB document text or plain JSON data',
 	list: 'a dense array of declared elements or null elements',
+	vector:
+		'a dense numeric array of the declared dimension with finite float32 values',
 	decimal: 'finite decimal text, bigint or a finite number within range',
 	date: 'a valid Date or YYYY-MM-DD text',
 	time: 'valid ISO clock text with up to six fractional digits',

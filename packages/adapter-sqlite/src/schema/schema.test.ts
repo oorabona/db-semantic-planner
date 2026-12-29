@@ -28,6 +28,79 @@ const inferredForeignKeySchema = schema({
 	memos: { employeeId: ref('employees', { inverse: 'memo', unique: true }) },
 });
 
+it('round-trips the SQLite vector declaration, length guard and static defaults', async (test) => {
+	const database = open(test);
+	const declare = (value: unknown) =>
+		schema({
+			vectors: {
+				id: { type: 'integer', primaryKey: true },
+				embedding: {
+					type: 'json',
+					dbType: 'vector(2)',
+					nullable: true,
+					default: value,
+				},
+			},
+		});
+	const definition = declare([0.123456789, -0.5]);
+	expect(generateDDL(definition.model)).toStrictEqual([
+		[
+			'CREATE TABLE "main"."vectors" (',
+			'  "id" INT NOT NULL,',
+			`  "embedding" vector_blob(2) DEFAULT X'ead6fc3d000000bf',`,
+			'  PRIMARY KEY ("id"),',
+			`  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),`,
+			`  CONSTRAINT "dbsp_embedding_type" CHECK ("embedding" IS NULL OR (typeof("embedding") = 'blob' AND length("embedding") = 8))`,
+			');',
+		].join('\n'),
+	]);
+	await migrateSqlite(database, { schema: definition });
+	const observed = introspect(database);
+	expect(observed.tables.get('vectors')?.columns[1]).toMatchObject({
+		name: 'embedding',
+		type: 'json',
+		originalDbType: 'vector(2)',
+		nullable: true,
+	});
+	expect(compareSchemata(definition.model, observed)).toMatchObject({
+		changes: [],
+		refusals: [],
+	});
+	expect(
+		generateDDL(declare({ sql: "X'EAD6FC3D000000BF'" }).model),
+	).toStrictEqual(generateDDL(definition.model));
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	expect(
+		await orm
+			.insert('vectors')
+			.values([{ id: 1 }, { id: 2, embedding: null }])
+			.returning(['id', 'embedding'])
+			.execute(),
+	).toStrictEqual([
+		{ id: 1, embedding: [0.12345679104328156, -0.5] },
+		{ id: 2, embedding: null },
+	]);
+	const storage = database
+		.prepare(
+			'SELECT typeof(embedding) AS storage, hex(embedding) AS bytes FROM vectors WHERE id = 1',
+		)
+		.get();
+	expect(storage).toEqual({ storage: 'blob', bytes: 'EAD6FC3D000000BF' });
+	const insert = database.prepare('INSERT INTO vectors VALUES (3, ?)');
+	for (const value of ['12345678', Buffer.from('0000803f', 'hex')])
+		expect(() => insert.run(value)).toThrow('dbsp_embedding_type');
+	expect(() => generateDDL(declare({ sql: 'zeroblob(4)' }).model)).toThrow(
+		'fixed vector default',
+	);
+	expect(() => generateDDL(declare([1]).model)).toThrow('vector(2) assignment');
+	expect(generateDDL(declare(null).model)[0]).toContain(
+		'vector_blob(2) DEFAULT NULL',
+	);
+});
+
 it.each([null, { sql: 'NULL' }] as const)(
 	'refuses a NULL enum default on a nonnullable column (%j)',
 	async (defaultValue) => {
@@ -455,6 +528,13 @@ it('runs the FTS5 README example using the package exports', () => {
 		ids: [3, 1],
 		total: 2,
 	});
+});
+
+it('runs the vector distance README example using the package exports', () => {
+	expect(runReadmeExample('Search by vector distance')).toStrictEqual([
+		{ id: 1, distance: 0 },
+		{ id: 2, distance: 1 },
+	]);
 });
 
 it('runs the JSONB and DISTINCT ON README example using the package exports', () => {

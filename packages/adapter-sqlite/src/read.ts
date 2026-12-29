@@ -30,6 +30,7 @@ import {
 import { encodeSqliteValue, type SqliteValue } from './values/encode.js';
 import { sqliteEnumType, withSqliteEnum } from './values/enum.js';
 import { decodeSqliteJson, isWellFormedText } from './values/json.js';
+import { decodeSqliteVector } from './values/vector.js';
 
 type NamedOutput = {
 	readonly kind: 'value';
@@ -52,6 +53,7 @@ export type SqliteReadOutput =
 				| 'scalar'
 				| 'expression'
 				| 'fts5'
+				| 'vectorDistance'
 				| 'window';
 	  });
 
@@ -108,13 +110,17 @@ interface SqliteOutputLayout<
 	readonly wildcardPrivatePrefix?: number;
 	readonly originalWildcardNames?: true;
 	readonly publicProjectionSql?: string;
-	readonly fts5Aliases?: readonly string[];
+	readonly scoreAliases?: readonly {
+		name: string;
+		label: 'FTS5 score' | 'vector distance';
+	}[];
 }
 
 export type SqliteReadProjection = SqliteOutputLayout<
 	ColumnIR,
 	Extract<SqliteReadOutput, NamedOutput>
 > & {
+	readonly usesVectorDistances?: true;
 	readonly cursor?: {
 		readonly keys: readonly Pick<CursorOrder, 'slot' | 'declaration'>[];
 		readonly lookahead: number;
@@ -179,7 +185,7 @@ export function sqliteWildcardGuard(
 		wildcardPrivatePrefix,
 		originalWildcardNames,
 		publicProjectionSql,
-		fts5Aliases,
+		scoreAliases,
 	} = projection;
 	return {
 		table: {
@@ -199,7 +205,7 @@ export function sqliteWildcardGuard(
 		...(wildcardPrivatePrefix === undefined ? {} : { wildcardPrivatePrefix }),
 		...(originalWildcardNames && { originalWildcardNames }),
 		...(publicProjectionSql === undefined ? {} : { publicProjectionSql }),
-		...(fts5Aliases && { fts5Aliases }),
+		...(scoreAliases && { scoreAliases }),
 	};
 }
 
@@ -308,6 +314,8 @@ function readValue(
 		case 'bytes':
 			if (!(value instanceof Uint8Array)) return fail();
 			return Buffer.from(value);
+		case 'vector':
+			return decodeSqliteVector(value, type.dimensions) ?? fail();
 	}
 	if (typeof value !== 'string' || !isWellFormedText(value)) return fail();
 	try {
@@ -358,7 +366,10 @@ function includeStorageValue(value: unknown, type: SqliteColumnType): unknown {
 		Number.isSafeInteger(value)
 	)
 		return BigInt(value);
-	if (type.kind === 'bytes' && typeof value === 'string')
+	if (
+		(type.kind === 'bytes' || type.kind === 'vector') &&
+		typeof value === 'string'
+	)
 		return Buffer.from(value, 'hex');
 	return value;
 }
@@ -440,7 +451,7 @@ function sqliteOutputs<
 		privatePrefix = 0,
 		wildcardPrivatePrefix = 0,
 		originalWildcardNames,
-		fts5Aliases,
+		scoreAliases,
 	}: SqliteOutputLayout<Column, Named>,
 ) {
 	const origins = physical.slice(privatePrefix);
@@ -508,13 +519,13 @@ function sqliteOutputs<
 			);
 		names.add(output);
 	}
-	for (const alias of fts5Aliases ?? []) {
+	for (const { name, label } of scoreAliases ?? []) {
 		if (
-			resolved.filter(({ output }) => foldSqliteIdentifier(output) === alias)
+			resolved.filter(({ output }) => foldSqliteIdentifier(output) === name)
 				.length > 1
 		)
 			throw new Error(
-				`Duplicate SQLite FTS5 score output "${alias}". Use a distinct output alias for the FTS5 score.`,
+				`Duplicate SQLite ${label} output "${name}". Use a distinct output alias for the ${label}.`,
 			);
 	}
 	return resolved;
@@ -614,6 +625,7 @@ export function sqliteRowDecoder<T>(
 		included: 'included' in item ? item.included : undefined,
 		type: item.column && classifySqliteColumn(item.column),
 		windowOutput: 'computed' in item && item.computed === 'window',
+		vectorDistance: 'computed' in item && item.computed === 'vectorDistance',
 	}));
 	const slot = (index: number) =>
 		index + prefix + (index >= wildcard ? wildcardPrivatePrefix : 0);
@@ -636,10 +648,26 @@ export function sqliteRowDecoder<T>(
 		const result = Object.fromEntries(
 			decoders.map(
 				(
-					{ column, js, type, output, sourceTable, included, windowOutput },
+					{
+						column,
+						js,
+						type,
+						output,
+						sourceTable,
+						included,
+						windowOutput,
+						vectorDistance,
+					},
 					index,
 				) => {
 					const value: unknown = row[slot(index)];
+					if (vectorDistance) {
+						if (value !== null && typeof value !== 'number')
+							throw new TypeError(
+								`Invalid SQLite vector distance output "${output}".`,
+							);
+						return [output, value];
+					}
 					if (included) {
 						if (typeof value !== 'string')
 							throw new TypeError(`Invalid SQLite include output "${output}".`);

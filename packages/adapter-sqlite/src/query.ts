@@ -165,6 +165,11 @@ import {
 	sqliteEnumType,
 } from './values/enum.js';
 import { isWellFormedText } from './values/json.js';
+import {
+	isVectorDistanceFunction,
+	lowerVectorDistance,
+	type VectorColumnResolver,
+} from './vector-distance.js';
 import { checkSqliteReadWindows, lowerSqliteWindow } from './window-read.js';
 
 const sqlitePredicateComparison = {
@@ -294,6 +299,11 @@ export function checkComparison(
 	const { kind } = classifySqliteColumn(column);
 	if (kind === 'json' || kind === 'jsonb') refuseJsonDocumentComparison();
 	if (kind === 'list') refuseListPredicate();
+	if (kind === 'vector')
+		deferredRead(
+			`Comparison or ordering of vector column "${column.name}"`,
+			'Use a scalar column for comparison or a vector distance to order rows.',
+		);
 	if (kind === 'decimal') {
 		deferredRead(
 			`Comparison or ordering of decimal column "${column.name}"`,
@@ -804,6 +814,14 @@ function checkCondition(
 			)
 				return;
 			const { comparison, expression } = condition;
+			if (
+				expression.kind === 'call' &&
+				isVectorDistanceFunction(expression.name)
+			)
+				deferredRead(
+					'Vector distance in this filter',
+					'Project or order by the distance in a standalone typed read.',
+				);
 			if (expression.kind === 'call' && expression.name === fts5MatchFunction) {
 				if (!comparison && subqueries?.fts5Read && subqueries.depth === 0)
 					return;
@@ -1183,7 +1201,7 @@ function checkCondition(
 			}
 			sqliteJsonbOperand(condition.value.value);
 			return;
-		case 'range':
+		case 'range': {
 			if (condition.operator === 'between') {
 				const value =
 					condition.value.kind === 'parameter' && condition.value.value;
@@ -1219,10 +1237,10 @@ function checkCondition(
 				checkComparison(declaration, false);
 				return;
 			}
-			if (
-				condition.left.range.id === rootId &&
-				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
-			) {
+			const membershipColumn = resolveColumn(condition.left);
+			const membershipType = classifySqliteColumn(membershipColumn).kind;
+			if (membershipType === 'vector') checkComparison(membershipColumn, false);
+			if (condition.left.range.id === rootId && membershipType === 'list') {
 				if (
 					typedPredicates &&
 					condition.operandRole === 'array' &&
@@ -1233,6 +1251,7 @@ function checkCondition(
 				refuseListPredicate();
 			}
 			break;
+		}
 		case 'jsonExists':
 			if (!typedPredicates)
 				deferredRead('JSONB key existence in this mutation');
@@ -1778,6 +1797,18 @@ function jsonOutputType(
 	}
 }
 
+type SqliteScore = {
+	readonly node: SqlNode;
+	readonly kind: 'fts5' | 'vectorDistance';
+	readonly defaultAlias: string;
+};
+
+function scoreLabel(
+	kind: SqliteScore['kind'],
+): 'FTS5 score' | 'vector distance' {
+	return kind === 'fts5' ? 'FTS5 score' : 'vector distance';
+}
+
 function prepareReadTargets(
 	statement: SelectStatement,
 	column: ColumnLookup,
@@ -1792,15 +1823,15 @@ function prepareReadTargets(
 	checkGrouped?: CheckGrouped,
 	includeOutputs?: ReadonlyMap<string, NamedReadOutput>,
 	literalScope?: 'ordinary' | 'recursive',
-	fts5Score?: (node: SqlNode | undefined) => SqlNode | undefined,
+	lowerScore?: (node: SqlNode | undefined) => SqliteScore | undefined,
 ) {
 	const outputs: SqliteReadOutput[] = [];
 	const targetList = (statement.targetList ?? []).map((target) => {
 		if (!('ResTarget' in target)) return deferredRead('Computed projection');
 		const item = target.ResTarget;
-		const score = fts5Score?.(item.val);
+		const score = lowerScore?.(item.val);
 		if (score) {
-			const output = item.name ?? 'score';
+			const output = item.name ?? score.defaultAlias;
 			outputs.push({
 				kind: 'value',
 				output,
@@ -1810,9 +1841,9 @@ function prepareReadTargets(
 					originalDbType: 'double precision',
 					nullable: true,
 				},
-				computed: 'fts5',
+				computed: score.kind,
 			});
-			return { ResTarget: { ...item, name: output, val: score } };
+			return { ResTarget: { ...item, name: output, val: score.node } };
 		}
 		const includeOutput = item.name && includeOutputs?.get(item.name);
 		if (includeOutput) {
@@ -2071,7 +2102,7 @@ function lowerReadOrdering(
 	checkGrouped?: CheckGrouped,
 	cursorOrder?: readonly CursorOrder[],
 	rankSources?: RankedReadSources,
-	fts5Score?: (node: SqlNode | undefined) => SqlNode | undefined,
+	lowerScore?: (node: SqlNode | undefined) => SqliteScore | undefined,
 ) {
 	const { table, outputs } = projection;
 	const knownOutputs = outputs.flatMap((item) =>
@@ -2086,7 +2117,8 @@ function lowerReadOrdering(
 			(kind === 'decimal' ||
 				kind === 'json' ||
 				kind === 'jsonb' ||
-				kind === 'list')
+				kind === 'list' ||
+				kind === 'vector')
 		) {
 			deferredRead(`DISTINCT on ${kind} output "${item.output}"`);
 		}
@@ -2147,14 +2179,17 @@ function lowerReadOrdering(
 		if (cursorKey)
 			checkSqliteCursorSource(sourceNode, cursorKey, rootQualifier);
 		const output = outputs[aliasIndex];
-		if (output?.kind === 'value' && output.computed === 'fts5') {
+		if (
+			output?.kind === 'value' &&
+			(output.computed === 'fts5' || output.computed === 'vectorDistance')
+		) {
 			checkComputedOrdering();
 			return order(sort, output.column);
 		}
-		const score = fts5Score?.(sort.node);
+		const score = lowerScore?.(sort.node);
 		if (score) {
 			checkComputedOrdering();
-			return { SortBy: { ...sort, node: score } };
+			return { SortBy: { ...sort, node: score.node } };
 		}
 		if (reference?.source) {
 			const source = reference.source;
@@ -2319,6 +2354,7 @@ function requireSqliteDistinctOnKey(declaration: ColumnIR): void {
 		type.kind === 'json' ||
 		type.kind === 'jsonb' ||
 		type.kind === 'list' ||
+		type.kind === 'vector' ||
 		(type.kind === 'decimal' && type.scale === undefined)
 	) {
 		throw new InvalidOperationError(
@@ -2597,6 +2633,7 @@ function prepareSqliteRead(
 		decimalWhere = decimalReads,
 		ordinaryRead = false,
 		fts5Read = false,
+		vectorRead = false,
 		expandReceiverWildcard = false,
 		rankedComposition,
 		recursiveArm,
@@ -2606,6 +2643,7 @@ function prepareSqliteRead(
 		readonly decimalWhere?: boolean;
 		readonly ordinaryRead?: boolean;
 		readonly fts5Read?: boolean;
+		readonly vectorRead?: boolean;
 		readonly expandReceiverWildcard?: boolean;
 		readonly rankedComposition?: 'withCte' | 'unionAll';
 		readonly recursiveArm?: RecursiveArm;
@@ -2617,14 +2655,25 @@ function prepareSqliteRead(
 		intent,
 		statementRead,
 		fts5Read,
+		vectorRead,
 	);
 	const targetIntent = plan.executableIntent ?? intent;
 	const windows =
 		targetIntent.select === intent.select
 			? authoredWindows
-			: checkSqliteReadWindows(targetIntent, statementRead, fts5Read);
+			: checkSqliteReadWindows(
+					targetIntent,
+					statementRead,
+					fts5Read,
+					vectorRead,
+				);
 	// Execution includes predicates introduced by planning, such as default filters.
-	const fts5Predicate = checkSqliteExpressions(execution, false, fts5Read);
+	const fts5Predicate = checkSqliteExpressions(
+		execution,
+		false,
+		fts5Read,
+		vectorRead,
+	);
 	const batchBindings = new Map<ResolvedRange['id'], ReadBinding>();
 	for (const join of execution?.joins ?? []) {
 		if (join.kind !== 'values') continue;
@@ -2787,6 +2836,30 @@ function prepareSqliteRead(
 					return { field: column.name, qualifier: operand.range.alias };
 				}
 			: undefined;
+	const resolveVectorColumn: VectorColumnResolver | undefined = vectorRead
+		? (field, qualifier, helper) => {
+				const range = ranges.get(
+					foldSqliteIdentifier(qualifier ?? rootQualifier),
+				);
+				if (range?.source !== 'declared')
+					throw new InvalidOperationError(
+						helper,
+						'Use a visible declared vector column.',
+					);
+				const column = resolveColumn({ kind: 'column', range, column: field });
+				const type = classifySqliteColumn(column);
+				if (type.kind !== 'vector')
+					throw new InvalidOperationError(
+						helper,
+						'Use a visible declared vector column.',
+					);
+				return {
+					field: column.name,
+					qualifier: range.alias,
+					dimensions: type.dimensions,
+				};
+			}
+		: undefined;
 	if (rankOperation) checkSqliteRankedProjection(intent);
 	const rankSources: RankedReadSources | undefined = generalDistinctOn
 		? {
@@ -2910,7 +2983,8 @@ function prepareSqliteRead(
 					((expression.name !== 'avg' &&
 						sqliteAggregateName(expression.name)) ||
 						jsonAssembly(expression.name) ||
-						(fts5Read && expression.name === fts5ScoreFunction))
+						(fts5Read && expression.name === fts5ScoreFunction) ||
+						(vectorRead && isVectorDistanceFunction(expression.name)))
 				) &&
 				jsonExpressionType(expression) === undefined,
 		)
@@ -3000,14 +3074,18 @@ function prepareSqliteRead(
 		},
 		dialect: {
 			...sqliteCompilerDialect,
-			...(fts5Read &&
+			...((fts5Read || vectorRead) &&
 				!aggregateRead &&
 				!intent.distinct &&
 				!distinctOn && {
 					omitCountSortExpression: (expression) =>
 						expression.kind === 'customFn' &&
-						expression.name === fts5ScoreFunction &&
-						expression.args.length === 4 &&
+						((fts5Read &&
+							expression.name === fts5ScoreFunction &&
+							expression.args.length === 4) ||
+							(vectorRead &&
+								isVectorDistanceFunction(expression.name) &&
+								expression.args.length === 2)) &&
 						expression.filter === undefined &&
 						!expression.distinct &&
 						!expression.aggOrderBy?.length,
@@ -3053,7 +3131,7 @@ function prepareSqliteRead(
 						if (kind === 'decimal' && decimalReads)
 							checkDecimalCollation(column);
 						else checkComparison(column, true);
-						if (kind === 'bytes') return;
+						if (kind === 'bytes' || kind === 'vector') return;
 						return {
 							node,
 							encoding: 'scalar',
@@ -3313,17 +3391,33 @@ function prepareSqliteRead(
 								{ allowAggregateOperands: true },
 							)
 						: undefined;
-				const fts5Score =
-					resolveFts5Key &&
-					((node: SqlNode | undefined) => {
-						const score = lowerFts5Score(node, resolveFts5Key, parameters);
-						if (score && aggregateRead)
+				const scoresUsed = { vectorDistances: false };
+				const lowerScore = (
+					node: SqlNode | undefined,
+				): SqliteScore | undefined => {
+					const fts5 =
+						resolveFts5Key && lowerFts5Score(node, resolveFts5Key, parameters);
+					if (fts5) {
+						if (aggregateRead)
 							deferredRead(
 								'FTS5 score in a grouped or aggregate read',
 								'Select or order FTS5 scores in an ungrouped read.',
 							);
-						return score;
-					});
+						return { node: fts5, kind: 'fts5', defaultAlias: 'score' };
+					}
+					const vector =
+						resolveVectorColumn &&
+						lowerVectorDistance(node, resolveVectorColumn, parameters);
+					if (vector) {
+						if (aggregateRead)
+							deferredRead(
+								'Vector distance in a grouped or aggregate read',
+								'Select or order vector distances in an ungrouped read.',
+							);
+						scoresUsed.vectorDistances = true;
+						return { ...vector, kind: 'vectorDistance' };
+					}
+				};
 				const { outputs, targetList } = prepareReadTargets(
 					statement,
 					outputColumn,
@@ -3338,10 +3432,13 @@ function prepareSqliteRead(
 					checkGrouped,
 					includeOutputs,
 					ordinaryRead ? 'ordinary' : recursiveArm ? 'recursive' : undefined,
-					fts5Score,
+					lowerScore,
 				);
 				const scores = outputs.flatMap((output) =>
-					output.kind === 'value' && output.computed === 'fts5' ? [output] : [],
+					output.kind === 'value' &&
+					(output.computed === 'fts5' || output.computed === 'vectorDistance')
+						? [{ output, label: scoreLabel(output.computed) }]
+						: [],
 				);
 				if (
 					scores.length &&
@@ -3350,10 +3447,10 @@ function prepareSqliteRead(
 					)
 				)
 					throw new InvalidOperationError(
-						'fts5Score()',
+						'SQLite score projection',
 						'Use well-formed Unicode output names without NUL.',
 					);
-				for (const score of scores) {
+				for (const { output: score, label } of scores) {
 					const name = foldSqliteIdentifier(score.output);
 					if (
 						outputs.some((other) =>
@@ -3366,8 +3463,8 @@ function prepareSqliteRead(
 						)
 					)
 						throw new InvalidOperationError(
-							'fts5Score()',
-							'Use a distinct output alias for the FTS5 score.',
+							'SQLite score projection',
+							`Use a distinct output alias for the ${label}.`,
 						);
 				}
 				projection = {
@@ -3375,9 +3472,10 @@ function prepareSqliteRead(
 					outputs,
 					...(scores.length &&
 						outputs.some(({ kind }) => kind === 'star') && {
-							fts5Aliases: scores.map(({ output }) =>
-								foldSqliteIdentifier(output),
-							),
+							scoreAliases: scores.map(({ output, label }) => ({
+								name: foldSqliteIdentifier(output.output),
+								label,
+							})),
 						}),
 				};
 				const publicRankOutputs = rankOperation
@@ -3427,8 +3525,10 @@ function prepareSqliteRead(
 						checkGrouped,
 						cursorOrder,
 						rankSources,
-						fts5Score,
+						lowerScore,
 					);
+				if (scoresUsed.vectorDistances)
+					projection = { ...projection, usesVectorDistances: true };
 				const ordinal = binding?.ordinal;
 				if (
 					ordinal &&
@@ -3512,6 +3612,7 @@ function prepareSqliteRead(
 					};
 					projection = {
 						table,
+						...(scoresUsed.vectorDistances && { usesVectorDistances: true }),
 						outputs: [
 							{
 								kind: 'value',
@@ -3587,6 +3688,12 @@ export function compileSqliteRead<T>(
 				{
 					ordinaryRead: ordinaryRead && read === plan,
 					fts5Read: ordinaryRead && read === plan && !named && !composedRank,
+					vectorRead:
+						ordinaryRead &&
+						read === plan &&
+						!named &&
+						!composedRank &&
+						!cursorRead,
 					expandReceiverWildcard: named !== undefined,
 					...(composedRank &&
 						read === plan && { rankedComposition: 'unionAll' }),
@@ -4137,6 +4244,8 @@ export function sqliteMutationCompiler(
 		},
 		compilerDialect: {
 			...sqliteCompilerDialect,
+			encodesAssignment: (column) =>
+				classifySqliteColumn(column).kind === 'vector',
 			...(typedPredicates && {
 				encodeComparison: sqlitePredicateComparison,
 				recordResolvedColumn: resolvedColumns.record,

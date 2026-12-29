@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { constants, DatabaseSync } from 'node:sqlite';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
@@ -36,12 +36,14 @@ import {
 	subquery,
 	sum,
 } from '@dbsp/core';
+import { getLoadablePath } from 'sqlite-vec';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import {
 	createSqliteAdapter,
 	generateDDL,
 	openSqliteDatabase,
 } from './index.js';
+import { openNativeDatabase } from './native-open.js';
 import { assertNativeStreamClose } from './native-stream.js';
 import * as statementExecutor from './statement.js';
 
@@ -50,6 +52,148 @@ const employees = schema({
 		id: { type: 'integer', primaryKey: true },
 		name: 'text',
 	},
+});
+
+test('loads SQLite libraries during worker startup and leaves their functions available', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp sqlite vector '));
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+	const supplied = getLoadablePath();
+	const library = join(directory, basename(supplied));
+	copyFileSync(supplied, library);
+	const opened = openNativeDatabase(':memory:', 0, [library]);
+	try {
+		expect(() => opened.loadExtension(library)).toThrow(
+			'extension loading is not allowed',
+		);
+	} finally {
+		opened.close();
+	}
+	const built = await import('@dbsp/adapter-sqlite');
+	const paths = [library];
+	const adapter = built.createSqliteAdapter(
+		join(directory, 'documents.sqlite'),
+		{ extensions: paths },
+	);
+	paths[0] = join(directory, 'unused.sqlite-extension');
+	try {
+		expect(await adapter.executeRaw('SELECT vec_version() AS version')).toEqual(
+			[{ version: 'v0.1.9' }],
+		);
+		await expect(
+			adapter.executeRaw('SELECT load_extension(?)', [library]),
+		).rejects.toThrow('not authorized');
+		expect(
+			await adapter.executeRaw('SELECT vec_length(vec_f32(?)) AS dimensions', [
+				'[1,2]',
+			]),
+		).toEqual([{ dimensions: 2n }]);
+	} finally {
+		await adapter.close();
+	}
+	for (const options of [undefined, { extensions: [] }]) {
+		const ordinary = built.createSqliteAdapter(':memory:', options);
+		try {
+			expect(await ordinary.executeRaw('SELECT 1 AS value')).toEqual([
+				{ value: 1n },
+			]);
+		} finally {
+			await ordinary.close();
+		}
+	}
+	const borrowed = new DatabaseSync(':memory:', { allowExtension: true });
+	try {
+		borrowed.loadExtension(library);
+		borrowed.enableLoadExtension(false);
+		expect(
+			await built
+				.createSqliteAdapter(borrowed)
+				.executeRaw('SELECT vec_version() AS version'),
+		).toEqual([{ version: 'v0.1.9' }]);
+		expect(() =>
+			Reflect.apply(built.createSqliteAdapter, undefined, [
+				borrowed,
+				{ extensions: [library] },
+			]),
+		).toThrow('on the borrowed connection');
+	} finally {
+		borrowed.close();
+	}
+	for (const relativePath of ['', './vec0', 'C:vec0.dll', 'bad\0path'])
+		expect(() =>
+			built.createSqliteAdapter(':memory:', { extensions: [relativePath] }),
+		).toThrow('absolute local paths');
+	if (process.platform === 'win32')
+		expect(() =>
+			built.createSqliteAdapter(':memory:', { extensions: ['\\vec0.dll'] }),
+		).toThrow('absolute local paths');
+});
+
+test('rejects queued writes when a configured SQLite library fails during startup', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-vector-startup-'));
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+	const path = join(directory, 'documents.sqlite');
+	const database = openSqliteDatabase(path);
+	try {
+		database.exec('CREATE TABLE documents (id INTEGER PRIMARY KEY);');
+		const { createSqliteAdapter: openOwned } = await import(
+			'@dbsp/adapter-sqlite'
+		);
+		const missing = join(directory, 'missing-first-library');
+		const failures = [
+			[getLoadablePath(), missing],
+			[missing, join(directory, 'missing-second-library')],
+		];
+		for (const extensions of failures) {
+			const adapter = openOwned(path, { extensions });
+			try {
+				await expect(
+					adapter.executeRaw('INSERT INTO documents VALUES (1)'),
+				).rejects.toThrow('missing-first-library');
+			} finally {
+				await expect(adapter.close()).rejects.toThrow('missing-first-library');
+			}
+		}
+		expect(database.prepare('SELECT id FROM documents').all()).toStrictEqual(
+			[],
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('preserves the cause of missing SQLite vector functions across the worker', async () => {
+	const built = await import('@dbsp/adapter-sqlite');
+	const adapter = built.createSqliteAdapter(':memory:');
+	try {
+		const definition = schema({
+			documents: {
+				id: { type: 'integer', primaryKey: true },
+				embedding: { type: 'json', dbType: 'vector(2)' },
+			},
+		});
+		await built.migrateSqlite(adapter, { schema: definition });
+		const orm = createOrm({ schema: definition, adapter });
+		const read = orm
+			.select('documents')
+			.columns(['id', built.l2Distance('embedding', [1, 0]).as('rank')]);
+		const cause = {
+			code: 'ERR_SQLITE_ERROR',
+			message: 'no such function: vec_distance_l2',
+		};
+		const missing = {
+			message: expect.stringContaining('Load sqlite-vec'),
+			cause,
+		};
+		await expect(read.all()).rejects.toMatchObject(missing);
+		await expect(read.explain()).rejects.toMatchObject(missing);
+		await expect(read.stream().next()).rejects.toMatchObject(missing);
+		await expect(
+			adapter.executeRaw('SELECT vec_distance_l2(NULL, NULL)'),
+		).rejects.toMatchObject(cause);
+		await expect(orm.select('documents').all()).resolves.toStrictEqual([]);
+	} finally {
+		await adapter.close();
+	}
 });
 
 test('shares worker and borrowed FTS5 results and rebuilds scores after indexed writes', async () => {

@@ -4,6 +4,7 @@ import {
 	type SqliteColumnType,
 } from '../values/column-type.js';
 import { encodeInteger, encodeSqliteValue } from '../values/encode.js';
+import { decodeSqliteVector } from '../values/vector.js';
 import {
 	exactRealDefault,
 	readExactRealDefault,
@@ -47,7 +48,25 @@ export function renderDefault(
 	const value = column.default;
 	const explicitSql =
 		typeof value === 'object' && value !== null && 'sql' in value;
-	if (classifySqliteColumn(column).kind === 'enum') {
+	const type = classifySqliteColumn(column);
+	if (type.kind === 'vector') {
+		const literal =
+			explicitSql && typeof value.sql === 'string'
+				? keyDefaultLiteral(value.sql)
+				: value;
+		if (literal === null && nullable) return 'NULL';
+		if (
+			explicitSql &&
+			literal instanceof Uint8Array &&
+			decodeSqliteVector(literal, type.dimensions) !== undefined
+		)
+			return `X'${Buffer.from(literal).toString('hex')}'`;
+		if (literal === null || explicitSql)
+			throw new TypeError(
+				'Use a fixed vector default, or NULL for a nullable vector column.',
+			);
+	}
+	if (type.kind === 'enum') {
 		const label =
 			explicitSql && typeof value.sql === 'string'
 				? keyDefaultLiteral(value.sql)

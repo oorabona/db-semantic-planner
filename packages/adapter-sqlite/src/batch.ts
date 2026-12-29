@@ -150,7 +150,7 @@ export function sqliteJsonBatchSelect(
 				? typeCast(cell, 'INTEGER')
 				: type.kind === 'float'
 					? typeCast(cell, 'REAL')
-					: type.kind === 'bytes'
+					: type.kind === 'bytes' || type.kind === 'vector'
 						? funcCall('unhex', [cell])
 						: cell;
 		return sqlResTarget(value, queryLocal(column.name));
@@ -248,7 +248,8 @@ export function compileSqliteUpdateRange(
 				(type.kind === 'decimal' && type.scale === undefined) ||
 				type.kind === 'json' ||
 				type.kind === 'jsonb' ||
-				type.kind === 'list'
+				type.kind === 'list' ||
+				type.kind === 'vector'
 			) {
 				throw new InvalidOperationError(
 					'batchSet',

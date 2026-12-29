@@ -1,5 +1,6 @@
 import type { ColumnIR, EnumIR } from '@dbsp/types';
 import { sqliteEnumType } from './enum.js';
+import { vectorDimensions } from './vector.js';
 
 type IntegerType = { kind: 'integer'; bits: 16 | 32 | 64 };
 type TextType = { kind: 'text'; maxLength?: number };
@@ -18,6 +19,7 @@ export type SqliteColumnType =
 	| DecimalType
 	| { kind: 'enum'; definition: EnumIR }
 	| { kind: 'list'; element: ListElement }
+	| { kind: 'vector'; dimensions: number }
 	| { [Kind in TemporalKind]: { kind: Kind; precision: 6 } }[TemporalKind]
 	| { [Kind in PlainKind]: { kind: Kind } }[PlainKind];
 
@@ -144,6 +146,10 @@ export function classifySqliteColumn(column: ColumnIR): SqliteColumnType {
 		column.originalDbTypeKind === 'composite' ||
 		(column.originalDbTypeSchema !== undefined &&
 			column.originalDbTypeSchema !== 'pg_catalog');
+	if (!custom && column.type === 'json') {
+		const dimensions = vectorDimensions(spelling);
+		if (dimensions !== undefined) return { kind: 'vector', dimensions };
+	}
 	const type = custom ? undefined : classifyBuiltin(base);
 	if (type && !array) return type;
 	if (array && type) {
