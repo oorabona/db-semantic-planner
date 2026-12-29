@@ -1753,11 +1753,11 @@ test.each(['direct', 'worker'] as const)(
 			.all();
 		expect(
 			signatures.map(({ narg, flags }) => [narg, flags & 0x800n]),
-		).toStrictEqual([[2n, 0x800n]]);
+		).toStrictEqual([[1n, 0x800n]]);
 		const result = op('-', op('+', exprRef('units'), 1), 1).as('same');
 		const read = orm.select('employees').columns([result]);
 		await expect(read.where(eq('id', 1)).all()).rejects.toThrow(
-			'integer out of range (units)',
+			/^integer out of range$/,
 		);
 		expect(await read.where(gt('id', 1)).orderBy('id').all()).toStrictEqual([
 			{ same: null },

@@ -26,18 +26,7 @@ type Scalar = {
 	readonly type: ScalarFamily | 'null';
 	/** Integer width established in SQL, independent of bound values. */
 	readonly integerBits?: IntegerBits;
-	readonly columnName?: string | undefined;
 };
-
-function commonValueColumn(values: readonly Scalar[]): string | undefined {
-	const columnName = values.find(({ type }) => type !== 'null')?.columnName;
-	return columnName !== undefined &&
-		values.every(
-			(value) => value.type === 'null' || value.columnName === columnName,
-		)
-		? columnName
-		: undefined;
-}
 
 const comparisons = new Set(['=', '<>', '!=', '<', '>', '<=', '>=']);
 const arithmetic = new Set(['+', '-', '*']);
@@ -352,7 +341,6 @@ export function sqliteComputedRead(
 					node: reference,
 					type: 'integer',
 					integerBits: type.bits,
-					columnName: declaration.name,
 				};
 			if (type.kind === 'text' || type.kind === 'boolean')
 				return { node: reference, type: type.kind };
@@ -446,7 +434,6 @@ export function sqliteComputedRead(
 				},
 				type,
 				...(type === 'integer' && { integerBits: 32 }),
-				columnName: commonValueColumn(values),
 			};
 		}
 		if ('FuncCall' in node && callName(node) === 'mod') {
@@ -473,7 +460,6 @@ export function sqliteComputedRead(
 				node: binaryExpr('%', argument.node, divisor),
 				type: 'integer',
 				integerBits: 32,
-				columnName: argument.columnName,
 			};
 		}
 		const name = 'CoalesceExpr' in node ? 'coalesce' : callName(node);
@@ -537,27 +523,18 @@ export function sqliteComputedRead(
 							),
 				type,
 				...(type === 'integer' && { integerBits: 32 }),
-				columnName:
-					name === 'coalesce' ? commonValueColumn(values) : first?.columnName,
 			};
 		}
 		if (options.allowAggregateOperands) {
 			const aggregate = sqliteAggregate(node, column);
 			if (aggregate) {
 				const type = classifySqliteColumn(aggregate.result);
-				if (type.kind === 'integer') {
-					const { name } = aggregate.result;
-					const input =
-						(name === 'min' || name === 'max') && 'FuncCall' in aggregate.node
-							? aggregate.node.FuncCall.args?.[0]
-							: undefined;
+				if (type.kind === 'integer')
 					return {
 						node: aggregate.node,
 						type: 'integer',
 						integerBits: type.bits,
-						columnName: outputName(referenceFields(input)?.at(-1)),
 					};
-				}
 				if (type.kind === 'text') return { node: aggregate.node, type: 'text' };
 				return refuse(
 					'Compare a computed value with an aggregate of the same supported type.',
@@ -589,17 +566,12 @@ export function sqliteComputedRead(
 					return refuse(
 						'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
 					);
-				const columnName = left.columnName ?? right.columnName;
 				return {
 					node: funcCall(sqliteInt32Result, [
 						binaryExpr(name, left.node, right.node),
-						columnName === undefined
-							? { A_Const: { isnull: true } }
-							: { A_Const: { sval: { sval: columnName } } },
 					]),
 					type: 'integer',
 					integerBits: 32,
-					columnName,
 				};
 			}
 			if (

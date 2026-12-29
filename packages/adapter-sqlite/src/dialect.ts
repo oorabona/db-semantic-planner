@@ -102,18 +102,14 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 		},
 		[sqliteJsonbFunctions.equal]: equalSqliteJsonb,
 		[sqliteJsonbFunctions.normalize]: normalizeSqliteJsonb,
-		[sqliteInt32Result]: (value: unknown, column: unknown) => {
+		[sqliteInt32Result]: (value: unknown) => {
 			if (value === null) return null;
 			if (
 				typeof value !== 'bigint' ||
 				value < -2147483648n ||
 				value > 2147483647n
 			)
-				throw new RangeError(
-					typeof column === 'string'
-						? `integer out of range (${column})`
-						: 'integer out of range',
-				);
+				throw new RangeError('integer out of range');
 			return value;
 		},
 		[sqliteDecimalAtScale]: (value: unknown, declaration: unknown) => {
