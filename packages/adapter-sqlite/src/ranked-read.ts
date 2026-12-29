@@ -181,6 +181,7 @@ export function materializeSqliteOrdering(
 export function rankSqliteSelect(
 	statement: SelectStatement,
 	partition: SqlNode[],
+	publicOutputs?: readonly string[],
 ): { readonly ast: SqlNode; readonly privatePrefix: number } {
 	const {
 		distinctClause: _distinct,
@@ -192,17 +193,25 @@ export function rankSqliteSelect(
 	} = statement;
 	const rankedName = '__dbsp_ranked';
 	const ranked = queryLocal(rankedName);
-	const rank = queryLocal('__dbsp_rank');
-	const order = (sortClause ?? []).map((node, index) => {
+	const foldedOutputs = new Set(publicOutputs?.map(foldSqliteIdentifier));
+	const sort = sortClause ?? [];
+	let prefix = '__dbsp_';
+	while (
+		foldedOutputs.has(`${prefix}rank`) ||
+		sort.some((_, index) => foldedOutputs.has(`${prefix}order_${index}`))
+	)
+		prefix += '_';
+	const rank = queryLocal(`${prefix}rank`);
+	const order = sort.map((node, index) => {
 		if (!('SortBy' in node) || !node.SortBy.node)
 			throw new Error('Missing SQLite DISTINCT ON sort expression.');
-		const key = queryLocal(`__dbsp_order_${index}`);
+		const key = queryLocal(`${prefix}order_${index}`);
 		return {
 			target: sqlResTarget(node.SortBy.node, key),
 			sort: { SortBy: { ...node.SortBy, node: sqlColumnRef(key, ranked) } },
 		};
 	});
-	// Prefix the private fields so a physical wildcard column cannot claim their labels.
+	// Composed reads publish only the declared outputs and keep rank and sort names private.
 	const candidates: SqlNode = {
 		SelectStmt: {
 			...filtered,
@@ -225,7 +234,10 @@ export function rankSqliteSelect(
 		},
 	};
 	const ast = selectStmt({
-		targetList: [sqlResTarget(sqlColumnRefStar(ranked))],
+		targetList: publicOutputs?.map((output) => {
+			const name = queryLocal(output);
+			return sqlResTarget(sqlColumnRef(name, ranked), name);
+		}) ?? [sqlResTarget(sqlColumnRefStar(ranked))],
 		from: [
 			{
 				RangeSubselect: {
@@ -241,5 +253,8 @@ export function rankSqliteSelect(
 		...(limitCount && { limit: limitCount }),
 		...(limitOffset && { offset: limitOffset }),
 	});
-	return { ast, privatePrefix: order.length + 1 };
+	return {
+		ast,
+		privatePrefix: publicOutputs === undefined ? order.length + 1 : 0,
+	};
 }

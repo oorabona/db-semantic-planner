@@ -6663,26 +6663,117 @@ it('ranks complete joined, windowed and grouped reads before paging representati
 			expect(onStart).toHaveBeenCalledExactlyOnceWith(
 				expect.objectContaining({ sql: labelsSql, params: [] }),
 			);
-			const assigned = batchValues([[1, 2]], ['team'], ['integer'], {
-				alias: 'assigned',
-			});
-			for (const rankedBatch of [
+		}
+		const assigned = batchValues([[1, 2]], ['team'], ['integer'], {
+			alias: 'assigned',
+		});
+		const rankedInputs = batchValues(
+			[
+				[1, 1, 1, 2],
+				[0, 0, 1, 0],
+				[11, 12, 13, 14],
+			],
+			['team', 'bucket', 'id'],
+			['integer', 'integer', 'integer'],
+			{ alias: 'assigned' },
+		);
+		const pgBatch =
+			'(SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS team, pg_catalog.unnest(CAST($2 AS integer[])) AS bucket, pg_catalog.unnest(CAST($3 AS integer[])) AS id) AS assigned';
+		const sqliteBatch =
+			'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "team", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "bucket", CAST("__dbsp_batch_rows"."value" ->> 2 AS INTEGER) AS "id" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "assigned"';
+		const batchParams = sqlite
+			? ['[["1","0","11"],["1","0","12"],["1","1","13"],["2","0","14"]]']
+			: [
+					[1, 1, 1, 2],
+					[0, 0, 1, 0],
+					[11, 12, 13, 14],
+				];
+		for (const [query, sql, params, rows] of [
+			[
 				events
 					.join(assigned, { on: eq('events.team', exprRef('assigned.team')) })
 					.columns(['team', 'id'])
 					.distinctOn('events.team')
-					.orderBy('events.team'),
+					.orderBy('events.team')
+					.orderBy('events.amount', 'desc')
+					.orderBy('events.id'),
+				sqlite
+					? ranked(
+							'SELECT "events"."amount" AS "__dbsp_order_value_2", "events"."team" AS "__dbsp_order_value_0", "events"."id" AS "__dbsp_order_value_1" FROM "main"."events" JOIN (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "team" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "assigned" ON "events"."team" = "assigned"."team"',
+							[0],
+							[
+								[0, asc],
+								[2, desc],
+								[1, asc],
+							],
+							['team', 'id'],
+						)
+					: 'SELECT DISTINCT ON (events.team) events.team, events.id FROM pg_temp.events JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS team) AS assigned ON events.team = assigned.team ORDER BY events.team ASC, events.amount DESC, events.id ASC',
+				sqlite ? ['[["1"],["2"]]'] : [[1, 2]],
+				[
+					{ team: 1, id: 2 },
+					{ team: 2, id: 6 },
+				],
+			],
+			[
 				orm
-					.from(assigned)
-					.columns(['team', count().as('n')])
-					.groupBy(['team'])
+					.from(rankedInputs)
+					.columns(['team', 'bucket', count().as('n')])
+					.groupBy(['team', 'bucket'])
 					.distinctOn('assigned.team')
-					.orderBy('assigned.team'),
-			]) {
-				await expect(rankedBatch.all()).rejects.toThrow(
-					/DISTINCT ON over a batch value source/,
-				);
-			}
+					.orderBy('assigned.team')
+					.orderBy('n', 'desc')
+					.orderBy('assigned.bucket'),
+				sqlite
+					? ranked(
+							`SELECT "assigned"."team" AS "__dbsp_order_value_0", "assigned"."bucket" AS "__dbsp_order_value_1", "count"(*) AS "__dbsp_order_value_2" FROM ${sqliteBatch} GROUP BY "assigned"."team", "assigned"."bucket"`,
+							[0],
+							[
+								[0, asc],
+								[2, desc],
+								[1, asc],
+							],
+							['team', 'bucket', 'n'],
+						)
+					: `SELECT DISTINCT ON (assigned.team) assigned.team, assigned.bucket, count(*) AS n FROM ${pgBatch} GROUP BY assigned.team, assigned.bucket ORDER BY assigned.team ASC, n DESC, assigned.bucket ASC`,
+				batchParams,
+				[
+					{ team: 1, bucket: 0, n: 2n },
+					{ team: 2, bucket: 0, n: 1n },
+				],
+			],
+			[
+				orm
+					.from(rankedInputs)
+					.columns([
+						'team',
+						'id',
+						rowNumber().orderBy('assigned.id').as('position'),
+					])
+					.distinctOn('assigned.team')
+					.orderBy('assigned.team')
+					.orderBy('assigned.id', 'desc'),
+				sqlite
+					? ranked(
+							`SELECT "assigned"."team" AS "__dbsp_order_value_0", "assigned"."id" AS "__dbsp_order_value_1", "row_number"() OVER (ORDER BY "assigned"."id" ASC NULLS LAST) AS "__dbsp_order_value_2" FROM ${sqliteBatch}`,
+							[0],
+							[
+								[0, asc],
+								[1, desc],
+							],
+							['team', 'id', 'position'],
+						)
+					: `SELECT DISTINCT ON (assigned.team) assigned.team, assigned.id, row_number() OVER (ORDER BY assigned.id ASC) AS position FROM ${pgBatch} ORDER BY assigned.team ASC, assigned.id DESC`,
+				batchParams,
+				[
+					{ team: 1, id: 13, position: 3n },
+					{ team: 2, id: 14, position: 4n },
+				],
+			],
+		] as const) {
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
+			await expect(query.all()).resolves.toStrictEqual(rows);
 		}
 	}
 });
@@ -6987,6 +7078,407 @@ it('shares resolved rank columns across equivalent projections and sort keys', a
 		expect(calls).toStrictEqual(new Map(observed));
 		const dump = query.dump();
 		expect([dump.sql, dump.params]).toStrictEqual([sql, []]);
+	}
+});
+
+function composedRankSql(
+	body: string,
+	outputs: readonly string[],
+	order: string,
+	rank = '__dbsp_rank',
+): string {
+	const selected = outputs
+		.map((field) => `"__dbsp_ranked"."${field}" AS "${field}"`)
+		.join(', ');
+	return `SELECT ${selected} FROM (${body}) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."${rank}" = 1 ORDER BY ${order}`;
+}
+
+async function rankedCompositionFixture() {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `CREATE TABLE teams (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+		INSERT INTO teams VALUES (1, 'red'), (2, 'blue'), (3, 'green');
+		CREATE TABLE events (id INTEGER PRIMARY KEY, team INTEGER NOT NULL, amount INTEGER NOT NULL);
+		INSERT INTO events VALUES (1,1,2), (2,1,12), (3,1,10), (4,2,1), (5,2,1), (6,2,20), (7,3,4), (8,3,8), (9,3,9), (10,3,7);
+		ALTER TABLE events ADD COLUMN priority INTEGER DEFAULT 1;
+		UPDATE events SET priority=NULL WHERE id=6;
+		ALTER TABLE events ADD COLUMN exact BIGINT;
+		UPDATE events SET exact=9007199254740992 + amount;`;
+	await client.query(setup.replaceAll('CREATE TABLE', 'CREATE TEMP TABLE'));
+	database.exec(setup);
+	const id = { type: 'integer', primaryKey: true } as const;
+	const integer = { type: 'integer', nullable: false } as const;
+	const definition = schema({
+		events: {
+			id,
+			team: integer,
+			amount: integer,
+			priority: { type: 'integer', nullable: true },
+			exact: { type: 'bigint', nullable: false },
+		},
+		teams: { id, label: 'text' },
+	});
+	return { client, database, definition };
+}
+
+it('composes ranked named producers and receivers with only public output columns', async () => {
+	const { client, database, definition } = await rankedCompositionFixture();
+	const prepares = vi.spyOn(database, 'prepare');
+	const outerOrder =
+		'"__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST, "__dbsp_ranked"."__dbsp_order_2" ASC NULLS LAST';
+	const rankEvents =
+		'SELECT "row_number"() OVER (PARTITION BY "events"."team" ORDER BY "events"."team" ASC NULLS LAST, "events"."amount" DESC NULLS FIRST, "events"."id" ASC NULLS LAST) AS "__dbsp_rank", "events"."team" AS "__dbsp_order_0", "events"."amount" AS "__dbsp_order_1", "events"."id" AS "__dbsp_order_2"';
+	const sqliteEventColumns = ['team', 'id', 'amount'];
+	const sqliteSourceView =
+		'SELECT "events"."team", "events"."id", "events"."amount" FROM "main"."events" WHERE "events"."amount" > $1';
+	const sqliteJoinedCandidate =
+		'WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "events"."amount" AS "__dbsp_order_value_2", "events"."id" AS "__dbsp_order_value_0", "d"."label" AS "__dbsp_order_value_1" FROM "main"."events" JOIN "main"."teams" AS "d" ON "events"."team" = "d"."id" WHERE "d"."label" <> $1)';
+	const sqliteJoinedResult =
+		'SELECT "row_number"() OVER (PARTITION BY "__dbsp_order_values"."__dbsp_order_value_1" ORDER BY "__dbsp_order_values"."__dbsp_order_value_1" ASC NULLS LAST, "__dbsp_order_values"."__dbsp_order_value_2" DESC NULLS FIRST, "__dbsp_order_values"."__dbsp_order_value_0" ASC NULLS LAST) AS "__dbsp_rank", "__dbsp_order_values"."__dbsp_order_value_1" AS "__dbsp_order_0", "__dbsp_order_values"."__dbsp_order_value_2" AS "__dbsp_order_1", "__dbsp_order_values"."__dbsp_order_value_0" AS "__dbsp_order_2", "__dbsp_order_values"."__dbsp_order_value_0" AS "id", "__dbsp_order_values"."__dbsp_order_value_1" AS "label" FROM "__dbsp_order_values"';
+	const sqliteWindowCandidate =
+		'WITH "__dbsp_order_values_" AS MATERIALIZED (SELECT "__DBSP_ORDER_VALUES"."amount" AS "__dbsp_order_value_3", "__DBSP_ORDER_VALUES"."team" AS "__dbsp_order_value_0", "__DBSP_ORDER_VALUES"."id" AS "__dbsp_order_value_1", "row_number"() OVER (ORDER BY "__DBSP_ORDER_VALUES"."id" ASC NULLS LAST) AS "__dbsp_order_value_2" FROM "__DBSP_ORDER_VALUES" WHERE "__DBSP_ORDER_VALUES"."team" <> $2)';
+	const sqliteWindowResult =
+		'SELECT "row_number"() OVER (PARTITION BY "__dbsp_order_values_"."__dbsp_order_value_0" ORDER BY "__dbsp_order_values_"."__dbsp_order_value_0" ASC NULLS LAST, "__dbsp_order_values_"."__dbsp_order_value_3" DESC NULLS FIRST, "__dbsp_order_values_"."__dbsp_order_value_1" ASC NULLS LAST) AS "__dbsp_rank", "__dbsp_order_values_"."__dbsp_order_value_0" AS "__dbsp_order_0", "__dbsp_order_values_"."__dbsp_order_value_3" AS "__dbsp_order_1", "__dbsp_order_values_"."__dbsp_order_value_1" AS "__dbsp_order_2", "__dbsp_order_values_"."__dbsp_order_value_0" AS "team", "__dbsp_order_values_"."__dbsp_order_value_1" AS "id", "__dbsp_order_values_"."__dbsp_order_value_2" AS "position" FROM "__dbsp_order_values_"';
+	const sqliteAggregate =
+		'WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "events"."team" AS "__dbsp_order_value_1", "count"(*) AS "__dbsp_order_value_0" FROM "main"."events" GROUP BY "events"."team") SELECT "row_number"() OVER (PARTITION BY "__dbsp_order_values"."__dbsp_order_value_1" ORDER BY "__dbsp_order_values"."__dbsp_order_value_1" ASC NULLS LAST) AS "__dbsp_rank", "__dbsp_order_values"."__dbsp_order_value_1" AS "__dbsp_order_0", "__dbsp_order_values"."__dbsp_order_value_0" AS "n" FROM "__dbsp_order_values"';
+	for (const [sqlite, adapter] of [
+		[
+			false,
+			createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+		],
+		[true, createSqliteAdapter(database)],
+	] as const) {
+		const orm = createOrm({ schema: definition, adapter });
+		const events = orm.select('events');
+		const columns = events.columns(['team', 'id', 'amount']);
+		const producer = columns
+			.where(gte('amount', 5))
+			.distinctOn('team')
+			.orderBy('team')
+			.orderBy('amount', 'desc')
+			.orderBy('id');
+		const visible = columns.where(gt('amount', 1));
+		const aggregate = events
+			.columns([])
+			.groupBy(['team'])
+			.count({ as: 'n' })
+			.distinctOn('events.team')
+			.orderBy(exprRef('events.team'));
+		const qualified = events
+			.columns([exprRef('events.id'), exprRef('amount').as('events.id')])
+			.where(gte('amount', 5))
+			.distinctOn('events.team')
+			.orderBy(exprRef('events.team'))
+			.orderBy(exprRef('events.amount'), 'desc')
+			.orderBy(exprRef('events.id'));
+		const joined = events
+			.join('teams', { as: 'd', on: eq('events.team', exprRef('teams.id')) })
+			.columns([exprRef('events.id').as('id'), exprRef('d.label').as('label')])
+			.where(neq('d.label', 'red'))
+			.distinctOn('d.label')
+			.orderBy('d.label')
+			.orderBy('events.amount', 'desc')
+			.orderBy('events.id');
+		const aliases = events
+			.columns([
+				'team',
+				'id',
+				exprRef('amount').as('__DBSP_RANK'),
+				exprRef('id').as('__DBSP_ORDER_0'),
+			])
+			.distinctOn('team')
+			.orderBy('team')
+			.orderBy('amount', 'desc')
+			.orderBy('id');
+		for (const [query, sql, params, rows] of [
+			[
+				orm
+					.withCte('counts')
+					.as(aggregate)
+					.query((from) => from.select('counts').columns(['n']).orderBy('n')),
+				sqlite
+					? `WITH "counts" AS (${composedRankSql(sqliteAggregate, ['n'], '"__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST')}) SELECT "counts"."n" FROM "counts" ORDER BY "counts"."n" ASC NULLS LAST`
+					: 'WITH counts AS (SELECT DISTINCT ON (events.team) count(*) AS n FROM pg_temp.events GROUP BY events.team ORDER BY events.team ASC) SELECT counts.n FROM counts ORDER BY counts.n ASC',
+				[],
+				[{ n: 3n }, { n: 3n }, { n: 4n }],
+			],
+			[
+				orm
+					.withCte('winners')
+					.as(qualified)
+					.query((from) =>
+						from.select('winners').orderBy(exprRef('winners.events.id')),
+					),
+				sqlite
+					? `WITH "winners" AS (${composedRankSql(`${rankEvents}, "events"."id", "amount" AS "events.id" FROM "main"."events" WHERE "events"."amount" >= $1`, ['id', 'events.id'], outerOrder)}) SELECT "winners"."id", "winners"."events.id" FROM "winners" ORDER BY "winners"."events.id" ASC NULLS LAST`
+					: 'WITH winners AS (SELECT DISTINCT ON (events.team) events.id, amount AS "events.id" FROM pg_temp.events WHERE events.amount >= $1 ORDER BY events.team ASC, events.amount DESC, events.id ASC) SELECT winners.* FROM winners ORDER BY winners."events.id" ASC',
+				sqlite ? [5n] : [5],
+				[
+					{ id: 9, 'events.id': 9 },
+					{ id: 2, 'events.id': 12 },
+					{ id: 6, 'events.id': 20 },
+				],
+			],
+			[
+				orm
+					.withCte('winners')
+					.as(producer)
+					.query((from) =>
+						from
+							.select('winners')
+							.columns(['team', 'id', 'amount'])
+							.where(gt('id', 2))
+							.orderBy('id'),
+					),
+				sqlite
+					? `WITH "winners" AS (${composedRankSql(`${rankEvents}, "events"."team", "events"."id", "events"."amount" FROM "main"."events" WHERE "events"."amount" >= $1`, sqliteEventColumns, outerOrder)}) SELECT "winners"."team", "winners"."id", "winners"."amount" FROM "winners" WHERE "winners"."id" > $2 ORDER BY "winners"."id" ASC NULLS LAST`
+					: 'WITH winners AS (SELECT DISTINCT ON (team) events.team, events.id, events.amount FROM pg_temp.events WHERE events.amount >= $1 ORDER BY events.team ASC, events.amount DESC, events.id ASC) SELECT winners.team, winners.id, winners.amount FROM winners WHERE winners.id > $2 ORDER BY winners.id ASC',
+				sqlite ? [5n, 2n] : [5, 2],
+				[
+					{ team: 2, id: 6, amount: 20 },
+					{ team: 3, id: 9, amount: 9 },
+				],
+			],
+			[
+				orm
+					.withCte('visible')
+					.as(visible)
+					.query((from) =>
+						from
+							.select('visible')
+							.columns(['team', 'id', 'amount'])
+							.where(neq('team', 1))
+							.distinctOn('team')
+							.orderBy('team')
+							.orderBy('amount', 'desc')
+							.orderBy('id')
+							.limit(1),
+					),
+				sqlite
+					? `WITH "visible" AS (${sqliteSourceView}) ${composedRankSql('SELECT "row_number"() OVER (PARTITION BY "visible"."team" ORDER BY "visible"."team" ASC NULLS LAST, "visible"."amount" DESC NULLS FIRST, "visible"."id" ASC NULLS LAST) AS "__dbsp_rank", "visible"."team" AS "__dbsp_order_0", "visible"."amount" AS "__dbsp_order_1", "visible"."id" AS "__dbsp_order_2", "visible"."team", "visible"."id", "visible"."amount" FROM "visible" WHERE "visible"."team" <> $2', sqliteEventColumns, outerOrder)} LIMIT 1`
+					: 'WITH visible AS (SELECT events.team, events.id, events.amount FROM pg_temp.events WHERE events.amount > $1) SELECT DISTINCT ON (team) visible.team, visible.id, visible.amount FROM visible WHERE visible.team <> $2 ORDER BY visible.team ASC, visible.amount DESC, visible.id ASC LIMIT 1',
+				sqlite ? [1n, 1n] : [1, 1],
+				[{ team: 2, id: 6, amount: 20 }],
+			],
+			[
+				orm
+					.withCte('__DBSP_ORDER_VALUES')
+					.as(visible)
+					.query((from) =>
+						from
+							.select('__DBSP_ORDER_VALUES')
+							.columns(['team', 'id', rowNumber().orderBy('id').as('position')])
+							.where(neq('team', 3))
+							.distinctOn('team')
+							.orderBy('team')
+							.orderBy('amount', 'desc')
+							.orderBy('id'),
+					),
+				sqlite
+					? `WITH "__DBSP_ORDER_VALUES" AS (${sqliteSourceView}) ${composedRankSql(`${sqliteWindowCandidate} ${sqliteWindowResult}`, ['team', 'id', 'position'], outerOrder)}`
+					: 'WITH "__DBSP_ORDER_VALUES" AS (SELECT events.team, events.id, events.amount FROM pg_temp.events WHERE events.amount > $1) SELECT DISTINCT ON (team) "__DBSP_ORDER_VALUES".team, "__DBSP_ORDER_VALUES".id, row_number() OVER (ORDER BY "__DBSP_ORDER_VALUES".id ASC) AS position FROM "__DBSP_ORDER_VALUES" WHERE "__DBSP_ORDER_VALUES".team <> $2 ORDER BY "__DBSP_ORDER_VALUES".team ASC, "__DBSP_ORDER_VALUES".amount DESC, "__DBSP_ORDER_VALUES".id ASC',
+				sqlite ? [1n, 3n] : [1, 3],
+				[
+					{ team: 1, id: 2, position: 2n },
+					{ team: 2, id: 6, position: 4n },
+				],
+			],
+			[
+				orm
+					.withCte('incoming')
+					.fromUnnest(
+						{ id: [1, 2, 3, 4], team: [1, 1, 2, 2], score: [1, 8, 2, 9] },
+						{ id: 'int4', team: 'int4', score: 'int4' },
+					)
+					.query((from) =>
+						from
+							.select('incoming')
+							.columns(['team', 'id', 'score'])
+							.where(gt('score', 1))
+							.distinctOn('team')
+							.orderBy('team')
+							.orderBy('score', 'desc')
+							.orderBy('id'),
+					),
+				sqlite
+					? `WITH "incoming" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "team", CAST("__dbsp_batch_rows"."value" ->> 2 AS INTEGER) AS "score" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") ${composedRankSql('SELECT "row_number"() OVER (PARTITION BY "incoming"."team" ORDER BY "incoming"."team" ASC NULLS LAST, "incoming"."score" DESC NULLS FIRST, "incoming"."id" ASC NULLS LAST) AS "__dbsp_rank", "incoming"."team" AS "__dbsp_order_0", "incoming"."score" AS "__dbsp_order_1", "incoming"."id" AS "__dbsp_order_2", "incoming"."team", "incoming"."id", "incoming"."score" FROM "incoming" WHERE "incoming"."score" > $2', ['team', 'id', 'score'], outerOrder)}`
+					: 'WITH incoming AS (SELECT t.id AS id, t.team AS team, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS team, pg_catalog.unnest(CAST($3 AS int4[])) AS score) AS t) SELECT DISTINCT ON (team) incoming.team, incoming.id, incoming.score FROM incoming WHERE incoming.score > $4 ORDER BY incoming.team ASC, incoming.score DESC, incoming.id ASC',
+				sqlite
+					? ['[["1","1","1"],["2","1","8"],["3","2","2"],["4","2","9"]]', 1n]
+					: [[1, 2, 3, 4], [1, 1, 2, 2], [1, 8, 2, 9], 1],
+				[
+					{ team: 1, id: 2, score: 8 },
+					{ team: 2, id: 4, score: 9 },
+				],
+			],
+			[
+				orm
+					.withCte('winners')
+					.as(joined)
+					.query((from) =>
+						from
+							.select('winners')
+							.columns(['id', 'label'])
+							.where(gt('id', 5))
+							.orderBy('id'),
+					),
+				sqlite
+					? `WITH "winners" AS (${composedRankSql(`${sqliteJoinedCandidate} ${sqliteJoinedResult}`, ['id', 'label'], outerOrder)}) SELECT "winners"."id", "winners"."label" FROM "winners" WHERE "winners"."id" > $2 ORDER BY "winners"."id" ASC NULLS LAST`
+					: 'WITH winners AS (SELECT DISTINCT ON (d.label) events.id AS id, d.label AS label FROM pg_temp.events JOIN pg_temp.teams AS d ON events.team = d.id WHERE d.label <> $1 ORDER BY d.label ASC, events.amount DESC, events.id ASC) SELECT winners.id, winners.label FROM winners WHERE winners.id > $2 ORDER BY winners.id ASC',
+				sqlite ? ['red', 5n] : ['red', 5],
+				[
+					{ id: 6, label: 'blue' },
+					{ id: 9, label: 'green' },
+				],
+			],
+			[
+				orm
+					.withCte('winners')
+					.as(aliases)
+					.query((from) => from.select('winners').orderBy('team')),
+				sqlite
+					? `WITH "winners" AS (${composedRankSql(`${rankEvents.replaceAll('"__dbsp_', '"__dbsp__')}, "events"."team", "events"."id", "amount" AS "__DBSP_RANK", "id" AS "__DBSP_ORDER_0" FROM "main"."events"`, ['team', 'id', '__DBSP_RANK', '__DBSP_ORDER_0'], outerOrder.replaceAll('"__dbsp_order_', '"__dbsp__order_'), '__dbsp__rank')}) SELECT "winners"."team", "winners"."id", "winners"."__DBSP_RANK", "winners"."__DBSP_ORDER_0" FROM "winners" ORDER BY "winners"."team" ASC NULLS LAST`
+					: 'WITH winners AS (SELECT DISTINCT ON (team) events.team, events.id, amount AS "__DBSP_RANK", id AS "__DBSP_ORDER_0" FROM pg_temp.events ORDER BY events.team ASC, events.amount DESC, events.id ASC) SELECT winners.* FROM winners ORDER BY winners.team ASC',
+				[],
+				[
+					{ team: 1, id: 2, __DBSP_RANK: 12, __DBSP_ORDER_0: 2 },
+					{ team: 2, id: 6, __DBSP_RANK: 20, __DBSP_ORDER_0: 6 },
+					{ team: 3, id: 9, __DBSP_RANK: 9, __DBSP_ORDER_0: 9 },
+				],
+			],
+		] as const) {
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
+			prepares.mockClear();
+			await expect(query.all()).resolves.toStrictEqual(rows);
+			if (sqlite)
+				expect(
+					prepares.mock.calls.filter(
+						([statement]) => statement !== 'PRAGMA encoding',
+					),
+				).toStrictEqual([[sql]]);
+		}
+	}
+});
+
+it('preserves local ranks, global bounds and first-arm types when combining representatives', async () => {
+	const { client, database, definition } = await rankedCompositionFixture();
+	const sqliteLeftBody =
+		'SELECT "row_number"() OVER (PARTITION BY "events"."team" ORDER BY "events"."team" ASC NULLS LAST, "events"."priority" DESC NULLS LAST, "events"."amount" DESC NULLS FIRST, "events"."id" ASC NULLS LAST) AS "__dbsp_rank", "events"."team" AS "__dbsp_order_0", "events"."priority" AS "__dbsp_order_1", "events"."amount" AS "__dbsp_order_2", "events"."id" AS "__dbsp_order_3", "events"."team", "events"."id", "events"."exact" FROM "main"."events" WHERE "events"."amount" >= $1';
+	const sqliteRightBody =
+		'SELECT "row_number"() OVER (PARTITION BY "events"."team" ORDER BY "events"."team" ASC NULLS LAST, "events"."amount" DESC NULLS FIRST, "events"."id" ASC NULLS LAST) AS "__dbsp_rank", "events"."team" AS "__dbsp_order_0", "events"."amount" AS "__dbsp_order_1", "events"."id" AS "__dbsp_order_2", "team" AS "other_team", "id" AS "other_id", "exact" AS "other_exact" FROM "main"."events" WHERE "events"."amount" <= $2';
+	const sqliteLeftOrder =
+		'"__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS LAST, "__dbsp_ranked"."__dbsp_order_2" DESC NULLS FIRST, "__dbsp_ranked"."__dbsp_order_3" ASC NULLS LAST';
+	const sqliteRightOrder =
+		'"__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST, "__dbsp_ranked"."__dbsp_order_2" ASC NULLS LAST';
+	const sqliteLeft = `SELECT "__dbsp_operand".* FROM (${composedRankSql(sqliteLeftBody, ['team', 'id', 'exact'], sqliteLeftOrder)} LIMIT 2) AS "__dbsp_operand"`;
+	const sqliteRight = `SELECT "__dbsp_operand".* FROM (${composedRankSql(sqliteRightBody, ['other_team', 'other_id', 'other_exact'], sqliteRightOrder)} LIMIT 2 OFFSET 1) AS "__dbsp_operand"`;
+	const pgLeft =
+		'(SELECT DISTINCT ON (events.team) events.team, events.id, events.exact FROM pg_temp.events WHERE events.amount >= $1 ORDER BY events.team ASC, events.priority DESC NULLS LAST, events.amount DESC, events.id ASC LIMIT 2)';
+	const pgRight =
+		'(SELECT DISTINCT ON (team) team AS other_team, id AS other_id, exact AS other_exact FROM pg_temp.events WHERE events.amount <= $2 ORDER BY events.team ASC, events.amount DESC, events.id ASC LIMIT 2 OFFSET 1)';
+	const prepares = vi.spyOn(database, 'prepare');
+	for (const [sqlite, adapter] of [
+		[
+			false,
+			createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+		],
+		[true, createSqliteAdapter(database)],
+	] as const) {
+		const orm = createOrm({ schema: definition, adapter });
+		const events = orm.select('events');
+		const left = events
+			.columns(['team', 'id', 'exact'])
+			.where(gte('amount', 1))
+			.distinctOn('events.team')
+			.orderBy('events.team')
+			.orderBy('events.priority', 'desc', { nulls: 'last' })
+			.orderBy('events.amount', 'desc')
+			.orderBy('events.id')
+			.limit(2);
+		const right = events
+			.columns([
+				exprRef('team').as('other_team'),
+				exprRef('id').as('other_id'),
+				exprRef('exact').as('other_exact'),
+			])
+			.where(lte('amount', 9))
+			.distinctOn('team')
+			.orderBy('team')
+			.orderBy('amount', 'desc')
+			.orderBy('id')
+			.offset(1)
+			.limit(2);
+		const leftSql = sqlite ? sqliteLeft : pgLeft;
+		const rightSql = sqlite ? sqliteRight : pgRight;
+		const order = sqlite
+			? '1 ASC NULLS LAST, 2 ASC NULLS LAST'
+			: 'team ASC, id ASC';
+		const ordered = [{ column: 'team' }, { column: 'id' }] as const;
+		const combined = left.unionAll(right).orderBy([...ordered]);
+		const query = combined.offset(1).limit(2);
+		const combinedSql = `${leftSql} UNION ALL ${rightSql} ORDER BY ${order}`;
+		const sql = `${combinedSql} LIMIT 2 OFFSET 1`;
+		const params = sqlite ? [1n, 9n] : [1, 9];
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
+		prepares.mockClear();
+		await expect(query.all()).resolves.toStrictEqual([
+			{ team: 2, id: 4, exact: 9007199254740993n },
+			{ team: 2, id: 4, exact: 9007199254740993n },
+		]);
+		if (sqlite)
+			expect(
+				prepares.mock.calls.filter(
+					([statement]) => statement !== 'PRAGMA encoding',
+				),
+			).toStrictEqual([[sql]]);
+		const unbounded = combined.dump();
+		expect([unbounded.sql, unbounded.params]).toStrictEqual([
+			combinedSql,
+			params,
+		]);
+		await expect(combined.all()).resolves.toStrictEqual([
+			{ team: 1, id: 2, exact: 9007199254741004n },
+			{ team: 2, id: 4, exact: 9007199254740993n },
+			{ team: 2, id: 4, exact: 9007199254740993n },
+			{ team: 3, id: 9, exact: 9007199254741001n },
+		]);
+		const twice = [
+			{ team: 1, id: 2, exact: 9007199254741004n },
+			{ team: 1, id: 2, exact: 9007199254741004n },
+			{ team: 2, id: 4, exact: 9007199254740993n },
+			{ team: 2, id: 4, exact: 9007199254740993n },
+		];
+		const identical = left.unionAll(left).orderBy([...ordered]);
+		const identicalDump = identical.dump();
+		expect([identicalDump.sql, identicalDump.params]).toStrictEqual([
+			`${leftSql} UNION ALL ${leftSql.replace('$1', '$2')} ORDER BY ${order}`,
+			sqlite ? [1n, 1n] : [1, 1],
+		]);
+		await expect(identical.all()).resolves.toStrictEqual(twice);
+		const nested = combined
+			.limit(2)
+			.unionAll(left)
+			.orderBy([...ordered]);
+		const nestedDump = nested.dump();
+		const inner = sqlite
+			? `SELECT "__dbsp_operand".* FROM (${combinedSql} LIMIT 2) AS "__dbsp_operand"`
+			: `(${combinedSql} LIMIT 2)`;
+		expect([nestedDump.sql, nestedDump.params]).toStrictEqual([
+			`${inner} UNION ALL ${leftSql.replace('$1', '$3')} ORDER BY ${order}`,
+			sqlite ? [1n, 9n, 1n] : [1, 9, 1],
+		]);
+		await expect(nested.all()).resolves.toStrictEqual(twice);
+		const reversed = right.unionAll(left).dump();
+		expect([reversed.sql, reversed.params]).toStrictEqual([
+			`${rightSql.replace('$2', '$1')} UNION ALL ${leftSql.replace('$1', '$2')}`,
+			sqlite ? [9n, 1n] : [9, 1],
+		]);
+		const repeated = query.dump();
+		expect([repeated.sql, repeated.params]).toStrictEqual([sql, params]);
 	}
 });
 

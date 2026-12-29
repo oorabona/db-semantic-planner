@@ -2275,10 +2275,10 @@ function sqliteBatchBinding(batch: BatchValuesJoinPayload): ReadBinding {
 	);
 }
 
-function requireSqliteNamedColumn(name: string): void {
+function requireSqliteNamedColumn(name: string, operation = 'withCte'): void {
 	if (!name || !isWellFormedText(name))
 		throw new InvalidOperationError(
-			'withCte',
+			operation,
 			'Use nonempty, well-formed named columns without NUL characters.',
 		);
 }
@@ -2325,6 +2325,42 @@ function sqliteUnnestBatch(cte: UnnestCteIntent): BatchValuesJoinPayload {
 	return { alias: cte.name, columns, data, types, ordinality: false };
 }
 
+function refuseRankedWildcard(): never {
+	return deferredRead(
+		'Wildcard in a composed ranked read',
+		'List the named columns with .columns([...]).',
+	);
+}
+
+function checkSqliteRankedProjection(intent: QueryIntent): void {
+	const { select } = intent;
+	if (
+		!select ||
+		select.type === 'all' ||
+		(select.type === 'expressions' && !select.columns.length) ||
+		(select.type === 'fields' && !select.fields.length)
+	)
+		refuseRankedWildcard();
+	const projectionSize = (input: QueryIntent['select']) => {
+		if (!input || input.type === 'all') return 0;
+		if (input.type === 'expressions') return input.columns.length;
+		return (
+			(input.fields?.length ?? 0) +
+			(input.type === 'aggregate' ? input.aggregates.length : 0)
+		);
+	};
+	// The shared compiler coalesces repeated requests. The rendered projection
+	// determines public labels, including unaliased references to qualified fields.
+	if (
+		projectionSize(select) !==
+		projectionSize(deduplicateRootProjection(intent)?.select)
+	)
+		deferredRead(
+			'Repeated projection in a composed ranked read',
+			'List each output once.',
+		);
+}
+
 function prepareSqliteRead(
 	plan: PlanReport,
 	deps: AdapterCompilerDeps,
@@ -2337,6 +2373,7 @@ function prepareSqliteRead(
 		decimalWhere = decimalReads,
 		ordinaryIncludes = false,
 		expandReceiverWildcard = false,
+		rankedComposition,
 		recursiveArm,
 		cursorRead,
 	}: {
@@ -2344,6 +2381,7 @@ function prepareSqliteRead(
 		readonly decimalWhere?: boolean;
 		readonly ordinaryIncludes?: boolean;
 		readonly expandReceiverWildcard?: boolean;
+		readonly rankedComposition?: 'withCte' | 'unionAll';
 		readonly recursiveArm?: RecursiveArm;
 		readonly cursorRead?: CursorRead;
 	} = {},
@@ -2390,6 +2428,7 @@ function prepareSqliteRead(
 		bindingOutput(range, field)?.column ??
 		enclosingDialect?.localColumn?.(source, field, range);
 	const distinctOn = (intent.distinctOn?.length ?? 0) > 0;
+	const rankOperation = distinctOn ? rankedComposition : undefined;
 	const aggregateRead =
 		!!intent.groupBy?.length ||
 		intent.having !== undefined ||
@@ -2410,11 +2449,6 @@ function prepareSqliteRead(
 	const generalDistinctOn =
 		distinctOn &&
 		(windows.size > 0 || aggregateRead || !!execution?.joins.length);
-	if (generalDistinctOn && batchBindings.size)
-		deferredRead(
-			'DISTINCT ON over a batch value source in a joined, grouped or windowed read',
-			'Run the ranked read over declared tables.',
-		);
 	const requiresWriter = intent.lock !== undefined;
 	if (windows.size && requiresWriter)
 		throw new Error('Use forUpdate() without window outputs.');
@@ -2496,6 +2530,7 @@ function prepareSqliteRead(
 		);
 	}
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
+	if (rankOperation) checkSqliteRankedProjection(intent);
 	const rankSources: RankedReadSources | undefined = generalDistinctOn
 		? {
 				root: rootQualifier,
@@ -2841,6 +2876,16 @@ function prepareSqliteRead(
 				const inner = intent.countWrap ? countSource?.subquery : node;
 				if (!inner || !('SelectStmt' in inner))
 					throw new Error('Missing SQLite counted read source.');
+				if (
+					rankOperation &&
+					inner.SelectStmt.targetList?.some((target) => {
+						const field = referenceFields(
+							'ResTarget' in target ? target.ResTarget.val : undefined,
+						)?.at(-1);
+						return field && 'A_Star' in field;
+					})
+				)
+					refuseRankedWildcard();
 				const statement =
 					expandReceiverWildcard && binding && inner.SelectStmt.targetList
 						? {
@@ -2974,6 +3019,14 @@ function prepareSqliteRead(
 					recursiveArm !== undefined,
 				);
 				projection = { table, outputs };
+				const publicRankOutputs = rankOperation
+					? explicitSqliteReadOutputs(
+							projection,
+							statement.targetList,
+							'composed ranked read',
+							rankOperation,
+						).map(({ output }) => output)
+					: undefined;
 				const { ordered, partition, privatePrefix, wildcardPrivatePrefix } =
 					lowerReadOrdering(
 						{
@@ -3010,7 +3063,11 @@ function prepareSqliteRead(
 				lowered = { SelectStmt: ordered };
 				if (privatePrefix) projection = { ...projection, privatePrefix };
 				if (partition) {
-					const ranked = rankSqliteSelect(ordered, partition);
+					const ranked = rankSqliteSelect(
+						ordered,
+						partition,
+						publicRankOutputs,
+					);
 					projection = {
 						...projection,
 						privatePrefix: privatePrefix + ranked.privatePrefix,
@@ -3099,10 +3156,16 @@ export function compileSqliteRead<T>(
 	plan: PlanReport,
 	options?: CompileOptions,
 	ordinaryIncludes = false,
-	named?: {
-		deps: AdapterCompilerDeps;
-		bindings: ReadonlyMap<string, ReadBinding>;
-	},
+	{
+		named,
+		composedRank = false,
+	}: {
+		named?: {
+			deps: AdapterCompilerDeps;
+			bindings: ReadonlyMap<string, ReadBinding>;
+		};
+		composedRank?: boolean;
+	} = {},
 ): {
 	query: CompiledQuery<T>;
 	projection: SqliteReadProjection;
@@ -3131,6 +3194,8 @@ export function compileSqliteRead<T>(
 				{
 					ordinaryIncludes: ordinaryIncludes && read === plan,
 					expandReceiverWildcard: named !== undefined,
+					...(composedRank &&
+						read === plan && { rankedComposition: 'unionAll' }),
 					...(read === plan && cursorRead && { cursorRead }),
 				},
 			),
@@ -3144,19 +3209,17 @@ export function compileSqliteRead<T>(
 	return { query, ...lowered, requiresWriter: plan.intent?.lock !== undefined };
 }
 
-function readBinding(
-	name: string,
+function explicitSqliteReadOutputs(
 	projection: SqliteReadProjection,
-	statement: SqlNode,
-): ReadBinding {
-	const outputs = new Map<string, NamedReadOutput>();
+	targets: SelectStatement['targetList'],
+	context: 'named read producer' | 'composed ranked read',
+	operation = 'withCte',
+) {
 	const names = new Set<string>();
-	const targets =
-		'SelectStmt' in statement ? statement.SelectStmt.targetList : undefined;
-	for (const [index, output] of projection.outputs.entries()) {
+	return projection.outputs.map((output, index) => {
 		if (output.kind === 'star')
 			deferredRead(
-				'Wildcard in a named read producer',
+				`Wildcard in a ${context}`,
 				'Select its named columns explicitly.',
 			);
 		const target = targets?.[index];
@@ -3167,10 +3230,10 @@ function readBinding(
 			(output.computed !== undefined || !referenceFields(target.ResTarget.val))
 		)
 			deferredRead(
-				'Unnamed expression in a named read producer',
+				`Unnamed expression in a ${context}`,
 				'Give the expression a column alias.',
 			);
-		requireSqliteNamedColumn(output.output);
+		requireSqliteNamedColumn(output.output, operation);
 		requireSqliteNestedOutputName(output.output);
 		const folded = foldSqliteIdentifier(output.output);
 		if (names.has(folded))
@@ -3179,6 +3242,23 @@ function readBinding(
 				'Choose distinctly spelled column aliases.',
 			);
 		names.add(folded);
+		return output;
+	});
+}
+
+function readBinding(
+	name: string,
+	projection: SqliteReadProjection,
+	statement: SqlNode,
+): ReadBinding {
+	const outputs = new Map<string, NamedReadOutput>();
+	const targets =
+		'SelectStmt' in statement ? statement.SelectStmt.targetList : undefined;
+	for (const output of explicitSqliteReadOutputs(
+		projection,
+		targets,
+		'named read producer',
+	)) {
 		outputs.set(output.output, {
 			...output,
 			column: {
@@ -3239,7 +3319,10 @@ export function prepareSqliteNqlSetSources<T>(
 	parameters: readonly unknown[];
 	names: Iterable<string>;
 	planArm: (read: QueryIntent) => PlanReport;
-	compileArm: (plan: PlanReport) => ReturnType<typeof compileSqliteRead<T>>;
+	compileArm: (
+		plan: PlanReport,
+		composedRank: boolean,
+	) => ReturnType<typeof compileSqliteRead<T>>;
 } {
 	checkSqliteCompileSchema(options.schemaName);
 	const prepared = prepareSqliteNamedReads(compilerDeps(options), ctes, {
@@ -3264,13 +3347,16 @@ export function prepareSqliteNqlSetSources<T>(
 			prepared.checkReceiver(plan);
 			return plan;
 		},
-		compileArm(plan: PlanReport) {
+		compileArm(plan: PlanReport, composedRank: boolean) {
 			return compileSqliteRead<T>(plan, options, false, {
-				deps: {
-					...visibleCteDeps,
-					relationTargetProjections: cteProjectionByName,
+				named: {
+					deps: {
+						...visibleCteDeps,
+						relationTargetProjections: cteProjectionByName,
+					},
+					bindings: prepared.bindings,
 				},
-				bindings: prepared.bindings,
+				composedRank,
 			});
 		},
 	};
@@ -3326,6 +3412,9 @@ export function prepareSqliteNamedReads(
 	checkReceiver: (report: PlanReport) => void;
 	bindings: ReadonlyMap<string, ReadBinding>;
 } {
+	const allowRankedNamed =
+		recursiveAdapter !== undefined &&
+		!ctes.some(({ kind }) => kind === 'rawCte');
 	const names = new Set<string>();
 	for (const cte of ctes) {
 		const folded = foldSqliteIdentifier(cte.name);
@@ -3408,13 +3497,13 @@ export function prepareSqliteNamedReads(
 		RawCteIntent,
 		Partial<Record<RecursiveArm, ReadBinding>>
 	>();
-	const checkNamedRead = (report: PlanReport) => {
+	const checkNamedRead = (report: PlanReport, allowRank = false) => {
 		if (report.intent?.lock)
 			deferredRead(
 				'Locking in a named read',
 				'Run the locking read separately.',
 			);
-		if (report.intent?.distinctOn?.length)
+		if (!allowRank && report.intent?.distinctOn?.length)
 			deferredRead(
 				'DISTINCT ON in a named read',
 				'Run the ranked read separately.',
@@ -3542,6 +3631,10 @@ export function prepareSqliteNamedReads(
 					{
 						decimalReads,
 						decimalWhere,
+						...(allowRankedNamed &&
+							(producers.has(read) || read === receiver) && {
+								rankedComposition: 'withCte',
+							}),
 						...(recursive && { recursiveArm: recursive.arm }),
 						expandReceiverWildcard:
 							read === receiver ||
@@ -3552,7 +3645,7 @@ export function prepareSqliteNamedReads(
 			},
 		},
 		checkPlan(report: PlanReport, name: string | undefined) {
-			checkNamedRead(report);
+			checkNamedRead(report, allowRankedNamed);
 			if (name === undefined) {
 				if (nql) checkReceiver(report);
 				receiver = report;

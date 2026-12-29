@@ -1316,7 +1316,6 @@ test('checks UNION ALL arm shape, issued scope and positional decoding before pr
 			ids.limit(0),
 			ids.offset(0),
 			ids.forUpdate(),
-			ids.distinctOn('id'),
 		]) {
 			expect(() => ids.unionAll(arm).dump()).toThrow(shapeRefusal);
 			expect(() => arm.unionAll(ids).dump()).toThrow(shapeRefusal);
@@ -2835,6 +2834,242 @@ test('preserves physical Boolean-named columns in bounded scalar SQL and positio
 		{ id: 3, parent: 2, true: 71 },
 		{ id: 4, parent: 3, true: 72 },
 	]);
+});
+
+test('validates composed rank names, output shapes and owners before preparing SQL', (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const adapter = createSqliteAdapter(database);
+	const definition = schema({
+		nodes: { id: 'integer', parent: 'integer' },
+		walk: { id: 'integer' },
+	});
+	const orm = createOrm({ schema: definition, adapter });
+	const foreign = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const nodes = orm.select('nodes');
+	const ids = nodes.columns(['id']);
+	const ranked = ids.distinctOn('id');
+	const closed = orm.withCte('picked').as(ids);
+	const step = nodes
+		.join('walk', {
+			as: 'previous',
+			on: eq('nodes.parent', exprRef('previous.id')),
+		})
+		.columns([exprRef('nodes.id').as('id')]);
+	const recursion = orm.recursive('walk', { base: ids, step }).columns(['id']);
+	const keyword = nodes
+		.columns([exprRef('id').as('true'), exprRef('parent').as('column1')])
+		.distinctOn('id');
+	const duplicate = nodes
+		.columns([exprRef('id').as('Name'), exprRef('parent').as('name')])
+		.distinctOn('id');
+	const invalidAlias = nodes
+		.columns([exprRef('id').as('bad\0name')])
+		.distinctOn('id');
+	const unnamed = nodes
+		.columns(['id', count()])
+		.groupBy(['id'])
+		.distinctOn('id');
+	const nestedEquality = ranked.unionAll(ids).union(ids);
+	const namedProjection = 'List the named columns with .columns([...]).';
+	const forbiddenEquality = 'DISTINCT ON under an equality-based set operation';
+	const forbiddenNamed = 'DISTINCT ON in a named read';
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const [query, message] of [
+		[
+			closed.query((from) => from.select('picked').distinctOn('id')),
+			namedProjection,
+		],
+		[
+			closed.query((from) =>
+				from.select('picked').columns([]).distinctOn('id'),
+			),
+			namedProjection,
+		],
+		[
+			closed.query((from) =>
+				from.select('picked').columns(['*']).distinctOn('id'),
+			),
+			namedProjection,
+		],
+		[
+			closed.query((from) =>
+				from.select('picked').columns([star()]).distinctOn('id'),
+			),
+			namedProjection,
+		],
+		[
+			closed.query((from) =>
+				from
+					.select('picked')
+					.columns(['picked.*' as never])
+					.distinctOn('id'),
+			),
+			"CTE 'picked' does not project column 'picked.*'.",
+		],
+		[
+			closed.query((from) =>
+				from
+					.select('picked')
+					.columns([exprRef('picked.*')])
+					.distinctOn('id'),
+			),
+			"CTE 'picked' does not project column '*'.",
+		],
+		[
+			orm
+				.withCte('picked')
+				.as(nodes.distinctOn('id'))
+				.query((from) => from.select('picked').columns(['id'])),
+			namedProjection,
+		],
+		[nodes.distinctOn('id').unionAll(ids), namedProjection],
+		[keyword.unionAll(keyword), 'Boolean keyword "true" as a named output'],
+		[duplicate.unionAll(duplicate), 'collides after folding'],
+		[
+			invalidAlias.unionAll(invalidAlias),
+			'Invalid unionAll: Use nonempty, well-formed named columns without NUL characters.',
+		],
+		[
+			orm
+				.withCte('picked')
+				.as(invalidAlias)
+				.query((from) => from.select('picked')),
+			'Invalid withCte: Use nonempty, well-formed named columns without NUL characters.',
+		],
+		[
+			ids.columns(['id', 'id']).distinctOn('id').unionAll(ids),
+			'Repeated projection in a composed ranked read',
+		],
+		[unnamed.unionAll(unnamed), 'Unnamed expression in a composed ranked read'],
+		[
+			ids.unionAll(ids.orderBy('id')),
+			'Remove the modifier or run that read separately',
+		],
+		[ranked.union(ids), forbiddenEquality],
+		[ids.union(ranked), forbiddenEquality],
+		[nestedEquality, forbiddenEquality],
+		[ids.unionAll(ranked).except(ids), forbiddenEquality],
+		[ranked.intersect(ids), forbiddenEquality],
+		[ids.intersectAll(ranked), forbiddenEquality],
+		[ranked.exceptAll(ids), forbiddenEquality],
+		[
+			ids.unionAll(foreign.select('nodes').columns(['id']).distinctOn('id')),
+			'Build all arms from the same ORM scope',
+		],
+		[
+			orm.recursive('walk', { base: ranked, step }).columns(['id']),
+			forbiddenNamed,
+		],
+		[
+			orm
+				.recursive('walk', { base: ids, step: step.distinctOn('nodes.id') })
+				.columns(['id']),
+			forbiddenNamed,
+		],
+		[recursion.distinctOn('id'), forbiddenNamed],
+		[
+			orm
+				.withCte('picked')
+				.as(ranked)
+				.query((from) =>
+					from.insert('nodes').from('picked', { columns: ['id'] }),
+				),
+			forbiddenNamed,
+		],
+	] as const) {
+		expect(() => query.dump(), message).toThrow(message);
+	}
+	const except = ids.except(ids).intent;
+	expect(() =>
+		adapter.compileSetOperation(
+			{ ...except, right: ranked.unionAll(ids).intent },
+			definition.model,
+		),
+	).toThrow(forbiddenEquality);
+	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('preserves literal SQLite columns with wildcard spellings', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE scores (id INTEGER, "metric.*" INTEGER, points INTEGER);
+		CREATE TABLE teams (id INTEGER, "metric.*" INTEGER, "*" INTEGER);
+		INSERT INTO scores VALUES (1, 21, 5), (2, 22, 6);
+		INSERT INTO teams VALUES (1, 31, 41), (2, 32, 42);`);
+	const orm = createOrm({
+		schema: schema({
+			scores: { id: 'integer', 'metric.*': 'integer', points: 'integer' },
+			teams: { id: 'integer', 'metric.*': 'integer', '*': 'integer' },
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const scores = orm.select('scores');
+	const literal = scores.columns(['metric.*']);
+	await expect(literal.orderBy('points').all()).resolves.toStrictEqual([
+		{ 'metric.*': 21 },
+		{ 'metric.*': 22 },
+	]);
+	await expect(
+		literal
+			.distinctOn('points')
+			.orderBy('points')
+			.unionAll(literal)
+			.orderBy('metric.*')
+			.all(),
+	).resolves.toStrictEqual([
+		{ 'metric.*': 21 },
+		{ 'metric.*': 21 },
+		{ 'metric.*': 22 },
+		{ 'metric.*': 22 },
+	]);
+	const joined = scores.join('teams', {
+		as: 'peer',
+		on: eq('scores.id', exprRef('peer.id')),
+	});
+	const rankedJoin = (
+		column: 'peer.metric.*' | 'teams.metric.*' | 'peer.METRIC.*',
+	) =>
+		joined
+			.columns([exprRef(column).as('metric')])
+			.distinctOn('scores.id')
+			.orderBy('scores.id');
+	const aliasControl = rankedJoin('peer.metric.*');
+	for (const reference of ['teams.metric.*', 'peer.METRIC.*'] as const) {
+		const ranked = rankedJoin(reference);
+		const union = ranked.unionAll(ranked).orderBy('metric');
+		const { sql, params } = union.dump();
+		expect(sql).toBe(
+			aliasControl.unionAll(aliasControl).orderBy('metric').dump().sql,
+		);
+		expect(params).toStrictEqual([]);
+		await expect(union.all()).resolves.toStrictEqual([
+			{ metric: 31 },
+			{ metric: 31 },
+			{ metric: 32 },
+			{ metric: 32 },
+		]);
+	}
+	const teams = orm.select('teams');
+	const starColumn = teams
+		.columns([exprRef('*').as('metric')])
+		.distinctOn('id');
+	await expect(
+		orm
+			.withCte('picked')
+			.as(starColumn)
+			.query((from) =>
+				from.select('picked').columns(['metric']).orderBy('metric'),
+			)
+			.all(),
+	).resolves.toStrictEqual([{ metric: 41 }, { metric: 42 }]);
+	const wildcard = teams.columns(['*']).distinctOn('id');
+	expect(() => wildcard.unionAll(wildcard).dump()).toThrow(
+		'List the named columns with .columns([...]).',
+	);
 });
 
 test('refuses unsupported authored recursive arms before preparing SQL', async (test) => {
