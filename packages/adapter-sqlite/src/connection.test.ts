@@ -168,10 +168,10 @@ test.each(['direct', 'worker'] as const)(
 			database.exec('CREATE TABLE audit (id INTEGER)');
 		});
 		onTestFinished(dispose);
-		await adapter.executeDDL?.(
+		await adapter.executeDDL(
 			'\uFEFF;; /* before */ CREATE TABLE "élèves" ("key;🔑" INTEGER); -- after\n;',
 		);
-		await adapter.executeDDL?.(`CREATE TRIGGER employee_audit AFTER INSERT ON employees BEGIN
+		await adapter.executeDDL(`CREATE TRIGGER employee_audit AFTER INSERT ON employees BEGIN
 			INSERT INTO audit VALUES (new.id);
 			UPDATE audit SET id = id + 10;
 		END; /* end of input`);
@@ -433,6 +433,107 @@ test('truncates and verifies SQLite nullability through table helpers', async ()
 	expect(await orm.select('orders').all()).toStrictEqual([
 		{ id: 1, note: 'restarted', guarded: 'ok' },
 	]);
+});
+
+test('refuses ambiguous index inputs on a borrowed SQLite connection', async () => {
+	const database = new DatabaseSync(':memory:', {
+		enableDoubleQuotedStringLiterals: true,
+	});
+	onTestFinished(() => database.close());
+	database.exec(
+		'CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT, "odd`code" TEXT)',
+	);
+	const definition = schema({
+		orders: {
+			id: { type: 'integer', primaryKey: true },
+			code: 'text',
+			'odd`code': 'text',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const { indexes } = orm.tables.orders;
+	await expect(
+		indexes.create({ name: 'mistyped', columns: ['typo'] }),
+	).rejects.toThrow('no such column');
+	const legacy = {
+		name: 'wrong_null_policy',
+		columns: ['code'],
+		unique: true,
+		nullsNotDistinct: true,
+	};
+	await expect(indexes.create(legacy)).rejects.toThrow(
+		'does not support dialect options',
+	);
+	expect(await indexes.list()).toStrictEqual([]);
+	await indexes.create({
+		name: 'literal_name',
+		columns: ['odd`code'],
+		unique: true,
+	});
+	expect(
+		database.prepare("PRAGMA main.index_info('literal_name')").all(),
+	).toEqual([{ seqno: 0, cid: 2, name: 'odd`code' }]);
+	expect(await indexes.list()).toStrictEqual([
+		{
+			id: expect.any(String),
+			name: 'literal_name',
+			definition:
+				'CREATE UNIQUE INDEX "literal_name" ON "orders" (`odd``code`)',
+			unique: true,
+			method: 'btree',
+		},
+	]);
+});
+
+test('verifies live trigger owners before truncating the main SQLite table', async () => {
+	const { database, adapter, dispose } = await connectionFixture(
+		'direct',
+		(database) => {
+			createTable(database);
+			database.exec(`CREATE TABLE audit (id INTEGER);
+			CREATE TRIGGER record_delete AFTER DELETE ON employees BEGIN INSERT INTO audit VALUES(old.id); END;
+			INSERT INTO employees VALUES (1, 'Ada');`);
+		},
+	);
+	onTestFinished(dispose);
+	const orm = createOrm({ schema: employees, adapter });
+	const hiddenOwner = vi.fn();
+	database.setAuthorizer((action, name, column) => {
+		if (
+			action === constants.SQLITE_READ &&
+			name === 'sqlite_master' &&
+			column === 'tbl_name'
+		) {
+			hiddenOwner();
+			return constants.SQLITE_IGNORE;
+		}
+		return constants.SQLITE_OK;
+	});
+	try {
+		await expect(orm.tables.employees.truncate()).rejects.toThrow(
+			'could not verify the live trigger inventory',
+		);
+	} finally {
+		database.setAuthorizer(null);
+	}
+	expect(hiddenOwner).toHaveBeenCalled();
+	expect(await orm.select('employees').all()).toStrictEqual([
+		{ id: 1, name: 'Ada' },
+	]);
+	expect(database.prepare('SELECT id FROM audit').all()).toStrictEqual([]);
+	database.exec(`DROP TRIGGER main.record_delete;
+		CREATE TEMP TABLE employees (id INTEGER);
+		INSERT INTO temp.employees VALUES (2);
+		CREATE TEMP TRIGGER begin AFTER DELETE ON temp.employees BEGIN INSERT INTO audit VALUES(old.id); END;`);
+	await orm.tables.employees.truncate();
+	expect(await orm.select('employees').all()).toStrictEqual([]);
+	expect(database.prepare('SELECT id FROM temp.employees').all()).toEqual([
+		{ id: 2 },
+	]);
+	expect(database.prepare('SELECT id FROM audit').all()).toStrictEqual([]);
 });
 
 test.each(['SET NULL', 'SET DEFAULT'] as const)(

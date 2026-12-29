@@ -10,7 +10,7 @@ import {
 	type TableRow,
 } from './introspect.js';
 import {
-	qualifiedTriggerOwner,
+	isUniqueIndex,
 	quoteIdentifier,
 	readTriggerEvent,
 	sqliteName,
@@ -55,32 +55,42 @@ export function listTableIndexes(
 	table: string,
 	pattern?: string,
 ): IndexInfo[] {
-	const physical = ordinaryTable(database, table);
-	const indexes = pragma<IndexRow>(database, 'index_list', physical);
-	if (!indexes) throw new Error('SQLite did not expose the live index list.');
-	const uniqueness = new Map(indexes.map(({ name, unique }) => [name, unique]));
 	const glob = pattern ? sqliteLikePattern(pattern, '\\', false) : null;
-	const definitions = prepareSqliteMetadata(
+	const rows = prepareSqliteMetadata(
 		database,
 		`
-		SELECT name, tbl_name, sql FROM main.sqlite_schema
-		WHERE type = 'index' AND tbl_name = ? AND (? IS NULL OR glob(?, name))
-		ORDER BY name
+		SELECT i.rowid AS entry, i.name, t.name AS tbl_name, i.sql
+		FROM main.sqlite_schema AS t LEFT JOIN main.sqlite_schema AS i
+			ON i.type = 'index' AND i.tbl_name = t.name AND (? IS NULL OR glob(?, i.name))
+		WHERE t.type = 'table' AND t.rootpage > 0 AND t.name = ? COLLATE NOCASE
+		ORDER BY i.name
 	`,
-	).all(physical, glob, glob) as IndexDefinition[];
-	return definitions.map((definition) => {
-		const unique = uniqueness.get(definition.name);
-		if (unique === undefined)
+	).all(glob, glob, table) as (Omit<IndexDefinition, 'name'> & {
+		entry: number | null;
+		name: string | null;
+	})[];
+	if (rows.length === 0 || sqliteName(table).startsWith('sqlite_'))
+		throw new Error(
+			`SQLite could not identify an ordinary main table named ${quoteIdentifier(table)}.`,
+		);
+	return rows.flatMap(({ entry, name, tbl_name, sql }) => {
+		if (entry === null) return [];
+		if (
+			name === null ||
+			(sql === null && !name.startsWith('sqlite_autoindex_'))
+		)
 			throw new Error(
-				`SQLite could not read index ${quoteIdentifier(definition.name)}.`,
+				`SQLite could not read an index definition on ${quoteIdentifier(table)}.`,
 			);
-		return {
-			id: indexId(definition),
-			name: definition.name,
-			definition: definition.sql ?? '',
-			unique: unique === 1,
-			method: 'btree',
-		};
+		return [
+			{
+				id: indexId({ name, tbl_name, sql }),
+				name,
+				definition: sql ?? '',
+				unique: sql === null || isUniqueIndex(sql),
+				method: 'btree',
+			},
+		];
 	});
 }
 
@@ -157,7 +167,7 @@ export function tableStorageBytes(
 			'SQLite storageSize() requires DBSTAT. Rename the dbstat table or view in main or temp.',
 		);
 	const address =
-		occupied[0]?.database === 'main' ? 'temp.dbstat' : 'main.dbstat';
+		occupied[0]?.database === 'temp' ? 'main.dbstat' : 'temp.dbstat';
 	let bytes: unknown;
 	try {
 		bytes = prepareSqliteMetadata(
@@ -187,19 +197,39 @@ function deleteDependencies(database: DatabaseSync, table: string): void {
 	const triggers = prepareSqliteMetadata(
 		database,
 		`
-		SELECT 'main' AS scope, name, sql FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE
-		UNION ALL SELECT 'temp', name, sql FROM temp.sqlite_schema WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE
+		SELECT 'main' AS scope, type, name, tbl_name, sql FROM main.sqlite_schema WHERE type = 'trigger' OR type IS NULL
+		UNION ALL SELECT 'temp', type, name, tbl_name, sql FROM temp.sqlite_schema WHERE type = 'trigger' OR type IS NULL
 	`,
-	).all(table, table) as { scope: string; name: string; sql: string | null }[];
+	).all() as {
+		scope: string;
+		type: string | null;
+		name: string | null;
+		tbl_name: string | null;
+		sql: string | null;
+	}[];
 	let updateTrigger: string | undefined;
 	for (const trigger of triggers) {
-		const owner =
-			trigger.sql && trigger.scope === 'temp'
-				? qualifiedTriggerOwner(trigger.sql, table)
-				: undefined;
-		if (owner && owner.schema !== 'main') continue;
-		const event = trigger.sql && readTriggerEvent(trigger.sql);
-		if (!event || event.type === 'delete')
+		if (
+			trigger.type !== 'trigger' ||
+			trigger.name === null ||
+			trigger.tbl_name === null
+		)
+			throw new Error(
+				`SQLite could not verify the live trigger inventory before truncating ${quoteIdentifier(table)}.`,
+			);
+		if (sqliteName(trigger.tbl_name) !== normalized) continue;
+		const event = trigger.sql ? readTriggerEvent(trigger.sql) : undefined;
+		if (
+			trigger.scope === 'temp' &&
+			event?.ownerSchema !== undefined &&
+			event.ownerSchema !== 'main'
+		)
+			continue;
+		if (!event)
+			throw new Error(
+				`SQLite could not verify trigger ${quoteIdentifier(trigger.name)} before truncating ${quoteIdentifier(table)}.`,
+			);
+		if (event.type === 'delete')
 			throw new Error(
 				`SQLite cannot truncate ${quoteIdentifier(table)} with DELETE trigger ${quoteIdentifier(trigger.name)}. Use an explicit DELETE.`,
 			);

@@ -32,6 +32,7 @@ import {
 	expressionSql,
 	keySignature,
 	quoteIdentifier,
+	quoteIndexColumn,
 	renderCheck,
 	requireMain,
 	type SqliteSchemaOptions,
@@ -595,13 +596,30 @@ export function generateTableIndex(
 		throw new Error(
 			'Declare at least one column or expression for the SQLite index.',
 		);
-	if (options.dialectOptions !== undefined)
+	if (
+		options.dialectOptions !== undefined ||
+		Object.keys(options).some(
+			(key) =>
+				![
+					'name',
+					'columns',
+					'unique',
+					'ifNotExists',
+					'dialectOptions',
+				].includes(key),
+		)
+	)
 		throw new Error(
 			'SQLite indexes.create() does not support dialect options.',
 		);
 	const terms = options.columns.map((term) => {
-		if (typeof term === 'string') return quoteIdentifier(term);
-		if (term.dialectOptions !== undefined)
+		if (typeof term === 'string') return quoteIndexColumn(term);
+		if (
+			term.dialectOptions !== undefined ||
+			Object.keys(term).some(
+				(key) => key !== 'expression' && key !== 'dialectOptions',
+			)
+		)
 			throw new Error(
 				'SQLite index expressions do not support dialect options.',
 			);

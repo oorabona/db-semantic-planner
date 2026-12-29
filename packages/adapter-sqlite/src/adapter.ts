@@ -634,13 +634,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		requireMain({ schema });
 		const connection = this.requireConnection();
 		const pattern = options?.namePattern;
-		const list = (scope: SqliteScope) =>
-			connection.execute(scope, () =>
-				connection.port.call('tableIndexes', table, pattern),
-			);
-		return this.scope
-			? list(this.scope)
-			: connection.transaction(undefined, { readOnly: true }, list);
+		return connection.execute(this.scope, () =>
+			connection.port.call('tableIndexes', table, pattern),
+		);
 	}
 
 	async indexExists(
@@ -759,7 +755,12 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	}
 }
 
-export interface OwnedSqliteAdapter<DB = unknown> extends Adapter<DB> {
+type ConnectedSqliteAdapter<DB> = Adapter<DB> & {
+	executeDDL(sql: string): Promise<void>;
+};
+
+export interface OwnedSqliteAdapter<DB = unknown>
+	extends ConnectedSqliteAdapter<DB> {
 	close(): Promise<void>;
 }
 
@@ -780,10 +781,10 @@ export function createSqliteAdapter<DB = unknown>(
 /** Create an adapter that borrows an open database from its caller. */
 export function createSqliteAdapter<DB = unknown>(
 	database: DatabaseSync,
-): Adapter<DB>;
+): ConnectedSqliteAdapter<DB>;
 export function createSqliteAdapter<DB = unknown>(
 	database: DatabaseSync | string,
-): Adapter<DB> | OwnedSqliteAdapter<DB> {
+): ConnectedSqliteAdapter<DB> | OwnedSqliteAdapter<DB> {
 	if (typeof database !== 'string')
 		return new SqliteAdapter<DB>(borrowSqliteConnection(database));
 	const connection = new SqliteConnection(new SqliteWorkerPort(database));
