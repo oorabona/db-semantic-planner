@@ -148,7 +148,8 @@ function encodeAssignment(
 			intent.name.toLowerCase() === 'now' &&
 			intent.args.length === 0 &&
 			!intent.distinct &&
-			!intent.aggOrderBy?.length
+			!intent.aggOrderBy?.length &&
+			classifySqliteColumn(column).kind !== 'enum'
 		) {
 			return sql(renderDefault({ ...column, default: 'now()' }));
 		}

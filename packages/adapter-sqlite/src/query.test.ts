@@ -130,6 +130,19 @@ test('validates nominal enum predicates and uses rank to select written rows', a
 		phases.distinctOn('phase').orderBy('phase').all(),
 	).rejects.toThrow('DISTINCT ON ordered by a declared enum');
 	expect(prepare).not.toHaveBeenCalled();
+	const literalComparison = tasks
+		.columns(['id'])
+		.where(gt('phase', literal('active')));
+	expect(await literalComparison.all()).toStrictEqual([{ id: 2 }]);
+	expect(literalComparison.dump()).toMatchObject({
+		sql: `SELECT "tasks"."id" FROM "main"."tasks" WHERE CASE "tasks"."phase" WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'done' THEN 2 END > CASE 'active' WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'done' THEN 2 END`,
+		params: [],
+	});
+	prepare.mockClear();
+	await expect(
+		tasks.where(gt('phase', literal('Active'))).all(),
+	).rejects.toThrow('a label declared by the enum');
+	expect(prepare).not.toHaveBeenCalled();
 
 	expect(
 		await tasks

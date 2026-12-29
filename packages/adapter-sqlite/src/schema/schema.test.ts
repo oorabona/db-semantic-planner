@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { createOrm, eq, ModelIRImpl, ref, schema } from '@dbsp/core';
+import { createOrm, eq, fn, ModelIRImpl, ref, schema } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
 	compareSchemata,
@@ -26,6 +26,84 @@ function open(test: {
 const inferredForeignKeySchema = schema({
 	employees: { id: { type: 'integer', primaryKey: true } },
 	memos: { employeeId: ref('employees', { inverse: 'memo', unique: true }) },
+});
+
+it.each([null, { sql: 'NULL' }] as const)(
+	'refuses a NULL enum default on a nonnullable column (%j)',
+	async (defaultValue) => {
+		const database = open({ onTestFinished });
+		const declare = (nullable: boolean) =>
+			schema(
+				{
+					tasks: {
+						id: { type: 'integer', primaryKey: true },
+						phase: {
+							type: 'text',
+							dbType: { enum: 'status' },
+							default: defaultValue,
+							nullable,
+						},
+					},
+				},
+				undefined,
+				undefined,
+				{ enums: { status: ['queued', 'done'] } },
+			);
+		const nonnullable = declare(false);
+		await expect(
+			migrateSqlite(database, { schema: nonnullable }),
+		).rejects.toThrow('NULL default requires a nullable SQLite enum column');
+		expect(introspect(database).tables.has('tasks')).toBe(false);
+		const nullable = declare(true);
+		await migrateSqlite(database, { schema: nullable });
+		const orm = createOrm({
+			schema: nullable,
+			adapter: createSqliteAdapter(database),
+		});
+		expect(
+			await orm
+				.insert('tasks')
+				.values({ id: 1 })
+				.returning(['id', 'phase'])
+				.execute(),
+		).toStrictEqual([{ id: 1, phase: null }]);
+	},
+);
+
+it('preserves a clock-shaped enum label as a default and refuses a clock assignment', async (test) => {
+	const database = open(test);
+	const definition = schema(
+		{
+			tasks: {
+				id: { type: 'integer', primaryKey: true },
+				phase: { type: 'text', dbType: { enum: 'status' }, default: 'now()' },
+			},
+		},
+		undefined,
+		undefined,
+		{ enums: { status: ['queued', 'now()'] } },
+	);
+	await migrateSqlite(database, { schema: definition });
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	expect(
+		await orm
+			.insert('tasks')
+			.values({ id: 1 })
+			.returning(['id', 'phase'])
+			.execute(),
+	).toStrictEqual([{ id: 1, phase: 'now()' }]);
+	await expect(
+		orm
+			.insert('tasks')
+			.values({ id: 2, phase: fn('now') })
+			.execute(),
+	).rejects.toThrow('SQLite assignment');
+	expect(await orm.select('tasks').all()).toStrictEqual([
+		{ id: 1, phase: 'now()' },
+	]);
 });
 
 it('keeps ordinary named CHECKs that do not encode an enum', (test) => {

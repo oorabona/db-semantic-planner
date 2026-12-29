@@ -224,8 +224,9 @@ enum. A captured NQL binding can carry enum labels and retain their ordering.
 Apply the enum filter before binding the rows. Use equality conditions for
 membership and another key for cursor pagination, set operations or
 `DISTINCT ON`. Use a scalar enum with at least one distinct label, and keep
-each name and label within 63 UTF-8 bytes. Use a literal label as a default.
-Keep CHECK enforcement enabled when writing through native SQLite.
+each name and label within 63 UTF-8 bytes. Write labels as values or bound
+parameters. Set a default to a declared label, or to NULL for a nullable
+column. Keep CHECK enforcement enabled when writing through native SQLite.
 
 `migrateSqlite()` can insert one new label after an existing one, including an
 append. It rebuilds all managed tables that use the changed enum together.

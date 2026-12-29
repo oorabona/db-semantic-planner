@@ -937,7 +937,7 @@ function checkCondition(
 						'Enum comparison',
 						'Compare a declared enum column directly.',
 					);
-				if (right.kind === 'parameter') {
+				if (right.kind === 'parameter' || right.kind === 'literal') {
 					encodeSqliteOperand(declaration, right.value);
 					return;
 				}

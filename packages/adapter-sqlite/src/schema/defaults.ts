@@ -50,7 +50,11 @@ export function renderDefault(column: ColumnIR): string {
 				? keyDefaultLiteral(value.sql)
 				: value;
 		const encoded = encodeSqliteValue(column, label);
-		if (encoded === null) return 'NULL';
+		if (encoded === null && column.nullable) return 'NULL';
+		if (encoded === null)
+			throw new TypeError(
+				'NULL default requires a nullable SQLite enum column',
+			);
 		if (typeof encoded !== 'string')
 			throw new TypeError('Expected a SQLite enum label as default');
 		return quoteText(encoded);
