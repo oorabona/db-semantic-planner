@@ -1643,7 +1643,7 @@ describe('SQLite NQL batches in dbsp repl', () => {
 	}, 120_000);
 
 	it('keeps projected columns on an empty result and requires an observed row count', async () => {
-		const { directory } = await fixture();
+		const { directory, file } = await fixture();
 		await writeFile(
 			join(directory, 'observations.dbsp'),
 			[
@@ -1723,6 +1723,33 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				rowCount: 0,
 				columns: ['name'],
 				affectedRows: 2,
+			},
+		]);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			`import { schema, ref } from '@dbsp/core';
+			export default schema({ employees: { id: { type: 'integer', primaryKey: true }, departmentId: ref('departments', { nullable: true }) }, departments: { id: { type: 'integer', primaryKey: true }, name: 'text' } });`,
+		);
+		const database = new DatabaseSync(file);
+		try {
+			database.exec(
+				'CREATE TABLE departments (id INT PRIMARY KEY, name TEXT); ALTER TABLE employees ADD COLUMN departmentId INT REFERENCES departments(id)',
+			);
+		} finally {
+			database.close();
+		}
+		const related = run(directory, [
+			...db,
+			'--eval',
+			'employees | where id = 999 | select id, departmentId | bind staff\nstaff | select id, department.*',
+		]);
+		expect(related.queries).toMatchObject([
+			{
+				sql: `WITH "staff" AS (SELECT "employees"."id", "employees"."departmentId" FROM "main"."employees" WHERE "employees"."id" = $1) SELECT "staff"."id", COALESCE((SELECT "json_group_array"("json_object"('id', CASE "typeof"("__t__"."id") WHEN 'null' THEN "__t__"."id" WHEN 'integer' THEN "__t__"."id" ELSE "json_array"() END, 'name', "__t__"."name") ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."departments" AS "__t__" WHERE "__t__"."id" = "staff"."departmentId"), '[]') AS "department_json" FROM "staff"`,
+				params: ['999'],
+				rows: [],
+				rowCount: 0,
+				columns: ['id', 'department'],
 			},
 		]);
 	}, 120_000);

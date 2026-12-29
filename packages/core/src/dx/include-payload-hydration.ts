@@ -146,6 +146,47 @@ function readRecursivePayload(
 	return roots;
 }
 
+const ownsFlatTransport = (shape: IncludePayloadShape, key: string): boolean =>
+	shape.presence?.outputLabel === key ||
+	shape.columns.some((column) => column.outputLabel === key) ||
+	shape.children.some((child) => ownsFlatTransport(child, key));
+
+/** Use the compiled payload labels to describe hydrated output even with no rows. */
+export function hydratedResultColumns(
+	columns: readonly string[],
+	shapes: readonly IncludePayloadShape[],
+): string[] {
+	const result = new Set(columns);
+	// Hydration removes all transport fields before assigning a pass's public keys.
+	for (const pass of ['json_agg', 'flat']) {
+		const transport = new Set<string>();
+		const publicKeys = new Set<string>();
+		for (const shape of shapes) {
+			if (shape.outputMode === 'flat') continue;
+			let owned: string[];
+			if (pass === 'json_agg') {
+				if (
+					(!shape.recursive && shape.strategy !== 'json_agg') ||
+					!result.has(shape.outputLabel)
+				)
+					continue;
+				owned = [shape.outputLabel];
+			} else {
+				if (shape.strategy !== 'join' && shape.strategy !== 'lateral') continue;
+				owned = [...result].filter((key) => ownsFlatTransport(shape, key));
+			}
+			if (owned.length === 0) continue;
+			for (const key of owned) transport.add(key);
+			publicKeys.add(shape.publicKey);
+		}
+		for (const key of transport) result.delete(key);
+		for (const key of publicKeys) result.add(key);
+	}
+	return Object.keys(
+		Object.fromEntries([...result].map((key) => [key, undefined])),
+	);
+}
+
 /** Refuse a mixed include destination before either pass mutates a row. */
 export function assertMixedIncludeDestinations(
 	rows: readonly unknown[],
@@ -159,13 +200,6 @@ export function assertMixedIncludeDestinations(
 			Object.hasOwn(row, shape.presence.outputLabel)) ||
 		shape.columns.some((column) => Object.hasOwn(row, column.outputLabel)) ||
 		shape.children.some((child) => hasFlatTransport(row, child));
-	const ownsFlatTransport = (
-		shape: IncludePayloadShape,
-		key: string,
-	): boolean =>
-		shape.presence?.outputLabel === key ||
-		shape.columns.some((column) => column.outputLabel === key) ||
-		shape.children.some((child) => ownsFlatTransport(child, key));
 	const ownsRootTransport = (
 		shape: IncludePayloadShape,
 		key: string,

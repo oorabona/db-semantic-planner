@@ -3,6 +3,7 @@ import { isUint8Array } from 'node:util/types';
 import {
 	assertNqlDefaultFilters,
 	compileNqlRead,
+	hydratedResultColumns,
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import type {
@@ -530,7 +531,13 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 		if (!observeColumns) return execution;
 		const { rows, rowCount, columns } = await execution;
-		if (rows.length === 0) observeColumns(columns ?? []);
+		if (rows.length === 0)
+			observeColumns(
+				hydratedResultColumns(
+					columns ?? [],
+					query.hydrationPlan?.includePayloads ?? [],
+				),
+			);
 		return { rows, rowCount };
 	}
 
