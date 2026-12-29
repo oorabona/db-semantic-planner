@@ -53,6 +53,44 @@ In a driver probe on Node 24 and 26, 10,000 individually awaited inserts in
 one transaction took about 0.08 ms per write on the worker and 0.01 ms direct.
 A single multi-row insert shares its worker round trip across all rows.
 
+## Read exact scalars with NQL
+
+An ordinary read can project Boolean, text, integer and exact decimal
+literals, extract a key from a declared root JSONB column, and compare a
+stored decimal with a checked int32 computation.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  const definition = schema({
+    products: { sku: 'text', price: 'decimal', stock: 'integer', details: 'jsonb' },
+  });
+  database.exec(`
+    CREATE TABLE products (sku TEXT, price TEXT, stock INTEGER, details TEXT);
+    INSERT INTO products VALUES
+      ('A', '20.0000000000000001', 10, '{"unit":"box"}'),
+      ('B', '20', 10, '{"unit":"pack"}');
+  `);
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.nql`products | where price > stock * 2
+    | select sku, 1.50 as sample, details ->> 'unit' as unit,
+      case when price > 20 then 'above' else 'equal' end as band`.all();
+  console.log(JSON.stringify(rows));
+  // [{"sku":"A","sample":"1.50","unit":"box","band":"above"}]
+} finally {
+  database.close();
+}
+```
+
+Declared fixed-precision and unscaled decimals both support the existing
+scalar comparison rules in directly projected CASE conditions. The mixed decimal
+and int32 comparisons apply to ordinary read filters. See the
+[NQL compatibility table](../docs/nql/index.md#sqlite-compatibility) for
+the admitted JSONB, decimal and range forms.
+
 ## Create and inspect a schema
 
 From a built workspace, pass the model from `schema()` to `generateDDL` and
@@ -921,7 +959,8 @@ integer aggregate in `HAVING`. An integer literal keeps its own width.
 Use computed predicates in the outer query or in a membership or presence
 subquery over a declared table. Compute from columns of the inner table
 and use ordinary column comparisons to correlate with the outer query.
-Ordinary UPDATE and DELETE accept the same computed filters.
+Ordinary UPDATE and DELETE accept those computed filters over the supported
+integer, text and Boolean families.
 `cast(count(), 'int')` returns a JavaScript number for each explicit or
 implicit group. Each int32 arithmetic result, including an intermediate,
 raises `integer out of range` outside the signed 32-bit range. NULL passes
