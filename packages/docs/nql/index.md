@@ -1860,7 +1860,7 @@ insert into categories set name = 'Toys', slug = 'toys' \
   | set name = 'Sports', slug = 'sports'!
 ```
 
-Both forms use the live column defaults for omitted fields. PostgreSQL uses a single statement. SQLite also uses a single statement when every row specifies the same fields. For different field lists, SQLite runs ordered statements atomically and returns the inserted rows in input order. For an immediate foreign key across those statements, put the parent row first or specify the same fields in every row.
+Both forms use the live column defaults for omitted fields. PostgreSQL uses a single statement. SQLite also uses a single statement when every row specifies the same fields. For different field lists, SQLite runs ordered statements atomically. With a final `| select`, it returns the inserted rows in input order. For an immediate foreign key across those statements, put the parent row first or specify the same fields in every row.
 
 ### TypeScript Tag Mutations
 
@@ -2542,7 +2542,7 @@ table                              -- table scan
 | Tag mutation dump | ``orm.nql`insert into table set col = ${value}`.dump()`` |
 | Bound pipeline mutation | ``query-or-returning-mutation \| bind source`` then `insert into table from source` |
 
-On PostgreSQL, the example compiles to `INSERT INTO table (a, b) VALUES ($1, DEFAULT), (DEFAULT, $2)` with parameters `[1, 2]`. On SQLite, it compiles to ordered statements that omit the other column from each row. An explicit NULL is bound as NULL and follows the live constraint policy.
+On PostgreSQL, the example compiles to `INSERT INTO table (a, b) VALUES ($1, DEFAULT), (DEFAULT, $2)` with parameters `[1, 2]`. On SQLite, it compiles to ordered statements that omit the other column from each row. Omit generated keys in SQLite to allocate them. An explicit NULL in an ordinary column is bound as NULL and follows the live constraint policy.
 
 ### Include Strategies
 

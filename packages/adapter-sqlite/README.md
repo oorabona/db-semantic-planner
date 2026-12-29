@@ -1216,8 +1216,9 @@ try {
 
 Omitted fields use the live database defaults, including its rules for
 evaluating time defaults. Each database allocates and rolls back generated
-identities according to its own rules. A present `null` or `undefined` binds
-SQL NULL and follows the live constraint policy. A multi-row INSERT with the
+identities according to its own rules. Omit a generated key to allocate it in
+SQLite. For ordinary columns, a present `null` or `undefined` binds SQL NULL
+and follows the live constraint policy. A multi-row INSERT with the
 same fields uses one statement. A mixed-field INSERT uses ordered statements in
 one atomic write and one worker request. Its `.dump()` exposes those statements
 with the parameters in order. A table's `ON CONFLICT ROLLBACK` policy can end

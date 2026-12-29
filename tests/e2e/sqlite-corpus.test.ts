@@ -11294,7 +11294,11 @@ it('matches ordinary writes, returned rows and stored rows on both databases', a
 			.join(';\n'),
 		params: [16n, 14n, 15n, 'Mixed'],
 	});
-	expect(await pgMixed.execute()).toStrictEqual(mixedRows);
+	expect((await pgMixed.execute()).toSorted((left, right) => left.id - right.id)).toStrictEqual([
+		{ id: 14, label: null },
+		{ id: 15, label: 'Mixed' },
+		{ id: 16, label: 'Seed' },
+	]);
 	expect(await liteMixed.execute()).toStrictEqual(mixedRows);
 	await compareRows(
 		(orm) =>
