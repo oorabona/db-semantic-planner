@@ -1517,8 +1517,19 @@ export class PlanCompiler {
 		return schema === undefined ? undefined : queryLocal(schema);
 	}
 
-	private allocateBindingRelationAlias(): string {
-		return `rc_${this.bindingRelationColumnSubqueryIndex++}`;
+	private allocateBindingRelationAlias(plan: SimplifiedPlanReport): string {
+		let alias = `rc_${this.bindingRelationColumnSubqueryIndex++}`;
+		const fold = this.compilerDialect.foldIdentifier;
+		if (fold) {
+			const root = fold(plan.rootTable);
+			while (
+				root === alias ||
+				root === `__${alias}` ||
+				root.startsWith(`${alias}_h`)
+			)
+				alias = `rc_${this.bindingRelationColumnSubqueryIndex++}`;
+		}
+		return alias;
 	}
 
 	private buildCorrelatedRelationRefs(
@@ -1531,7 +1542,7 @@ export class PlanCompiler {
 		/** The ranges of the body, extended by each further join. */
 		bodyRanges: RelationBinding[];
 	} {
-		const relatedAlias = this.allocateBindingRelationAlias();
+		const relatedAlias = this.allocateBindingRelationAlias(plan);
 		const target = resolveRelationTarget(
 			queryLocal(fields.targetTable),
 			this.createHandlerContext(plan),
@@ -1622,18 +1633,23 @@ export class PlanCompiler {
 				`Recursive NQL binding relation columns require a dialect with supportsRecursiveCTE; current dialect (${dialectCapabilities.name}) declared it unsupported.`,
 			);
 		}
-		assertDialectCapability(
-			dialectCapabilities,
-			'supportsJsonAgg',
-			'JSON aggregation for NQL binding relation columns is',
+		const bindingScalar = Boolean(
+			this.compilerDialect.recursiveIncludeCycle &&
+				this.compilerDialect.includeJson,
 		);
+		if (!bindingScalar)
+			assertDialectCapability(
+				dialectCapabilities,
+				'supportsJsonAgg',
+				'JSON aggregation for NQL binding relation columns is',
+			);
 		const seedColumn = fields.sourceColumn[0];
 		if (!seedColumn) {
 			throw new Error(
 				`NQL binding recursive relation-column proof for '${plan.rootTable}' is missing its projected seed column.`,
 			);
 		}
-		const relatedAlias = this.allocateBindingRelationAlias();
+		const relatedAlias = this.allocateBindingRelationAlias(plan);
 		return buildRecursiveScalarSubquery({
 			cteAlias: `__${relatedAlias}`,
 			table: fields.targetTable,
@@ -1645,6 +1661,9 @@ export class PlanCompiler {
 			maxDepth: recursive.maxDepth,
 			selectColumn: fields.selectedColumn!,
 			ctx: this.createHandlerContext(plan, plan.rootTable),
+			...(bindingScalar && {
+				bindingScalar: true,
+			}),
 		});
 	}
 
@@ -1837,7 +1856,7 @@ export class PlanCompiler {
 				this.bindingRelationName(fields),
 			);
 			const junctionAlias = hasCompleteManyToManyProof
-				? this.allocateBindingRelationAlias()
+				? this.allocateBindingRelationAlias(plan)
 				: undefined;
 			const junctionTable = hasCompleteManyToManyProof
 				? resolveDeclaredIdentifier(this.declaredNames, this.dbCasing, {
@@ -2842,6 +2861,11 @@ export class PlanCompiler {
 				if (decision.type === 'selectRelationColumn') {
 					const trusted = getTrustedNqlRelationFilterFields(decision);
 					if (trusted?.selectedColumn !== undefined) {
+						if (decision.alias)
+							this.compilerDialect.recordBindingRelationColumn?.(
+								decision.alias,
+								trusted,
+							);
 						const node = this.compileBindingRelationColumnSubquery(
 							trusted,
 							plan,
@@ -2853,7 +2877,10 @@ export class PlanCompiler {
 								...(decision.alias ? { name: decision.alias } : {}),
 							},
 						};
-						if (trusted.cardinality === 'many')
+						if (
+							trusted.cardinality === 'many' &&
+							!(trusted.recursive && this.compilerDialect.recursiveIncludeCycle)
+						)
 							this.relatedListTargets.add(target);
 						targetList.push(target);
 						break;

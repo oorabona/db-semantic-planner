@@ -4607,9 +4607,9 @@ test('preserves fixed before-query hooks and refuses binding-only shapes before 
 	});
 	const prepare = vi.spyOn(database, 'prepare');
 	await expect(
-		orm.nql`employees | select id, departmentId | bind staff
+		orm.nql`employees | select id | bind staff
 		staff | select department.name`.all(),
-	).rejects.toMatchObject({ issue: 2223 });
+	).rejects.toThrow("FK column 'departmentId' is not projected");
 	await expect(
 		orm.nql`employees | select id | bind staff
 		 employees | select id | union all staff`.all(),

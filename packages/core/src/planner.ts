@@ -1728,10 +1728,10 @@ export function includeStrategyOf(
 }
 
 /** Shared precedence for non-recursive includes, before branch selection. */
-function resolveIncludeAuthority(
+export function resolveIncludeAuthority(
 	relation: RelationIR,
 	include: IncludeIntent,
-	opts: ResolvedPlanOptions,
+	opts: Pick<PlanOptions, 'defaultIncludeStrategy'>,
 	intentPath: string,
 	fullPath = include.relation,
 ): IncludeStrategyChoice | undefined {
