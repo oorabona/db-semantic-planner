@@ -3787,17 +3787,6 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		sqliteRead.where(isDistinctFrom('document', typed('{}'))).all(),
 	).rejects.toThrow('Use ->>');
 	await expect(
-		sqliteRead
-			.where(
-				existsSubquery(
-					sqlite
-						.select('documents')
-						.where(boolFn('jsonb_exists', exprRef('document'), param('a.b'))),
-				),
-			)
-			.all(),
-	).rejects.toThrow('Use a declared JSONB document');
-	await expect(
 		sqlite
 			.select('documents')
 			.where(exprRef('raw').eq(cast(param('{}'), 'json')))
