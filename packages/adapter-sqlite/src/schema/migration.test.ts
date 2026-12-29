@@ -2174,6 +2174,37 @@ describe('SQLite migration', () => {
 			if (prepare) expect(prepare).not.toHaveBeenCalledWith('COMMIT');
 			expect(catalogue(database)).toStrictEqual(before);
 			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+			await expect(
+				migrate(target, {
+					schema: definition,
+					steps: [
+						{
+							kind: 'once',
+							phase: 'after-generated-ddl',
+							id: 'index',
+							digest: 'index-v1',
+							apply: (tx) => {
+								const createIndex = (orm: typeof tx) =>
+									orm.tables.employees.indexes.create({
+										name: 'employee_labels',
+										columns: ['label'],
+									});
+								return nested ? tx.transaction(createIndex) : createIndex(tx);
+							},
+						},
+					],
+				}),
+			).rejects.toMatchObject({
+				code: 'application-step-failed',
+				address: { stepId: 'index' },
+				message: expect.stringContaining('Native SQL'),
+			});
+			if (prepare)
+				expect(prepare).not.toHaveBeenCalledWith(
+					'CREATE INDEX "main"."employee_labels" ON "employees" (`label`);',
+				);
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
 		},
 	);
 

@@ -45,7 +45,8 @@ function pendingOutcome(
 	if (
 		!inTransaction &&
 		((statement.kind === 'compiled' && !statement.rows) ||
-			statement.kind === 'mixed-insert')
+			statement.kind === 'mixed-insert' ||
+			statement.kind === 'ddl')
 	)
 		return 'commit';
 }
