@@ -1,5 +1,19 @@
 # Changelog
 
+## [6.1.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v6.0.2...nql-v6.1.0) (2026-12-31)
+
+
+### Features
+
+* **adapter-sqlite:** Write from NQL bindings and compose final reads ([#2311](https://github.com/oorabona/db-semantic-planner/issues/2311)) ([4163887](https://github.com/oorabona/db-semantic-planner/commit/416388709a188e5b3ba93b431b4a32e952688f4c)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 11.2.0
+
 ## [6.0.2](https://github.com/oorabona/db-semantic-planner/compare/nql-v6.0.1...nql-v6.0.2) (2026-12-26)
 
 
