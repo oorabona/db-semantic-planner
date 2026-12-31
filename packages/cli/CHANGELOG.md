@@ -1,5 +1,30 @@
 # Changelog
 
+## [9.2.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v9.1.1...cli-v9.2.0) (2026-12-31)
+
+
+### Features
+
+* **cli:** Check and apply SQLite schema migrations (Fixes [#2325](https://github.com/oorabona/db-semantic-planner/issues/2325)) ([ba97105](https://github.com/oorabona/db-semantic-planner/commit/ba97105043b4b21a326fedfa54c04e3ec3f402a4))
+* **cli:** Generate, verify, and introspect SQLite schemas (Fixes [#2322](https://github.com/oorabona/db-semantic-planner/issues/2322)) ([cf39fc9](https://github.com/oorabona/db-semantic-planner/commit/cf39fc941064d8d6d77085e1787b388f9158371c))
+* **cli:** Run NQL batches against SQLite (Fixes [#2317](https://github.com/oorabona/db-semantic-planner/issues/2317)) ([dc1aa5d](https://github.com/oorabona/db-semantic-planner/commit/dc1aa5db893607918d0cd75d528b1150cc00e539))
+* **cli:** Run the interactive REPL against SQLite (Fixes [#2333](https://github.com/oorabona/db-semantic-planner/issues/2333)) ([1571fdf](https://github.com/oorabona/db-semantic-planner/commit/1571fdf04d4d73f88350078a9303362882b645b9))
+
+
+### Bug Fixes
+
+* **cli:** Restore PostgreSQL tables in the installed REPL (Fixes [#2337](https://github.com/oorabona/db-semantic-planner/issues/2337)) ([63847b3](https://github.com/oorabona/db-semantic-planner/commit/63847b30178acd21395510c3834492efb5191148))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 14.2.0
+    * @dbsp/core bumped to 12.2.0
+    * @dbsp/nql bumped to 6.1.0
+    * @dbsp/types bumped to 11.2.0
+
 ## [9.1.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v9.1.0...cli-v9.1.1) (2026-12-26)
 
 

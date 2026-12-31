@@ -1,5 +1,61 @@
 # Changelog
 
+## [14.2.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v14.1.1...adapter-pgsql-v14.2.0) (2026-12-31)
+
+
+### Features
+
+* **adapter-sqlite:** Add typed FTS5 search (Fixes [#2324](https://github.com/oorabona/db-semantic-planner/issues/2324)) ([409fdc9](https://github.com/oorabona/db-semantic-planner/commit/409fdc9d232b2ea1d9be64ec95a67b6a08533c81))
+* **adapter-sqlite:** Compare authored and observed schemas (Fixes [#2224](https://github.com/oorabona/db-semantic-planner/issues/2224)) ([231e034](https://github.com/oorabona/db-semantic-planner/commit/231e034e8c8a6320f8df5213844640416622c06a))
+* **adapter-sqlite:** Compile aggregate scalars and named reads ([#2252](https://github.com/oorabona/db-semantic-planner/issues/2252)) ([5ad4dc4](https://github.com/oorabona/db-semantic-planner/commit/5ad4dc48cbe30d67b11a98486042796feb5a5211))
+* **adapter-sqlite:** Compile authored recursive reads (Fixes [#1260](https://github.com/oorabona/db-semantic-planner/issues/1260)) ([#2292](https://github.com/oorabona/db-semantic-planner/issues/2292)) ([e9b32ea](https://github.com/oorabona/db-semantic-planner/commit/e9b32ead137cdd6c7b912e0f505330a05a758ddf)), closes [#2222](https://github.com/oorabona/db-semantic-planner/issues/2222)
+* **adapter-sqlite:** Compile computed CASE and integer reads ([#2250](https://github.com/oorabona/db-semantic-planner/issues/2250)) ([ed902df](https://github.com/oorabona/db-semantic-planner/commit/ed902df81b7fd0e64900fb9fdded8e0515daaafc))
+* **adapter-sqlite:** Compile flat joins and direct relation filters ([fca0ee0](https://github.com/oorabona/db-semantic-planner/commit/fca0ee0f99f4ce096e54692f7c6162a45ecbb362))
+* **adapter-sqlite:** Compile grouped and implicit aggregates ([#2245](https://github.com/oorabona/db-semantic-planner/issues/2245)) ([9de7b87](https://github.com/oorabona/db-semantic-planner/commit/9de7b874b7b4df29f10f56df0c5ce58d4f29b8dc)), closes [#2222](https://github.com/oorabona/db-semantic-planner/issues/2222)
+* **adapter-sqlite:** Compile named UNION ALL reads ([ca99016](https://github.com/oorabona/db-semantic-planner/commit/ca990166584a10d2660bb5e1f527209db8d85af2))
+* **adapter-sqlite:** Compile ordinary writes and returned rows (Fixes [#2246](https://github.com/oorabona/db-semantic-planner/issues/2246)) ([38b1f10](https://github.com/oorabona/db-semantic-planner/commit/38b1f100f776c74f8c8c25501c6cc7afa125fed9))
+* **adapter-sqlite:** Compile portable scalar reads with a dialect (Fixes [#323](https://github.com/oorabona/db-semantic-planner/issues/323)) ([7e44bd2](https://github.com/oorabona/db-semantic-planner/commit/7e44bd2b909d8dbee852d224d81c8eb6c9451844))
+* **adapter-sqlite:** Compile set comparisons and whole-result tails ([#2269](https://github.com/oorabona/db-semantic-planner/issues/2269)) ([53935a2](https://github.com/oorabona/db-semantic-planner/commit/53935a2b1a6469481ee4f59b7c0ba10472ca76be))
+* **adapter-sqlite:** Compile typed named sources ([957124b](https://github.com/oorabona/db-semantic-planner/commit/957124b5bf23629f7548c9cb908657b42f63d12b))
+* **adapter-sqlite:** Compile typed scalar functions and date extrema ([630441a](https://github.com/oorabona/db-semantic-planner/commit/630441a9cca69ea3aa9ffa8790639262c2d7e856))
+* **adapter-sqlite:** Compile typed window reads ([#2266](https://github.com/oorabona/db-semantic-planner/issues/2266)) ([4258419](https://github.com/oorabona/db-semantic-planner/commit/4258419448a53c2abf0a68557508aa7339ac7d34))
+* **adapter-sqlite:** Compute typed update assignments ([#2308](https://github.com/oorabona/db-semantic-planner/issues/2308)) ([d2fefc6](https://github.com/oorabona/db-semantic-planner/commit/d2fefc6bc2b6f2e485af44d2cf915f43937be489))
+* **adapter-sqlite:** Count reads and resume cursor pages ([#2286](https://github.com/oorabona/db-semantic-planner/issues/2286)) ([be2776b](https://github.com/oorabona/db-semantic-planner/commit/be2776bfbe1d44f8e8bc381b66026748c5988b39))
+* **adapter-sqlite:** Enforce scalar subquery cardinality ([b15d0f8](https://github.com/oorabona/db-semantic-planner/commit/b15d0f87e7d9ffc83a275ed79a9b4b96ebe49121))
+* **adapter-sqlite:** Execute composed NQL reads ([#2302](https://github.com/oorabona/db-semantic-planner/issues/2302)) ([fd56ca7](https://github.com/oorabona/db-semantic-planner/commit/fd56ca7b2c48c95e63965bde8b4a3174e4f74e2a)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Execute exact scalar NQL reads ([#2303](https://github.com/oorabona/db-semantic-planner/issues/2303)) ([00bebd3](https://github.com/oorabona/db-semantic-planner/commit/00bebd3afc5b34227210ab7b48b0259724cabd2a))
+* **adapter-sqlite:** Execute ordered NQL programs with scalar bindings ([#2310](https://github.com/oorabona/db-semantic-planner/issues/2310)) ([b43ea34](https://github.com/oorabona/db-semantic-planner/commit/b43ea34c67e4cd427231f0ca97d32fce58f3fe3d)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Execute typed batches (Fixes [#2270](https://github.com/oorabona/db-semantic-planner/issues/2270)) ([0a656ba](https://github.com/oorabona/db-semantic-planner/commit/0a656baa3b9e988d9a2ae00ef951c2e26fd941b8)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Hydrate recursive relation includes ([#2298](https://github.com/oorabona/db-semantic-planner/issues/2298)) ([be96f55](https://github.com/oorabona/db-semantic-planner/commit/be96f554cb2d2708c64b992b31075006cb3b142a)), closes [#2222](https://github.com/oorabona/db-semantic-planner/issues/2222)
+* **adapter-sqlite:** Insert rows with mixed fields atomically ([#2309](https://github.com/oorabona/db-semantic-planner/issues/2309)) ([e999315](https://github.com/oorabona/db-semantic-planner/commit/e999315079ab490bf00ea1a0968e3a30d661dd72))
+* **adapter-sqlite:** Limit flat includes per parent ([#2318](https://github.com/oorabona/db-semantic-planner/issues/2318)) ([ea4b401](https://github.com/oorabona/db-semantic-planner/commit/ea4b40100774fdc72fdac6ea4fab9d7f1838323e))
+* **adapter-sqlite:** Preserve declared enum labels and order ([#2321](https://github.com/oorabona/db-semantic-planner/issues/2321)) ([485ed33](https://github.com/oorabona/db-semantic-planner/commit/485ed33bf0a84d55e6f5abbf0b5c688f757aaf0b))
+* **adapter-sqlite:** Query and assemble typed JSON values ([#2274](https://github.com/oorabona/db-semantic-planner/issues/2274)) ([5d7bcca](https://github.com/oorabona/db-semantic-planner/commit/5d7bccab39df0b1fea98b10b2818137b56a73a2b))
+* **adapter-sqlite:** Read exact decimals ([#2272](https://github.com/oorabona/db-semantic-planner/issues/2272)) ([044a230](https://github.com/oorabona/db-semantic-planner/commit/044a23085d09ee3e6e4075806b7cd01963375ce3))
+* **adapter-sqlite:** Read JSONB fields and select distinct rows ([684f0f2](https://github.com/oorabona/db-semantic-planner/commit/684f0f20aebfb34ba1fb77f6fda4327e7e4567bb)), closes [#2222](https://github.com/oorabona/db-semantic-planner/issues/2222)
+* **adapter-sqlite:** Read NQL relations through bindings ([b7c2af2](https://github.com/oorabona/db-semantic-planner/commit/b7c2af2f10aa0c25a3f19e0de01bdffb9e4b6331)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223) [#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)
+* **adapter-sqlite:** Read ordinary relation includes ([#2278](https://github.com/oorabona/db-semantic-planner/issues/2278)) ([c85533b](https://github.com/oorabona/db-semantic-planner/commit/c85533bd803acb0eb47300df5827e3d47bbd8890))
+* **adapter-sqlite:** Run portable queries and transactions ([#2231](https://github.com/oorabona/db-semantic-planner/issues/2231)) ([722f2e5](https://github.com/oorabona/db-semantic-planner/commit/722f2e5491a966a164e4b9d2c732ff7b2da038b3)), closes [#2221](https://github.com/oorabona/db-semantic-planner/issues/2221)
+* **adapter-sqlite:** Support declared vectors and exact distances (Fixes [#2328](https://github.com/oorabona/db-semantic-planner/issues/2328)) ([535ec6d](https://github.com/oorabona/db-semantic-planner/commit/535ec6dee071d7adf75f3dafab555d324bd3f9d0))
+* **adapter-sqlite:** Use computed filters in ordinary writes ([#2280](https://github.com/oorabona/db-semantic-planner/issues/2280)) ([41da235](https://github.com/oorabona/db-semantic-planner/commit/41da2359b049f90ec7f4562846c03c60e147e499))
+* **adapter-sqlite:** Write from NQL bindings and compose final reads ([#2311](https://github.com/oorabona/db-semantic-planner/issues/2311)) ([4163887](https://github.com/oorabona/db-semantic-planner/commit/416388709a188e5b3ba93b431b4a32e952688f4c)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Bind authored JSONB key parameters ([#2281](https://github.com/oorabona/db-semantic-planner/issues/2281)) ([390db7c](https://github.com/oorabona/db-semantic-planner/commit/390db7cbdc3400ec846d57f6e9139d2d6a6b0fe9))
+* **adapter-pgsql:** Qualify recursive depth bounds by binding (Fixes [#2282](https://github.com/oorabona/db-semantic-planner/issues/2282)) ([3f3c6e5](https://github.com/oorabona/db-semantic-planner/commit/3f3c6e5c46d295de1cadb7398acfccaa35299d0f))
+* **adapter-pgsql:** Seek by the full composite cursor key (Fixes [#2288](https://github.com/oorabona/db-semantic-planner/issues/2288)) ([#2291](https://github.com/oorabona/db-semantic-planner/issues/2291)) ([d9b0249](https://github.com/oorabona/db-semantic-planner/commit/d9b0249bfe06f6cc3349c9548cae6619355e2973))
+* **adapter-sqlite:** Admit supported schema declarations (Fixes [#2257](https://github.com/oorabona/db-semantic-planner/issues/2257)) ([a1b8b06](https://github.com/oorabona/db-semantic-planner/commit/a1b8b06df79bfd66e757ce7a169d778c01394915)), closes [#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 12.2.0
+    * @dbsp/types bumped to 11.2.0
+
 ## [14.1.1](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v14.1.0...adapter-pgsql-v14.1.1) (2026-12-26)
 
 
