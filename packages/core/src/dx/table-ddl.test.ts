@@ -1232,7 +1232,7 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 		},
 	);
 
-	it.each([null, ';', 1])(
+	it.each([[null], [';'], [1], [[]]])(
 		'refuses a format that it cannot write: options %j',
 		async (options) => {
 			const { adapter } = makeTransferAdapter();
@@ -1242,15 +1242,23 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 					exportCsv: () => users.exportCsv(options as never),
 					importCsv: () => users.importCsv(SOURCE, options as never),
 				},
-				'the options must be an object',
+				'the options must be',
 			);
 		},
 	);
 
-	it('refuses an option that it does not know', async () => {
+	it.each<[string, () => object]>([
+		['a name', () => ({ header: true, delimeter: ';' })],
+		['a symbol', () => ({ header: true, [Symbol('delimeter')]: ';' })],
+		[
+			'a name that is not enumerable',
+			() =>
+				Object.defineProperty({ header: true }, 'delimeter', { value: ';' }),
+		],
+	])('refuses an option that it does not know: %s', async (_, make) => {
 		const { adapter, exportCsv, importCsv } = makeTransferAdapter();
 		const { users } = createOrm({ schema: db, adapter }).tables;
-		const options = { header: true, delimeter: ';' } as CsvOptions;
+		const options = make() as CsvOptions;
 		await refusals(
 			{
 				exportCsv: () => users.exportCsv(options),
