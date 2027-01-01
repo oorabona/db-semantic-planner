@@ -9804,8 +9804,11 @@ n | select code, ascendant.code as above`.all(),
 			}
 
 			/** What PostgreSQL holds of the row-level security of a schema. */
-			async function rowSecurityIn(source: string) {
-				const pool = await getTestPool();
+			async function rowSecurityIn(
+				source: string,
+				connection?: { query: Pool['query'] },
+			) {
+				const pool = connection ?? (await getTestPool());
 				const tables = await pool.query(
 					`SELECT relname, relrowsecurity FROM pg_class
 					 WHERE relnamespace = $1::regnamespace AND relkind IN ('r', 'p') ORDER BY relname`,
@@ -9825,20 +9828,26 @@ n | select code, ascendant.code as above`.all(),
 			const ddlOf = (file: string, target: string) =>
 				cli(file, 'generate', 'ddl', '--schema', file, '--schema-name', target);
 
-			/** Creates the schema again with these statements, in a session that has this setting. */
-			async function recreate(source: string, sql: string, setting: string) {
+			/** What another database of the server has after these statements, in a session that has this setting. */
+			async function elsewhere(source: string, sql: string, setting: string) {
+				const pool = await getTestPool();
+				const url = new URL(process.env.DATABASE_URL as string);
+				url.pathname = `/${source}_copy`;
+				await pool.query(`CREATE DATABASE "${source}_copy" TEMPLATE template0`);
 				const client = new Client({
-					connectionString: process.env.DATABASE_URL,
+					connectionString: url.href,
 					options: `-c standard_conforming_strings=${setting}`,
 				});
-				await client.connect();
 				try {
-					await client.query(
-						`DROP SCHEMA "${source}" CASCADE; CREATE SCHEMA "${source}"`,
-					);
+					await client.connect();
+					await client.query(`CREATE SCHEMA "${source}"`);
 					await client.query(sql);
+					// PostgreSQL writes a literal as the setting of the reading session wants it.
+					await client.query('SET standard_conforming_strings = on');
+					return await rowSecurityIn(source, client);
 				} finally {
 					await client.end();
+					await pool.query(`DROP DATABASE "${source}_copy"`);
 				}
 			}
 
@@ -9898,20 +9907,22 @@ n | select code, ascendant.code as above`.all(),
 						.finally(() => pool.end());
 					const generated = ddlOf(output, source);
 					expect(generated.status, generated.stderr).toBe(0);
-					await recreate(source, generated.stdout, 'off');
-					expect(await rowSecurityIn(source)).toEqual(live);
-					await recreate(
-						source,
-						generateDDL(
-							createPgPhysicalModel({
-								mode: 'logical',
-								model,
-								schema: source,
-							}),
-						).join('\n'),
-						'off',
+					expect(await elsewhere(source, generated.stdout, 'off')).toEqual(
+						live,
 					);
-					expect(await rowSecurityIn(source)).toEqual(live);
+					expect(
+						await elsewhere(
+							source,
+							generateDDL(
+								createPgPhysicalModel({
+									mode: 'logical',
+									model,
+									schema: source,
+								}),
+							).join('\n'),
+							'off',
+						),
+					).toEqual(live);
 				},
 			);
 
@@ -9925,6 +9936,8 @@ n | select code, ascendant.code as above`.all(),
 					'--db-casing',
 					'preserve',
 				]);
+				expect(without.result.status, without.result.stderr).toBe(0);
+				expect(without.written).toContain('notes');
 				expect(without.result.stdout).not.toContain('Row-level security');
 				expect(without.written).not.toContain('@dbsp/adapter-pgsql');
 				await run(source, 'ALTER TABLE $S.notes ENABLE ROW LEVEL SECURITY');
@@ -9932,7 +9945,9 @@ n | select code, ascendant.code as above`.all(),
 					'--db-casing',
 					'preserve',
 				]);
-				expect(result.stdout).toContain(line);
+				expect(
+					result.stdout.split('\n').filter((printed) => printed.includes(line)),
+				).toHaveLength(1);
 				expect(written).toContain(
 					"import { withRowSecurity } from '@dbsp/adapter-pgsql';\n",
 				);
@@ -10000,6 +10015,11 @@ n | select code, ascendant.code as above`.all(),
 				const link = `, boundTo: { schema: '${source}', objects: ['function ${source}.known(text)'] }`;
 				expect(written).toContain(
 					`{ name: 'known', command: 'ALL', using: '${source}.known(name)'${link} }`,
+				);
+				const own = ddlOf(output, source);
+				expect(own.status, own.stderr).toBe(0);
+				expect(own.stdout).toContain(
+					`CREATE POLICY "known" ON "${source}"."notes" AS PERMISSIVE FOR ALL USING (${source}.known(name));`,
 				);
 				const refused = ddlOf(output, target);
 				expect(refused.status).not.toBe(0);

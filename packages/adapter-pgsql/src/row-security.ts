@@ -99,6 +99,15 @@ function isObject(value: unknown): value is object {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * An object of a class, or one with `__proto__: …`, has values that its own
+ * keys do not show. One with a prototype of its own has a prototype above it.
+ */
+function isPlainObject(value: object): boolean {
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === null || Object.getPrototypeOf(prototype) === null;
+}
+
 /** A frozen copy with the known keys that have a value; the others are refused. */
 function checkedCopy<T extends object>(
 	subject: string,
@@ -107,11 +116,12 @@ function checkedCopy<T extends object>(
 	required: readonly (keyof T & string)[],
 ): T {
 	if (!isObject(value)) throw new Error(`${subject} must be an object`);
+	if (!isPlainObject(value))
+		throw new Error(`${subject} must be a plain object, not one of a class`);
 	const copy: Record<string, unknown> = {};
 	for (const key of Object.keys(value))
 		if (!Object.hasOwn(checks, key))
 			throw new Error(`${subject} has an unknown key ${JSON.stringify(key)}`);
-	// By its name, each known key is read from an object of a class too.
 	for (const [key, check] of Object.entries<Check>(checks)) {
 		const item = (value as Record<string, unknown>)[key];
 		if (item === undefined) continue;
@@ -212,6 +222,10 @@ export function withRowSecurity<
 		readonly [Table in keyof S['definition'] & string]?: PgRowSecurity;
 	},
 ): S {
+	if (!isPlainObject(entries))
+		throw new Error(
+			"The entries of withRowSecurity must be a plain object. Write a table with the name __proto__ as ['__proto__']",
+		);
 	const { model } = schema;
 	const tables = new Map<string, TableIR>(model.tables);
 	for (const [name, entry] of Object.entries(entries)) {
@@ -221,7 +235,7 @@ export function withRowSecurity<
 			throw new Error(
 				`withRowSecurity names table ${JSON.stringify(name)}, which the schema does not define`,
 			);
-		if (rowSecurityOf(table) !== undefined)
+		if (checkedRowSecurity(table) !== undefined)
 			throw new Error(
 				`Table ${JSON.stringify(name)} already has its row-level security. Write all its policies in one entry`,
 			);
@@ -291,12 +305,13 @@ export function rowSecurityChanges(
 	declaredTable: TableIR,
 	liveTable: TableIR | undefined,
 ): SchemaChange[] {
-	const entry = rowSecurityOf(declaredTable);
+	const entry = checkedRowSecurity(declaredTable);
+	const liveEntry = liveTable && checkedRowSecurity(liveTable);
 	if (entry === undefined) return [];
 	const changes: SchemaChange[] = [];
 	const table = declaredTable.name;
 	const enabled = entry.enabled ?? true;
-	const live = rowSecurityOf(liveTable) ?? { policies: [], enabled: false };
+	const live = liveEntry ?? { policies: [], enabled: false };
 	if (enabled !== (live.enabled ?? true))
 		changes.push({
 			kind: enabled ? 'enable_rls' : 'disable_rls',

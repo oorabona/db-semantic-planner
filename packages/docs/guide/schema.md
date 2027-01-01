@@ -842,7 +842,8 @@ that is `NOT VALID`, and comments.
 `dbsp apply` leaves alone an identity that the file does not declare, except on a table with a directive such as `adopt`. See
 [What a schema file cannot declare](/guide/schema-versioning#what-a-schema-file-cannot-declare).
 
-The file of `dbsp introspect` declares row-level security and its policies, so the command has no warning about them.
+The file of `dbsp introspect` declares row-level security and its policies, so the command does not say that a copy loses them.
+It still warns about `FORCE ROW LEVEL SECURITY`, which the file cannot declare, and about a policy that `dbsp generate ddl` refuses.
 
 These warnings are about the declaration. `model` has some of these facts, such as row-level security, and the DDL of a physical
 model made from it creates them. Read the schema with a role that can read all the facts, such as the owner: the warnings do

@@ -422,7 +422,6 @@ export default withRowSecurity(
 	${JSON.stringify(entry === undefined ? {} : { employees: entry })},
 );
 `;
-			const withName = `${own}, name: { type: "text", dbType: "text", nullable: true }`;
 
 			async function prepared() {
 				const fixture = await cliFixtures.prepared(
@@ -481,11 +480,12 @@ export default withRowSecurity(
 					'row-level security that is on',
 					undefined,
 					'enable_rls, create_policy',
+					true,
 				],
-				['a policy only', false, 'create_policy'],
+				['a policy only', false, 'create_policy', false],
 			] as const)(
 				'refuses to create a table with %s, and says how to create it',
-				async (_case, enabled, kinds) => {
+				async (_case, enabled, kinds, relrowsecurity) => {
 					const fixture = await prepared();
 					const { cli, pool, schema, schemaFile } = fixture;
 					const entry = {
@@ -529,7 +529,7 @@ export default withRowSecurity(
 					// What the message says to execute.
 					await executeDdl(generatePhysicalDDL(physical));
 					expect(await fixture.tables()).toEqual([
-						{ relname: 'employees', relrowsecurity: enabled !== false },
+						{ relname: 'employees', relrowsecurity },
 					]);
 					expect(await fixture.policies()).toEqual([
 						{ policyname: 'own', qual: 'true' },
@@ -544,6 +544,47 @@ export default withRowSecurity(
 				},
 				60_000,
 			);
+
+			it('creates the table of a schema in snake_case with its policy', async () => {
+				const fixture = await prepared();
+				const { model } = withRowSecurity(
+					declaring({
+						employees: {
+							id: { type: 'integer', primaryKey: true },
+							tenantId: 'text',
+						},
+					}),
+					{
+						employees: {
+							policies: [
+								{
+									name: 'tenant_rows',
+									using: "tenant_id = current_setting('app.tenant')",
+								},
+							],
+						},
+					},
+				);
+				await executeDdl(
+					generatePhysicalDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							schema: fixture.schema,
+							model,
+							dbCasing: 'snake_case',
+						}),
+					),
+				);
+				expect(await fixture.tables()).toEqual([
+					{ relname: 'employees', relrowsecurity: true },
+				]);
+				expect(await fixture.policies()).toEqual([
+					{
+						policyname: 'tenant_rows',
+						qual: "(tenant_id = current_setting('app.tenant'::text))",
+					},
+				]);
+			}, 60_000);
 
 			it('plans another change only beside row-level security that is the same', async () => {
 				const fixture = await prepared();
@@ -570,6 +611,7 @@ export default withRowSecurity(
 					const { compareKind, assessment, plan } = fixture.plan();
 					return {
 						compareKind,
+						decision: assessment.decision,
 						reasons: assessment.reasons.map(
 							({ code }: { code: string }) => code,
 						),
@@ -581,11 +623,27 @@ export default withRowSecurity(
 				};
 				const planned = {
 					compareKind: 'transitions',
+					decision: 'applicable',
 					steps: ['CreateUniqueIndexConcurrently'],
 				};
 				const blocked = {
 					compareKind: 'unsupported',
+					decision: 'blocked',
 					reasons: ['unsupported-transition'],
+					steps: undefined,
+				};
+				/** `dbsp apply` of this entry, where nothing else differs. */
+				const refuses = async (entry: unknown, kind: string) => {
+					const before = [await fixture.tables(), await fixture.policies()];
+					await fixture.write(source(entry));
+					const applied = fixture.apply();
+					expect(applied.status).not.toBe(0);
+					expect(applied.stdout + applied.stderr).toContain(
+						`generator planning refuses ${kind}: ${REFUSAL}`,
+					);
+					expect([await fixture.tables(), await fixture.policies()]).toEqual(
+						before,
+					);
 				};
 				expect(await outcome(undefined)).toMatchObject(planned);
 				expect(await outcome({ policies: [same] })).toMatchObject(planned);
@@ -598,13 +656,8 @@ export default withRowSecurity(
 						await outcome({ enabled: false, policies: [same] }, options),
 					).toMatchObject(blocked);
 
-				await fixture.write(source({ policies: [other] }, withName));
-				const applied = fixture.apply();
-				expect(applied.status).not.toBe(0);
-				expect(applied.stdout + applied.stderr).toContain(
-					`generator planning refuses drop_policy: ${REFUSAL}`,
-				);
-				expect(await fixture.policies()).toHaveLength(1);
+				await refuses({ policies: [other] }, 'drop_policy');
+				await refuses({ enabled: false, policies: [same] }, 'disable_rls');
 
 				await pool.query(`
 					DROP POLICY own ON ${schema}.employees;
@@ -612,8 +665,13 @@ export default withRowSecurity(
 				expect(await outcome({ enabled: false, policies: [] })).toMatchObject(
 					planned,
 				);
-				expect(await outcome({ policies: [] })).toMatchObject(blocked);
-			}, 120_000);
+				for (const options of [unique, '{}'])
+					expect(await outcome({ policies: [] }, options)).toMatchObject(
+						blocked,
+					);
+				await refuses({ policies: [] }, 'enable_rls');
+				await refuses({ enabled: false, policies: [same] }, 'create_policy');
+			}, 180_000);
 
 			it('writes the name of a policy on one line in verify, and as it is in JSON', async () => {
 				const fixture = await prepared();
@@ -637,15 +695,23 @@ export default withRowSecurity(
 						({ message }: { message: string }) => message,
 					);
 
+				/** The lines of the text that have a part of the name. */
+				const named = (text: string) =>
+					text.split('\n').filter((printed) => /own|rows/.test(printed));
+
 				await fixture.write(source({ policies: [policy] }));
 				expect(messages()).toEqual([]);
 				await fixture.write(source({ policies: [] }));
 				expect(messages()).toEqual([expect.stringContaining('own\nrows')]);
-				expect(verify()).toContain(String.raw`own\nrows`);
+				expect(named(verify())).toEqual([
+					String.raw`   Drop policy "own\nrows" on "employees"`,
+				]);
 				await pool.query(`DROP POLICY "own\nrows" ON ${schema}.employees`);
 				await fixture.write(source({ policies: [policy] }));
 				expect(messages()).toEqual([expect.stringContaining('own\nrows')]);
-				expect(verify()).toContain(String.raw`own\nrows`);
+				expect(named(verify())).toEqual([
+					String.raw`   Create policy "own\nrows" on "employees"`,
+				]);
 			}, 60_000);
 		});
 
@@ -1479,11 +1545,16 @@ describe('policies of a model that was read from another schema', () => {
 		const query = vi.spyOn(pool, 'query');
 		onTestFinished(() => query.mockRestore());
 		const read = await createPgAdapter(pool).introspect({ schema: source });
-		expect(
-			query.mock.calls.filter(([sql]) =>
-				/pg_policy|relrowsecurity/.test(String(sql)),
-			),
-		).toHaveLength(1);
+		const reads = query.mock.calls.flatMap(([sql], call) =>
+			/pg_policy|relrowsecurity/.test(String(sql))
+				? [query.mock.results[call]?.value]
+				: [],
+		);
+		expect(reads).toHaveLength(1);
+		// The same answer has the objects, so no second statement can see another catalogue.
+		const answer = JSON.stringify((await reads[0]).rows);
+		for (const object of ['teams', 'known(text)'])
+			expect(answer).toContain(`${source}.${object}`);
 		expect(rowSecurityOf(read.getTable('badges'))).toEqual({
 			policies: [
 				{

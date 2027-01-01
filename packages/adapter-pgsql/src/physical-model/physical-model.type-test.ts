@@ -30,6 +30,16 @@ const secured: typeof source = withRowSecurity(source, {
 	employees: { policies: [{ name: 'own', using: 'true' }] },
 });
 void secured;
+type Same<A, B> =
+	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+		? true
+		: false;
+// `any` would accept the assignment above.
+const sameType: Same<
+	ReturnType<typeof withRowSecurity<typeof source>>,
+	typeof source
+> = true;
+void sameType;
 withRowSecurity(source, {
 	// @ts-expect-error The schema has no table with this name.
 	teams: { policies: [] },

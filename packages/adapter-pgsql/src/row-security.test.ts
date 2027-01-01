@@ -236,19 +236,6 @@ describe('withRowSecurity', () => {
 		});
 	});
 
-	it('keeps the SQL of a policy that an object of a class gives', () => {
-		class Closed {
-			readonly name = 'closed';
-			get using() {
-				return 'false';
-			}
-		}
-		expect(ddlOf({ policies: [new Closed()] })).toEqual([
-			'ALTER TABLE "app"."employees" ENABLE ROW LEVEL SECURITY;',
-			'CREATE POLICY "closed" ON "app"."employees" AS PERMISSIVE FOR ALL USING (false);',
-		]);
-	});
-
 	it('gives one table by both ways of a model that is an object with its functions', () => {
 		const given = source();
 		const { tables } = given.model;
@@ -315,10 +302,13 @@ describe('withRowSecurity', () => {
 	});
 
 	const given = source();
-	const entry = (value: unknown) => () =>
-		withRowSecurity(given, { employees: value as PgRowSecurity });
-	const policy = (fields: object) =>
-		entry({ policies: [{ name: 'p', ...fields }] });
+	const policy = (fields: object) => ({ policies: [{ name: 'p', ...fields }] });
+	class Closed {
+		readonly name = 'p';
+		get check() {
+			return 'false';
+		}
+	}
 	const ofEntry = 'The row-level security of table "employees"';
 	const ofPolicy = 'Policy "p" of table "employees"';
 
@@ -340,27 +330,37 @@ describe('withRowSecurity', () => {
 				),
 			'Table "employees" already has its row-level security. Write all its policies in one entry',
 		],
-		['true', entry(true), `${ofEntry} must be an object`],
-		['null', entry(null), `${ofEntry} must be an object`],
-		['an array', entry([tenantRows]), `${ofEntry} must be an object`],
+		[
+			'the entry of a table with the name __proto__ that is its prototype',
+			() => withRowSecurity(given, { __proto__: { policies: [] } } as never),
+			"The entries of withRowSecurity must be a plain object. Write a table with the name __proto__ as ['__proto__']",
+		],
+	])('refuses %s', (_case, declare, message) => {
+		expect(declare).toThrow(new Error(message));
+	});
+
+	it.each([
+		['true', true, `${ofEntry} must be an object`],
+		['null', null, `${ofEntry} must be an object`],
+		['an array', [tenantRows], `${ofEntry} must be an object`],
 		[
 			'an entry without policies',
-			entry({ enabled: true }),
+			{ enabled: true },
 			`${ofEntry}: policies must be an array`,
 		],
 		[
 			'policies that are not an array',
-			entry({ policies: tenantRows }),
+			{ policies: tenantRows },
 			`${ofEntry}: policies must be an array`,
 		],
 		[
 			'two policies of one name',
-			entry({ policies: [tenantRows, { name: 'tenant_rows' }] }),
+			{ policies: [tenantRows, { name: 'tenant_rows' }] },
 			'Table "employees" has two policies with the name "tenant_rows"',
 		],
 		[
 			'an unknown key of the entry',
-			entry({ policies: [], force: true }),
+			{ policies: [], force: true },
 			`${ofEntry} has an unknown key "force"`,
 		],
 		[
@@ -370,7 +370,7 @@ describe('withRowSecurity', () => {
 		],
 		[
 			'enabled as a text',
-			entry({ policies: [], enabled: 'false' }),
+			{ policies: [], enabled: 'false' },
 			`${ofEntry}: enabled must be true or false`,
 		],
 		[
@@ -410,12 +410,12 @@ describe('withRowSecurity', () => {
 		],
 		[
 			'a policy that is not an object',
-			entry({ policies: ['p'] }),
+			{ policies: ['p'] },
 			'A policy of table "employees" must be an object',
 		],
 		[
 			'a policy without a name',
-			entry({ policies: [{ using: 'true' }] }),
+			{ policies: [{ using: 'true' }] },
 			'A policy of table "employees": name must be a string',
 		],
 		[
@@ -423,9 +423,27 @@ describe('withRowSecurity', () => {
 			policy({ boundTo: { schema: 'app' } }),
 			'boundTo of policy "p" of table "employees": objects must be an array of strings',
 		],
-	])('refuses %s', (_case, declare, message) => {
-		expect(declare).toThrow(new Error(message));
-	});
+		[
+			'an entry with a prototype',
+			{ policies: [], __proto__: { enabled: false } },
+			`${ofEntry} must be a plain object, not one of a class`,
+		],
+		[
+			'a policy of a class',
+			{ policies: [new Closed()] },
+			`${ofPolicy} must be a plain object, not one of a class`,
+		],
+	])(
+		'refuses %s, also in a model that a program wrote',
+		(_case, rowSecurity, message) => {
+			expect(() =>
+				withRowSecurity(given, { employees: rowSecurity as PgRowSecurity }),
+			).toThrow(new Error(message));
+			expect(() => physical(direct({ rowSecurity }))).toThrow(
+				new Error(message),
+			);
+		},
+	);
 
 	it('takes a key with the value undefined as an omitted one', () => {
 		expect(
@@ -460,37 +478,29 @@ describe('a model that a program wrote', () => {
 		},
 	);
 
+	it.each(oldFields)(
+		'is refused with the field %s in a comparison and by withRowSecurity',
+		(field, fields) => {
+			const refusal = new Error(oldField(field));
+			const model = direct(fields);
+			const valid = physical(source().model);
+			const live = { ...valid, model };
+			expect(() => compareSchemata(valid, live)).toThrow(refusal);
+			expect(() =>
+				withRowSecurity(
+					{ ...source(), model },
+					{ employees: { policies: [] } },
+				),
+			).toThrow(refusal);
+		},
+	);
+
 	it('is accepted when the old fields have no value', () => {
 		const model = physical(
 			direct({ rlsEnabled: undefined, policies: undefined }),
 		);
 		expect(rowSecuritySql(generateDDL(model))).toEqual([]);
 	});
-
-	it.each([
-		[
-			'two policies of one name',
-			{ policies: [{ name: 'p' }, { name: 'p' }] },
-			'Table "employees" has two policies with the name "p"',
-		],
-		[
-			'an unknown key',
-			{ policies: [{ name: 'p', check: 'true' }] },
-			'Policy "p" of table "employees" has an unknown key "check"',
-		],
-		[
-			'policies that are not an array',
-			{ policies: 'none' },
-			'The row-level security of table "employees": policies must be an array',
-		],
-	])(
-		'has the same refusals for its own entry: %s',
-		(_case, rowSecurity, message) => {
-			expect(() => physical(direct({ rowSecurity }))).toThrow(
-				expect.objectContaining({ message: expect.stringContaining(message) }),
-			);
-		},
-	);
 
 	it.each(oldFields)(
 		'is refused with the field %s by a query, a mutation and a helper, before any SQL',
@@ -516,6 +526,47 @@ describe('a model that a program wrote', () => {
 		},
 	);
 
+	it.each(oldFields)(
+		'is refused with the field %s by compileInsert of an adapter that has the model',
+		(field, fields) => {
+			const adapter = createPgCompileOnlyAdapter({ model: direct(fields) });
+			expect(() =>
+				adapter.compileInsert({
+					type: 'insert',
+					into: 'employees',
+					values: [{ id: 1, tenantId: 'a' }],
+				} as never),
+			).toThrow(
+				expect.objectContaining({
+					message: expect.stringContaining(oldField(field)),
+				}),
+			);
+		},
+	);
+
+	it('is used by a query, a mutation and a helper when it has an entry', async () => {
+		const sent: string[] = [];
+		const query = vi.fn(async (sql: string | { text: string }) => {
+			sent.push(typeof sql === 'string' ? sql : sql.text);
+			const fields = sent.length === 1 ? [{ name: 'id', dataTypeID: 23 }] : [];
+			return { rows: [], rowCount: 0, fields };
+		});
+		const orm = createOrm({
+			schema: withRowSecurity(source(), {
+				employees: { policies: [tenantRows] },
+			}),
+			adapter: createPgAdapter({ query, connect: query } as never),
+		});
+		expect(await orm.select('employees').columns(['id']).all()).toEqual([]);
+		await orm.insert('employees').values({ id: 1, tenantId: 'a' }).execute();
+		expect(await orm.tables.employees.indexes.list()).toEqual([]);
+		expect(sent.slice(0, 2)).toEqual([
+			'SELECT employees.id FROM employees',
+			'INSERT INTO employees (id, "tenantId") VALUES ($1, $2)',
+		]);
+		expect(sent).toHaveLength(3);
+	});
+
 	it('is read by a query when it has an entry, also for another schema than the one of a policy', () => {
 		const secured = withRowSecurity(source(), {
 			employees: {
@@ -535,6 +586,30 @@ describe('a model that a program wrote', () => {
 			orm.withSchema('other').select('employees').columns(['tenantId']).dump()
 				.sql,
 		).toBe('SELECT employees.tenant_id FROM other.employees');
+	});
+});
+
+describe('the names of a physical model', () => {
+	it('are the same with and without policies', () => {
+		const secured = withRowSecurity(source(), {
+			employees: { policies: [tenantRows] },
+		});
+		expect(physical(secured.model).inventory.entries).toEqual(
+			physical(source().model).inventory.entries,
+		);
+	});
+
+	it('let a policy and a CHECK of one table have the same name', () => {
+		const model = direct({
+			checkConstraints: [{ name: 'tenant_rows', expression: 'id > 0' }],
+			rowSecurity: { policies: [tenantRows] },
+		});
+		expect(
+			generateDDL(physical(model)).filter((sql) => sql.includes('tenant_rows')),
+		).toEqual([
+			'ALTER TABLE "app"."employees" ADD CONSTRAINT "tenant_rows" CHECK (id > 0);',
+			`CREATE POLICY "tenant_rows" ON "app"."employees" AS PERMISSIVE FOR ALL USING (tenant_id = current_setting('app.tenant'));`,
+		]);
 	});
 });
 

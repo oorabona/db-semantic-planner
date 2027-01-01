@@ -4,7 +4,7 @@ import type {
 	TransitionExecutionClient,
 } from '@dbsp/core/internal';
 import type { TableIR } from '@dbsp/types';
-import { checkedRowSecurity, rowSecurityChanges } from '../row-security.js';
+import { rowSecurityChanges } from '../row-security.js';
 import { setLocalTransactionTimeoutSql } from '../transaction-timeouts.js';
 import {
 	ALTER_COLUMN_SET_NOT_NULL_CAPABILITY,
@@ -173,8 +173,6 @@ export function createPgTransitionPack(options: PgTransitionPackOptions = {}) {
 	return {
 		// The comparison that `dbsp verify` uses, so that a plan never disagrees with it.
 		differsBeyondTableIR(declared: TableIR, live: TableIR | undefined) {
-			checkedRowSecurity(declared);
-			if (live !== undefined) checkedRowSecurity(live);
 			return rowSecurityChanges(declared, live).length > 0;
 		},
 		rules: [

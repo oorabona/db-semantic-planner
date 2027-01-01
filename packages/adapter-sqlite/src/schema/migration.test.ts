@@ -367,6 +367,10 @@ describe('SQLite migration', () => {
 		] as const satisfies readonly (readonly [object, string, string])[];
 		const prepare = vi.spyOn(database, 'prepare');
 		const exec = vi.spyOn(database, 'exec');
+		onTestFinished(() => {
+			prepare.mockRestore();
+			exec.mockRestore();
+		});
 		for (const [metadata, field, guidance] of cases) {
 			const definition = authored(metadata);
 			const message = `SQLite table "employees": unsupported "${field}" field. ${guidance}`;

@@ -86,7 +86,7 @@ On a new database, execute the SQL of `generateDDL()` in one transaction. With t
 ```bash
 set -o pipefail
 dbsp generate ddl --schema schema.ts --schema-name hr \
-  | psql --single-transaction --set ON_ERROR_STOP=1 "$DATABASE_URL"
+  | psql --single-transaction --set ON_ERROR_STOP=1 --file=- "$DATABASE_URL"
 ```
 
 Use the same file, schema name and casing as for the other commands. When the file does not export `dbCasing`, add `--casing none`: `generate ddl` then uses `snake_case` by default, and the other commands keep the names as they are.
