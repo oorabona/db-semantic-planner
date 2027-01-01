@@ -1462,6 +1462,26 @@ function processInclude(
 					: `Include ${optionPath} cannot use 'cte': only a recursive include reads its relation through a CTE.`,
 		);
 
+	// A lateral join returns one output row per related row (#1987). Checked
+	// before the options, whose refusals would advise how to keep the strategy.
+	if (
+		includeStrategy === 'lateral' &&
+		isToManyInclude(relation) &&
+		output === 'nested'
+	)
+		throw new InvalidOperationError(
+			'include',
+			`Include ${optionPath} cannot use 'lateral', ${
+				resolution.reason === 'relation hint'
+					? `the includeStrategy hint of relation '${relation.name}'`
+					: 'the defaultIncludeStrategy'
+			}, for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. ${
+				resolution.reason === 'relation hint'
+					? 'Change that hint.'
+					: 'Remove that default.'
+			}`,
+		);
+
 	validateIncludeOptions(include, includeStrategy, intentPath, fullPath);
 
 	if (
@@ -1957,7 +1977,7 @@ export function validateIncludeOptions(
 					'include',
 					`Include ${optionPath} ${option} is not supported by '${includeStrategy}' strategy.` +
 						(includeStrategy === 'join' && option === 'limit'
-							? ' Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).'
+							? ' Remove the explicit join or use the json_agg strategy, which limits per parent.'
 							: ''),
 				);
 			}
@@ -2061,7 +2081,7 @@ function filterIncludeAlternatives(
 		)
 			return false;
 		if (include.join !== undefined && s !== 'join') return false;
-		// A nested lateral include of a to-many relation repeats the root row (#1987).
+		// A nested lateral include of a to-many relation is refused (#1987).
 		if (
 			s === 'lateral' &&
 			include.strategy !== 'flat' &&

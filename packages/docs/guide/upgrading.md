@@ -1576,7 +1576,7 @@ try {
 | A `beforeQuery` hook that turns the `paginate()` count into an exists read ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | no check | refused | hooks that set `existsWrap` |
 | `js: 'number'` on a value it cannot hold exactly ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | no such option | throws `RangeError` | `js: 'number'` |
 | `outerRef()` beside a relation path ([#2030](https://github.com/oorabona/db-semantic-planner/pull/2030)) | read the related row | with no query around it: `outerRef() requires an enclosing query range.`, write `ref()`; `outerRef('profile.id')` where `profile` is only included: `outerRef qualifier 'profile' is not visible in an enclosing query.`, write `exists('posts', { where: eq('id', outerRef('profile.id')) })`; a typed column of a table around the body: `WHERE qualifier '…' is not visible in this query.`, as beside a plain column | `outerRef(` beside a dotted first argument |
-| An include that is not recursive, with the `cte` strategy from a relation hint or from `defaultIncludeStrategy` ([#1989](https://github.com/oorabona/db-semantic-planner/pull/1989)) | rows without the relation, a to-many root row repeated per related row; an NQL composed write wrote them as such | throws `InvalidOperationError` at planning, in a builder read, an NQL read, and the final read or source of an NQL composed write, which writes nothing; the message names the hint or the default to change. Remove it: `json_agg` is the default; `join` or `lateral` only for a to-one relation, since a nested `lateral` to-many include repeats the root row ([#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)); a recursive include keeps `cte`. `ResolvedIncludeNode.cteRange` is removed | `includeStrategy: 'cte'`, `defaultIncludeStrategy: 'cte'` |
+| An include that is not recursive, with the `cte` strategy from a relation hint or from `defaultIncludeStrategy` ([#1989](https://github.com/oorabona/db-semantic-planner/pull/1989)) | rows without the relation, a to-many root row repeated per related row; an NQL composed write wrote them as such | throws `InvalidOperationError` at planning, in a builder read, an NQL read, and the final read or source of an NQL composed write, which writes nothing; the message names the hint or the default to change. Remove it: `json_agg` is the default; `join` or `lateral` only for a to-one relation, since a nested `lateral` to-many include repeats the root row, and is refused from `@dbsp/core` 13.0.0 on ([#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)); a recursive include keeps `cte`. `ResolvedIncludeNode.cteRange` is removed | `includeStrategy: 'cte'`, `defaultIncludeStrategy: 'cte'` |
 
 ### `@dbsp/nql`
 
@@ -1657,12 +1657,39 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 
 ## What later releases changed
 
+### `@dbsp/core` 13.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A nested include of a to-many relation with the `lateral` strategy, from `defaultIncludeStrategy` or from the hint of the relation ([#2109](https://github.com/oorabona/db-semantic-planner/pull/2109)) | on PostgreSQL, the root row repeated for each related row, and the relation read as one object, or `null`; on SQLite, refused with `NotYetSupportedError` | throws `InvalidOperationError` at planning on both, and the message names the default or the hint to change; an include has one strategy at every level, so check the default and each hint on the path. With `json_agg`, which PostgreSQL takes when nothing asks for another, the root row comes once and the relation is an array, so a loop over the rows that reads `row.employees.id` becomes a loop over `row.employees`. To-one relations and `\| flat` are not concerned | `'lateral'` in `defaultIncludeStrategy` and in relation hints |
+
 ### `@dbsp/nql` 7.0.0
 
 | Change | Before | Now | Find it |
 |---|---|---|---|
 | A column of `ascendant` or `descendant` in the `select` after a `bind`, where several hierarchies of the table share the word; with `schema()`, all of them do ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | read the first hierarchy of the schema whose column the binding selects | refused; the message lists the roles to write, for example `manager_descendants.id` in place of `descendant.id`. The key in the row changes with it, unless the column has an alias. A word that means one role still works, and so does a role that has the word for its own name | `ascendant` and `descendant`, also with a depth such as `descendant[1]`, in NQL that reads a `bind` |
 | On such a table, a relation to another table that is itself named `ascendant` or `descendant`, read in the `select` after a `bind` by a column or by `*` ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | could read the other table | refused; give the relation another name in the schema, for example `as: 'team'`, and read `team.*` | relations declared with one of these two names |
+
+### The next major release: columns the role cannot read
+
+`migratePg()` compared a table with the columns and the key members `information_schema` shows the role that runs it. It
+now compares every column and the whole primary key
+([#2161](https://github.com/oorabona/db-semantic-planner/issues/2161)). You are concerned if that role does not have the
+privileges of the owner of a declared table, and the schema leaves out a column or the key of that table, or a part of
+the key.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `migratePg()` adopting a table, when the schema leaves out a column, a key or a key member that `information_schema` does not show the role | `adopt_table`, when the schema matched what the role could see | refused `adoption-refused`, `declared adoption for <table> refuses live shape mismatch`; declare the column and the whole key | `adopt: true`, `initialize: 'adopt-existing'` |
+| `migratePg()` on a table it manages, adopted that way or not, with the same omission | `no-drift`, when the schema matched what the role could see | refused `unsupported-change`, `converge refuses change` with `drop_column`, `drop_primary_key` or `add_primary_key`; declare the column and the whole key, and the difference is gone | `migratePg(` |
+| `migratePg()` when the schema declares a column or a key that `information_schema` does not show the role | a difference, as if the table lacked it | no difference when the definition matches | |
+
+A managed partition can still leave out the primary key that it inherits from a declared table.
+
+To find what to declare, run `migratePg()` with `mode: 'check'`, as the role that migrates, on a schema that has its
+ledger. The `changes` of the refusal name the columns and the keys. A refused adoption names those of one table: correct it
+and run the check again until no refusal is left. Without `SELECT` on the whole table, write a default that is an
+expression as the refusal shows it (`abs(1)`, not `ABS(1)`).
 
 ### `@dbsp/adapter-pgsql` 14.1.1
 

@@ -65,7 +65,7 @@ function compile(
 		include: [{ relation: 'posts', include: [{ relation: 'comments' }] }],
 	},
 ) {
-	const model = payloadModel(strategy === 'join');
+	const model = payloadModel(strategy !== 'json_agg');
 	const adapter = createPgCompileOnlyAdapter({ model, dbCasing: casing });
 	const report = createOrm({ model, adapter })
 		.select('roots')

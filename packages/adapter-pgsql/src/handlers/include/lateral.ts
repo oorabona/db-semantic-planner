@@ -312,7 +312,6 @@ function compileLateralCascade(
  *
  * Advantages:
  * - Can apply LIMIT per parent row
- * - Avoids row explosion
  * - Can apply complex filtering per row
  * - Supports arbitrarily deep relation chains (| flat)
  */

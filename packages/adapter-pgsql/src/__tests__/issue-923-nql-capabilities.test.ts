@@ -323,6 +323,22 @@ for (const strategy of [
 		},
 	);
 }
+it('takes a lateral hint of a to-many relation in flat output alone', () => {
+	const model = hintedModel('lateral');
+	const hinted = createOrm({
+		model,
+		adapter: createPgCompileOnlyAdapter({ model }),
+	});
+	expect(hinted.nql`users | select id, posts.id | flat`.dump().sql).toBe(
+		'SELECT users.id, posts_lat_0.id AS "posts.id" FROM users LEFT JOIN LATERAL (SELECT posts_inner_0.id FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id) AS posts_lat_0 ON true',
+	);
+	expect(() => hinted.nql`users | select id, posts.id`.dump()).toThrow(
+		new InvalidOperationError(
+			'include',
+			"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Change that hint.",
+		),
+	);
+});
 const refusal =
 	"Set operations with nested relation output are not supported; use | flat in every branch. A relation with includeStrategy hint 'json_agg' or 'cte' cannot be flattened; change that hint or select from the joined table.";
 for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
@@ -423,7 +439,12 @@ for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
 					)
 				: strategy === 'cte'
 					? cteRefusal(text === cteRead ? 'posts' : 'author')
-					: new Error(bodyRefusal),
+					: strategy === 'lateral' && text === cteRead
+						? new InvalidOperationError(
+								'include',
+								"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Change that hint.",
+							)
+						: new Error(bodyRefusal),
 		);
 	});
 }
