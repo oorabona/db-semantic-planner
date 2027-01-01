@@ -856,7 +856,7 @@ describe('ReplEngine — coverage', () => {
 
 	describe('delegated dot-command error output', () => {
 		it('emits error event when dot command result has error field', async () => {
-			// .dump on a connected engine with executeRaw throwing triggers the
+			// .import on a connected engine with executeRaw throwing triggers the
 			// catch block in processDotCommand which sets error on the result
 			const engine = createEngine({
 				databaseUrl: 'postgres://localhost/test',
@@ -868,12 +868,12 @@ describe('ReplEngine — coverage', () => {
 			);
 
 			const events = collectEvents(engine);
-			await engine.submit('.dump users /tmp/out.csv');
+			await engine.submit(`.import ${import.meta.filename}`);
 
 			const err = findEvent(events, 'error');
 			expect(err).toBeDefined();
 			if (err?.type === 'error') {
-				expect(err.message).toContain('Dump failed');
+				expect(err.message).toContain('Import failed');
 			}
 		});
 

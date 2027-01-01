@@ -2462,6 +2462,8 @@ Dot commands control the REPL environment (schema switching, file import, output
 | `.relations <table>` | Show relations for a table |
 | `.use <schema>` | Set PostgreSQL schema context |
 | `.import <file.sql>` | Execute a SQL file |
+| `.dump [options] <table> <file>` | Write the rows of a declared table to a CSV file ([options](../guide/cli-usage.md#dump-and-load-a-table-to-a-file-and-back)) |
+| `.load [options] <table> <file>` | Insert the rows of a CSV file into a declared table, all or none (the same options) |
 | `.output json\|table\|csv` | Change output format |
 | `.help` | Show available commands |
 

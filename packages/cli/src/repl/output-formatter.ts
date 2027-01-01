@@ -7,7 +7,6 @@
  * - csv: CSV export format (same flattening as table)
  */
 
-import { escapeCsvField } from './csv.js';
 import type { ExecutionResult } from './db-connection.js';
 import { exactValue, holdsNumbers, isRawJSON } from './exact-values.js';
 import { type PrintedTable, printedTable } from './printed-rows.js';
@@ -28,6 +27,19 @@ export function formatOutput(
 	if (mode === 'json') return formatAsJson(exactRows(rows, columns, sent));
 	const table = printedTable({ ...sent, rows, columns });
 	return mode === 'table' ? formatAsTable(table) : formatAsCsv(table);
+}
+
+/** Escape a CSV field value (RFC 4180). */
+function escapeCsvField(value: string): string {
+	if (
+		value.includes(',') ||
+		value.includes('\n') ||
+		value.includes('\r') ||
+		value.includes('"')
+	) {
+		return `"${value.replace(/"/g, '""')}"`;
+	}
+	return value;
 }
 
 /** The rows with the numbers inside their values as PostgreSQL wrote them. */

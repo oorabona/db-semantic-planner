@@ -370,16 +370,116 @@ The same row is locked and updated, and its `skills` are shown. The last stateme
 it shows the new value of a column that the program changes. When several rows are bound, give the last statement its
 own `order by`. If you do not need the order or the lock, remove it from the bind instead.
 
-## `.dump` and `.load` do not copy a table
+## `.dump` and `.load`: a table to a file and back
 
-In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of a
-CSV file. Use `pg_dump` or `COPY` to copy a table: `.dump` then `.load` can lose, change or refuse
+In `dbsp repl` on PostgreSQL, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of such a
+file:
 
-- a date, a `bytea`, an interval, a point or an array;
-- a large number inside a JSON value;
-- a `NULL`, which comes back as an empty text, or stops `.load` in a column of another type;
-- a text that holds an apostrophe;
-- a `NULL` or blank row, in a table of one column.
+```text
+.dump [options] <table> <file>
+.load [options] <table> <file>
+
+--delimiter <character>   between two cells; \t is a tab        default ,
+--quote <character>       around a cell                         default "
+--null-text <text>        the text of NULL                      default: an empty cell
+--no-header               the file has no line of names
+```
+
+```text
+> .dump notes notes.csv
+✅ Dumped 4 rows, 2 columns from public.notes to notes.csv
+> .load notes_copy notes.csv
+✅ Loaded 4 rows into public.notes_copy
+```
+
+What you dump with some options, you load with the same options into an empty copy of the table: the declared columns
+have the same values. The commands use `exportCsv()` and `importCsv()`, so the
+[format of the file](./ddl-helpers.md#what-the-file-holds), the [accepted options](./ddl-helpers.md#the-options) and the
+[known limits](./ddl-helpers.md#known-limits) are the ones of these two methods.
+
+- **Options** come before the table. The value of an option is the next word, as it is written; only `\t` has a meaning,
+  for the delimiter. A value cannot hold a space or a NUL character, nor start with `--`.
+- **The table** is a name that the schema file declares. The file has the declared columns, under their declared names,
+  and also the rows that a default filter of the schema hides. Compare the number of columns in the message with the
+  one you expect: a column that the schema file does not declare is not in the file.
+- **The schema** is the one of `.use` or `--use`, else `public`, whatever the `search_path` of the session. A query
+  without `.use` follows the `search_path`, and can read another table. The messages name the schema.
+- **The schema file** must be accepted as a whole by the PostgreSQL adapter for the `--casing` in use, as for NQL: a table
+  named `user-tags` in it stops both commands for every table.
+- **The path** is the rest of the line, with the spaces inside it. A relative one must stay in the working folder; an
+  absolute one may be anywhere.
+
+### Load a file of another tool
+
+`.load` guesses nothing. Say how the file is written:
+
+| The file | The command |
+|---|---|
+| `;` between the cells | `.load --delimiter ; employees f.csv` |
+| `;`, and apostrophes around the texts | `.load --delimiter ; --quote ' employees f.csv` |
+| no line of names | `.load --no-header employees f.csv`, with all the declared columns, in the order of the schema file |
+| an empty cell that means an empty text | `.load --null-text \N employees f.csv`, or another accepted text that the data do not have |
+| other names in the header, or a column that the table does not have | correct the file |
+
+With the wrong `--quote`, a text column receives the quotes of the file without an error. Load in a transaction, look at
+the rows, then keep them or not:
+
+```text
+.begin
+.load --delimiter ; employees f.csv
+employees | limit 5
+.commit
+```
+
+`/dev/stdin` is a source for a batch whose commands come from `--eval` or from another file:
+
+```bash
+gunzip -c employees.csv.gz | dbsp repl --db "$DATABASE_URL" --eval '.load employees /dev/stdin'
+```
+
+In a terminal, and with `--input /dev/stdin`, the standard input carries the commands.
+
+### When a command fails
+
+`.load` inserts all the rows or none. When PostgreSQL refuses a row, the message has the place that PostgreSQL gives, such
+as `COPY employees, line 151`: with a header, this line is counted after the header, so it is line 152 of the file.
+
+One case is open. Outside a transaction, when the connection is lost after the last row was sent, the message says that
+PostgreSQL did not confirm the load: its rows may be in the table. Look at the table before you load the file again.
+
+`.dump` writes to a temporary file, `.dbsp-<id>.tmp`, in the folder of the target, and copies it into the target when the
+export is complete:
+
+- An existing target stays the same file, with its owner and its rights. Until the copy, its content does not change.
+- The disk needs room for both files. When the copy fails, the message has the path of the temporary file, which has the
+  whole dump; only you can read it. When a temporary file cannot be removed, the message has its path too.
+- A target that is not a file (a folder, a pipe, a device), a link to nothing, a file that you may not write, and a folder
+  that takes no new file are refused before the table is read.
+- `.dump` also refuses a session whose settings write other texts, such as `DateStyle = 'German'`. The message has the
+  `SET` to run. See [the settings](./ddl-helpers.md#settings-that-an-export-refuses).
+
+`db.success` in an assertion file is the outcome on the database: `true` when PostgreSQL confirmed the transfer, also if the
+file of `.dump` fails after it; `false` when PostgreSQL refused it or the connection failed. It has no value when dbsp or
+the file system stopped the command first.
+
+### In a transaction
+
+Both commands run in the open transaction of the session, after `.begin` or `!BEGIN`. The rows of a `.load` stay only if
+you commit. After a command that fails, a transaction that was usable stays usable with its earlier writes. When the
+connection is lost, or the transaction cannot be restored, only `.rollback` works. A file that `.dump` writes in a transaction has its uncommitted rows, and stays after
+`.rollback`.
+
+### Ctrl-C
+
+Ctrl-C in the terminal closes the connection of a transfer at once. The open transaction is never committed.
+
+- `.dump`: the target is as it was, and the temporary file is removed. When the copy into the target has begun, it ends as
+  usual before the process does.
+- `.load`: look at the table. Without a transaction, PostgreSQL may have inserted the rows just before.
+
+PostgreSQL frees the locks of the session when it notices the end of the connection, which can be after a lock that it
+waits for. A source that stays silent, such as a pipe that its producer keeps open, can hold the process until the
+producer closes it. A process that is killed leaves its temporary file.
 
 ## Published internal adapter export
 

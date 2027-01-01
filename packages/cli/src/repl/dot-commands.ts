@@ -5,8 +5,12 @@
  * Extracted from batch.ts for SRP (Phase 5.5).
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import type { ModelIR } from '@dbsp/core';
+import { existsSync, readFileSync } from 'node:fs';
+import {
+	type CsvOptions,
+	InvalidOperationError,
+	type ModelIR,
+} from '@dbsp/core';
 import {
 	InvalidIdentifierError,
 	validateIdentifier,
@@ -16,8 +20,14 @@ import {
 	validatePathInCwd,
 } from '../utils/path-containment.js';
 import type { LoadedSchema } from '../utils/schema-loader.js';
-import { formatCsv, parseCsvFile } from './csv.js';
 import type { DbConnection } from './db-connection.js';
+import type { NqlCompileOptions } from './nql-executor.js';
+import {
+	openSource,
+	readBytes,
+	TransferFailure,
+	writeDump,
+} from './transfer.js';
 import type { QueryMode } from './types.js';
 
 /** Shared state interface used by dot-commands and batch mode. */
@@ -187,6 +197,8 @@ type DotCommandResult = {
 	success?: boolean;
 	dbSuccess?: boolean;
 	error?: string;
+	/** A temporary file that the command leaves, named in `output`. */
+	leftFile?: string;
 };
 
 type DotCommandHandler = (
@@ -272,8 +284,9 @@ function handleHelp(): DotCommandResult {
   .sql              - Switch to SQL mode
   .output [mode]    - Set output format (json|table|csv)
   .import <file>    - Execute SQL file (DDL, seed data)
-  .load <table> <f> - Import CSV file into table
-  .dump <table> <f> - Export table to CSV file
+  .load [options] <table> <file> - Insert the rows of a CSV file into a table
+  .dump [options] <table> <file> - Write the rows of a table to a CSV file
+                      (options: ${TRANSFER_OPTIONS})
   .begin            - Start a transaction
   .commit           - Commit the active transaction
   .rollback         - Rollback the active transaction
@@ -473,214 +486,208 @@ function splitFirstWord(text: string): [word: string, rest: string] {
 	return [word, trimmed.slice(word.length).trim()];
 }
 
-async function handleLoad(
+// The options of `.dump` and `.load` that take a value.
+const VALUE_OPTIONS: ReadonlyMap<string, 'delimiter' | 'quote' | 'nullText'> =
+	new Map([
+		['--delimiter', 'delimiter'],
+		['--quote', 'quote'],
+		['--null-text', 'nullText'],
+	]);
+
+/** The options of `.dump` and `.load`, for a help or a refusal. */
+export const TRANSFER_OPTIONS =
+	'--delimiter <character>, --quote <character>, --null-text <text>, --no-header';
+
+function refusal(reason: string): DotCommandResult {
+	return { output: `❌ ${reason}`, success: false, error: reason };
+}
+
+/** Read the options before the table. Gives the reason when one is refused. */
+function readTransferOptions(
+	arg: string,
+): { options: CsvOptions; rest: string } | string {
+	const options: { -readonly [Name in keyof CsvOptions]: CsvOptions[Name] } =
+		{};
+	let rest = arg;
+	for (;;) {
+		const [word, after] = splitFirstWord(rest);
+		if (!word.startsWith('--')) return { options, rest };
+		const name = VALUE_OPTIONS.get(word);
+		if (name === undefined && word !== '--no-header')
+			return `Unknown option: ${word}`;
+		if (options[name ?? 'header'] !== undefined)
+			return `${word} is given twice`;
+		rest = after;
+		if (name === undefined) {
+			options.header = false;
+			continue;
+		}
+		const [value, afterValue] = splitFirstWord(after);
+		if (!value || value.startsWith('--')) return `${word} needs a value`;
+		options[name] = name === 'delimiter' && value === '\\t' ? '\t' : value;
+		rest = afterValue;
+	}
+}
+
+interface Transfer {
+	readonly connection: DbConnection;
+	readonly options: CsvOptions;
+	readonly table: string;
+	/** The table with its schema, for the messages. */
+	readonly shownTable: string;
+	readonly columns: readonly string[];
+	/** The path that the user wrote, and the one to open. */
+	readonly file: string;
+	readonly path: string;
+	readonly scope: NqlCompileOptions;
+}
+
+function readTransfer(
+	command: '.dump' | '.load',
 	arg: string,
 	schema: LoadedSchema,
 	state: BatchState,
-): Promise<DotCommandResult> {
-	const [tableName, filePath] = splitFirstWord(arg);
-
-	if (!tableName || !filePath) {
-		return { output: '❌ Usage: .load <table> <file.csv>' };
-	}
-
-	if (!state.dbConnection) {
-		return { output: '❌ .load requires database connection (--db)' };
-	}
-
-	// [SEC-S2] Validate table identifier before any SQL interpolation
+): Transfer | DotCommandResult {
+	const read = readTransferOptions(arg);
+	if (typeof read === 'string')
+		return refusal(`${read}\nOptions: ${TRANSFER_OPTIONS}`);
+	const [table, file] = splitFirstWord(read.rest);
+	if (!table || !file)
+		return refusal(
+			`Usage: ${command} [options] <table> <file>\nOptions: ${TRANSFER_OPTIONS}`,
+		);
+	const connection = state.dbConnection;
+	if (!connection)
+		return refusal(`${command} requires database connection (--db)`);
+	if (typeof connection.runTransfer !== 'function')
+		return refusal(
+			`${command} requires a database connection that has runTransfer()`,
+		);
+	const declared = schema.model.tables.get(table);
+	if (!declared) return refusal(`Table not found: ${table}`);
 	try {
-		validateIdentifier(tableName, 'table');
-	} catch (err) {
-		const reason =
-			err instanceof InvalidIdentifierError ? err.message : String(err);
-		return { output: `❌ ${reason}` };
-	}
-
-	// Check schema for column hints (optional — table may exist only in DB)
-	const loadTable = schema.model.tables.get(tableName);
-	const schemaColumns = loadTable
-		? loadTable.columns.map((c) => c.name)
-		: undefined;
-
-	// [SEC-M2] Path containment for file argument
-	let loadFilePath: string;
-	try {
-		loadFilePath = validatePathInCwd(filePath);
-	} catch (err) {
-		const reason = err instanceof PathEscapeError ? err.message : String(err);
-		return { output: `❌ ${reason}` };
-	}
-
-	if (!existsSync(loadFilePath)) {
-		return { output: `❌ File not found: ${filePath}` };
-	}
-
-	let dbSuccess: boolean | undefined;
-	try {
-		const csvData = await parseCsvFile(loadFilePath, schemaColumns);
-
-		if (csvData.rows.length === 0) {
-			return { output: '⚠️ CSV file is empty — no rows to import' };
-		}
-
-		// Use CSV columns, optionally filtered to schema columns
-		const csvColumns = [...csvData.format.columns];
-
-		// [SEC-S2] Validate every CSV column name before SQL interpolation
-		for (const col of csvColumns) {
-			try {
-				validateIdentifier(col, 'column');
-			} catch (err) {
-				const reason =
-					err instanceof InvalidIdentifierError ? err.message : String(err);
-				return {
-					output: `❌ CSV header contains invalid column: ${reason}`,
-				};
-			}
-		}
-
-		const validColumns = schemaColumns
-			? csvColumns.filter((c) => schemaColumns.includes(c))
-			: csvColumns;
-		if (validColumns.length === 0) {
-			return {
-				output: `❌ No matching columns found in CSV: ${csvColumns.join(', ')}`,
-			};
-		}
-
-		// Batch insert (100 rows per batch to avoid parameter limit)
-		const BATCH_SIZE = 100;
-		let totalInserted = 0;
-
-		for (let i = 0; i < csvData.rows.length; i += BATCH_SIZE) {
-			const batch = csvData.rows.slice(i, i + BATCH_SIZE);
-			const params: unknown[] = [];
-			const valueRows: string[] = [];
-
-			for (const row of batch) {
-				const placeholders: string[] = [];
-				for (const col of validColumns) {
-					params.push(row[col] ?? null);
-					placeholders.push(`$${params.length}`);
-				}
-				valueRows.push(`(${placeholders.join(', ')})`);
-			}
-
-			const quotedCols = validColumns.map((c) => `"${c}"`).join(', ');
-			const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
-			const sql = `INSERT INTO ${schemaPrefix}"${tableName}" (${quotedCols}) VALUES ${valueRows.join(', ')}`;
-
-			dbSuccess = false;
-			const result = await state.dbConnection.executeRaw(sql, params);
-			if (result.error !== undefined) {
-				return {
-					output: `❌ Insert failed at row ${totalInserted + 1}: ${result.error}`,
-					success: false,
-					dbSuccess,
-					error: result.error,
-				};
-			}
-			dbSuccess = true;
-			totalInserted += batch.length;
-		}
-
-		const formatInfo = `separator: '${csvData.format.separator === '\t' ? '\\t' : csvData.format.separator}', header: ${csvData.format.hasHeader ? 'yes' : 'no'}`;
 		return {
-			output: `✅ Loaded ${totalInserted} rows into ${tableName} (${formatInfo})`,
+			connection,
+			options: read.options,
+			table,
+			shownTable: `${state.schemaName ?? 'public'}.${table}`,
+			columns: declared.columns.map(({ name }) => name),
+			file,
+			// [SEC-M2] Path containment for file argument
+			path: validatePathInCwd(file),
+			scope: {
+				...(state.schemaName !== undefined && {
+					schemaName: state.schemaName,
+				}),
+				...(state.dbCasing !== undefined && { dbCasing: state.dbCasing }),
+			},
+		};
+	} catch (err) {
+		return refusal(err instanceof Error ? err.message : String(err));
+	}
+}
+
+function failedTransfer(
+	command: '.dump' | '.load',
+	failure: unknown,
+	...notes: string[]
+): DotCommandResult {
+	const reason = failure instanceof Error ? failure.message : String(failure);
+	const error = [reason, ...notes].join('\n');
+	return {
+		output: `❌ ${command} failed: ${error}`,
+		success: false,
+		error,
+		...(failure instanceof TransferFailure &&
+			failure.byDatabase && { dbSuccess: false }),
+	};
+}
+
+const handleLoad: DotCommandHandler = async (arg, schema, state) => {
+	const transfer = readTransfer('.load', arg, schema, state);
+	if ('output' in transfer) return transfer;
+	const { connection, options, table, file } = transfer;
+	let allRead = false;
+	try {
+		const rowCount = await connection.runTransfer(async ({ onTable }) => {
+			const source = await openSource(transfer.path, file);
+			async function* bytes() {
+				yield* readBytes(source, file);
+				allRead = true;
+			}
+			try {
+				return await onTable(schema.model, table, transfer.scope, (helpers) =>
+					helpers.importCsv(bytes(), options),
+				);
+			} finally {
+				// A read of a source that stays silent holds it open.
+				void source.close().catch(() => undefined);
+			}
+		});
+		return {
+			output: `✅ Loaded ${rowCount} rows into ${transfer.shownTable}`,
 			success: true,
 			dbSuccess: true,
 		};
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		return {
-			output: `❌ Load failed: ${message}`,
-			success: false,
-			...(dbSuccess !== undefined && { dbSuccess }),
-			error: message,
-		};
-	}
-}
-
-async function handleDump(
-	arg: string,
-	schema: LoadedSchema,
-	state: BatchState,
-): Promise<DotCommandResult> {
-	const [dumpTableName, dumpFilePath] = splitFirstWord(arg);
-
-	if (!dumpTableName || !dumpFilePath) {
-		return { output: '❌ Usage: .dump <table> <file.csv>' };
-	}
-
-	if (!state.dbConnection) {
-		return { output: '❌ .dump requires database connection (--db)' };
-	}
-
-	// [SEC-S2] Validate table identifier before any SQL interpolation
-	try {
-		validateIdentifier(dumpTableName, 'table');
-	} catch (err) {
-		const reason =
-			err instanceof InvalidIdentifierError ? err.message : String(err);
-		return { output: `❌ ${reason}` };
-	}
-
-	// Verify table exists in schema
-	const dumpTable = schema.model.tables.get(dumpTableName);
-	if (!dumpTable) {
-		return { output: `❌ Table not found: ${dumpTableName}` };
-	}
-
-	// [SEC-M2] Path containment for output file
-	let resolvedDumpPath: string;
-	try {
-		resolvedDumpPath = validatePathInCwd(dumpFilePath);
-	} catch (err) {
-		const reason = err instanceof PathEscapeError ? err.message : String(err);
-		return { output: `❌ ${reason}` };
-	}
-
-	const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
-	let dbSuccess = false;
-	try {
-		const result = await state.dbConnection.executeRaw(
-			`SELECT * FROM ${schemaPrefix}"${dumpTableName}"`,
-		);
-
-		if (result.error !== undefined) {
-			return {
-				output: `❌ Query failed: ${result.error}`,
-				success: false,
-				dbSuccess,
-				error: result.error,
-			};
+		const notes: string[] = [];
+		if (err instanceof TransferFailure) {
+			const { where } = (err.cause ?? {}) as { readonly where?: string };
+			if (where) notes.push(where);
+			if (where && options.header !== false)
+				notes.push('The line of the COPY is counted after the header.');
+			if (err.unanswered && allRead)
+				notes.push(
+					'PostgreSQL did not confirm the load: its rows may be in the table. Look at the table before you load the file again.',
+				);
+			if (err.cause instanceof InvalidOperationError)
+				notes.push(
+					`Columns of ${table}: ${transfer.columns.join(', ')}`,
+					`Options: ${TRANSFER_OPTIONS}`,
+				);
 		}
-		dbSuccess = true;
+		return failedTransfer('.load', err, ...notes);
+	}
+};
 
-		const columns =
-			result.columns.length > 0
-				? result.columns
-				: dumpTable.columns.map((c) => c.name);
-
-		const csv = formatCsv(result.rows, columns);
-		writeFileSync(resolvedDumpPath, `${csv}\n`, 'utf-8');
-
+const handleDump: DotCommandHandler = async (arg, schema, state) => {
+	const transfer = readTransfer('.dump', arg, schema, state);
+	if ('output' in transfer) return transfer;
+	const { connection, options, table, file, columns } = transfer;
+	try {
+		const { rowCount, failure, left } = await connection.runTransfer(
+			({ onTable, assertOpen }) =>
+				writeDump(
+					transfer.path,
+					file,
+					(write) =>
+						onTable(schema.model, table, transfer.scope, async (helpers) => {
+							const rows = helpers.exportCsv(options);
+							for await (const chunk of rows) await write(chunk);
+							return rows.rowCount ?? 0;
+						}),
+					assertOpen,
+				),
+		);
+		const leftFile = left && { leftFile: left.path };
+		// PostgreSQL has confirmed the export, whatever becomes of the file.
+		const confirmed = rowCount !== undefined && { dbSuccess: true };
+		if (failure !== undefined)
+			return {
+				...failedTransfer('.dump', failure, ...(left ? [left.note] : [])),
+				...confirmed,
+				...leftFile,
+			};
 		return {
-			output: `✅ Dumped ${result.rows.length} rows from ${dumpTableName} to ${dumpFilePath}`,
+			output: `✅ Dumped ${rowCount} rows, ${columns.length} columns from ${transfer.shownTable} to ${file}${left ? `\n⚠️ ${left.note}` : ''}`,
 			success: true,
-			dbSuccess,
+			...confirmed,
+			...leftFile,
 		};
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		return {
-			output: `❌ Dump failed: ${message}`,
-			success: false,
-			dbSuccess,
-			error: message,
-		};
+		return failedTransfer('.dump', err);
 	}
-}
+};
 
 function handleExit(): DotCommandResult {
 	return { output: 'Exiting...' };

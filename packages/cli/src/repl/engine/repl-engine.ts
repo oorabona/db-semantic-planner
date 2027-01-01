@@ -443,6 +443,7 @@ export class ReplEngine {
 			type: isFailure ? 'error' : 'info',
 			message: result.output,
 			...(result.dbSuccess !== undefined && { dbSuccess: result.dbSuccess }),
+			...(result.leftFile !== undefined && { leftFile: result.leftFile }),
 		});
 	}
 

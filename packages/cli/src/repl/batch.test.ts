@@ -59,6 +59,7 @@ function createMockDbConnection(
 			executionTimeMs: 1,
 		}),
 		executeProgram: vi.fn(),
+		runTransfer: vi.fn(),
 		ping: vi.fn().mockResolvedValue(true),
 		close: vi.fn().mockResolvedValue(undefined),
 		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
