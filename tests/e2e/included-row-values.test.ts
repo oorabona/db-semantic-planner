@@ -283,6 +283,31 @@ const TYPES = {
 		`'{0.10}'`,
 		['0.10'],
 	],
+	rate_joined: [
+		'numeric(24,2)[]',
+		{ type: 'decimal', dbType: 'numeric(24,2)ARRAY[4]' },
+		`'{0.10}'`,
+		['0.10'],
+	],
+	big_mixed: [
+		'bigint[]',
+		{ type: 'bigint', dbType: 'bigint ArRaY' },
+		`'{${WIDE}}'`,
+		[WIDE],
+	],
+	big_grid_spaced: [
+		'bigint[]',
+		{ type: 'bigint', dbType: 'bigint [ 2 ] [ 3 ]' },
+		`'{{${WIDE}}}'`,
+		[[WIDE]],
+	],
+	// A domain can have the name of a keyword.
+	domain_keyword: [
+		`${SCOPE}."bigint"`,
+		{ type: 'bigint', dbType: '"bigint"' },
+		`${WIDE}`,
+		WIDE,
+	],
 	// The stored type decides, not the logical one.
 	big_stored_int: ['integer', { type: 'bigint', dbType: 'integer' }, '7', 7],
 	big_stored_catalog_int: [
@@ -380,6 +405,7 @@ beforeAll(async () => {
 		CREATE DOMAIN ${SCOPE}.ratio AS float8;
 		CREATE DOMAIN ${SCOPE}.big_id AS bigint;
 		CREATE DOMAIN ${SCOPE}.rate AS numeric;
+		CREATE DOMAIN ${SCOPE}."bigint" AS bigint;
 		CREATE TYPE ${SCOPE}.pair AS (n integer, label text);
 		CREATE TABLE ${SCOPE}.tops (id integer PRIMARY KEY, ${columns});
 		CREATE TABLE ${SCOPE}.mids (

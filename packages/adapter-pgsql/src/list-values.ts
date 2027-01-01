@@ -76,10 +76,12 @@ function namedType(declaration: string): {
 } {
 	// PostgreSQL has one array type, whatever the spelling and the dimensions.
 	const { base, isArray } = canonicalDbTypeParts(
-		declaration.replace(
-			/(?:\s+array(?:\s*\[\s*\d+\s*\])?|(?:\s*\[\s*\d*\s*\])+)\s*$/i,
-			'[]',
-		),
+		declaration
+			.trimEnd()
+			.replace(
+				/(?:(?<=[\s)])array(?:\s*\[\s*\w+\s*\])?|\[\s*\w*\s*\](?:\s*\[\s*\w*\s*\])*)$/i,
+				'[]',
+			),
 	);
 	const plain = base.replace(/^pg_catalog\./, '');
 	const quoted = /^"([^"]+)"$/.exec(plain)?.[1];
@@ -106,12 +108,13 @@ function knownType(
 	return undefined;
 }
 
-/** The declaration names a type of PostgreSQL, so the column is no domain. */
+/**
+ * The declaration names a type of PostgreSQL, so the column is no domain. A
+ * domain can have a quoted name such as `"bigint"`.
+ */
 function isPostgresType(declaration: string): boolean {
-	const { name } = namedType(declaration);
-	return (
-		name === name.toLowerCase() && isPgBuiltInTypeName(name.replace(/^_/, ''))
-	);
+	const { name, quoted } = namedType(declaration);
+	return !quoted && isPgBuiltInTypeName(name);
 }
 
 /** How a list of this column's values is read, unless its JSON is the value. */
