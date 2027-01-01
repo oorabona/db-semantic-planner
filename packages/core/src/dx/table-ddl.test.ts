@@ -1246,6 +1246,21 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 		},
 	);
 
+	it('refuses an option that it does not know', async () => {
+		const { adapter, exportCsv, importCsv } = makeTransferAdapter();
+		const { users } = createOrm({ schema: db, adapter }).tables;
+		const options = { header: true, delimeter: ';' } as CsvOptions;
+		await refusals(
+			{
+				exportCsv: () => users.exportCsv(options),
+				importCsv: () => users.importCsv(SOURCE, options),
+			},
+			'delimeter',
+		);
+		expect(exportCsv).not.toHaveBeenCalled();
+		expect(importCsv).not.toHaveBeenCalled();
+	});
+
 	it('keeps the options of the call when they change later', async () => {
 		const { adapter, exportCsv, importCsv } = makeTransferAdapter();
 		const { users } = createOrm({ schema: db, adapter }).tables;
