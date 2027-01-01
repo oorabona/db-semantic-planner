@@ -221,6 +221,7 @@ function buildIndexAPI(
 	tableName: string,
 	schemaName: string | undefined,
 	adapter: Adapter<unknown> | undefined,
+	model: ModelIR,
 	requireAdapter: () => Adapter<unknown>,
 ): TableDDL['indexes'] {
 	return {
@@ -232,6 +233,7 @@ function buildIndexAPI(
 				ddlSchemaName,
 				opts,
 				'execute',
+				model,
 			);
 			await a.executeDDL?.(sql);
 		},
@@ -258,6 +260,7 @@ function buildIndexAPI(
 				resolveDDLSchemaName(schemaName, adapter),
 				sanitizeDropIndexOptions(options),
 				tableName,
+				model,
 			);
 		},
 
@@ -282,6 +285,7 @@ function buildIndexAPI(
 				tableName,
 				resolveDDLSchemaName(schemaName, adapter),
 				options,
+				model,
 			);
 		},
 
@@ -302,6 +306,7 @@ function buildIndexAPI(
 				name,
 				tableName,
 				resolveDDLSchemaName(schemaName, adapter),
+				model,
 			);
 		},
 	};
@@ -316,6 +321,7 @@ function buildTableDDL(
 	tableName: string,
 	schemaName: string | undefined,
 	adapter: Adapter<unknown> | undefined,
+	model: ModelIR,
 ): TableDDL {
 	function requireAdapter(): Adapter<unknown> {
 		if (!adapter?.executeDDL) {
@@ -333,14 +339,14 @@ function buildTableDDL(
 			const a = requireAdapter();
 			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
 			if (a.truncateTable)
-				return a.truncateTable(tableName, ddlSchemaName, options);
+				return a.truncateTable(tableName, ddlSchemaName, options, model);
 			if (!a.generateTruncate) {
 				throw new InvalidOperationError(
 					'truncate',
 					'truncate() requires an adapter that implements generateTruncate().',
 				);
 			}
-			const sql = a.generateTruncate(tableName, ddlSchemaName, options);
+			const sql = a.generateTruncate(tableName, ddlSchemaName, options, model);
 			await a.executeDDL?.(sql);
 		},
 
@@ -354,7 +360,7 @@ function buildTableDDL(
 					'vacuum() requires an adapter that implements generateVacuum().',
 				);
 			}
-			const sql = a.generateVacuum(tableName, ddlSchemaName, options);
+			const sql = a.generateVacuum(tableName, ddlSchemaName, options, model);
 			await a.executeDDL?.(sql);
 		},
 
@@ -367,7 +373,13 @@ function buildTableDDL(
 			const a = requireAdapter();
 			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
 			if (a.alterTableColumn)
-				return a.alterTableColumn(tableName, ddlSchemaName, column, options);
+				return a.alterTableColumn(
+					tableName,
+					ddlSchemaName,
+					column,
+					options,
+					model,
+				);
 			if (!a.generateAlterColumn) {
 				throw new InvalidOperationError(
 					'alterColumn',
@@ -379,11 +391,18 @@ function buildTableDDL(
 				ddlSchemaName,
 				column,
 				options,
+				model,
 			);
 			await a.executeDDL?.(sql);
 		},
 
-		indexes: buildIndexAPI(tableName, schemaName, adapter, requireAdapter),
+		indexes: buildIndexAPI(
+			tableName,
+			schemaName,
+			adapter,
+			model,
+			requireAdapter,
+		),
 
 		async storageSize(): Promise<number> {
 			if (!adapter) {
@@ -401,6 +420,7 @@ function buildTableDDL(
 			return adapter.storageSize(
 				tableName,
 				resolveDDLSchemaName(schemaName, adapter),
+				model,
 			);
 		},
 	};
@@ -415,6 +435,7 @@ export function wrapTablesProxyWithDDL(
 	tablesProxy: object,
 	adapter: Adapter<unknown> | undefined,
 	schemaName: string | undefined,
+	model: ModelIR,
 ): object {
 	// Cache augmented table objects to preserve referential equality
 	const cache = new Map<string, object>();
@@ -436,7 +457,7 @@ export function wrapTablesProxyWithDDL(
 			}
 
 			// Augment the TableRef with DDL methods
-			const ddl = buildTableDDL(prop, schemaName, adapter);
+			const ddl = buildTableDDL(prop, schemaName, adapter, model);
 			const augmented = Object.assign(Object.create(null), tableRef, ddl);
 			cache.set(prop, augmented);
 			return augmented;
@@ -548,6 +569,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		tablesProxy ?? {},
 		adapter as Adapter<unknown> | undefined,
 		schemaName,
+		model,
 	);
 
 	return {
@@ -1220,6 +1242,8 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 					name,
 					ddlSchemaName,
 					sanitizeDropIndexOptions(options),
+					undefined,
+					model,
 				);
 			},
 		},

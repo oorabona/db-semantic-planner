@@ -102,6 +102,33 @@ describe('#762 physical names through public ORM helpers', () => {
 		]);
 	});
 
+	it('translates names with the model of the call, and keeps them as given without one (#2347)', () => {
+		const { model } = schema({
+			userProfiles: { id: 'integer', displayName: 'string' },
+		});
+		const adapter = createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
+		expect(adapter.generateTruncate('userProfiles', 'public')).toBe(
+			'TRUNCATE "public"."userProfiles"',
+		);
+		expect(
+			adapter.generateTruncate('userProfiles', 'public', undefined, model),
+		).toBe('TRUNCATE "public"."user_profiles"');
+		const alter = (column: string) =>
+			adapter.generateAlterColumn(
+				'userProfiles',
+				'public',
+				column,
+				{ setNotNull: true },
+				model,
+			);
+		expect(alter('displayName')).toBe(
+			'ALTER TABLE "public"."user_profiles" ALTER COLUMN "display_name" SET NOT NULL',
+		);
+		expect(alter('archived_at')).toBe(
+			'ALTER TABLE "public"."user_profiles" ALTER COLUMN "archived_at" SET NOT NULL',
+		);
+	});
+
 	it('refuses a declared helper column absent from the physical inventory', () => {
 		const model = schema({ userProfiles: { id: 'integer' } }).model;
 		const adapter = createPgCompileOnlyAdapter({

@@ -20,6 +20,9 @@ import { createOrmInstance, wrapTablesProxyWithDDL } from './orm-instance.js';
 import type { TableIndexes } from './table-ddl-types.js';
 import { createMockAdapter } from './test-utils.js';
 
+/** The model of the calling ORM, which every helper hands to the adapter. */
+const MODEL = { tables: {} } as never;
+
 // -----------------------------------------------------------------------
 // Minimal mock adapter with executeDDL + generate* spies
 // -----------------------------------------------------------------------
@@ -126,17 +129,19 @@ function makeDDLAdapter() {
 describe('wrapTablesProxyWithDDL', () => {
 	it('returns undefined for unknown table', () => {
 		const { adapter } = makeDDLAdapter();
-		const proxy = wrapTablesProxyWithDDL({}, adapter, undefined) as Record<
-			string,
-			unknown
-		>;
+		const proxy = wrapTablesProxyWithDDL(
+			{},
+			adapter,
+			undefined,
+			MODEL,
+		) as Record<string, unknown>;
 		expect(proxy.nonexistent).toBeUndefined();
 	});
 
 	it('adds truncate/vacuum/alterColumn/indexes to each table', () => {
 		const { adapter } = makeDDLAdapter();
 		const base: Record<string, object> = { users: {} };
-		const proxy = wrapTablesProxyWithDDL(base, adapter, undefined) as {
+		const proxy = wrapTablesProxyWithDDL(base, adapter, undefined, MODEL) as {
 			users: Record<string, unknown>;
 		};
 		const users = proxy.users;
@@ -149,10 +154,12 @@ describe('wrapTablesProxyWithDDL', () => {
 	it('returns same augmented object on repeated access (cache)', () => {
 		const { adapter } = makeDDLAdapter();
 		const base: Record<string, object> = { users: {} };
-		const proxy = wrapTablesProxyWithDDL(base, adapter, undefined) as Record<
-			string,
-			unknown
-		>;
+		const proxy = wrapTablesProxyWithDDL(
+			base,
+			adapter,
+			undefined,
+			MODEL,
+		) as Record<string, unknown>;
 		expect(proxy.users).toBe(proxy.users);
 	});
 
@@ -160,10 +167,12 @@ describe('wrapTablesProxyWithDDL', () => {
 		const { adapter } = makeDDLAdapter();
 		const sym = Symbol('test');
 		const base = { [sym]: 42 } as unknown as object;
-		const proxy = wrapTablesProxyWithDDL(base, adapter, undefined) as Record<
-			symbol,
-			unknown
-		>;
+		const proxy = wrapTablesProxyWithDDL(
+			base,
+			adapter,
+			undefined,
+			MODEL,
+		) as Record<symbol, unknown>;
 		expect(proxy[sym]).toBe(42);
 	});
 });
@@ -183,9 +192,15 @@ describe('orm.tables.X.truncate()', () => {
 			{ users: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await proxy.users.truncate();
-		expect(generateTruncate).toHaveBeenCalledWith('users', 'public', undefined);
+		expect(generateTruncate).toHaveBeenCalledWith(
+			'users',
+			'public',
+			undefined,
+			MODEL,
+		);
 		expect(executeDDL).toHaveBeenCalledWith(
 			expect.stringContaining('TRUNCATE'),
 		);
@@ -197,15 +212,21 @@ describe('orm.tables.X.truncate()', () => {
 			{ users: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await proxy.users.truncate({
 			cascade: true,
 			restartIdentity: true,
 		});
-		expect(generateTruncate).toHaveBeenCalledWith('users', 'public', {
-			cascade: true,
-			restartIdentity: true,
-		});
+		expect(generateTruncate).toHaveBeenCalledWith(
+			'users',
+			'public',
+			{
+				cascade: true,
+				restartIdentity: true,
+			},
+			MODEL,
+		);
 	});
 
 	it('passes schema to adapter.generateTruncate', async () => {
@@ -216,12 +237,14 @@ describe('orm.tables.X.truncate()', () => {
 			{ users: {} },
 			adapter,
 			'tenant_42',
+			MODEL,
 		) as TableProxy;
 		await proxy.users.truncate();
 		expect(generateTruncate).toHaveBeenCalledWith(
 			'users',
 			'tenant_42',
 			undefined,
+			MODEL,
 		);
 	});
 
@@ -234,6 +257,7 @@ describe('orm.tables.X.truncate()', () => {
 			{ users: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await proxy.users.truncate();
 		expect(validateIdentifier).toHaveBeenCalledExactlyOnceWith(
@@ -244,6 +268,7 @@ describe('orm.tables.X.truncate()', () => {
 			'users',
 			'adapter schema',
 			undefined,
+			MODEL,
 		);
 		const refusal = new Error('Rejected adapter schema');
 		validateIdentifier.mockImplementation(() => {
@@ -258,6 +283,7 @@ describe('orm.tables.X.truncate()', () => {
 			{ users: {} },
 			undefined,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await expect(proxy.users.truncate()).rejects.toThrow(
 			'executeDDL() requires an adapter',
@@ -280,9 +306,15 @@ describe('orm.tables.X.vacuum()', () => {
 			{ logs: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await proxy.logs.vacuum();
-		expect(generateVacuum).toHaveBeenCalledWith('logs', 'public', undefined);
+		expect(generateVacuum).toHaveBeenCalledWith(
+			'logs',
+			'public',
+			undefined,
+			MODEL,
+		);
 		expect(executeDDL).toHaveBeenCalledWith(expect.stringContaining('VACUUM'));
 	});
 
@@ -292,15 +324,21 @@ describe('orm.tables.X.vacuum()', () => {
 			{ logs: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await proxy.logs.vacuum({
 			full: true,
 			analyze: true,
 		});
-		expect(generateVacuum).toHaveBeenCalledWith('logs', 'public', {
-			full: true,
-			analyze: true,
-		});
+		expect(generateVacuum).toHaveBeenCalledWith(
+			'logs',
+			'public',
+			{
+				full: true,
+				analyze: true,
+			},
+			MODEL,
+		);
 	});
 
 	it('throws when inTransaction=true', async () => {
@@ -310,6 +348,7 @@ describe('orm.tables.X.vacuum()', () => {
 			{ logs: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await expect(proxy.logs.vacuum()).rejects.toThrow(
 			'VACUUM cannot run inside a transaction block',
@@ -334,6 +373,7 @@ describe('orm.tables.X.alterColumn()', () => {
 			{ users: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await proxy.users.alterColumn('email', {
 			type: 'VARCHAR(255)',
@@ -343,6 +383,7 @@ describe('orm.tables.X.alterColumn()', () => {
 			'public',
 			'email',
 			{ type: 'VARCHAR(255)' },
+			MODEL,
 		);
 		expect(executeDDL).toHaveBeenCalledWith(
 			expect.stringContaining('ALTER TABLE'),
@@ -355,6 +396,7 @@ describe('orm.tables.X.alterColumn()', () => {
 			{ users: {} },
 			adapter,
 			'myschema',
+			MODEL,
 		) as TableProxy;
 		await proxy.users.alterColumn('email', {
 			setNotNull: true,
@@ -364,6 +406,7 @@ describe('orm.tables.X.alterColumn()', () => {
 			'myschema',
 			'email',
 			{ setNotNull: true },
+			MODEL,
 		);
 	});
 
@@ -373,6 +416,7 @@ describe('orm.tables.X.alterColumn()', () => {
 			{ users: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await expect(proxy.users.alterColumn('email', {})).rejects.toThrow(
 			'At least one alteration option must be specified',
@@ -384,6 +428,7 @@ describe('orm.tables.X.alterColumn()', () => {
 			{ users: {} },
 			undefined,
 			undefined,
+			MODEL,
 		) as TableProxy;
 		await expect(
 			proxy.users.alterColumn('bad name', { setNotNull: true }),
@@ -406,6 +451,7 @@ describe('orm.tables.X.indexes.create()', () => {
 			{ users: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as IndexProxy;
 		await idxProxy.users.indexes.create({
 			name: 'idx_users_email',
@@ -419,6 +465,7 @@ describe('orm.tables.X.indexes.create()', () => {
 				columns: ['email'],
 			},
 			'execute',
+			MODEL,
 		);
 		expect(executeDDL).toHaveBeenCalledWith('adapter index statement');
 	});
@@ -429,6 +476,7 @@ describe('orm.tables.X.indexes.create()', () => {
 			{ users: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as IndexProxy;
 
 		await idxProxy.users.indexes.create({
@@ -446,6 +494,7 @@ describe('orm.tables.X.indexes.create()', () => {
 				ifNotExists: true,
 			},
 			'execute',
+			MODEL,
 		);
 		expect(executeDDL).toHaveBeenCalledWith('adapter index statement');
 	});
@@ -456,6 +505,7 @@ describe('orm.tables.X.indexes.create()', () => {
 			{ users: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as IndexProxy;
 
 		const readDialectOptions = vi.fn(() => ({ nullsNotDistinct: true }));
@@ -482,6 +532,7 @@ describe('orm.tables.X.indexes.create()', () => {
 			{ users: {} },
 			adapter,
 			'tenant_8',
+			MODEL,
 		) as IndexProxy;
 		await idxProxy.users.indexes.create({
 			name: 'idx_x',
@@ -495,6 +546,7 @@ describe('orm.tables.X.indexes.create()', () => {
 				columns: ['id'],
 			},
 			'execute',
+			MODEL,
 		);
 	});
 
@@ -508,6 +560,7 @@ describe('orm.tables.X.indexes.create()', () => {
 			{ users: {} },
 			adapter,
 			undefined,
+			MODEL,
 		) as IndexProxy;
 
 		const options = {
@@ -521,6 +574,7 @@ describe('orm.tables.X.indexes.create()', () => {
 			'public',
 			options,
 			'execute',
+			MODEL,
 		);
 		expect(executeDDL).not.toHaveBeenCalled();
 	});
@@ -540,6 +594,7 @@ describe('orm.tables.X.indexes.drop()', () => {
 			{ users: {} },
 			adapter,
 			schemaName,
+			MODEL,
 		) as { users: { indexes: IndexProxy } };
 		return proxy.users.indexes;
 	}
@@ -552,6 +607,7 @@ describe('orm.tables.X.indexes.drop()', () => {
 			'public',
 			undefined,
 			'users',
+			MODEL,
 		);
 		expect(executeDDL).not.toHaveBeenCalled();
 	});
@@ -571,6 +627,7 @@ describe('orm.tables.X.indexes.drop()', () => {
 			'tenant_7',
 			undefined,
 			'users',
+			MODEL,
 		);
 	});
 
@@ -588,6 +645,7 @@ describe('orm.tables.X.indexes.drop()', () => {
 			'tenant_7',
 			{ concurrently: true, ifExists: true, cascade: true },
 			'users',
+			MODEL,
 		);
 	});
 
@@ -651,6 +709,7 @@ describe('orm.tables.X.indexes.list()', () => {
 			{ users: {} },
 			adapter,
 			schemaName,
+			MODEL,
 		) as { users: { indexes: IndexProxy } };
 		return proxy.users.indexes;
 	}
@@ -658,7 +717,12 @@ describe('orm.tables.X.indexes.list()', () => {
 	it('delegates to adapter.listIndexes', async () => {
 		const { adapter, listIndexes } = makeDDLAdapter();
 		const result = await getIndexes(adapter).list();
-		expect(listIndexes).toHaveBeenCalledWith('users', 'public', undefined);
+		expect(listIndexes).toHaveBeenCalledWith(
+			'users',
+			'public',
+			undefined,
+			MODEL,
+		);
 		expect(result).toEqual([
 			{
 				id: '1',
@@ -673,23 +737,38 @@ describe('orm.tables.X.indexes.list()', () => {
 	it('passes schema to adapter.listIndexes', async () => {
 		const { adapter, listIndexes } = makeDDLAdapter();
 		await getIndexes(adapter, 'tenant_42').list();
-		expect(listIndexes).toHaveBeenCalledWith('users', 'tenant_42', undefined);
+		expect(listIndexes).toHaveBeenCalledWith(
+			'users',
+			'tenant_42',
+			undefined,
+			MODEL,
+		);
 	});
 
 	it('passes namePattern option to adapter.listIndexes', async () => {
 		const { adapter, listIndexes } = makeDDLAdapter();
 		await getIndexes(adapter).list({ namePattern: 'idx_vec%' });
-		expect(listIndexes).toHaveBeenCalledWith('users', 'public', {
-			namePattern: 'idx_vec%',
-		});
+		expect(listIndexes).toHaveBeenCalledWith(
+			'users',
+			'public',
+			{
+				namePattern: 'idx_vec%',
+			},
+			MODEL,
+		);
 	});
 
 	it('passes schema and namePattern together', async () => {
 		const { adapter, listIndexes } = makeDDLAdapter();
 		await getIndexes(adapter, 'myschema').list({ namePattern: 'idx_%' });
-		expect(listIndexes).toHaveBeenCalledWith('users', 'myschema', {
-			namePattern: 'idx_%',
-		});
+		expect(listIndexes).toHaveBeenCalledWith(
+			'users',
+			'myschema',
+			{
+				namePattern: 'idx_%',
+			},
+			MODEL,
+		);
 	});
 
 	it('throws when no adapter', async () => {
@@ -713,6 +792,7 @@ describe('orm.tables.X.indexes.exists()', () => {
 			{ users: {} },
 			adapter,
 			schemaName,
+			MODEL,
 		) as { users: { indexes: IndexProxy } };
 		return proxy.users.indexes;
 	}
@@ -724,6 +804,7 @@ describe('orm.tables.X.indexes.exists()', () => {
 			'idx_users_email',
 			'users',
 			'public',
+			MODEL,
 		);
 		expect(result).toBe(true);
 	});
@@ -731,7 +812,12 @@ describe('orm.tables.X.indexes.exists()', () => {
 	it('passes schema to adapter.indexExists', async () => {
 		const { adapter, indexExists } = makeDDLAdapter();
 		await getIndexes(adapter, 'tenant_42').exists('idx_foo');
-		expect(indexExists).toHaveBeenCalledWith('idx_foo', 'users', 'tenant_42');
+		expect(indexExists).toHaveBeenCalledWith(
+			'idx_foo',
+			'users',
+			'tenant_42',
+			MODEL,
+		);
 	});
 
 	it('throws when no adapter', async () => {
@@ -756,28 +842,24 @@ describe('orm.tables.X.indexes.exists()', () => {
 describe('orm.ddl.dropIndex()', () => {
 	it('hands the name and the schema to the adapter', async () => {
 		const { adapter, executeDDL, dropIndex } = makeDDLAdapter();
-		const orm = createOrmInstance(
-			{ tables: {} } as never,
-			{},
-			adapter,
-			undefined,
-		);
+		const orm = createOrmInstance(MODEL, {}, adapter, undefined);
 		await orm.ddl.dropIndex('idx_foo', { ifExists: true });
-		expect(dropIndex).toHaveBeenCalledWith('idx_foo', 'public', {
-			ifExists: true,
-		});
+		expect(dropIndex).toHaveBeenCalledWith(
+			'idx_foo',
+			'public',
+			{
+				ifExists: true,
+			},
+			undefined,
+			MODEL,
+		);
 		expect(executeDDL).not.toHaveBeenCalled();
 	});
 
 	it('refuses an adapter without dropIndex()', async () => {
 		const { adapter, executeDDL } = makeDDLAdapter();
 		Reflect.deleteProperty(adapter, 'dropIndex');
-		const orm = createOrmInstance(
-			{ tables: {} } as never,
-			{},
-			adapter,
-			undefined,
-		);
+		const orm = createOrmInstance(MODEL, {}, adapter, undefined);
 		Reflect.deleteProperty(adapter, 'inTransaction');
 		await expect(
 			orm.ddl.dropIndex('idx_foo', { concurrently: true }),
@@ -792,23 +874,13 @@ describe('orm.ddl.dropIndex()', () => {
 	it('needs dropIndex() only', async () => {
 		const { adapter, dropIndex } = makeDDLAdapter();
 		Reflect.deleteProperty(adapter, 'executeDDL');
-		const orm = createOrmInstance(
-			{ tables: {} } as never,
-			{},
-			adapter,
-			undefined,
-		);
+		const orm = createOrmInstance(MODEL, {}, adapter, undefined);
 		await orm.ddl.dropIndex('idx_foo');
 		expect(dropIndex).toHaveBeenCalledOnce();
 	});
 
 	it('names dropIndex() when there is no adapter', async () => {
-		const orm = createOrmInstance(
-			{ tables: {} } as never,
-			{},
-			undefined,
-			undefined,
-		);
+		const orm = createOrmInstance(MODEL, {}, undefined, undefined);
 		await expect(orm.ddl.dropIndex('idx_foo')).rejects.toThrow(
 			'ddl.dropIndex() requires an adapter that implements dropIndex()',
 		);
@@ -820,12 +892,7 @@ describe('orm.ddl.dropIndex()', () => {
 	it('refuses DROP INDEX CONCURRENTLY inside a transaction', async () => {
 		const { adapter, executeDDL, dropIndex } = makeDDLAdapter();
 		Object.defineProperty(adapter, 'inTransaction', { value: true });
-		const orm = createOrmInstance(
-			{ tables: {} } as never,
-			{},
-			adapter,
-			undefined,
-		);
+		const orm = createOrmInstance(MODEL, {}, adapter, undefined);
 
 		await expect(
 			orm.ddl.dropIndex('idx_foo', { concurrently: true }),
@@ -839,12 +906,7 @@ describe('orm.ddl.dropIndex()', () => {
 	it('refuses DROP INDEX CONCURRENTLY when adapter omits inTransaction', async () => {
 		const { adapter, executeDDL, dropIndex } = makeDDLAdapter();
 		Reflect.deleteProperty(adapter, 'inTransaction');
-		const orm = createOrmInstance(
-			{ tables: {} } as never,
-			{},
-			adapter,
-			undefined,
-		);
+		const orm = createOrmInstance(MODEL, {}, adapter, undefined);
 
 		await expect(
 			orm.ddl.dropIndex('idx_foo', { concurrently: true }),
@@ -858,32 +920,34 @@ describe('orm.ddl.dropIndex()', () => {
 	// multi-tenant database, can drop an index belonging to a different tenant.
 	it('passes the ORM schema scope to the adapter', async () => {
 		const { adapter, dropIndex } = makeDDLAdapter();
-		const orm = createOrmInstance(
-			{ tables: {} } as never,
-			{},
-			adapter,
-			'tenant_7',
-		);
+		const orm = createOrmInstance(MODEL, {}, adapter, 'tenant_7');
 
 		await orm.ddl.dropIndex('idx_foo', { ifExists: true });
 
-		expect(dropIndex).toHaveBeenCalledWith('idx_foo', 'tenant_7', {
-			ifExists: true,
-		});
+		expect(dropIndex).toHaveBeenCalledWith(
+			'idx_foo',
+			'tenant_7',
+			{
+				ifExists: true,
+			},
+			undefined,
+			MODEL,
+		);
 	});
 
 	it('ignores a legacy schema option at runtime and keeps ORM scope', async () => {
 		const { adapter, dropIndex } = makeDDLAdapter();
-		const orm = createOrmInstance(
-			{ tables: {} } as never,
-			{},
-			adapter,
-			'tenant_7',
-		);
+		const orm = createOrmInstance(MODEL, {}, adapter, 'tenant_7');
 
 		await orm.ddl.dropIndex('idx_foo', { schema: 'other' } as never);
 
-		expect(dropIndex).toHaveBeenCalledWith('idx_foo', 'tenant_7', undefined);
+		expect(dropIndex).toHaveBeenCalledWith(
+			'idx_foo',
+			'tenant_7',
+			undefined,
+			undefined,
+			MODEL,
+		);
 	});
 });
 
@@ -901,6 +965,7 @@ describe('orm.tables.X.storageSize()', () => {
 			{ users: {} },
 			adapter,
 			schemaName,
+			MODEL,
 		) as { users: TableDDLProxy };
 		return proxy.users;
 	}
@@ -908,14 +973,14 @@ describe('orm.tables.X.storageSize()', () => {
 	it('delegates to adapter.storageSize with correct args', async () => {
 		const { adapter, storageSize } = makeDDLAdapter();
 		const result = await getTable(adapter).storageSize();
-		expect(storageSize).toHaveBeenCalledWith('users', 'public');
+		expect(storageSize).toHaveBeenCalledWith('users', 'public', MODEL);
 		expect(result).toBe(4096);
 	});
 
 	it('passes schema to adapter.storageSize', async () => {
 		const { adapter, storageSize } = makeDDLAdapter();
 		await getTable(adapter, 'tenant_42').storageSize();
-		expect(storageSize).toHaveBeenCalledWith('users', 'tenant_42');
+		expect(storageSize).toHaveBeenCalledWith('users', 'tenant_42', MODEL);
 	});
 
 	it('throws when no adapter', async () => {

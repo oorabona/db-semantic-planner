@@ -24,6 +24,9 @@ import { createRawCteBuilder } from '../raw-cte-builder.js';
 import { schema } from '../schema.js';
 import { createMockAdapter } from '../test-utils.js';
 
+/** The model of the calling ORM, which every helper hands to the adapter. */
+const MODEL = { tables: {} } as never;
+
 // ---------------------------------------------------------------------------
 // Shared minimal schema + orm
 // ---------------------------------------------------------------------------
@@ -445,7 +448,7 @@ describe('createOrmInstance — ddl.dropIndex branches', () => {
 
 describe('wrapTablesProxyWithDDL — proxy edge cases', () => {
 	it('should return undefined for non-existent table key', () => {
-		const proxy = wrapTablesProxyWithDDL({}, undefined, undefined);
+		const proxy = wrapTablesProxyWithDDL({}, undefined, undefined, MODEL);
 		expect((proxy as Record<string, unknown>).nonexistent).toBeUndefined();
 	});
 
@@ -456,6 +459,7 @@ describe('wrapTablesProxyWithDDL — proxy edge cases', () => {
 			target,
 			undefined,
 			undefined,
+			MODEL,
 		) as Record<symbol, unknown>;
 		expect(proxy[sym]).toBe('symbolValue');
 	});
@@ -467,6 +471,7 @@ describe('wrapTablesProxyWithDDL — proxy edge cases', () => {
 			target,
 			undefined,
 			undefined,
+			MODEL,
 		) as Record<string, unknown>;
 		const first = proxy.users;
 		const second = proxy.users;
@@ -479,6 +484,7 @@ describe('wrapTablesProxyWithDDL — proxy edge cases', () => {
 			target,
 			undefined,
 			undefined,
+			MODEL,
 		) as Record<string, null>;
 		expect(proxy.users).toBeNull();
 	});
