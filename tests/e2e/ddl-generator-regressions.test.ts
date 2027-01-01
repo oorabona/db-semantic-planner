@@ -18,6 +18,7 @@ import {
 	IndexFeatureUnsupportedError,
 	migratePg,
 	type PgPolicy,
+	type PgRowSecurity,
 	type PgTableIR,
 	PolicyRolesUndeclaredError,
 	readGeneratedPostcondition,
@@ -588,7 +589,7 @@ export default withRowSecurity(
 
 			it('plans another change only beside row-level security that is the same', async () => {
 				const fixture = await prepared();
-				const { pool, schema } = fixture;
+				const { cli, pool, schema, schemaFile } = fixture;
 				await pool.query(String.raw`
 					CREATE FUNCTION ${schema}.known(integer) RETURNS boolean LANGUAGE sql AS 'SELECT true';
 					CREATE TABLE ${schema}.employees (badge integer NOT NULL);
@@ -641,15 +642,39 @@ export default withRowSecurity(
 						)
 					).rows.map(({ column_name }) => column_name);
 				const withName = `${own}, name: { type: "text", dbType: "text", nullable: true }`;
-				/** `dbsp apply` of this entry, which changes nothing. */
-				const refuses = async (entry: unknown, kind: string, file = own) => {
+				/** `dbsp apply`, `dbsp migrate` and `migratePg()` of this entry, which change nothing. */
+				const refuses = async (
+					entry: PgRowSecurity,
+					kinds: string,
+					file = own,
+				) => {
 					const before = [await fixture.tables(), await fixture.policies()];
 					await fixture.write(source(entry, file));
 					const applied = fixture.apply();
 					expect(applied.status).not.toBe(0);
 					expect(applied.stdout + applied.stderr).toContain(
-						`generator planning refuses ${kind}: ${REFUSAL}`,
+						`generator planning refuses ${kinds.split(',')[0]}: ${REFUSAL}`,
 					);
+					const message = `converge refuses change ${kinds}: ${REFUSAL}`;
+					const migrated = cli(
+						'migrate',
+						schemaFile,
+						'--schema',
+						schema,
+						'--format',
+						'json',
+					);
+					expect(migrated.status).not.toBe(0);
+					expect(migrated.stdout).toContain(message);
+					const physical = createPgPhysicalModel({
+						mode: 'logical',
+						schema,
+						model: withRowSecurity(
+							declaring({ employees: { badge: 'integer' } }),
+							{ employees: entry },
+						).model,
+					});
+					await expect(migratePg(pool, { physical })).rejects.toThrow(message);
 					expect([await fixture.tables(), await fixture.policies()]).toEqual(
 						before,
 					);
@@ -666,10 +691,14 @@ export default withRowSecurity(
 						await outcome({ enabled: false, policies: [same] }, options),
 					).toMatchObject(blocked);
 
-				await refuses({ policies: [other] }, 'drop_policy');
+				await refuses({ policies: [other] }, 'drop_policy, create_policy');
 				await refuses({ enabled: false, policies: [same] }, 'disable_rls');
 				// A column to add is added only beside the same policy.
-				await refuses({ policies: [other] }, 'drop_policy', withName);
+				await refuses(
+					{ policies: [other] },
+					'drop_policy, create_policy',
+					withName,
+				);
 				await fixture.write(source({ policies: [same] }, withName));
 				const applied = fixture.apply();
 				expect(applied.status, applied.stderr).toBe(0);
@@ -719,13 +748,15 @@ export default withRowSecurity(
 				await fixture.write(source({ policies: [policy] }));
 				expect(messages()).toEqual([]);
 				await fixture.write(source({ policies: [] }));
-				expect(messages()).toEqual([expect.stringContaining('own\nrows')]);
+				expect(messages()).toEqual(['Drop policy "own\nrows" on "employees"']);
 				expect(named(verify())).toEqual([
 					String.raw`   Drop policy "own\nrows" on "employees"`,
 				]);
 				await pool.query(`DROP POLICY "own\nrows" ON ${schema}.employees`);
 				await fixture.write(source({ policies: [policy] }));
-				expect(messages()).toEqual([expect.stringContaining('own\nrows')]);
+				expect(messages()).toEqual([
+					'Create policy "own\nrows" on "employees"',
+				]);
 				expect(named(verify())).toEqual([
 					String.raw`   Create policy "own\nrows" on "employees"`,
 				]);

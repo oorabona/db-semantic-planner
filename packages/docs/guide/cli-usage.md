@@ -124,8 +124,8 @@ partitions, generated columns or a view. `generate ddl` creates an ordinary
 table for each view that the file declares: [the whole list](/guide/schema#names-in-an-introspected-schema).
 
 The file declares [row-level security](/guide/rls-policies) with `withRowSecurity()` for each table that has it, or
-that has a policy. It then imports `@dbsp/adapter-pgsql`, as a file with a `dbCasing` does, so its project must have
-this package: the command prints a line that says it. A warning names a policy that `generate ddl` refuses, such as one
+that has a policy. It then imports `@dbsp/adapter-pgsql`, so its project must have this package: the command prints a
+line that says it. A file with another `dbCasing` than `preserve` imports this package too. A warning names a policy that `generate ddl` refuses, such as one
 for a role whose name has a quote. The file does not create the roles, nor what it leaves out: they must exist where you execute the SQL.
 
 The file is a starting point to complete. Its first lines repeat all the warnings of the

@@ -139,10 +139,11 @@ export function isLiveGeneratedDefault(
 
 /** Refuse a model that still uses objects of another schema than its target. */
 export function assertModelTarget(model: ModelIR, schema: string): void {
+	const { boundTo: shared } = model;
 	const uses = [
-		...(model.boundTo?.uses ?? [])
+		...(shared === undefined || shared.schema === schema ? [] : shared.uses)
 			.filter((use) => isInModel(model, use))
-			.map((use) => ({ source: model.boundTo?.schema, use })),
+			.map((use) => ({ source: shared?.schema, use })),
 		...[...model.tables.values()].flatMap((table) =>
 			(checkedRowSecurity(table)?.policies ?? []).flatMap(
 				({ name, boundTo }) =>
@@ -165,7 +166,7 @@ export function assertModelTarget(model: ModelIR, schema: string): void {
 	const source = uses[0]?.source;
 	if (source !== undefined)
 		throw new PgSchemaBindingError(
-			{ schema: source },
+			shared?.schema === source ? shared : { schema: source, uses: [] },
 			uses.flatMap((item) => (item.source === source ? [item.use] : [])),
 			schema,
 		);
@@ -213,7 +214,8 @@ function itemOf(use: PgSchemaUse): string {
 /** The model still uses objects of the schema that it was read from. */
 export class PgSchemaBindingError extends Error {
 	constructor(
-		readonly boundTo: Pick<SchemaBinding, 'schema'>,
+		/** What the model says of this schema. `uses` also has the policies. */
+		readonly boundTo: SchemaBinding,
 		readonly uses: readonly PgSchemaUse[],
 		readonly schema: string,
 	) {

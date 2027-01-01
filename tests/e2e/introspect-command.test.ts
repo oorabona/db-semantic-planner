@@ -9929,9 +9929,11 @@ n | select code, ascendant.code as above`.all(),
 			it('says that its file imports the adapter, only when it does', async () => {
 				const line =
 					'Row-level security: the file imports withRowSecurity() from @dbsp/adapter-pgsql, which its project must have.';
-				const source = await database(
-					'CREATE TABLE $S.notes (id integer PRIMARY KEY);',
-				);
+				const forced =
+					'Table "notes" has the option FORCE ROW LEVEL SECURITY. A copy does not have it.';
+				const source = await database(`
+					CREATE TABLE $S.notes (id integer PRIMARY KEY);
+					ALTER TABLE $S.notes FORCE ROW LEVEL SECURITY;`);
 				const without = await introspectInto(source, [
 					'--db-casing',
 					'preserve',
@@ -9940,6 +9942,17 @@ n | select code, ascendant.code as above`.all(),
 				expect(without.written).toContain('notes');
 				expect(without.result.stdout).not.toContain('Row-level security');
 				expect(without.written).not.toContain('@dbsp/adapter-pgsql');
+				expect(printedIn(without.result.stdout)).toEqual([forced]);
+				expect(listedIn(without.written)).toEqual([forced]);
+				const cased = await introspectInto(source, [
+					'--db-casing',
+					'snake_case',
+				]);
+				expect(cased.result.status, cased.result.stderr).toBe(0);
+				expect(cased.written).toContain(
+					"import { createPgAdapter } from '@dbsp/adapter-pgsql';\n",
+				);
+				expect(cased.result.stdout).not.toContain('Row-level security');
 				await run(source, 'ALTER TABLE $S.notes ENABLE ROW LEVEL SECURITY');
 				const { result, written } = await introspectInto(source, [
 					'--db-casing',
@@ -9951,10 +9964,11 @@ n | select code, ascendant.code as above`.all(),
 				expect(written).toContain(
 					"import { withRowSecurity } from '@dbsp/adapter-pgsql';\n",
 				);
-				// The file declares it, so no warning says that a copy does not have it.
-				expect(printedIn(result.stdout)).toEqual([]);
+				// The file declares the rest, so no warning says that a copy does not have it.
+				expect(printedIn(result.stdout)).toEqual([forced]);
 				expect((await read(source)).warnings).toEqual([
 					'Table "notes" has row-level security. A copy does not have it, so a role that may read the table reads every row.',
+					forced,
 				]);
 			});
 

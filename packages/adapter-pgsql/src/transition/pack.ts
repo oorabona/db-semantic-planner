@@ -171,7 +171,7 @@ export function createPgTransitionPack(options: PgTransitionPackOptions = {}) {
 		withEligiblePgManagedOutcomeRuntime(createManualSqlOperationRuntime()),
 	] satisfies readonly ExecutionContractAwareOperation[];
 	return {
-		// The comparison that `dbsp verify` uses, so that a plan never disagrees with it.
+		// `dbsp verify` compares row-level security with the same function.
 		differsBeyondTableIR(declared: TableIR, live: TableIR | undefined) {
 			return rowSecurityChanges(declared, live).length > 0;
 		},

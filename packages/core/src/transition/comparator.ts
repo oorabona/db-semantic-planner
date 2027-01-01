@@ -1471,7 +1471,9 @@ export function createComparator(registry: PackRegistry): Comparator {
 			);
 			for (const [key, table] of desired.tables) {
 				const live = currentForComparison.getTable(key);
-				if (registry.differsBeyondTableIR(table, live))
+				const differs = registry.differsBeyondTableIR(table, live);
+				// A table to create is added below, unless it is external.
+				if (differs && (live !== undefined || ignoredExternalTables.has(key)))
 					unsupported.push(resourceForColumn(engine, table.name));
 			}
 			if (

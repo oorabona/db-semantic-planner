@@ -66,7 +66,7 @@ const text: Check = (value) =>
 const flag: Check = (value) =>
 	typeof value === 'boolean' ? undefined : 'must be true or false';
 const texts: Check = (value) =>
-	Array.isArray(value) && [...value].every((item) => typeof item === 'string')
+	Array.isArray(value) && value.every((item) => typeof item === 'string')
 		? undefined
 		: 'must be an array of strings';
 const predicate: Check = (value) =>
@@ -101,11 +101,13 @@ function isObject(value: unknown): value is object {
 
 /**
  * An object of a class, or one with `__proto__: …`, has values that its own
- * keys do not show. One with a prototype of its own has a prototype above it.
+ * keys do not show. `Object.prototype`, also the one of another realm, is the
+ * only prototype with its own `isPrototypeOf`.
  */
-function isPlainObject(value: object): boolean {
+function isPlainObject(value: unknown): value is object {
+	if (!isObject(value)) return false;
 	const prototype = Object.getPrototypeOf(value);
-	return prototype === null || Object.getPrototypeOf(prototype) === null;
+	return prototype === null || Object.hasOwn(prototype, 'isPrototypeOf');
 }
 
 /** A frozen copy with the known keys that have a value; the others are refused. */
@@ -119,15 +121,20 @@ function checkedCopy<T extends object>(
 	if (!isPlainObject(value))
 		throw new Error(`${subject} must be a plain object, not one of a class`);
 	const copy: Record<string, unknown> = {};
-	for (const key of Object.keys(value))
+	// Also a key that is a symbol, or that an enumeration does not show.
+	for (const key of Reflect.ownKeys(value))
 		if (!Object.hasOwn(checks, key))
-			throw new Error(`${subject} has an unknown key ${JSON.stringify(key)}`);
+			throw new Error(
+				`${subject} has an unknown key ${JSON.stringify(String(key))}`,
+			);
 	for (const [key, check] of Object.entries<Check>(checks)) {
-		const item = (value as Record<string, unknown>)[key];
-		if (item === undefined) continue;
+		const given = (value as Record<string, unknown>)[key];
+		if (given === undefined) continue;
+		// Read once: what is checked is what is kept.
+		const item = Array.isArray(given) ? Object.freeze([...given]) : given;
 		const problem = check(item);
 		if (problem !== undefined) throw new Error(`${subject}: ${key} ${problem}`);
-		copy[key] = Array.isArray(item) ? Object.freeze([...item]) : item;
+		copy[key] = item;
 	}
 	for (const key of required)
 		if (copy[key] === undefined)
@@ -168,9 +175,7 @@ function checkedEntry(table: string, value: unknown): PgRowSecurity {
 		ENTRY,
 		['policies'],
 	);
-	const policies = [...entry.policies].map((policy) =>
-		checkedPolicy(table, policy),
-	);
+	const policies = entry.policies.map((policy) => checkedPolicy(table, policy));
 	const names = new Set<string>();
 	for (const { name } of policies) {
 		if (names.has(name))
@@ -228,9 +233,11 @@ export function withRowSecurity<
 		);
 	const { model } = schema;
 	const tables = new Map<string, TableIR>(model.tables);
-	for (const [name, entry] of Object.entries(entries)) {
+	for (const key of Reflect.ownKeys(entries)) {
+		const entry = (entries as Record<PropertyKey, unknown>)[key];
 		if (entry === undefined) continue;
-		const table = tables.get(name);
+		const name = String(key);
+		const table = typeof key === 'string' ? tables.get(key) : undefined;
 		if (table === undefined)
 			throw new Error(
 				`withRowSecurity names table ${JSON.stringify(name)}, which the schema does not define`,

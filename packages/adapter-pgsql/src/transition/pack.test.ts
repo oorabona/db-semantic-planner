@@ -20,6 +20,7 @@ describe('createPgTransitionPack', () => {
 
 	describe('with the public orchestrator of core', () => {
 		const source = schema({
+			badges: { id: 'integer' },
 			employees: { id: 'integer', tenant_id: 'text' },
 		});
 		const model = (rowSecurity?: PgRowSecurity, sent: ModelIR = source.model) =>
@@ -94,6 +95,43 @@ describe('createPgTransitionPack', () => {
 				});
 			},
 		);
+
+		it('refuses an entry that a program wrote and that is not valid', async () => {
+			const table = source.model.getTable('employees')!;
+			const tables = new Map([
+				['employees', { ...table, rowSecurity: { policies: [], force: true } }],
+			]);
+			const wrong = Object.assign(Object.create(source.model), {
+				tables,
+				getTable: (name: string) => tables.get(name),
+			}) as ModelIR;
+			for (const [declared, read] of [
+				[wrong, model()],
+				[model(live), wrong],
+			] as const)
+				await expect(run(declared, read)).rejects.toThrow(
+					'The row-level security of table "employees" has an unknown key "force"',
+				);
+		});
+
+		it('names a table to create once, with and without an entry', async () => {
+			const none: ModelIR = Object.assign(Object.create(source.model), {
+				tables: new Map(),
+				getTable: () => undefined,
+			});
+			for (const declared of [model(), model({ policies: [] })]) {
+				const { assessment } = await run(declared, none);
+				expect(assessment.reasons).toMatchObject([
+					{
+						changes: [
+							{ kind: 'table', name: 'badges' },
+							{ kind: 'table', name: 'employees' },
+							{ kind: 'schema', name: 'model' },
+						],
+					},
+				]);
+			}
+		});
 
 		it('refuses a model with an old field, declared or read', async () => {
 			const table = source.model.getTable('employees')!;

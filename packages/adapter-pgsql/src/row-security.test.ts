@@ -309,6 +309,11 @@ describe('withRowSecurity', () => {
 			return 'false';
 		}
 	}
+	/** An object without values of its own: they are on a prototype without a prototype. */
+	const inheriting = (values: object) =>
+		Object.create(Object.assign(Object.create(null), values));
+	const hidden = (values: object, key: string, value: unknown) =>
+		Object.defineProperty(values, key, { value });
 	const ofEntry = 'The row-level security of table "employees"';
 	const ofPolicy = 'Policy "p" of table "employees"';
 
@@ -334,6 +339,21 @@ describe('withRowSecurity', () => {
 			'the entry of a table with the name __proto__ that is its prototype',
 			() => withRowSecurity(given, { __proto__: { policies: [] } } as never),
 			"The entries of withRowSecurity must be a plain object. Write a table with the name __proto__ as ['__proto__']",
+		],
+		[
+			'entries that are null',
+			() => withRowSecurity(given, null as never),
+			"The entries of withRowSecurity must be a plain object. Write a table with the name __proto__ as ['__proto__']",
+		],
+		[
+			'entries that they inherit',
+			() => withRowSecurity(given, inheriting({ employees: { policies: [] } })),
+			"The entries of withRowSecurity must be a plain object. Write a table with the name __proto__ as ['__proto__']",
+		],
+		[
+			'an entry under a symbol',
+			() => withRowSecurity(given, { [Symbol('employees')]: { policies: [] } }),
+			'withRowSecurity names table "Symbol(employees)", which the schema does not define',
 		],
 	])('refuses %s', (_case, declare, message) => {
 		expect(declare).toThrow(new Error(message));
@@ -429,6 +449,26 @@ describe('withRowSecurity', () => {
 			`${ofEntry} must be a plain object, not one of a class`,
 		],
 		[
+			'an entry that inherits a value from an object without a prototype',
+			Object.assign(inheriting({ enabled: false }), { policies: [] }),
+			`${ofEntry} must be a plain object, not one of a class`,
+		],
+		[
+			'an entry of a class',
+			Object.assign(new Closed(), { policies: [] }),
+			`${ofEntry} must be a plain object, not one of a class`,
+		],
+		[
+			'an unknown key that is not enumerable',
+			{ policies: [hidden({ name: 'p' }, 'check', 'false')] },
+			`${ofPolicy} has an unknown key "check"`,
+		],
+		[
+			'an unknown key that is a symbol',
+			{ policies: [], [Symbol('force')]: true },
+			`${ofEntry} has an unknown key "Symbol(force)"`,
+		],
+		[
 			'a policy of a class',
 			{ policies: [new Closed()] },
 			`${ofPolicy} must be a plain object, not one of a class`,
@@ -444,6 +484,30 @@ describe('withRowSecurity', () => {
 			);
 		},
 	);
+
+	it('keeps an entry that is not enumerable', () => {
+		const entries = hidden({}, 'employees', { policies: [tenantRows] });
+		expect(
+			rowSecurityOf(
+				withRowSecurity(given, entries).model.getTable('employees'),
+			),
+		).toEqual({ policies: [tenantRows] });
+	});
+
+	it('keeps the roles that it checked', () => {
+		let reads = 0;
+		const roles = Object.assign(['app_user'], {
+			*[Symbol.iterator]() {
+				yield reads++ === 0 ? 'app_user' : 7;
+			},
+		}) as string[];
+		const secured = withRowSecurity(given, {
+			employees: { policies: [{ name: 'p', roles }] },
+		});
+		expect(rowSecurityOf(secured.model.getTable('employees'))).toEqual({
+			policies: [{ name: 'p', roles: ['app_user'] }],
+		});
+	});
 
 	it('takes a key with the value undefined as an omitted one', () => {
 		expect(
@@ -502,9 +566,19 @@ describe('a model that a program wrote', () => {
 		expect(rowSecuritySql(generateDDL(model))).toEqual([]);
 	});
 
-	it.each(oldFields)(
-		'is refused with the field %s by a query, a mutation and a helper, before any SQL',
-		async (field, fields) => {
+	it.each([
+		...oldFields.map(
+			([field, fields]) =>
+				[`the field ${field}`, fields, oldField(field)] as const,
+		),
+		[
+			'an entry that is not valid',
+			{ rowSecurity: { policies: [], force: true } },
+			'The row-level security of table "employees" has an unknown key "force"',
+		] as const,
+	])(
+		'is refused with %s by a query, a mutation and a helper, before any SQL',
+		async (_case, fields, message) => {
 			const query = vi.fn();
 			const model = direct(fields);
 			const orm = createOrm({
@@ -512,7 +586,7 @@ describe('a model that a program wrote', () => {
 				adapter: createPgAdapter({ query, connect: query } as never),
 			});
 			const refusal = expect.objectContaining({
-				message: expect.stringContaining(oldField(field)),
+				message: expect.stringContaining(message),
 			});
 			await expect(orm.select('employees').all()).rejects.toEqual(refusal);
 			await expect(
@@ -533,7 +607,7 @@ describe('a model that a program wrote', () => {
 			expect(() =>
 				adapter.compileInsert({
 					type: 'insert',
-					into: 'employees',
+					table: 'employees',
 					values: [{ id: 1, tenantId: 'a' }],
 				} as never),
 			).toThrow(
@@ -543,6 +617,19 @@ describe('a model that a program wrote', () => {
 			);
 		},
 	);
+
+	it('is used by compileInsert of an adapter that has the model, when it has an entry', () => {
+		const adapter = createPgCompileOnlyAdapter({
+			model: direct({ rowSecurity: { policies: [tenantRows] } }),
+		});
+		expect(
+			adapter.compileInsert({
+				type: 'insert',
+				table: 'employees',
+				values: [{ id: 1, tenantId: 'a' }],
+			} as never).sql,
+		).toBe('INSERT INTO employees (id, "tenantId") VALUES ($1, $2)');
+	});
 
 	it('is used by a query, a mutation and a helper when it has an entry', async () => {
 		const sent: string[] = [];
@@ -639,5 +726,47 @@ describe('a policy that uses objects of the schema it was read from', () => {
 			'ALTER TABLE "app"."employees" ENABLE ROW LEVEL SECURITY;',
 			'CREATE POLICY "Team rows" ON "app"."employees" AS PERMISSIVE FOR ALL USING (app.known(tenant_id));',
 		]);
+	});
+
+	it('leaves what the model itself says of that schema in the error', () => {
+		const shared = {
+			schema: 'app',
+			uses: [
+				{
+					table: 'employees',
+					check: 'known_id',
+					objects: ['function app.known(integer)'],
+				},
+			],
+		};
+		const entry = rowSecurityOf(bound.model.getTable('employees'));
+		const errorOf = (boundTo?: typeof shared) => {
+			const model = Object.assign(
+				direct({
+					checkConstraints: [{ name: 'known_id', expression: 'app.known(id)' }],
+					rowSecurity: entry,
+				}),
+				{ boundTo },
+			);
+			try {
+				physical(model, 'other');
+			} catch (error) {
+				return error;
+			}
+			return undefined;
+		};
+		const ofPolicy = {
+			table: 'employees',
+			policy: 'Team rows',
+			objects: ['function app.known(text)'],
+		};
+		expect(errorOf(shared)).toMatchObject({
+			boundTo: shared,
+			uses: [...shared.uses, ofPolicy],
+		});
+		expect(errorOf()).toMatchObject({
+			boundTo: { schema: 'app', uses: [] },
+			uses: [ofPolicy],
+		});
 	});
 });
