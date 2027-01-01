@@ -4301,7 +4301,7 @@ describe('migratePgInternal refusal boundary', () => {
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
-				'converge refuses fresh foreign keys without a declared foreign key index: posts.author_id; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column',
+				'converge refuses fresh foreign keys without a declared foreign key index: posts.author_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column',
 			),
 			changes: [
 				expect.objectContaining({ kind: 'create_table', table: 'posts' }),
@@ -4420,7 +4420,7 @@ describe('migratePgInternal refusal boundary', () => {
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
-				'converge refuses fresh foreign keys without a declared foreign key index: posts.author_id; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column',
+				'converge refuses fresh foreign keys without a declared foreign key index: posts.author_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column',
 			),
 		});
 	});

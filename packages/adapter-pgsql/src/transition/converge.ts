@@ -3445,7 +3445,7 @@ export async function convergePgPhysical(
 					(change) =>
 						change.kind === 'create_table' && tables.has(change.table),
 				),
-				`converge refuses fresh foreign keys without a declared foreign key index: ${uncoveredFkColumns.map(({ table, column }) => `${table}.${column}`).join(', ')}; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column`,
+				`converge refuses fresh foreign keys without a declared foreign key index: ${uncoveredFkColumns.map(({ table, column }) => `${table}.${column}`).join(', ')}; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column`,
 			);
 		}
 		const createdTableNames = new Set(
@@ -3462,7 +3462,7 @@ export async function convergePgPhysical(
 			throw refusal(
 				'unsupported-change',
 				uncoveredExisting.map(({ change }) => change),
-				`converge refuses fresh foreign keys without a declared foreign key index: ${uncoveredExisting.map(({ table, column }) => `${table}.${column}`).join(', ')}; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column`,
+				`converge refuses fresh foreign keys without a declared foreign key index: ${uncoveredExisting.map(({ table, column }) => `${table}.${column}`).join(', ')}; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column`,
 			);
 		}
 		await assertExistingDeclaredTablesManaged(

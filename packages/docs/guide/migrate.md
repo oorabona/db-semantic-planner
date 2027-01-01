@@ -215,7 +215,14 @@ uses must already exist, each extension in its declared schema. An enum's declar
   UNIQUE constraint that is not deferrable, or a declared unique index that is neither partial nor on
   an expression. Between two tables the same call
   creates, for an uncovered single-column referencing key, converge creates the model's automatic
-  foreign-key index (enabled by default); a declared covering or single-column index suppresses it.
+  foreign-key index (enabled by default). A primary key or a unique column on the key suppresses it, and
+  so does a declared covering index: a btree index without expressions whose first column is the key,
+  with no predicate or exactly `<column> IS NOT NULL`. The column is there by its database name, quoted
+  or not. PostgreSQL can use that partial index for the same equality lookups on the key as a full
+  one, those of a delete in the referenced table included. Another predicate, even an equivalent one,
+  keeps the automatic index, and so does a partial index on a key whose type is not a PostgreSQL
+  built-in type, such as a domain, an enum or a composite type. A table that already has the automatic
+  index keeps it while automatic foreign-key indexes stay enabled.
   A foreign key that involves a table that already exists follows
   [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables).
 - A new column on a managed table is nullable without a default, or NOT NULL with a boolean,
@@ -295,8 +302,8 @@ managed by dbsp follows its own rules above.
   adopted by it, or managed. The
   referenced columns must be a primary key, a unique column, a declared UNIQUE constraint that is not
   deferrable, or a declared unique index that is neither partial nor on an expression. A single-column referencing key on an existing table needs a
-  declared index on that column (a primary key or unique column on it, a declared btree index with it
-  as first column, without predicate or expression, or any declared single-column index on it): this
+  declared index on that column (a primary key or unique column on it, a declared covering index
+  as described above for new tables, or any declared single-column index on it): this
   is a declared-index rule, not a promise of an index usable before the addition. On a created table
   the automatic foreign-key index also counts.
 - **Partitioned tables.** An index on an existing partitioned table, a foreign key that involves an
