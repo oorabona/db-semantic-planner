@@ -209,6 +209,7 @@ import {
 	captureParameter,
 	compiledCaptureFor,
 	detachedPublishedParameters,
+	isCapturedArray,
 	rememberCompiledCapture,
 } from './compiled-parameter-capture.js';
 import {
@@ -2383,7 +2384,7 @@ function isCompiledNqlQuery(
 function findNqlBindingRefMarker(
 	value: unknown,
 	path: string,
-	seen = new WeakSet<object>(),
+	seen = new Set<object>(),
 ): { ref: string; path: string } | undefined {
 	if (value === null || typeof value !== 'object') {
 		return undefined;
@@ -2424,6 +2425,13 @@ function findNqlBindingRefMarker(
 
 const compiledParameters = new WeakMap<CompiledQuery, readonly unknown[]>();
 
+/**
+ * Snapshots found free of markers when compiled, whose arrays nobody outside the
+ * adapter has received. The first execution takes its snapshot out of this set,
+ * because the driver receives the arrays and can write to them.
+ */
+const checkedSnapshots = new WeakSet<readonly unknown[]>();
+
 function parametersForExecution(
 	query: CompiledQuery,
 	arrayInput?: readonly ArrayInputSite[],
@@ -2440,7 +2448,8 @@ function guardCompiledQuery<T>(
 ): CompiledQuery<T> {
 	assertCompiledQuery(query);
 	const executing = context === 'execute' || context === 'stream';
-	if (!executing && !compiledParameters.has(query)) {
+	const compiling = !executing && !compiledParameters.has(query);
+	if (compiling) {
 		const captured = compiledCaptureFor(query);
 		if (captured !== undefined) compiledParameters.set(query, captured);
 		else {
@@ -2452,13 +2461,18 @@ function guardCompiledQuery<T>(
 		}
 	}
 	const parameters = parametersForExecution(query);
-	const found = findNqlBindingRefMarker(parameters, 'parameters');
+	const checked = executing && checkedSnapshots.delete(parameters);
+	if (checked && context === 'execute') return query;
+	const arrays = new Set<object>();
+	const found = findNqlBindingRefMarker(parameters, 'parameters', arrays);
 	if (found) {
 		throw new Error(
 			`NQL binding reference marker '${found.ref}' survived into emitted SQL parameters at ${found.path} while compiling ${context}. ` +
 				'Binding references must resolve to CTE subqueries before SQL emission.',
 		);
 	}
+	if (compiling && [...arrays].every(isCapturedArray))
+		checkedSnapshots.add(parameters);
 	return query;
 }
 
@@ -10674,13 +10688,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/**
 	 * DDL helpers are invoked by core with declared logical names.  Keep the
 	 * model-to-physical boundary here: core deliberately does not know about the
-	 * PostgreSQL physical model.  Core passes the model of the ORM, which wins over
-	 * the configured one as it does for a compilation.  Direct adapter calls
-	 * without either remain catalog-level operations and therefore keep their
-	 * supplied names.
+	 * PostgreSQL physical model.  A configured model resolves the names; without one,
+	 * the model of the ORM, which core passes, does.  Direct adapter calls without
+	 * either remain catalog-level operations and therefore keep their supplied
+	 * names.
 	 */
 	private helperDeclaredNames(schema?: string, callModel?: ModelIR) {
-		const model = callModel ?? this.model;
+		const model = this.model ?? callModel;
 		if (model === undefined) return undefined;
 		return createDeclaredNameResolver(
 			getCachedPgPhysicalModel(

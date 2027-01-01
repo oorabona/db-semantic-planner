@@ -228,6 +228,7 @@ describe('required generateCreateIndex delegation', () => {
 			'public',
 			options,
 			'execute',
+			testSchema.model,
 		);
 		expect(generateCreateIndex.mock.calls[0]?.[2]).toBe(options);
 		expect(executeDDL).toHaveBeenCalledWith('CUSTOM CREATE INDEX');
