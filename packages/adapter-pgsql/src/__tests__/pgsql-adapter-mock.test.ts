@@ -6985,7 +6985,7 @@ describe('binding reference check of captured parameters', () => {
 		`NQL binding reference marker 'leaked' survived into emitted SQL parameters at ${path} while compiling`;
 
 	/** A pool whose driver writes a marker into the first array it receives. */
-	function writingPool(): Pool {
+	function writingPool(answer: 'rows' | 'plan' | 'error' = 'rows'): Pool {
 		const write = (input: unknown, parameters?: unknown) => {
 			const values = (
 				typeof input === 'string'
@@ -6994,7 +6994,17 @@ describe('binding reference check of captured parameters', () => {
 			) as unknown[] | undefined;
 			if (Array.isArray(values?.[0]))
 				values[0][0] = createNqlBindingRef('leaked');
-			return Promise.resolve({ rows: [], fields: [], rowCount: 0 });
+			if (answer === 'error')
+				return Promise.reject(new Error('the statement failed'));
+			return Promise.resolve(
+				answer === 'plan'
+					? {
+							rows: [['Result']],
+							fields: [{ name: 'QUERY PLAN' }],
+							rowCount: 1,
+						}
+					: { rows: [], fields: [], rowCount: 0 },
+			);
 		};
 		const client = {
 			query: vi.fn(write),
@@ -7064,6 +7074,45 @@ describe('binding reference check of captured parameters', () => {
 		await adapter.execute(compiled);
 
 		await expect(adapter.execute(compiled)).rejects.toThrow(
+			survived('parameters[0][0]'),
+		);
+		expect(query).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		{ first: 'a rejected execute', next: 'execute' },
+		{ first: 'explain', next: 'execute' },
+		{ first: 'execute', next: 'explain' },
+	] as const)(
+		'refuses a marker that the driver wrote during $first when $next follows',
+		async ({ first, next }) => {
+			const pool = writingPool(
+				first === 'explain' ? 'plan' : first === 'execute' ? 'rows' : 'error',
+			);
+			const query = pool.query;
+			const adapter = createPgAdapter(pool) as PgAdapter;
+			const compiled = batchInsert(adapter);
+			if (first === 'a rejected execute')
+				await expect(adapter.execute(compiled)).rejects.toThrow(
+					'the statement failed',
+				);
+			else await adapter[first](compiled);
+
+			await expect(adapter[next](compiled)).rejects.toThrow(
+				survived('parameters[0][0]'),
+			);
+			expect(query).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it('refuses a marker that the driver wrote into a query built outside the adapter', async () => {
+		const pool = writingPool();
+		const query = pool.query;
+		const adapter = createPgAdapter(pool) as PgAdapter;
+		const built = testQuery('SELECT $1::text[]', [['first']]);
+		await adapter.execute(built);
+
+		await expect(adapter.execute(built)).rejects.toThrow(
 			survived('parameters[0][0]'),
 		);
 		expect(query).toHaveBeenCalledTimes(1);
