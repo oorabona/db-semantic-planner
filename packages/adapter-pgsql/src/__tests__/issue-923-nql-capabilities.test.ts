@@ -333,7 +333,10 @@ it('takes a lateral hint of a to-many relation in flat output alone', () => {
 		'SELECT users.id, posts_lat_0.id AS "posts.id" FROM users LEFT JOIN LATERAL (SELECT posts_inner_0.id FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id) AS posts_lat_0 ON true',
 	);
 	expect(() => hinted.nql`users | select id, posts.id`.dump()).toThrow(
-		"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Change that hint.",
+		new InvalidOperationError(
+			'include',
+			"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Change that hint.",
+		),
 	);
 });
 const refusal =

@@ -1972,7 +1972,7 @@ export function validateIncludeOptions(
 					'include',
 					`Include ${optionPath} ${option} is not supported by '${includeStrategy}' strategy.` +
 						(includeStrategy === 'join' && option === 'limit'
-							? ' Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output).'
+							? ' Remove the explicit join or use the json_agg strategy, which limits per parent.'
 							: ''),
 				);
 			}

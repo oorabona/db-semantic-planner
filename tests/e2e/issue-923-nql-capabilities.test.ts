@@ -78,6 +78,37 @@ children | where rootId in (picked | select id) | select id`;
 	expect(await read.all()).toStrictEqual([{ id: 2 }]);
 });
 
+it('returns one flat row per post where the relation has a lateral hint', async () => {
+	const { model } = schema({
+		users: { id: { type: 'integer', primaryKey: true } },
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('users', { as: 'author', inverse: 'posts' }),
+		},
+	});
+	const relation = model.getRelation('users.posts');
+	if (!relation) throw new Error('Missing users.posts relation');
+	Object.assign(relation, { includeStrategy: 'lateral' });
+	const orm = createOrm({
+		model,
+		adapter: createPgAdapter(await getTestPool(), { model }),
+	}).withSchema(namespace);
+	const query = orm.nql<{
+		id: number;
+		'posts.id': number | null;
+	}>`users | select id, posts.id | flat | order by id`;
+	expect(query.dump().sql).toBe(
+		'SELECT users.id, posts_lat_0.id AS "posts.id" FROM issue_923_nql.users LEFT JOIN LATERAL (SELECT posts_inner_0.id FROM issue_923_nql.posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id) AS posts_lat_0 ON true ORDER BY users.id ASC',
+	);
+	const rows = await query.all();
+	rows.sort((a, b) => (a['posts.id'] ?? 99) - (b['posts.id'] ?? 99));
+	expect(rows).toEqual([
+		{ id: 1, 'posts.id': 10 },
+		{ id: 1, 'posts.id': 11 },
+		{ id: 2, 'posts.id': null },
+	]);
+});
+
 it('returns one row per user with nested post title objects through the tag', async () => {
 	const orm = createOrm({
 		model: db.model,

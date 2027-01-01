@@ -765,6 +765,12 @@ describe('planner: lateral on a to-many include (#1987)', () => {
 			'include[0](posts)',
 		],
 		[
+			'an include limited to no row',
+			'users',
+			{ ...posts, limit: 0 },
+			'include[0](posts)',
+		],
+		[
 			'under two to-one relations',
 			'comments',
 			{
@@ -831,6 +837,13 @@ describe('planner: lateral on a to-many include (#1987)', () => {
 			'an include limited to one row',
 			'users',
 			{ ...posts, limit: 1 },
+			'auto',
+			'include[0](posts)',
+		],
+		[
+			'renamed by via',
+			'users',
+			{ relation: 'written', via: 'posts' },
 			'auto',
 			'include[0](posts)',
 		],

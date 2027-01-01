@@ -408,6 +408,8 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 				const mids = [byId(rows, 1), byId(rows, 2)];
 				check(mids[0], mids[1]);
 				check(mids[0]?.leaves[0], mids[1]?.leaves[0]);
+				for (const row of [mids[0], mids[0]?.leaves[0]])
+					expect([row?.doc, row?.doc_null]).toEqual([{ a: [1, 2] }, null]);
 			},
 		);
 	});

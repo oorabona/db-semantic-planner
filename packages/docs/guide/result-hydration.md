@@ -47,7 +47,7 @@ Hydration requires `CompiledQuery.hydrationPlan.includePayloads` (or the compile
 
 These defaults apply to non-recursive includes with nested output. Recursive includes always compile as `cte`, require recursive CTE support, ignore `defaultIncludeStrategy`, and accept only `auto` or `cte` as the relation hint. A non-recursive include with nested output refuses `cte` from a relation hint or a default, and a `hasMany` one refuses `lateral` too. For flat output (`| flat` or `strategy: 'flat'`), a relation hint of `join` or `lateral` is honoured, while `json_agg` or `cte` is refused. A `defaultIncludeStrategy` of `join` or `lateral` applies to flat output; `json_agg`, `cte`, and `auto` do not apply to an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node). If no compatible hint or default applies, the planner selects `lateral` when the include or any nested include has a per-parent limit, and `join` otherwise. When flat output with a limit requires `lateral`, planning fails if `join` was selected or the dialect does not support lateral joins; the planner never silently drops the limit or replaces a selected strategy. Selected strategies remain subject to dialect capabilities and existing operation constraints. Mixed parent/child strategies and includes nested under a `cte` include are refused before SQL is generated.
 
-For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap. The relations that an NQL query reads from a binding are the exception: they always use `json_agg`.
+For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap. On PostgreSQL, the relations that an NQL query reads from a binding are the exception: they always use `json_agg`.
 
 ## Compiled shape contract
 
@@ -222,7 +222,7 @@ before aggregation, independently at each nested depth. Omitted null placement u
 Lateral limits order rows inside the subquery before limiting each parent;
 lateral `orderBy` without a limit is refused because flat row order is not
 observable without root ordering. Join refuses `orderBy` and `limit`; remove an
-explicit join or use `json_agg`, or lateral for a to-one relation or flat output, for per-parent limits. Ordinary and
+explicit join or use `json_agg` for per-parent limits. Ordinary and
 recursive CTE includes refuse `limit` and `orderBy`, including nested includes.
 Include ordering accepts fields only; runtime expressions are refused with the
 include path and option. `json_agg` builds wide field projections and child
