@@ -82,6 +82,41 @@ export function assertExportSettings(values: readonly unknown[]): void {
 	});
 }
 
+/**
+ * What can end the steps of a transfer from outside. `Promise.race()` with a
+ * promise that lasts as long as the transfer would keep each chunk in memory.
+ */
+export class Interruption {
+	#failure: { readonly reason: unknown } | undefined;
+	readonly #steps = new Set<(reason: unknown) => void>();
+
+	/** End the step that waits, and the next ones. The first reason stays. */
+	fail(reason: unknown): void {
+		if (this.#failure !== undefined) return;
+		this.#failure = { reason };
+		for (const end of this.#steps) end(reason);
+		this.#steps.clear();
+	}
+
+	/** Wait for a step, unless the transfer is interrupted before its end. */
+	until<T>(step: Promise<T>): Promise<T> {
+		return new Promise<T>((settle, reject) => {
+			if (this.#failure !== undefined) reject(this.#failure.reason);
+			else this.#steps.add(reject);
+			step.then(
+				(value) => {
+					this.#steps.delete(reject);
+					settle(value);
+				},
+				(error) => {
+					this.#steps.delete(reject);
+					reject(error);
+				},
+			);
+		});
+	}
+}
+
 /** Rows that PostgreSQL sends for a `COPY ... TO STDOUT`. */
 export interface CopyOut {
 	/** The next bytes, or `undefined` after the last ones. */
@@ -92,7 +127,11 @@ export interface CopyOut {
 	readonly confirmed: Promise<number>;
 }
 
-export function copyOut(client: PoolClient, sql: string): CopyOut {
+export function copyOut(
+	client: PoolClient,
+	sql: string,
+	interruption: Interruption,
+): CopyOut {
 	const stream = to(sql);
 	let discarding = false;
 	let wake: (() => void) | undefined;
@@ -103,43 +142,38 @@ export function copyOut(client: PoolClient, sql: string): CopyOut {
 		if (discarding && !over) while (stream.read() !== null);
 		wake?.();
 	};
-	const refused = new Promise<never>((_, reject) => {
-		stream.on('error', (error) => {
-			over = true;
-			reject(error);
-		});
+	stream.on('error', (error) => {
+		over = true;
+		interruption.fail(error);
 	});
-	// The bytes end before PostgreSQL confirms the command, or refuses it.
-	const confirmed = Promise.race([
-		refused,
-		new Promise<number>((confirm) => {
-			Object.assign(stream, {
-				handleReadyForQuery: () => confirm(stream.rowCount),
-			});
-		}),
-	]);
-	confirmed.catch(() => undefined);
 	stream.on('readable', notify);
 	stream.on('end', () => {
 		ended = true;
 		wake?.();
 	});
+	// The bytes end before PostgreSQL confirms the command, or refuses it.
+	const confirmed = interruption.until(
+		new Promise<number>((confirm) => {
+			Object.assign(stream, {
+				handleReadyForQuery: () => confirm(stream.rowCount),
+			});
+		}),
+	);
 	client.query(stream);
 	return {
 		confirmed,
 		async read() {
-			for (;;) {
-				if (over) return refused;
+			while (!over) {
 				const chunk: Uint8Array | null = stream.read();
 				if (chunk !== null) return chunk;
 				if (ended) return undefined;
-				await Promise.race([
-					refused,
-					new Promise<void>((resolve) => {
-						wake = resolve;
+				await interruption.until(
+					new Promise<void>((woken) => {
+						wake = woken;
 					}),
-				]);
+				);
 			}
+			return interruption.until(new Promise<never>(() => undefined));
 		},
 		discard() {
 			discarding = true;
@@ -156,39 +190,36 @@ export interface CopyIn {
 	finish(): Promise<number>;
 	/** Make PostgreSQL refuse the command. Does not wait for its answer. */
 	abandon(reason: Error): void;
-	/** Rejects when PostgreSQL refuses the command. Never resolves. */
-	readonly refused: Promise<never>;
 }
 
-export function copyIn(client: PoolClient, sql: string): CopyIn {
+/** A refusal of PostgreSQL interrupts the transfer. */
+export function copyIn(
+	client: PoolClient,
+	sql: string,
+	interruption: Interruption,
+): CopyIn {
 	const stream = from(sql);
 	let over = false;
-	const refused = new Promise<never>((_, reject) => {
-		stream.on('error', (error) => {
-			over = true;
-			reject(error);
-		});
+	stream.on('error', (error) => {
+		over = true;
+		interruption.fail(error);
 	});
-	refused.catch(() => undefined);
 	client.query(stream);
 	return {
-		refused,
 		write: (bytes) =>
-			Promise.race([
-				refused,
+			interruption.until(
 				new Promise<void>((written, reject) => {
 					stream.write(bytes, (error) => (error ? reject(error) : written()));
 				}),
-			]),
+			),
 		finish: () =>
-			Promise.race([
-				refused,
+			interruption.until(
 				new Promise<number>((confirm, reject) => {
 					stream.end((error?: Error | null) =>
 						error ? reject(error) : confirm(stream.rowCount),
 					);
 				}),
-			]),
+			),
 		abandon(reason) {
 			if (!over) stream.destroy(reason);
 		},

@@ -1611,6 +1611,22 @@ describe('table transfer', () => {
 			expect(await rows('notes')).toEqual([...NOTES, '(7,kept)']);
 		});
 
+		it('on a given client, an outer transaction that catches the error is lost too', async () => {
+			await withClient(true, async (orm, client) => {
+				await client.query('BEGIN');
+				await refused(
+					'the outer transaction',
+					orm.transaction(async (outer) => {
+						await addNote(outer, 7);
+						await loseTransaction(outer);
+					}),
+				);
+				await client.query('COMMIT');
+				client.release();
+			});
+			expect(await rows('notes')).toEqual(NOTES);
+		});
+
 		it('on a pinned connection, its next statement answers on the same connection', async () => {
 			await withOrm((orm) =>
 				orm.withPinnedConnection(async (pinned) => {

@@ -227,6 +227,7 @@ import {
 	copyOut,
 	copyToSql,
 	EXPORT_SETTINGS_SQL,
+	Interruption,
 } from './csv-copy.js';
 import {
 	dbTypeCastTarget,
@@ -873,8 +874,10 @@ const activeClientScopes = new WeakMap<PoolClient, DbspClientScope[]>();
 
 /** An `exportCsv()` or `importCsv()` that runs on a client others can use. */
 type OpenTransfer = {
-	/** Rejects when a scope around the transfer ends, or the connection does. */
-	readonly stopped: Promise<never>;
+	/** Ends the steps of the transfer: a scope, the connection or PostgreSQL did. */
+	readonly interruption: Interruption;
+	/** Called when a scope around the transfer ends first. */
+	readonly onStop: (() => void) | undefined;
 	stop(reason: Error): void;
 	/** Set while `COPY` runs: frees the client from it without an answer. */
 	release: (() => void) | undefined;
@@ -1986,19 +1989,18 @@ async function sendRows(
 	reader: CsvSourceReader,
 	transfer: OpenTransfer,
 ): Promise<number> {
-	const copy = copyIn(client, sql);
+	const { interruption } = transfer;
+	const copy = copyIn(client, sql, interruption);
 	transfer.release = () =>
 		copy.abandon(new Error('The import was stopped before its end'));
-	const unlessStopped = <T>(step: Promise<T>): Promise<T> =>
-		Promise.race([step, copy.refused, transfer.stopped]);
 	try {
-		if (rest?.length) await unlessStopped(copy.write(rest));
+		if (rest?.length) await copy.write(rest);
 		for (;;) {
-			const chunk = await unlessStopped(reader.next());
+			const chunk = await interruption.until(reader.next());
 			if (chunk === undefined) break;
-			if (chunk.length > 0) await unlessStopped(copy.write(chunk));
+			if (chunk.length > 0) await copy.write(chunk);
 		}
-		return await unlessStopped(copy.finish());
+		return await copy.finish();
 	} catch (error) {
 		copy.abandon(
 			error instanceof Error ? error : new Error('The source failed'),
@@ -11114,13 +11116,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						{
 							transfer,
 							send: async (client) => {
-								const copy = copyOut(client, sql);
+								const copy = copyOut(client, sql, transfer.interruption);
 								transfer.release = copy.discard;
 								open({ copy, transfer });
 								try {
-									return copyResult(
-										await Promise.race([copy.confirmed, transfer.stopped]),
-									);
+									return copyResult(await copy.confirmed);
 								} finally {
 									transfer.release = undefined;
 								}
@@ -11139,7 +11139,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			try {
 				if (format.header) yield csvHeaderRecord(columns, format);
 				for (;;) {
-					const chunk = await Promise.race([copy.read(), transfer.stopped]);
+					const chunk = await copy.read();
 					if (chunk === undefined) break;
 					yield chunk;
 				}
@@ -11211,11 +11211,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		this.assertTransferPlace('importCsv');
 		const declared = this.declaredColumnNames(table, model);
 		const reader = new CsvSourceReader(source);
-		const prepare = async (stopped?: Promise<never>) => {
-			const next = () =>
-				stopped === undefined
-					? reader.next()
-					: Promise.race([reader.next(), stopped]);
+		const prepare = async (interruption: Interruption) => {
+			const next = () => interruption.until(reader.next());
 			const { columns, rest } = format.header
 				? await readCsvHeader(next, format, declared)
 				: { columns: declared, rest: undefined };
@@ -11224,13 +11221,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		};
 		try {
 			// A slow source holds no connection of the pool before its first row.
-			const early = this.client === undefined ? await prepare() : undefined;
+			const early =
+				this.client === undefined
+					? await prepare(new Interruption())
+					: undefined;
 			return await this.runTransfer(
 				'importCsv',
 				false,
 				async (held, transfer) => {
-					transfer.stopped.catch(onStop);
-					const { sql, rest } = early ?? (await prepare(transfer.stopped));
+					const { sql, rest } = early ?? (await prepare(transfer.interruption));
 					const result = await held.executeQueryProtectingOpenTransaction(
 						sql,
 						undefined,
@@ -11242,6 +11241,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					);
 					return result.rowCount ?? 0;
 				},
+				onStop,
 			);
 		} finally {
 			reader.close();
@@ -11275,6 +11275,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		operation: TransferOperation,
 		needsTransaction: boolean,
 		body: (adapter: PgAdapter<DB>, transfer: OpenTransfer) => Promise<T>,
+		onStop?: () => void,
 	): Promise<T> {
 		this.requireConnection(operation);
 		const { client } = this;
@@ -11290,10 +11291,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					`${operation}() needs a transaction, and none is open on this client. Send BEGIN before it, or pass managedTransactions: true to let dbsp open one.`,
 				);
 			return this.transaction((tx) =>
-				(tx as unknown as PgAdapter<DB>).runTransfer(operation, false, body),
+				(tx as unknown as PgAdapter<DB>).runTransfer(
+					operation,
+					false,
+					body,
+					onStop,
+				),
 			);
 		}
-		const { transfer, close } = this.openTransfer(client, operation);
+		const { transfer, close } = this.openTransfer(client, operation, onStop);
 		try {
 			await this.runningStatement(client);
 			return await body(this, transfer);
@@ -11306,6 +11312,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	private openTransfer(
 		client: PoolClient,
 		operation: TransferOperation,
+		onStop: (() => void) | undefined,
 	): { readonly transfer: OpenTransfer; readonly close: () => void } {
 		const refusal = this.openTransferRefusal();
 		if (refusal !== undefined) throw refusal;
@@ -11325,14 +11332,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const scopes = (activeClientScopes.get(client) ?? []).filter(
 			({ kind }) => kind !== 'statement-savepoint',
 		);
-		let refuse!: (reason: Error) => void;
-		const stopped = new Promise<never>((_, reject) => {
-			refuse = reject;
-		});
-		stopped.catch(() => undefined);
+		const interruption = new Interruption();
 		let closed = false;
 		const transfer: OpenTransfer = {
-			stopped,
+			interruption,
+			onStop,
 			scopes,
 			release: undefined,
 			stop: (reason) => {
@@ -11349,11 +11353,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						!closePgCheckout(client, reason))
 				)
 					release();
-				refuse(reason);
+				onStop?.();
+				interruption.fail(reason);
 			},
 		};
 		const onEnd = () =>
-			refuse(
+			interruption.fail(
 				lostPgCheckout(client) ??
 					new Error(`The PostgreSQL connection ended during ${operation}()`),
 			);
