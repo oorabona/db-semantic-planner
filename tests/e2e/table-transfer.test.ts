@@ -216,6 +216,17 @@ async function collect(file: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
 	return Buffer.concat(chunks);
 }
 
+/** Leave the loop after `chunks`: the first one can hold the header alone. */
+const leaveAfter = (chunks: number, file: CsvExport) =>
+	within(
+		'leaving the export',
+		(async () => {
+			let left = chunks;
+			for await (const _ of file) if (--left === 0) break;
+			expect(left).toBe(0);
+		})(),
+	);
+
 const textOf = (file: Uint8Array) =>
 	new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(file);
 
@@ -398,7 +409,12 @@ const withClient = <T>(
 			borrowedClient: true,
 			...(managed && { managedTransactions: true as const }),
 		});
-		return run(ormOn(adapter), client, session);
+		try {
+			return await run(ormOn(adapter), client, session);
+		} finally {
+			// Closed: a failed test can leave a transaction or a transfer on it.
+			client.release(true);
+		}
 	});
 
 /** The next statement of a pool of one connection gets its answer. */
@@ -662,22 +678,34 @@ describe('table transfer', () => {
 
 	describe('changes no setting', () => {
 		it('ISO DMY, 3 float digits and LATIN1 give the records of a default connection', async () => {
-			const exported = (settings: string) =>
-				withOrm(
+			const nulls = (count: number): null[] => Array(count).fill(null);
+			const kindsFile: readonly Cells[] = [
+				[
+					...['id', 'whole', 'price', 'amount', 'ratio', 'ok', 'code', 'mood'],
+					...['ident', 'day', 'at_time', 'seen', 'seen_tz', 'raw', 'doc'],
+					...['payload', 'span', 'tags', 'word'],
+				],
+				[
+					...['1', '9007199254740993', '1.50', 'NaN', '0.30000000000000004'],
+					...['t', 'B-7', 'glad', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'],
+					...['2026-02-01', '10:00:00.123456', '2026-02-01 10:00:00.123456'],
+					'2026-02-01 11:00:00.123456+01',
+					...['{"a": 1,  "a": 2}', '{"a": [2], "b": 1}', '\\x00ff'],
+					...['-1 years -2 mons +3 days', '{a,b}', 'é'],
+				],
+				['2', null, null, 'Infinity', 'Infinity', 'f', ...nulls(13)],
+				['3', null, null, '-Infinity', '-Infinity', ...nulls(14)],
+				['4', null, null, null, 'NaN', ...nulls(14)],
+			];
+			for (const settings of [
+				'',
+				"SET DateStyle = 'ISO, DMY'; SET extra_float_digits = 3; SET client_encoding = 'LATIN1'",
+			])
+				await withOrm(
 					async (orm) =>
-						sorted(parseCsv(await collect(orm.tables.kinds.exportCsv()))),
+						expectFile(await collect(orm.tables.kinds.exportCsv()), kindsFile),
 					`SET TimeZone = 'Europe/Paris'; ${settings}`,
 				);
-			const usual = await exported('');
-			expect(usual).toHaveLength(5);
-			expect(usual.find((record) => record.startsWith('["1",'))).toMatch(
-				/"-1 years -2 mons \+3 days","\{a,b\}","é"\]$/,
-			);
-			expect(
-				await exported(
-					"SET DateStyle = 'ISO, DMY'; SET extra_float_digits = 3; SET client_encoding = 'LATIN1'",
-				),
-			).toEqual(usual);
 		});
 
 		it('a row that a policy shows under the settings of the session is in the file, as in a select', async () => {
@@ -735,7 +763,7 @@ describe('table transfer', () => {
 		it('rowCount stays undefined after an export left early', async () => {
 			await withOrm(async (orm) => {
 				const file = orm.tables.notes.exportCsv();
-				for await (const _ of file) break;
+				await leaveAfter(1, file);
 				expect(file.rowCount).toBeUndefined();
 				await expectAnswer(orm);
 				expect(file.rowCount).toBeUndefined();
@@ -795,17 +823,6 @@ describe('table transfer', () => {
 	});
 
 	describe('can be left early', () => {
-		/** Leave the loop after `chunks`: the first one can hold the header alone. */
-		const leaveAfter = (chunks: number, file: CsvExport) =>
-			within(
-				'leaving the export',
-				(async () => {
-					let left = chunks;
-					for await (const _ of file) if (--left === 0) break;
-					expect(left).toBe(0);
-				})(),
-			);
-
 		it.each([1, 2])(
 			'after chunk %i, the next query of a pool of one connection answers',
 			async (chunks) => {
@@ -931,15 +948,17 @@ describe('table transfer', () => {
 			async (_, end) => {
 				await withOrm(async (orm) => {
 					let reader: AsyncIterator<Uint8Array> | undefined;
+					let read: IteratorResult<Uint8Array> | undefined;
 					await refused(
 						'the transaction',
 						orm.transaction(async (tx) => {
 							await addNote(tx, 7);
 							reader = tx.tables.pages.exportCsv()[Symbol.asyncIterator]();
-							expect((await reader.next()).done).toBe(false);
+							read = await reader.next();
 							end();
 						}),
 					);
+					expect(read?.done).toBe(false);
 					await refused('a later read', reader!.next());
 					await expectAnswer(orm);
 				});
@@ -949,6 +968,7 @@ describe('table transfer', () => {
 
 		it('a nested callback that returns while its export is open loses the outer transaction, which catches the error', async () => {
 			await withOrm(async (orm) => {
+				let read: IteratorResult<Uint8Array> | undefined;
 				let nested: unknown;
 				await refused(
 					'the outer transaction',
@@ -957,12 +977,13 @@ describe('table transfer', () => {
 						nested = await refused(
 							'the nested transaction',
 							tx.transaction(async (inner) => {
-								await first(inner.tables.pages.exportCsv());
+								read = await first(inner.tables.pages.exportCsv());
 							}),
 						);
 						return 'goes on';
 					}),
 				);
+				expect(read?.done).toBe(false);
 				expect(nested).toBeInstanceOf(Error);
 				await expectAnswer(orm);
 			});
@@ -1050,13 +1071,15 @@ describe('table transfer', () => {
 		});
 
 		it('sends nothing on a given client before the first read', async () => {
-			await withClient(true, async (orm, client, { sent }) => {
-				const file = orm.tables.notes.exportCsv();
+			await withClient(true, async (orm, _, { sent }) => {
+				const reader = orm.tables.notes.exportCsv()[Symbol.asyncIterator]();
 				await delay(50);
 				expect(sent).toEqual([]);
-				expectFile(await collect(file), notesFile);
+				expectFile(
+					await collect({ [Symbol.asyncIterator]: () => reader }),
+					notesFile,
+				);
 				expectOwnTransaction(sent);
-				client.release();
 			});
 		});
 	});
@@ -1262,7 +1285,6 @@ describe('table transfer', () => {
 				expect(error.code).toBe('22P02');
 				await expectAnswer(orm);
 				await client.query('COMMIT');
-				client.release();
 			});
 			expect(await rows('notes')).toEqual([...NOTES, '(7,kept)']);
 		});
@@ -1438,7 +1460,6 @@ describe('table transfer', () => {
 					await orm.withSchema(COPY).tables.notes.importCsv(asking(ask)),
 				).toBe(2);
 				await ask();
-				client.release();
 			});
 			expect(await rows('notes', COPY)).toEqual(['(1,a)', '(2,b)']);
 		});
@@ -1463,7 +1484,11 @@ describe('table transfer', () => {
 			const source = (async function* () {
 				try {
 					yield utf8('id,body\nx,wrong\n');
-					yield utf8('2,b\n');
+					// Only a call of return() ends it.
+					for (;;) {
+						yield utf8('2,b\n');
+						await delay(1);
+					}
 				} finally {
 					entered = true;
 					await never;
@@ -1483,11 +1508,13 @@ describe('table transfer', () => {
 		/** The import and the transaction reject, and the pool answers. */
 		async function expectLostTransaction(
 			source: CsvSource,
-			callback: (imported: Promise<number>, app: string) => Promise<unknown>,
+			/** Resolves when the import is in the state that the test is about. */
+			reach: (app: string) => Promise<unknown>,
 			table: 'notes' | 'keyed' = 'notes',
 			signal?: AbortSignal,
 		) {
 			await withOrm(async (orm, { app }) => {
+				let reached = false;
 				let imported: Promise<number> | undefined;
 				await refused(
 					'the transaction',
@@ -1496,9 +1523,13 @@ describe('table transfer', () => {
 						imported = started(
 							tx.withSchema(COPY).tables[table].importCsv(source),
 						);
-						await callback(imported, app);
+						await reach(app);
+						reached = true;
+						// After an abort, the callback still waits for its import.
+						if (signal) await imported;
 					}, signal && { signal }),
 				);
+				expect(reached).toBe(true);
 				await refused('the import', imported!);
 				await expectAnswer(orm);
 			});
@@ -1528,7 +1559,7 @@ describe('table transfer', () => {
 				let waiting = '';
 				await expectLostTransaction(
 					source,
-					async (_, app) => {
+					async (app) => {
 						waiting = app;
 						await vi.waitFor(
 							async () => {
@@ -1568,10 +1599,9 @@ describe('table transfer', () => {
 			const controller = new AbortController();
 			await expectLostTransaction(
 				source,
-				async (imported) => {
+				async () => {
 					await within('the source being read', silent);
 					controller.abort();
-					await imported;
 				},
 				'notes',
 				controller.signal,
@@ -1583,14 +1613,17 @@ describe('table transfer', () => {
 		/** A transaction whose callback returns while its import is open. */
 		async function loseTransaction(orm: Pick<Orm, 'transaction'>) {
 			const { source, silent } = silentAfter('id,body\n8,lost\n');
+			let reached = false;
 			let imported: Promise<number> | undefined;
 			await refused(
 				'the transaction',
 				orm.transaction(async (tx) => {
 					imported = started(tx.tables.notes.importCsv(source));
 					await within('the source being read', silent);
+					reached = true;
 				}),
 			);
+			expect(reached).toBe(true);
 			await refused('the import', imported!);
 		}
 
@@ -1605,8 +1638,13 @@ describe('table transfer', () => {
 					client.query('SELECT 1 AS one'),
 				);
 				expect(answer.rows).toEqual([{ one: 1 }]);
+				// Still not committed: only the caller sees its insert.
+				const own = await client.query(
+					`SELECT body FROM "${SCHEMA}".notes WHERE id = 7`,
+				);
+				expect(own.rows).toEqual([{ body: 'kept' }]);
+				expect(await rows('notes')).toEqual(NOTES);
 				await client.query('COMMIT');
-				client.release();
 			});
 			expect(await rows('notes')).toEqual([...NOTES, '(7,kept)']);
 		});
@@ -1614,15 +1652,17 @@ describe('table transfer', () => {
 		it('on a given client, an outer transaction that catches the error is lost too', async () => {
 			await withClient(true, async (orm, client) => {
 				await client.query('BEGIN');
+				let caught = false;
 				await refused(
 					'the outer transaction',
 					orm.transaction(async (outer) => {
 						await addNote(outer, 7);
 						await loseTransaction(outer);
+						caught = true;
 					}),
 				);
+				expect(caught).toBe(true);
 				await client.query('COMMIT');
-				client.release();
 			});
 			expect(await rows('notes')).toEqual(NOTES);
 		});
@@ -1746,6 +1786,22 @@ describe('table transfer', () => {
 			expect(await rows('user_notes', COPY)).toEqual([]);
 		});
 
+		it('a declared name that holds the quote character is refused bare, and read between quotes', async () => {
+			await withOrm(async (orm, { sent }) => {
+				const { notes } = orm.withSchema(COPY).tables;
+				const quote = 'o';
+				await refused(
+					'the bare name',
+					notes.importCsv([utf8('id,body\n1,a\n')], { quote }),
+				);
+				expect(copies(sent)).toEqual([]);
+				expect(
+					await notes.importCsv([utf8('id,oboodyo\n2,b\n')], { quote }),
+				).toBe(1);
+			});
+			expect(await rows('notes', COPY)).toEqual(['(2,b)']);
+		});
+
 		it('a header that equals nullText is a name', async () => {
 			await withOrm(async (orm) => {
 				expect(
@@ -1833,13 +1889,12 @@ describe('table transfer', () => {
 
 	describe('needs a transaction to export on a given client', () => {
 		it('without one, the first read rejects and names managedTransactions', async () => {
-			await withClient(false, async (orm, client, { sent }) => {
+			await withClient(false, async (orm, _, { sent }) => {
 				const file = orm.tables.notes.exportCsv();
 				const { message } = await refused('the first read', first(file));
 				expect(message).toContain('managedTransactions');
 				expect(copies(sent)).toEqual([]);
 				await expectAnswer(orm);
-				client.release();
 			});
 		});
 
@@ -1852,17 +1907,19 @@ describe('table transfer', () => {
 				expectFile(await collect(file), [...notesFile, ['7', 'kept']]);
 				expect(file.rowCount).toBe(7);
 				await client.query('ROLLBACK');
-				client.release();
 			});
 			expect(await rows('notes')).toEqual(NOTES);
 		});
 
-		it('an import succeeds without a transaction', async () => {
-			await withClient(false, async (orm, client) => {
+		it('an import succeeds without a transaction, which dbsp does not open', async () => {
+			await withClient(false, async (orm, _, { sent }) => {
 				expect(
 					await orm.tables.notes.importCsv([utf8('id,body\n7,kept\n')]),
 				).toBe(1);
-				client.release();
+				expect(copies(sent)).toHaveLength(1);
+				expect(sent.join('\n')).not.toMatch(
+					/^\s*(BEGIN|START|COMMIT|END|ROLLBACK)\b/im,
+				);
 			});
 			expect(await rows('notes')).toEqual([...NOTES, '(7,kept)']);
 		});
@@ -1957,7 +2014,6 @@ describe('table transfer', () => {
 					for await (const { n } of stream) seen.push(n);
 					expect(seen).toEqual([1, 2, 3]);
 					await client.query('ROLLBACK');
-					client.release();
 				});
 			},
 		);

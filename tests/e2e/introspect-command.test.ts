@@ -659,11 +659,13 @@ void dbSchema.tables.parents.child;
 				"${physical}" ${declaration} REFERENCES "${source}".owners
 			);
 		`);
-			const { model, output } = await exportCatalog(
-				source,
-				column === physical ? 'preserve' : 'snake_case',
-			);
+			const dbCasing = column === physical ? 'preserve' : 'snake_case';
+			const { model, output } = await exportCatalog(source, dbCasing);
 			const { dbSchema } = await import(pathToFileURL(output).href);
+			const read = await getSchemaFromDb(
+				createPgAdapter(pool, { schemaName: source, dbCasing }),
+				{ schema: source },
+			);
 			const [local] = model.getRelationsFrom('things');
 			const [inverse] = model.getRelationsFrom('owners');
 			if (!local || !inverse)
@@ -678,10 +680,11 @@ void dbSchema.tables.parents.child;
 				target: 'things',
 				type: 'hasMany',
 			});
+			const readRelations = [...read.model.relations.values()];
+			expect(readRelations).toHaveLength(2);
+			for (const { name } of [local, inverse, ...readRelations])
+				expect(name).not.toMatch(/^$|\.|^(truncate|exportCsv|importCsv)$/);
 			for (const relation of [local, inverse]) {
-				expect(relation.name).not.toMatch(
-					/^$|\.|^(truncate|exportCsv|importCsv)$/,
-				);
 				expect(
 					dbSchema.tables[relation.source][relation.name][RELATION_META],
 				).toEqual({

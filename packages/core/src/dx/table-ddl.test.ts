@@ -1047,7 +1047,9 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 	function makeTransferAdapter() {
 		const file = {
 			rowCount: undefined,
-			async *[Symbol.asyncIterator]() {},
+			async *[Symbol.asyncIterator]() {
+				yield new TextEncoder().encode('id\n1\n');
+			},
 		};
 		const exportCsv = vi.fn().mockReturnValue(file);
 		const importCsv = vi.fn().mockResolvedValue(3);
@@ -1058,6 +1060,13 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 			withSchema: () => adapter,
 		};
 		return { adapter, file, exportCsv, importCsv };
+	}
+
+	/** The text of an export, read to its end. */
+	async function textOf(file: AsyncIterable<Uint8Array>) {
+		let text = '';
+		for await (const chunk of file) text += new TextDecoder().decode(chunk);
+		return text;
 	}
 
 	/** What `exportCsv()` throws at the call, and what `importCsv()` rejects with. */
@@ -1247,7 +1256,7 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 			header: false,
 		};
 		const expected = { ...options };
-		users.exportCsv(options);
+		const file = users.exportCsv(options);
 		const imported = users.importCsv(SOURCE, options);
 		Object.assign(options, {
 			delimiter: 'é',
@@ -1256,8 +1265,10 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 			header: true,
 		});
 		await imported;
-		expect(exportCsv.mock.calls[0]?.[2]).toEqual(expected);
-		expect(importCsv.mock.calls[0]?.[3]).toEqual(expected);
+		// Read after the change, which must not reach the adapter at that time.
+		expect(await textOf(file)).toBe('id\n1\n');
+		expect(exportCsv.mock.calls.map((call) => call[2])).toEqual([expected]);
+		expect(importCsv.mock.calls.map((call) => call[3])).toEqual([expected]);
 	});
 
 	it('calls no hook', async () => {
@@ -1283,7 +1294,7 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 			.afterMutation(record('afterMutation') as never);
 		const orm = createOrm({ schema: db, adapter, hooks });
 
-		orm.tables.users.exportCsv();
+		expect(await textOf(orm.tables.users.exportCsv())).toBe('id\n1\n');
 		await orm.tables.users.importCsv(SOURCE);
 		expect(exportCsv).toHaveBeenCalledTimes(1);
 		expect(importCsv).toHaveBeenCalledTimes(1);
