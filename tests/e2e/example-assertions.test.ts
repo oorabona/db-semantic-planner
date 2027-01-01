@@ -13,6 +13,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
+	chmodSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -22,6 +23,7 @@ import {
 } from 'node:fs';
 import { resolve } from 'node:path';
 import { schema as declareSchema } from '@dbsp/core';
+import pg from 'pg';
 import {
 	afterAll,
 	afterEach,
@@ -30,6 +32,7 @@ import {
 	describe,
 	expect,
 	it,
+	vi,
 } from 'vitest';
 import { executeBatch } from '../../packages/cli/src/repl/batch.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
@@ -181,7 +184,7 @@ describe('Database execution assertions in a connected batch', () => {
 			);
 			INSERT INTO ${name}.users (id, name, email) VALUES (10, 'control', 'existing');
 			CREATE SEQUENCE ${name}.post_reads;
-			CREATE VIEW ${name}.posts AS SELECT nextval('${name}.post_reads')::integer AS id;
+			CREATE VIEW ${name}.posts AS SELECT nextval('${name}.post_reads')::integer AS id, ''::text AS title, NULL::text AS content, false AS published, 1 AS user_id;
 		`);
 	});
 
@@ -451,73 +454,156 @@ describe('Database execution assertions in a connected batch', () => {
 		).toEqual([{ id: 10 }, { id: 20 }]);
 	});
 
+	/** Hold a table while the batch runs, and give the process that waits for it. */
+	async function whileHeld(
+		table: string,
+		steps: Parameters<typeof submit>[0],
+		act: (pid: number) => Promise<unknown>,
+	) {
+		const pool = await getTestPool();
+		const holder = await pool.connect();
+		let batch: ReturnType<typeof submit> | undefined;
+		try {
+			await holder.query(
+				`BEGIN; LOCK TABLE ${schemaName}.${table} IN ACCESS EXCLUSIVE MODE`,
+			);
+			batch = submit(steps);
+			const pid = await vi.waitFor(
+				async () => {
+					const { rows } = await pool.query<{ pid: number }>(
+						'SELECT pid FROM pg_locks WHERE relation = $1::regclass AND NOT granted',
+						[`${schemaName}.${table}`],
+					);
+					expect(rows).toHaveLength(1);
+					return rows[0]?.pid as number;
+				},
+				{ timeout: 10_000, interval: 20 },
+			);
+			await act(pid);
+			await holder.query('ROLLBACK');
+			return await batch;
+		} finally {
+			await holder.query('ROLLBACK');
+			holder.release();
+			// The batch uses the files and the tables until its end.
+			await batch?.catch(() => undefined);
+		}
+	}
+
+	/** The outcome of each step, and whether its assertion on the database passed. */
+	function outcomes({
+		results,
+		assertions,
+	}: Awaited<ReturnType<typeof submit>>) {
+		return {
+			results: results.map(({ success, dbSuccess }) => [success, dbSuccess]),
+			assertions: assertions.map(({ passed }) => passed),
+		};
+	}
+
 	it('records database outcomes for .load (#1405)', async () => {
 		const input = fixtureFile('one.csv', 'id,name,email\n30,loaded,loaded\n');
-		const firstChunk = Array.from(
-			{ length: 100 },
-			(_, index) => `${100 + index},load-${index},chunk-${index}`,
+		const rows = Array.from(
+			{ length: 150 },
+			(_, index) => `${100 + index},load-${index},row-${index}`,
 		);
-		const secondChunkTail = Array.from(
-			{ length: 99 },
-			(_, index) => `${300 + index},retry-${index},retry-${index}`,
+		const duplicate = fixtureFile(
+			'duplicate.csv',
+			['id,name,email', ...rows, '500,last,existing', ''].join('\n'),
 		);
-		const partial = fixtureFile(
-			'partial.csv',
-			[
-				'id,name,email',
-				...firstChunk,
-				'10,duplicate,duplicate',
-				...secondChunkTail,
-				'500,after,after',
-				'',
-			].join('\n'),
-		);
-		const empty = fixtureFile('empty.csv', 'id,name,email\n');
+		const header = fixtureFile('header.csv', 'id,name,email\n');
+		const nothing = fixtureFile('nothing.csv', '');
+		const unknown = fixtureFile('unknown.csv', 'id,team\n31,x\n');
+		const post = fixtureFile('post.csv', 'id\n1\n');
+		const unreadable = fixtureFile('unreadable.csv', 'id\n1\n');
+		chmodSync(unreadable, 0o000);
+		expect(() => readFileSync(unreadable)).toThrow('EACCES');
 		const directory = resolve(fixtureDir!, 'directory');
 		mkdirSync(directory);
-		const { results, assertions } = await submit([
+		const missing = resolve(fixtureDir!, 'missing.csv');
+		const batch = await submit([
+			'.exec off',
 			[`.load users ${input}`, 'db.success: true'],
-			[`.load users ${partial}`, 'db.success: false'],
-			[`.load users ${empty}`, 'db.success: true'],
-			[
-				`.load users ${resolve(fixtureDir!, 'missing.csv')}`,
-				'db.success: false',
-			],
-			[`.load users ${directory}`, 'db.success: false'],
+			[`.load users ${header}`, 'db.success: true'],
+			[`.load --no-header users ${nothing}`, 'db.success: true'],
+			[`.load users ${duplicate}`, 'db.success: false'],
+			'.exec on',
+			`!DROP VIEW ${schemaName}.posts`,
+			[`.load posts ${post}`, 'db.success: false'],
 		]);
+		const ran = outcomes(batch);
+		const none = `✅ Loaded 0 rows into ${schemaName}.users`;
+		expect(batch.results.slice(2, 4).map(({ output }) => output)).toEqual([
+			none,
+			none,
+		]);
+		expect(ran.results).toEqual([
+			[true, undefined],
+			[true, true],
+			[true, true],
+			[true, true],
+			[false, false],
+			[true, undefined],
+			[true, true],
+			[false, false],
+		]);
+		expect(ran.assertions).toEqual([true, true, true, true, true]);
 
-		expect
-			.soft(results.map(({ success, dbSuccess }) => [success, dbSuccess]))
-			.toEqual([
-				[true, true],
-				[false, false],
-				[true, undefined],
-				[false, undefined],
-				[false, undefined],
+		const refused = await submit(
+			[
+				`.load users ${unknown}`,
+				`.load --delimiter ;; users ${input}`,
+				`.load users ${directory}`,
+				`.load users ${unreadable}`,
+				`.load absent_from_model ${input}`,
+				`.load --no-header posts ${missing}`,
+			].map((command) => [command, 'db.success: false'] as const),
+		);
+		const stopped = outcomes(refused);
+		expect(refused.results.map(({ status }) => status)).toEqual(
+			Array(6).fill('failed'),
+		);
+		expect(stopped.results).toEqual(Array(6).fill([false, undefined]));
+		expect(stopped.assertions).toEqual(Array(6).fill(false));
+
+		// A source that cannot be opened: nothing is sent for the load.
+		const query = vi.spyOn(pg.Client.prototype, 'query');
+		try {
+			const copies = () =>
+				query.mock.calls
+					.map(([sent]) => (sent as unknown as { text?: string }).text ?? '')
+					.filter((sql) => sql.startsWith('COPY '));
+			const { results: absent } = await submit([
+				`.load --no-header posts ${missing}`,
+				`.load --no-header posts ${directory}`,
 			]);
-		expect(results[1]?.error).toContain('Insert failed at row 101');
-		expect(assertions.map(({ passed }) => passed)).toEqual([
-			true,
-			true,
-			false,
-			false,
-			false,
-		]);
+			expect(absent[0]?.error).toBe(
+				`❌ .load failed: ENOENT: no such file or directory, '${missing}'`,
+			);
+			expect(absent[1]?.error).toBe(
+				`❌ .load failed: '${directory}' is a folder`,
+			);
+			expect(copies()).toEqual([]);
+			await submit([`.load posts ${post}`]);
+			expect(copies()).toHaveLength(1);
+		} finally {
+			query.mockRestore();
+		}
+
 		const pool = await getTestPool();
+		const more = fixtureFile('more.csv', 'id,name,email\n40,more,more\n');
+		const ended = await whileHeld(
+			'users',
+			[[`.load users ${more}`, 'db.success: false']],
+			(pid) => pool.query('SELECT pg_terminate_backend($1::int)', [pid]),
+		);
+		expect(outcomes(ended)).toEqual({
+			results: [[false, false]],
+			assertions: [true],
+		});
 		expect(
-			(
-				await pool.query(
-					`SELECT id FROM ${schemaName}.users WHERE id < 100 ORDER BY id`,
-				)
-			).rows,
+			(await pool.query(`SELECT id FROM ${schemaName}.users ORDER BY id`)).rows,
 		).toEqual([{ id: 10 }, { id: 30 }]);
-		expect(
-			(
-				await pool.query(
-					`SELECT count(*)::integer AS inserted FROM ${schemaName}.users WHERE id >= 100`,
-				)
-			).rows,
-		).toEqual([{ inserted: 100 }]);
 	});
 
 	it('records database outcomes for .dump (#1405)', async () => {
@@ -525,38 +611,33 @@ describe('Database execution assertions in a connected batch', () => {
 		const empty = resolve(fixtureDir!, 'empty.csv');
 		const directory = resolve(fixtureDir!, 'directory');
 		mkdirSync(directory);
-		const { results, assertions } = await submit([
+		const batch = await submit([
 			'.exec off',
-			[`.dump posts ${directory}`, 'db.success: true'],
+			[`.dump posts ${directory}`, 'db.success: false'],
 			[`.dump posts ${output}`, 'db.success: true'],
 			'.exec on',
 			`!DROP VIEW ${schemaName}.posts`,
 			[`.dump posts ${output}`, 'db.success: false'],
 			[`.dump absent_from_model ${output}`, 'db.success: false'],
-			`!CREATE VIEW ${schemaName}.posts AS SELECT 0::integer AS id WHERE false`,
+			`!CREATE VIEW ${schemaName}.posts AS SELECT 0 AS id, '' AS title, '' AS content, true AS published, 0 AS user_id WHERE false`,
 			[`.dump posts ${empty}`, 'db.success: true'],
 		]);
-
-		expect
-			.soft(results.map(({ success, dbSuccess }) => [success, dbSuccess]))
-			.toEqual([
-				[true, undefined],
-				[false, true],
-				[true, true],
-				[true, undefined],
-				[true, true],
-				[false, false],
-				[false, undefined],
-				[true, true],
-				[true, true],
-			]);
-		expect(assertions.map(({ passed }) => passed)).toEqual([
-			true,
-			true,
-			true,
-			false,
-			true,
+		const ran = outcomes(batch);
+		expect(batch.results.at(-1)?.output).toBe(
+			`✅ Dumped 0 rows, 5 columns from ${schemaName}.posts to ${empty}`,
+		);
+		expect(ran.results).toEqual([
+			[true, undefined],
+			[false, undefined],
+			[true, true],
+			[true, undefined],
+			[true, true],
+			[false, false],
+			[false, undefined],
+			[true, true],
+			[true, true],
 		]);
+		expect(ran.assertions).toEqual([false, true, true, false, true]);
 		expect(
 			(
 				await (
@@ -565,9 +646,109 @@ describe('Database execution assertions in a connected batch', () => {
 					`SELECT last_value::integer, is_called FROM ${schemaName}.post_reads`,
 				)
 			).rows,
-		).toEqual([{ last_value: 2, is_called: true }]);
-		expect(readFileSync(empty, 'utf8')).toBe('id\n');
-		expect(readFileSync(output, 'utf8')).toBe('id\n2\n');
+		).toEqual([{ last_value: 1, is_called: true }]);
+		expect(readFileSync(empty, 'utf8')).toBe(
+			'id,title,content,published,userId\n',
+		);
+		expect(readFileSync(output, 'utf8')).toBe(
+			'id,title,content,published,userId\n1,"",,f,1\n',
+		);
+
+		const kept = fixtureFile('kept.csv', 'earlier');
+		const pool = await getTestPool();
+		const ended = await whileHeld(
+			'users',
+			[[`.dump users ${kept}`, 'db.success: false']],
+			(pid) => pool.query('SELECT pg_terminate_backend($1::int)', [pid]),
+		);
+		expect(outcomes(ended)).toEqual({
+			results: [[false, false]],
+			assertions: [true],
+		});
+		expect(ended.results[0]?.status).toBe('failed');
+		expect(readFileSync(kept, 'utf8')).toBe('earlier');
+	});
+
+	it.each([
+		['new', false],
+		['existing', true],
+	])(
+		'records the export of a .dump to a folder that becomes read-only (%s target)',
+		async (kind, success) => {
+			const folder = resolve(fixtureDir!, 'shut');
+			mkdirSync(folder);
+			const target = resolve(folder, 'users.csv');
+			if (kind === 'existing') writeFileSync(target, 'earlier');
+			let batch: Awaited<ReturnType<typeof submit>>;
+			try {
+				batch = await whileHeld(
+					'users',
+					[[`.dump users ${target}`, 'db.success: true']],
+					async () => {
+						chmodSync(folder, 0o500);
+						expect(() => writeFileSync(resolve(folder, 'probe'), '')).toThrow(
+							'EACCES',
+						);
+					},
+				);
+			} finally {
+				chmodSync(folder, 0o700);
+			}
+			expect(outcomes(batch)).toEqual({
+				results: [[success, true]],
+				assertions: [true],
+			});
+			const files = readdirSync(folder);
+			const [temporary = ''] = files.filter((file) => file !== 'users.csv');
+			const path = resolve(folder, temporary);
+			expect(batch.results[0]).toMatchObject(
+				success
+					? {
+							status: 'executed',
+							output: `✅ Dumped 1 rows, 3 columns from ${schemaName}.users to ${target}\n⚠️ The temporary file ${path} could not be removed (EACCES: permission denied)`,
+						}
+					: {
+							status: 'failed',
+							error: `❌ .dump failed: EACCES: permission denied, '${target}'\nThe whole dump is in ${path}`,
+						},
+			);
+			const dump = 'id,name,email\n10,control,existing\n';
+			expect(files).toHaveLength(success ? 2 : 1);
+			expect(readFileSync(path, 'utf8')).toBe(dump);
+			if (success) expect(readFileSync(target, 'utf8')).toBe(dump);
+		},
+	);
+
+	it('records no database outcome for a .dump that the disk stops', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${schemaName}.users (id, name, email) SELECT i, repeat('x', 200), i::text FROM generate_series(1000, 21000) i`,
+		);
+		const output = resolve(fixtureDir!, 'limited.csv');
+		const input = fixtureFile(
+			'limited.dbsp',
+			`.use ${schemaName}\n.dump users ${output}\n`,
+		);
+		// The dump has 4 MB, and the limit is 1 MiB.
+		const child = spawnSync(
+			'bash',
+			[
+				'-c',
+				'ulimit -f 1024; exec "$@"',
+				'bash',
+				process.execPath,
+				...cliArgs(input),
+				'--format',
+				'json',
+			],
+			{ cwd: ROOT_DIR, encoding: 'utf8' },
+		);
+		expect(child.status, child.stderr).toBe(1);
+		const dump = JSON.parse(child.stdout).queries[1];
+		expect(dump.error).toBe(
+			`❌ .dump failed: EFBIG: file too large, '${output}'`,
+		);
+		expect(dump).not.toHaveProperty('dbSuccess');
 	});
 
 	it('records database outcomes for .begin (#1405)', async () => {
@@ -641,7 +822,7 @@ describe('Database execution assertions in a connected batch', () => {
 			CREATE FUNCTION ${schemaName}.reject_insert() RETURNS trigger LANGUAGE plpgsql
 				AS $$ BEGIN PERFORM ${schemaName}.reject(); RETURN NEW; END; $$;
 			DROP VIEW ${schemaName}.posts;
-			CREATE VIEW ${schemaName}.posts AS SELECT ${schemaName}.reject() AS id;
+			CREATE VIEW ${schemaName}.posts AS SELECT ${schemaName}.reject() AS id, ''::text AS title, NULL::text AS content, false AS published, 1 AS user_id;
 			CREATE TRIGGER reject_insert BEFORE INSERT ON ${schemaName}.users
 				FOR EACH ROW WHEN (NEW.id < 200) EXECUTE FUNCTION ${schemaName}.reject_insert();
 		`);

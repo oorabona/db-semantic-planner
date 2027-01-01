@@ -106,6 +106,16 @@ const {
 	};
 });
 
+const { mockProcessDotCommand } = vi.hoisted(() => ({
+	mockProcessDotCommand: vi.fn(),
+}));
+
+vi.mock('../dot-commands.js', async (importOriginal) => {
+	const original = await importOriginal<typeof import('../dot-commands.js')>();
+	mockProcessDotCommand.mockImplementation(original.processDotCommand);
+	return { ...original, processDotCommand: mockProcessDotCommand };
+});
+
 vi.mock('../db-connection.js', () => ({
 	createDbConnection: mockCreateDbConnection,
 	getDatabaseName: mockGetDatabaseName,
@@ -856,7 +866,7 @@ describe('ReplEngine — coverage', () => {
 
 	describe('delegated dot-command error output', () => {
 		it('emits error event when dot command result has error field', async () => {
-			// .dump on a connected engine with executeRaw throwing triggers the
+			// .import on a connected engine with executeRaw throwing triggers the
 			// catch block in processDotCommand which sets error on the result
 			const engine = createEngine({
 				databaseUrl: 'postgres://localhost/test',
@@ -868,13 +878,29 @@ describe('ReplEngine — coverage', () => {
 			);
 
 			const events = collectEvents(engine);
-			await engine.submit('.dump users /tmp/out.csv');
+			await engine.submit(`.import ${import.meta.filename}`);
 
 			const err = findEvent(events, 'error');
 			expect(err).toBeDefined();
 			if (err?.type === 'error') {
-				expect(err.message).toContain('Dump failed');
+				expect(err.message).toContain('Import failed');
 			}
+		});
+
+		it.each([
+			[{ output: '❌ in a name', success: true }, 'info'],
+			[{ output: 'stopped', success: false }, 'error'],
+			[{ output: '❌ refused' }, 'error'],
+			[{ output: 'refused', error: 'refused' }, 'error'],
+			[{ output: 'done' }, 'info'],
+		])('reads the outcome of %j', async (result, type) => {
+			const engine = createEngine();
+			const events = collectEvents(engine);
+			mockProcessDotCommand.mockResolvedValueOnce(result);
+
+			await engine.submit('.tables');
+
+			expect(events).toEqual([{ type, message: result.output }]);
 		});
 
 		it('emits error event when dot command output signals failure (no DB connection)', async () => {

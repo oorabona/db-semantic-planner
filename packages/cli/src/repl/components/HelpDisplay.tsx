@@ -4,7 +4,10 @@ import React from 'react';
  */
 
 import { Box } from 'ink';
-import { SQLITE_UNAVAILABLE_DOT_COMMANDS } from '../dot-commands.js';
+import {
+	SQLITE_UNAVAILABLE_DOT_COMMANDS,
+	TRANSFER_OPTIONS,
+} from '../dot-commands.js';
 import { Text } from './Text.js';
 
 const DOT_COMMANDS = [
@@ -52,6 +55,14 @@ const DOT_COMMANDS = [
 	{
 		command: '.import <file>',
 		description: 'Execute SQL file (DDL, seed data)',
+	},
+	{
+		command: '.dump [options] <table> <file>',
+		description: `Write the rows of a table to a CSV file (${TRANSFER_OPTIONS})`,
+	},
+	{
+		command: '.load [options] <table> <file>',
+		description: `Insert the rows of a CSV file into a table (${TRANSFER_OPTIONS})`,
 	},
 	{
 		command: '.parse [on|off]',

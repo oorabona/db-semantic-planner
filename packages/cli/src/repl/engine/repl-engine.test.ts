@@ -75,6 +75,7 @@ describe('ReplEngine', () => {
 				executionTimeMs: 1,
 			}),
 			executeProgram: vi.fn(),
+			runTransfer: vi.fn(),
 			ping: vi.fn().mockResolvedValue(true),
 			close: vi.fn().mockResolvedValue(undefined),
 			getPool: vi.fn(),
@@ -111,6 +112,7 @@ describe('ReplEngine', () => {
 		vi.mocked(createDbConnection).mockResolvedValueOnce({
 			executeRaw: vi.fn(),
 			executeProgram: vi.fn(),
+			runTransfer: vi.fn(),
 			ping: vi.fn().mockResolvedValue(true),
 			close: vi.fn().mockResolvedValue(undefined),
 			mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
@@ -180,6 +182,7 @@ describe('ReplEngine', () => {
 			vi.mocked(createDbConnection).mockResolvedValue({
 				executeRaw,
 				executeProgram,
+				runTransfer: vi.fn(),
 				ping: vi.fn().mockResolvedValue(true),
 				close: vi.fn().mockResolvedValue(undefined),
 				mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),

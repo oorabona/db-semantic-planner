@@ -3,7 +3,7 @@
  *
  * Covers findings from Commit 4 worklist:
  *  [SEC-S1] SQL injection via schemaName in SET search_path (.use)
- *  [SEC-S2] SQL injection via tableName / CSV column names (.load / .dump)
+ *  [SEC-S2] Undeclared table names that hold SQL (.load / .dump)
  *  [SEC-M2] Path containment — ../escape, NUL bytes (.import / .load / .dump)
  *  [SC-11]  Boolean-toggle DRY — shared handleBooleanToggle (.exec/.explain/.parse)
  *  [CC-13]  .help lists .natural and .sql
@@ -61,6 +61,7 @@ function createMockDbConnection(
 			executionTimeMs: 1,
 		}),
 		executeProgram: vi.fn(),
+		runTransfer: vi.fn(),
 		ping: vi.fn().mockResolvedValue(true),
 		close: vi.fn().mockResolvedValue(undefined),
 		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
@@ -211,12 +212,8 @@ describe('[SEC-S2] .load table name validation', () => {
 			mockSchema,
 			createState({ dbConnection: db }),
 		);
-		expect(result.output).toContain('❌');
-		expect(result.output).toContain('Invalid table identifier');
-		// executeRaw must NOT have been called
-		expect((db.executeRaw as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(
-			0,
-		);
+		expect(result.output).toBe('❌ Table not found: "bad"table');
+		expect(db.runTransfer).not.toHaveBeenCalled();
 	});
 
 	it('rejects table name with semicolon', async () => {
@@ -229,10 +226,8 @@ describe('[SEC-S2] .load table name validation', () => {
 			mockSchema,
 			createState({ dbConnection: db }),
 		);
-		expect(result.output).toContain('❌');
-		expect((db.executeRaw as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(
-			0,
-		);
+		expect(result.output).toBe('❌ Table not found: bad;DROP');
+		expect(db.runTransfer).not.toHaveBeenCalled();
 	});
 });
 
@@ -244,31 +239,8 @@ describe('[SEC-S2] .dump table name validation', () => {
 			mockSchema,
 			createState({ dbConnection: db }),
 		);
-		expect(result.output).toContain('❌');
-		expect(result.output).toContain('Invalid table identifier');
-		expect((db.executeRaw as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(
-			0,
-		);
-	});
-});
-
-describe('[SEC-S2] CSV column name validation in .load', () => {
-	it('rejects CSV with injected column header', async () => {
-		const db = createMockDbConnection();
-		const csvFile = join(tmpDir, 'evil-headers.csv');
-		// Column header contains SQL injection
-		writeFileSync(csvFile, '"id","name"); DROP TABLE users; --\n1,foo\n');
-
-		const result = await processDotCommand(
-			`.load evil_table ${csvFile}`,
-			mockSchema,
-			createState({ dbConnection: db }),
-		);
-		expect(result.output).toContain('❌');
-		// db must NOT be called with injected SQL
-		expect((db.executeRaw as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(
-			0,
-		);
+		expect(result.output).toBe('❌ Table not found: "evil"');
+		expect(db.runTransfer).not.toHaveBeenCalled();
 	});
 });
 
