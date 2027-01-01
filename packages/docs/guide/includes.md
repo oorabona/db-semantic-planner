@@ -153,7 +153,7 @@ The provisional refusal applies to the query's includes (any strategy, NQL relat
 To-one join includes accept omitted `select`, `select: { type: 'all' }`, or `select: { type: 'fields', fields: [...] }` with plain column names and no `'*'`.
 A non-recursive include refuses `cte`, whether a relation hint or `defaultIncludeStrategy` selects it: only a recursive include reads its relation through a CTE.
 
-A nested include of a `hasMany` relation refuses `lateral` in the same way, at any depth: a lateral join gives flat rows, not the list that nested output needs. Flat output can use `lateral`, since it wants one row per related row; the SQLite adapter takes it there only with a per-parent limit.
+A nested include of a `hasMany` relation refuses `lateral` in the same way, at any depth: a lateral join gives flat rows, not the list that nested output needs. Flat output can use `lateral`, since it wants one row per related row; the SQLite adapter takes it there only with a per-parent limit, or below an include that already uses `lateral`.
 
 ### Include Options Reference
 

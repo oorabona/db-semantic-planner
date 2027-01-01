@@ -2,7 +2,16 @@ import {
 	createPgAdapter,
 	createPgCompileOnlyAdapter,
 } from '@dbsp/adapter-pgsql';
-import { array, createOrm, literal, nqlRaw, op, ref, schema } from '@dbsp/core';
+import {
+	array,
+	createOrm,
+	InvalidOperationError,
+	literal,
+	nqlRaw,
+	op,
+	ref,
+	schema,
+} from '@dbsp/core';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -107,6 +116,17 @@ it('returns one flat row per post where the relation has a lateral hint', async 
 		{ id: 1, 'posts.id': 11 },
 		{ id: 2, 'posts.id': null },
 	]);
+	// A program whose last read is refused keeps none of its writes.
+	await expect(
+		orm.nql`insert into users set id = 4 | select id | bind created
+users | select id, posts.id`.all(),
+	).rejects.toMatchObject({
+		constructor: InvalidOperationError,
+		message: expect.stringContaining(
+			"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation",
+		),
+	});
+	expect(await orm.nql`users | where id = 4 | select id`.all()).toEqual([]);
 });
 
 it('returns one row per user with nested post title objects through the tag', async () => {

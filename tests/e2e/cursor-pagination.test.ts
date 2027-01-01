@@ -2198,6 +2198,21 @@ describe('paginate() totals count the rows the read returns', () => {
 		]);
 	});
 
+	it('refuses a page of a lateral to-many include', async () => {
+		const db = await staffOrm();
+		await expect(
+			db
+				.select('units')
+				.columns(['id'])
+				.include('members')
+				.orderBy('id')
+				.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+				.paginate({ page: 1, perPage: 3 }),
+		).rejects.toThrow(
+			"Include include[0](members) cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation",
+		);
+	});
+
 	it('counts the rows a join keeps', async () => {
 		const db = await staffOrm();
 		const read = db

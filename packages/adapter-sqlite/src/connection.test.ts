@@ -1867,12 +1867,12 @@ test.each(['direct', 'worker'] as const)(
 				.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
 				.include('employees')
 				.all(),
-		).rejects.toThrow(
-			new InvalidOperationError(
-				'include',
+		).rejects.toMatchObject({
+			constructor: InvalidOperationError,
+			message: expect.stringContaining(
 				"Include include[0](employees) cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Remove that default.",
 			),
-		);
+		});
 		const folded = root
 			.join('audit', { as: 'PROFILE', on: eq('PROFILE.id', 1) })
 			.include('profile', { join: 'left' });
