@@ -196,6 +196,7 @@ export async function writeDump(
 ): Promise<DumpEnd> {
 	const target = await openTarget(path, file);
 	try {
+		assertOpen();
 		const temporaryPath = join(dirname(path), `.dbsp-${randomUUID()}.tmp`);
 		// This handle stays open until the end: the name could come to mean
 		// another file.

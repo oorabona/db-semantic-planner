@@ -130,7 +130,7 @@ async function refuseDatabaseFile(
 	let folder: BigIntStats | undefined;
 	try {
 		target = await identify(path);
-		folder = await identify(dirname(path));
+		if (!target) folder = await identify(dirname(path));
 	} catch (error) {
 		throw failureOf(file, error);
 	}
@@ -140,7 +140,7 @@ async function refuseDatabaseFile(
 		let databaseFolder: BigIntStats | undefined;
 		try {
 			identities = await Promise.all(own.map(identify));
-			databaseFolder = await identify(dirname(database));
+			if (!target) databaseFolder = await identify(dirname(database));
 			if (!identities[0]) throw new Error('the file is not there');
 		} catch (cause) {
 			throw new FileFailure(
@@ -196,7 +196,7 @@ export async function openSqliteSession(
 	/** Say what ended a transfer, from its first failure. */
 	function transferFailure(
 		error: unknown,
-		columnsRefused = false,
+		refusesColumns = () => false,
 	): TransferFailure {
 		const first = firstFailure(error);
 		const { where, errcode, outcomeUnknown } = (first ?? {}) as {
@@ -209,7 +209,7 @@ export async function openSqliteSession(
 			where !== undefined || errcode !== undefined || outcomeUnknown === true;
 		const stopped =
 			first instanceof FileFailure ||
-			(!answered && (isInvalidOperation(first) || columnsRefused));
+			(!answered && (isInvalidOperation(first) || refusesColumns()));
 		const closedFirst = closing && !stopped && !answered;
 		const recovery: unknown =
 			error instanceof AggregateError ? error.errors[1] : undefined;
@@ -270,7 +270,7 @@ export async function openSqliteSession(
 					try {
 						return await use(orm.tables[table] as TableDDL);
 					} catch (error) {
-						throw transferFailure(error, refusesColumns(table));
+						throw transferFailure(error, () => refusesColumns(table));
 					}
 				},
 				async refuseOwnFile(path, file) {
@@ -287,8 +287,6 @@ export async function openSqliteSession(
 						// A temporary database and one in memory have no file.
 						rows.flatMap((row) => row.file || []),
 					);
-					// The session can have been closed meanwhile.
-					session.assertOpen();
 				},
 			};
 			return {
@@ -352,7 +350,7 @@ export async function openSqliteSession(
 						{
 							type: 'error',
 							message:
-								'SQLite batch mode accepts NQL, .dump, .load, and .exit or .quit. Confirm writes with a trailing !.',
+								'SQLite batch mode accepts NQL, .dump, .load, and .exit or .quit. Confirm NQL writes with a trailing !.',
 						},
 					];
 				const { source, confirmed } = readNqlConfirmation(statement);

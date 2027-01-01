@@ -145,7 +145,9 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 		return () => {
 			// The interface is gone, and the user must know of this file.
 			engine.on((event) => {
-				if ('leftFile' in event) console.error(event.message);
+				// So must they of an answer that came while SQLite was closed.
+				if ('leftFile' in event || (sqlite && 'dbSuccess' in event))
+					console.error(event.message);
 			});
 			const closed = engine.destroy();
 			if (sqlite) void closed.catch(() => undefined);

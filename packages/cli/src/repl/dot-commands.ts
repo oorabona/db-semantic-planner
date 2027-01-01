@@ -622,6 +622,7 @@ async function handleLoad(
 	try {
 		const rowCount = await connection.runTransfer(async (session) => {
 			await session.refuseOwnFile?.(transfer.path, file);
+			session.assertOpen();
 			const source = await openSource(transfer.path, file);
 			async function* bytes() {
 				yield* readBytes(source, file);
@@ -679,6 +680,7 @@ async function handleDump(
 		const { rowCount, failure, left } = await connection.runTransfer(
 			async ({ onTable, assertOpen, refuseOwnFile }) => {
 				await refuseOwnFile?.(transfer.path, file);
+				assertOpen();
 				return writeDump(
 					transfer.path,
 					file,

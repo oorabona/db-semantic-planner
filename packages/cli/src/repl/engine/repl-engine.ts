@@ -17,7 +17,9 @@ import {
 import {
 	dropLeadingComments,
 	dropLeadingSqliteComments,
+	isTransferCommand,
 	NO_LINE,
+	readStatements,
 	trimSqliteSql,
 	unfinishedStatementError,
 } from '../batch-internals.js';
@@ -307,14 +309,22 @@ export class ReplEngine {
 
 		// --- Dot commands ---
 		if (statement.startsWith('.')) {
-			if (this.sqlite && /[\r\n]/.test(statement)) {
+			let command = statement;
+			if (this.sqlite && isTransferCommand(statement)) {
+				const [first, ...others] = readStatements(
+					statement.split(/\r\n|\r|\n/),
+				);
+				if (first && first.error === undefined && others.length === 0)
+					command = first.text;
+			}
+			if (this.sqlite && /[\r\n]/.test(command)) {
 				this.emit({
 					type: 'error',
 					message: 'Submit SQLite terminal commands one at a time.',
 				});
 				return;
 			}
-			await this.processDotCommand(statement);
+			await this.processDotCommand(command);
 			return;
 		}
 

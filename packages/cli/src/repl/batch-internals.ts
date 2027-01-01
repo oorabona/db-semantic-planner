@@ -67,6 +67,11 @@ export function isExitCommand(text: string): boolean {
 	return /^\.(exit|quit)(\s|$)/i.test(text.trim());
 }
 
+/** Whether the text starts a `.dump` or a `.load`. */
+export function isTransferCommand(text: string): boolean {
+	return /^\.(dump|load)\s/i.test(text.trim());
+}
+
 /**
  * Split the input of a batch into statements.
  *
