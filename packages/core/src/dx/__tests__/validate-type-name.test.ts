@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { validateTypeName } from '../batch-values.js';
+import { batchValues, validateTypeName } from '../batch-values.js';
 
 // ---------------------------------------------------------------------------
 // Injection / rejection cases
@@ -163,3 +163,12 @@ describe('validateTypeName — valid types pass the structured grammar', () => {
 		expect(() => validateTypeName(' varchar(255) ')).not.toThrow();
 	});
 });
+
+it.each(['time(6,2) without time zone', 'varchar(6,-2)', 'numeric(6,--2)'])(
+	'rejects the invalid batch declaration %s',
+	(declaration) => {
+		expect(() => batchValues([[]], ['value'], [declaration])).toThrow(
+			'invalid type name',
+		);
+	},
+);

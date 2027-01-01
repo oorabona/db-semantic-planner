@@ -22,6 +22,7 @@ import type { QueryMode } from './types.js';
 
 /** Shared state interface used by dot-commands and batch mode. */
 export interface BatchState {
+	connected?: boolean;
 	mode: QueryMode;
 	execEnabled: boolean;
 	schemaName: string | undefined;
@@ -39,6 +40,25 @@ export interface BatchState {
 	/** E16c: Whether a transaction is currently active */
 	inTransaction: boolean;
 }
+
+export const SQLITE_UNAVAILABLE_DOT_COMMANDS: ReadonlySet<string> = new Set([
+	'.aliasing',
+	'.begin',
+	'.commit',
+	'.dialect',
+	'.dump',
+	'.explain',
+	'.import',
+	'.load',
+	'.output',
+	'.parse',
+	'.plan',
+	'.rollback',
+	'.split',
+	'.strategy',
+	'.table',
+	'.use',
+]);
 
 // ============================================================================
 // Format Helpers
@@ -128,10 +148,11 @@ function handleBooleanToggle(
 	state: BatchState,
 ): { output: string; stateChange?: Partial<BatchState> } {
 	// execEnabled requires a live database connection
-	const requiresDb = key === 'execEnabled';
+	const missingDb =
+		key === 'execEnabled' && !(state.connected ?? !!state.dbConnection);
 
 	if (arg === 'on') {
-		if (requiresDb && !state.dbConnection) {
+		if (missingDb) {
 			return { output: '❌ No database connection. Use --db option.' };
 		}
 		return {
@@ -146,7 +167,7 @@ function handleBooleanToggle(
 		};
 	}
 	// Toggle (no argument)
-	if (requiresDb && !state.dbConnection) {
+	if (missingDb) {
 		return { output: '❌ No database connection. Use --db option.' };
 	}
 	const newValue = !state[key];
@@ -224,7 +245,12 @@ async function runTransactionAction(
 		};
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return { output: `❌ ${cfg.failPrefix}: ${message}`, dbSuccess: false };
+		return {
+			output: `❌ ${cfg.failPrefix}: ${message}`,
+			// The connection gives its client back even when the command fails.
+			stateChange: { inTransaction: state.dbConnection.inTransaction },
+			dbSuccess: false,
+		};
 	}
 }
 
@@ -420,8 +446,8 @@ async function handleImport(
 		dbSuccess = true;
 
 		const rowInfo =
-			result.rowCount !== undefined
-				? ` (${result.rowCount} rows affected)`
+			result.affectedRows !== undefined
+				? ` (${result.affectedRows} rows affected)`
 				: '';
 		const schemaInfo = state.schemaName ? ` (schema: ${state.schemaName})` : '';
 		return {
@@ -440,14 +466,19 @@ async function handleImport(
 	}
 }
 
+/** Split a text after its first word. The rest keeps its inner spaces. */
+function splitFirstWord(text: string): [word: string, rest: string] {
+	const trimmed = text.trim();
+	const word = trimmed.split(/\s/, 1)[0] ?? '';
+	return [word, trimmed.slice(word.length).trim()];
+}
+
 async function handleLoad(
 	arg: string,
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const loadParts = arg.split(/\s+/);
-	const tableName = loadParts[0];
-	const filePath = loadParts.slice(1).join(' ');
+	const [tableName, filePath] = splitFirstWord(arg);
 
 	if (!tableName || !filePath) {
 		return { output: '❌ Usage: .load <table> <file.csv>' };
@@ -576,9 +607,7 @@ async function handleDump(
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const dumpParts = arg.split(/\s+/);
-	const dumpTableName = dumpParts[0];
-	const dumpFilePath = dumpParts.slice(1).join(' ');
+	const [dumpTableName, dumpFilePath] = splitFirstWord(arg);
 
 	if (!dumpTableName || !dumpFilePath) {
 		return { output: '❌ Usage: .dump <table> <file.csv>' };
@@ -697,10 +726,10 @@ export async function processDotCommand(
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const parts = input.split(/\s+/);
-	const command = (parts[0] ?? '').toLowerCase();
+	const [name, rest] = splitFirstWord(input);
+	const command = name.toLowerCase();
 	// [SEC-M2] Strip NUL bytes from arg before any use
-	const arg = parts.slice(1).join(' ').trim().replace(/\0/g, '');
+	const arg = rest.replace(/\0/g, '');
 
 	const handler = DOT_COMMAND_HANDLERS.get(command);
 	if (!handler) {

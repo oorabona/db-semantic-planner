@@ -8,7 +8,10 @@ import { acquireTransitionLease } from '@dbsp/core/internal';
 import type { LedgerAddress } from '@dbsp/types';
 import type { LedgerRefusal } from '@dbsp/types/internal';
 import { Command } from 'commander';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+} from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import { inspectAddress } from './inspect.js';
 
@@ -40,6 +43,7 @@ export async function runRelease(
 	selector: string,
 	options: ReleaseOptions,
 ): Promise<ReleaseCommandResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	const { pool } = await createDbConnection(options.db);
 	const schema = options.schema ?? 'public';
 	try {

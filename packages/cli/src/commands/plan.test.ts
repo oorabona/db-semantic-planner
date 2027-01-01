@@ -340,6 +340,24 @@ describe('dbsp plan outcomes', () => {
 		expect(formatPlanHuman(result, false)).toBe(
 			'Database already matches the target; nothing was persisted.',
 		);
+		expect(formatPlanJson(result, false)).not.toHaveProperty('warnings');
+	});
+
+	it('prints the warnings of a plan after it, escaped, and gives them raw in JSON', async () => {
+		const { result } = await run(
+			{ kind: 'no-drift', claimedInvariant: { kind: 'test', scope: [] } },
+			{ kind: 'no-drift', claim: {}, assessment: applicable },
+		);
+		const warned = { ...result, warnings: ['left alone: bad\u202ename'] };
+		expect(formatPlanHuman(warned, false)).toBe(
+			[
+				'Database already matches the target; nothing was persisted.',
+				'Warning: left alone: bad\\u202ename',
+			].join('\n'),
+		);
+		expect(formatPlanJson(warned, false)).toMatchObject({
+			warnings: ['left alone: bad\u202ename'],
+		});
 	});
 
 	it('persists only a proven plan and binds its run to the plan evidence context', async () => {

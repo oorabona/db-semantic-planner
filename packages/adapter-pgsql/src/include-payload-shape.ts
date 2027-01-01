@@ -480,20 +480,26 @@ export function resolveIncludePayloadShapes(
 			!flatPaths.has(path) &&
 			(d.emptyProjection || columns.length > 0 || children.length > 0)
 		) {
-			const key = toColumnList(table?.primaryKey)[0];
+			// The rows of a CTE owe nothing to the table's primary key. The column
+			// that joins them is not null in a row that is there.
+			const key = toColumnList(
+				target.cteName === undefined ? table?.primaryKey : d.targetColumn,
+			)[0];
 			const physicalName = key
 				? identifierText(
 						requireRelationTargetColumn(
 							target,
 							queryLocal(key),
-							'presence key',
+							target.cteName === undefined ? 'presence key' : 'join key',
 							path,
 						)?.outputKey ??
-							resolveDeclaredIdentifier(
-								deps.declaredNames,
-								deps.dbCasing ?? 'preserve',
-								{ kind: 'column', table: tableName, column: key },
-							),
+							(target.cteName === undefined
+								? resolveDeclaredIdentifier(
+										deps.declaredNames,
+										deps.dbCasing ?? 'preserve',
+										{ kind: 'column', table: tableName, column: key },
+									)
+								: queryLocal(key)),
 					)
 				: undefined;
 			presence = { outputLabel: '', ...(physicalName && { physicalName }) };
@@ -587,22 +593,27 @@ export function resolveIncludePayloadShapes(
 		select.columns.some(({ kind }) => kind !== 'relationColumn');
 	if (needsPresence && (rootLabels.length > 0 || hasRootExpression))
 		for (const label of emittedRootLabels()) usedLabels.add(label);
+	const fold =
+		deps.compilerDialect?.foldIdentifier ?? ((label: string) => label);
+	const presenceLabels = new Set([...usedLabels].map(fold));
 	for (const shape of resolved.values()) {
 		if (!shape.presence) continue;
 		const target = resolveRelationTarget(queryLocal(shape.table), deps);
 		const targetLabels = new Set(
 			target.outputs
 				? [...target.outputs.values()].map((column) =>
-						identifierText(column.outputKey),
+						fold(identifierText(column.outputKey)),
 					)
 				: (model
 						?.getTable(shape.table)
 						?.columns.map((column) =>
-							identifierText(
-								resolveDeclaredIdentifier(
-									deps.declaredNames,
-									deps.dbCasing ?? 'preserve',
-									{ kind: 'column', table: shape.table, column: column.name },
+							fold(
+								identifierText(
+									resolveDeclaredIdentifier(
+										deps.declaredNames,
+										deps.dbCasing ?? 'preserve',
+										{ kind: 'column', table: shape.table, column: column.name },
+									),
 								),
 							),
 						) ?? []),
@@ -610,11 +621,11 @@ export function resolveIncludePayloadShapes(
 		const prefix = `__dbsp_presence_${shape.path}`;
 		let label = truncateIdentifier(prefix, 63);
 		let counter = 0;
-		while (usedLabels.has(label) || targetLabels.has(label)) {
+		while (presenceLabels.has(fold(label)) || targetLabels.has(fold(label))) {
 			const suffix = `_${++counter}`;
 			label = `${truncateIdentifier(prefix, 63 - suffix.length)}${suffix}`;
 		}
-		usedLabels.add(label);
+		presenceLabels.add(fold(label));
 		(shape as Mutable<IncludePayloadShape>).presence = {
 			...shape.presence,
 			outputLabel: label,

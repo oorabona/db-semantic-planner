@@ -6,6 +6,11 @@ title: Queries
 
 `@dbsp/core` provides a fluent, immutable query builder that compiles your intent into optimized PostgreSQL SQL. Every method returns a new builder instance — you can safely branch and reuse partial queries.
 
+The adapter handles schema selection and decides how to compile features
+such as returned mutation columns, window functions, and native array
+expressions. Scalar membership filters use the adapter's representation
+for lists of values.
+
 ---
 
 ## Basic Select
@@ -128,6 +133,26 @@ library's `param()` and reference factories for their SQL roles.
 List elements follow the same admission rule in `inArray`, `$in`, `any`
 and typed `in` and `any` intents. A list carrier refuses an issued
 expression it cannot support.
+
+On a column that is an array, each element of the list is one array: `inArray('tags', [['a', 'b'], ['c']])`
+finds the rows whose `tags` is `{a,b}` or `{c}`. It compiles to `tags IN ($1, $2)`, with one parameter per
+array, so each array counts toward PostgreSQL's limit of 65,535 parameters in one query. On any other column a list
+that has elements is one parameter: `status = ANY ($1)`.
+
+An empty list finds no row. It compiles to the constant `false` and has no parameter, except in `any` on a column that
+dbsp does not know to be an array: the empty list is then the parameter.
+
+A single `param()` gives the whole list to `inArray` and `$in`: `inArray('id', [param([1, 2])])` is
+`inArray('id', [1, 2])`. On an array column, `inArray('tags', [param(['a', 'b'])])` thus lists `'a'` and `'b'`, which
+are not arrays, and PostgreSQL refuses them. Write `[['a', 'b']]` to look for the array `{a,b}`.
+
+dbsp must know that the column is an array. Its `dbType` says so, as `text[]` does, and an output that passes such a
+column on or casts to such a type keeps it. dbsp does not know it for a domain over an array, nor for every computed
+output, such as the result of most functions. A list of arrays is then one parameter, and PostgreSQL refuses it. Cast
+the output, for example `cast(ref('computed'), 'text[]')`.
+
+In NQL, `tags in (${['a', 'b']})` gives the whole list, so its elements are `'a'` and `'b'`, and PostgreSQL refuses them. To look for the
+array `{a,b}`, write the list around it: `tags in (${[['a', 'b']]})`.
 
 A query builder (`orm.select(...)`, `subquery('t').select('col')`) is a scalar subquery: `eq('id', builder)`,
 `{ id: builder }` and `{ id: { $gt: builder } }` compare with `(SELECT …)`, the object-filter operators compiling as
@@ -345,7 +370,7 @@ const departments = await orm.select('users')
   .dump();
 // SQL: SELECT DISTINCT "department" FROM "users"
 
-// DISTINCT ON — PostgreSQL-specific
+// DISTINCT ON — select the first row per key
 const latest = await orm.select('posts')
   .distinctOn('authorId')
   .orderBy('authorId')
@@ -362,7 +387,7 @@ orm.select('posts')
   .dump();
 // SQL: SELECT DISTINCT ON (posts."authorId") posts.* FROM posts ORDER BY posts."authorId" ASC, posts."createdAt" DESC
 
-// DISTINCT ON a joined relation column — compile-only inspection
+// PostgreSQL DISTINCT ON a joined include — compile-only inspection
 const latestPostPerAuthorEmail = orm.select('posts')
   .include('author', { join: 'inner' })
   .distinctOn('author.email')
@@ -377,6 +402,14 @@ if (
   throw new Error('relation-column distinctOn() did not compile as expected');
 }
 ```
+
+`.distinct()` compares the values that the SQL query returns for a row. The list of related rows that `.include()` reads by default is one of them: two root rows are merged only when their lists are equal as well. Select the primary key to keep the root rows apart.
+
+On SQLite, joined, windowed or grouped `distinctOn()` reads rank the complete qualifying input to produce a page of representatives.
+
+A SQLite `withCte().query()` read can rank its producer or receiver. A ranked `unionAll()` operand can order and page its own representatives before the compound applies its ordering and bounds. List each ranked SELECT's output columns explicitly. The [SQLite ranked CTE example](https://github.com/oorabona/db-semantic-planner/blob/main/packages/adapter-sqlite/README.md#jsonb-filters-and-one-row-per-group) shows a named producer with a JSONB filter and a window result.
+
+PostgreSQL has no equality for the type `json`. dbsp reads as `jsonb` the lists that a `.distinct()` query builds, so a list of `json` values selected in NQL holds them as `jsonb` keeps them, without the order of the keys of an object. PostgreSQL refuses a selected column of type `json`: declare the column `jsonb`, or leave it out.
 
 ---
 

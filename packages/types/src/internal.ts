@@ -12,6 +12,7 @@ import type {
 	CompiledQuery,
 	CompileOptions,
 	NqlBindingOutputSchema,
+	NqlProgramSequenceStep,
 } from './adapter.js';
 import { toColumnList } from './column-list.js';
 
@@ -101,10 +102,36 @@ export function takeCursorCells(row: unknown): readonly unknown[] | undefined {
 	return cells;
 }
 
+/**
+ * The statements of an NQL program that writes, in their order, on the compiled
+ * result of a program whose last statement is a `with` or a set operation.
+ */
+export const NQL_PROGRAM_STATEMENTS = Symbol.for(
+	'dbsp:brand:nql-program-statements:v1',
+);
+export type NqlProgramStatements = {
+	readonly before: readonly (NqlProgramSequenceStep & {
+		readonly bindingDependencies: readonly string[];
+	})[];
+	/** The binds that the last statement reads. */
+	readonly bindingDependencies: readonly string[];
+};
+
 /** Private request and result evidence for a consumed NQL runtime binding. */
 export const NQL_BINDING_PRODUCER = Symbol.for(
 	'dbsp:brand:nql-binding-producer:v1',
 );
+export const NQL_PROGRAM_STEP = Symbol.for('dbsp:brand:nql-program-step:v1');
+export const NQL_BINDING_ORDERED = Symbol.for(
+	'dbsp:brand:nql-binding-ordered:v1',
+);
+export const NQL_COMPILED_READ_PLAN = Symbol.for(
+	'dbsp:brand:nql-compiled-read-plan:v1',
+);
+export type NqlProgramStepScope = {
+	readonly names: readonly string[];
+	readonly dependencies?: readonly string[];
+};
 export const NQL_BINDING_SUBMITTED_SQL = Symbol.for(
 	'dbsp:brand:nql-binding-submitted-sql:v1',
 );
@@ -112,6 +139,24 @@ export type NqlBindingProducer = {
 	readonly name: string;
 	readonly schema: NqlBindingOutputSchema;
 };
+
+/**
+ * On a compiled statement: who receives its answer as PostgreSQL sent it. The
+ * adapter then makes no value of it, and returns no row.
+ */
+export const SERVER_TEXT_ANSWER = Symbol.for(
+	'dbsp:brand:server-text-answer:v1',
+);
+export type ServerTextAnswer = {
+	readonly fields: readonly {
+		readonly name: string;
+		readonly dataTypeID: number;
+	}[];
+	/** The text of each cell, by position. The receiver may change them. */
+	readonly rows: (string | null)[][];
+	readonly rowCount: number;
+};
+export type ServerTextReceiver = (answer: ServerTextAnswer) => void;
 
 export { convertDeclaredNumericReadValue } from './decimal-js-read.js';
 
@@ -140,6 +185,8 @@ export {
 	issueValue,
 	NQL_BINDING_ARRAY_CELLS,
 	NQL_BINDING_JSON_NULLS,
+	NQL_BINDING_ROW_TEXT,
+	NQL_BINDING_SQLITE_CELLS,
 	NQL_EXPRESSION_IDENTITY,
 	OUTER_REF_BRAND,
 	PARAM_EXPRESSION_IDENTITY,
@@ -551,8 +598,11 @@ export type {
 	CompiledColumnMetadata,
 	CompileOnlyAdapter,
 	ConnectionAvailability,
+	IntrospectedCheckConstraint,
 	IntrospectionOptions,
 	SchemaTranslationAnswers,
+	UnsaidFact,
+	UnsaidFactKind,
 } from './adapter.js';
 export {
 	type DeclaredRelationPathHop,
@@ -587,6 +637,8 @@ export {
 } from './intent/where-intent.js';
 export type {
 	AuthorAttestedNativeDefault,
+	ColumnDefaultFact,
+	ColumnDefaultFacts,
 	HierarchyIR,
 	PartitionIR,
 	RequiredEnumLabelIR,
@@ -756,5 +808,6 @@ export function markPlannedReport<T extends import('./planner.js').PlanReport>(
 	return Object.freeze(issued);
 }
 
+export { isUniqueOrder } from './json-agg-order-key.js';
 export * from './naming-plugin.js';
 export { assertNoUnsupportedSubqueryModifiers } from './subquery-options.js';

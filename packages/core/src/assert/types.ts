@@ -38,6 +38,8 @@ export interface AssertionQueryResult {
 	output?: string;
 	sql?: string;
 	params?: readonly unknown[];
+	/** Original values, when the client presents their formatted equivalents in params. */
+	boundParameters?: readonly unknown[] | undefined;
 	error?: string;
 	rowCount?: number;
 	columns?: string[];

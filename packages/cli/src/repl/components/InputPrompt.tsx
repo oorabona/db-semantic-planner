@@ -5,15 +5,18 @@ import React from 'react';
  * CLI-MUT: Ctrl+R reverse history search
  */
 
-import { Box, Text, useInput } from 'ink';
+import { Box, useInput } from 'ink';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { trimSqliteSql } from '../batch-internals.js';
 import type { CommandHistory } from '../history.js';
 import type { QueryMode } from '../types.js';
 import { EnhancedTextInput } from './EnhancedTextInput.js';
+import { Text } from './Text.js';
 
 interface InputPromptProps {
 	onSubmit: (value: string) => void;
 	mode: QueryMode;
+	isRawSqlInput?: (value: string) => boolean;
 	/** Key to reset the input (increment to clear) */
 	resetKey?: number;
 	/** Command history instance for up/down navigation */
@@ -31,6 +34,7 @@ interface InputPromptProps {
 export function InputPrompt({
 	onSubmit,
 	mode,
+	isRawSqlInput,
 	resetKey = 0,
 	history,
 	onInputChange,
@@ -153,9 +157,8 @@ export function InputPrompt({
 				return;
 			}
 
-			if (history && value.trim()) {
-				history.add(value);
-			}
+			history?.add(value, true, isRawSqlInput ? trimSqliteSql : undefined);
+			if (isRawSqlInput) history?.resetIndex();
 			setCurrentInput('');
 			setHistoryValue(undefined);
 			onSubmit(value);
@@ -167,6 +170,7 @@ export function InputPrompt({
 			onCompletionAccepted,
 			onInputChange,
 			applyCompletion,
+			isRawSqlInput,
 		],
 	);
 
@@ -206,6 +210,7 @@ export function InputPrompt({
 					<EnhancedTextInput
 						key={`search-${combinedKey}`}
 						defaultValue={searchQuery}
+						{...(isRawSqlInput && { isRawSqlInput: () => false })}
 						onChange={handleSearchChange}
 						placeholder=""
 					/>
@@ -232,6 +237,7 @@ export function InputPrompt({
 			<EnhancedTextInput
 				key={combinedKey}
 				defaultValue={historyValue ?? ''}
+				{...(isRawSqlInput && { isRawSqlInput })}
 				onSubmit={handleSubmit}
 				onChange={handleChange}
 				placeholder={

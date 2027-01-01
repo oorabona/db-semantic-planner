@@ -2,7 +2,7 @@ import {
 	createPgAdapter,
 	createPgCompileOnlyAdapter,
 } from '@dbsp/adapter-pgsql';
-import { createOrm, nqlRaw, ref, schema } from '@dbsp/core';
+import { array, createOrm, literal, nqlRaw, op, ref, schema } from '@dbsp/core';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -45,6 +45,39 @@ afterAll(async () => {
 	await dropSchema(namespace);
 	await closeTestDb();
 });
+
+it('keeps dump and execution aligned for a named read with a default filter', async () => {
+	const ids = array(literal(1));
+	const definition = schema(
+		{
+			roots: { id: 'integer' },
+			children: { id: 'integer', rootId: 'integer' },
+		},
+		undefined,
+		{
+			defaultFilters: {
+				children: { kind: 'expression', expr: op('=', ids, ids).intent },
+			},
+		},
+	);
+	const adapter = createPgAdapter(await getTestPool(), {
+		schemaName: namespace,
+	});
+	Object.defineProperty(adapter, 'capabilities', {
+		value: { ...adapter.capabilities, supportsArrayType: false },
+	});
+	const orm = createOrm({ adapter, schema: definition });
+	const read = orm.nql`roots | select id | bind picked
+children | where rootId in (picked | select id) | select id`;
+
+	const dump = read.dump();
+	expect({ sql: dump.sql, params: dump.params }).toStrictEqual({
+		sql: 'WITH picked AS (SELECT roots.id FROM issue_923_nql.roots) SELECT children.id FROM issue_923_nql.children WHERE ARRAY[1] = ARRAY[1] AND children."rootId" = ANY (SELECT picked_subq_0.id FROM picked AS picked_subq_0)',
+		params: [],
+	});
+	expect(await read.all()).toStrictEqual([{ id: 2 }]);
+});
+
 it('returns one row per user with nested post title objects through the tag', async () => {
 	const orm = createOrm({
 		model: db.model,

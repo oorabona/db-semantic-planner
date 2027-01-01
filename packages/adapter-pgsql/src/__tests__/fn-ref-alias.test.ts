@@ -92,8 +92,6 @@ describe('FN-REF-ALIAS: exprRef() inside fn() column qualification', () => {
 	});
 
 	it('nested fn(): inner exprRef() stays unqualified', () => {
-		// The outer function is concat, not coalesce: fn('coalesce', ...) emits a
-		// quoted "coalesce"(...) that PostgreSQL rejects (#1109).
 		const { sql, params } = orm
 			.select('calls')
 			.columns([

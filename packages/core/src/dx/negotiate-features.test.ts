@@ -78,6 +78,34 @@ function noDDLCaps(): DialectCapabilities {
 // ============================================================================
 
 describe('negotiateFeatures (CAPS-003)', () => {
+	it('uses one legacy behavior decision for all findings from a checker', () => {
+		const model = makeModel(new Map([['users', MINIMAL_TABLE]]));
+		let reads = 0;
+		const behavior: FeatureBehaviorConfig = {
+			default: 'warning',
+			overrides: {
+				get comment() {
+					reads++;
+					return reads === 1 ? 'warning' : 'ignore';
+				},
+			},
+		};
+		const checker: FeatureChecker = {
+			feature: 'comment',
+			capability: 'supportsDDLComments',
+			detectUsage: () => [
+				{ detail: 'users (table)' },
+				{ detail: 'users.id (column)' },
+			],
+		};
+		const result = negotiateFeatures(model, noDDLCaps(), behavior, [checker]);
+		expect(result.warnings.map(({ element }) => element)).toStrictEqual([
+			'users (table)',
+			'users.id (column)',
+		]);
+		expect(reads).toBe(1);
+	});
+
 	describe('SC-04: warning mode (default)', () => {
 		it('should emit a warning for an unsupported enum type', () => {
 			// Arrange

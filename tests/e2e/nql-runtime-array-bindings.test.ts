@@ -75,6 +75,13 @@ function observeMutationMetadata(
 	return { commands, restore: () => spy.mockRestore() };
 }
 
+/** The rows of a bind, read from the one parameter that carries them. */
+function boundRows(value: unknown): Record<string, unknown>[] {
+	return typeof value === 'string' && value.startsWith('[{"c0":')
+		? JSON.parse(value)
+		: [];
+}
+
 describe('known native array parameters (#1338)', () => {
 	const nativeArray = (value: unknown[]): string => value as unknown as string;
 	it.each([
@@ -159,16 +166,12 @@ describe('known native array parameters (#1338)', () => {
 				const bind = vi
 					.spyOn(connection, 'bind')
 					.mockImplementation((config, more) => {
-						const proofValues = config?.values?.filter(
-							(value): value is string =>
-								typeof value === 'string' &&
-								(value.startsWith('["W') || value.startsWith('[null,"')),
-						);
-						if (proofValues?.length) {
+						const proofs = (config?.values ?? [])
+							.flatMap(boundRows)
+							.flatMap((row) => Object.values(row).filter(Array.isArray));
+						if (proofs.length > 0) {
 							bindEncodings.push(encoding);
-							boundProofs.push(
-								...proofValues.map((value) => JSON.parse(value)),
-							);
+							boundProofs.push(...proofs);
 						}
 						return originalBind(config, more);
 					});
@@ -300,25 +303,33 @@ insert into copied from saved | select id`.all();
 		},
 	);
 
-	it.each([
-		['snapshot', 'date[]', '2025-01-02'],
-		['returning', 'date[]', '2025-01-02'],
-		['snapshot', 'timestamp[]', '2025-01-02 12:34:56'],
-		['returning', 'timestamp[]', '2025-01-02 12:34:56'],
-		['snapshot', 'timestamptz[]', '2025-01-02 12:34:56-06'],
-		['returning', 'timestamptz[]', '2025-01-02 12:34:56-06'],
-		['snapshot', 'nested', '2025-01-02 12:34:56-06'],
-		['returning', 'nested', '2025-01-02 12:34:56-06'],
-	] as const)(
-		'refuses non-null temporal array cells before the consumer (%s, %s)',
-		async (producer, temporalType, input) => {
+	it.each(
+		(['snapshot', 'returning'] as const).flatMap((producer) => [
+			{ producer, declared: 'date[]', element: '2025-01-02' },
+			{
+				producer,
+				declared: 'timestamp[]',
+				element: '2025-01-02 12:34:56.123456',
+			},
+			{
+				producer,
+				declared: 'timestamptz[]',
+				element: '2025-01-02 12:34:56.123456-06',
+			},
+			{
+				producer,
+				declared: 'array_binding_dates.wrapped[]',
+				element: '2025-01-02 12:34:56.123456-06',
+			},
+		]),
+	)(
+		'stores an array of dates as PostgreSQL returned it ($producer, $declared) (#1645)',
+		async ({ producer, declared, element }) => {
 			const pool = new Pool({
 				connectionString: process.env.DATABASE_URL,
 				max: 1,
 			});
-			const scope = 'array_binding_temporal';
-			const declared =
-				temporalType === 'nested' ? `${scope}.wrapped[]` : temporalType;
+			const scope = 'array_binding_dates';
 			try {
 				await pool.query(`CREATE SCHEMA ${scope};
 					CREATE DOMAIN ${scope}.original AS timestamptz;
@@ -326,10 +337,23 @@ insert into copied from saved | select id`.all();
 					CREATE TABLE ${scope}.source(id integer PRIMARY KEY, label text, dates ${declared});
 					CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, dates ${declared});
 					CREATE TABLE ${scope}.audit(id integer PRIMARY KEY, label text);
-					INSERT INTO ${scope}.source VALUES (1, 'old', '[0:0]={"${input}"}'), (2, 'old', NULL);
-					INSERT INTO ${scope}.audit VALUES (1, 'old')`);
+					INSERT INTO ${scope}.source VALUES
+						(1, 'old', '[0:0]={"${element}"}'),
+						(2, 'old', '{"${element}",NULL,infinity}'),
+						(3, 'old', '{}'),
+						(4, 'old', NULL);
+					INSERT INTO ${scope}.audit VALUES (1, 'old');
+					CREATE FUNCTION ${scope}.move_zone() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN PERFORM pg_catalog.set_config('TimeZone', 'Asia/Shanghai', true); RETURN null; END $$;
+					CREATE TRIGGER move_zone AFTER UPDATE ON ${scope}.audit
+						FOR EACH STATEMENT EXECUTE FUNCTION ${scope}.move_zone();
+					SET TimeZone = 'UTC'`);
 				const id = { type: 'integer', primaryKey: true } as const;
-				const dates = { type: 'text', dbType: declared } as const;
+				const dates = {
+					type: 'text',
+					dbType: declared,
+					nullable: true,
+				} as const;
 				const model = schema({
 					source: { id, label: 'text', dates },
 					copied: { id, dates },
@@ -342,60 +366,104 @@ insert into copied from saved | select id`.all();
 						schemaName: scope,
 					}),
 				}).withSchema(scope);
-				const run = (key: number) =>
+				const copy =
 					producer === 'snapshot'
-						? db.nql`update audit set label = 'touched' where id = 1 | select id | bind written
-source | where id = ${key} | select id, dates | bind saved
-update audit set label = 'used' where id = 1 | select id | bind used
-insert into copied from saved | select id`.all()
-						: db.nql`update audit set label = 'touched' where id = 1 | select id | bind written
-update source set label = 'touched' where id = ${key} | select id, dates | bind saved
-insert into copied from saved | select id`.all();
-				const client = await pool.connect();
-				const sent = vi.spyOn(client, 'query');
-				client.release();
-				try {
-					await expect(run(1)).rejects.toThrow(
-						'Invalid NQL binding saved.dates: replaying a non-null temporal array is unsupported',
-					);
-					expect(
-						sent.mock.calls.some(([statement]) =>
-							submittedSql(statement)?.includes(`INSERT INTO ${scope}.copied`),
-						),
-					).toBe(false);
-					expect(
-						(await pool.query(`SELECT label FROM ${scope}.audit`)).rows,
-					).toStrictEqual([{ label: 'old' }]);
-					expect(
-						(
-							await pool.query(
-								`SELECT id, label FROM ${scope}.source ORDER BY id`,
-							)
-						).rows,
-					).toStrictEqual([
-						{ id: 1, label: 'old' },
-						{ id: 2, label: 'old' },
-					]);
-					expect(
-						(await pool.query(`SELECT id FROM ${scope}.copied`)).rows,
-					).toStrictEqual([]);
-					await expect(run(2)).resolves.toStrictEqual([{ id: 2 }]);
-					expect(
-						(
-							await pool.query(
-								`SELECT id, dates IS NULL AS missing FROM ${scope}.copied`,
-							)
-						).rows,
-					).toStrictEqual([{ id: 2, missing: true }]);
-				} finally {
-					sent.mockRestore();
-				}
+						? db.nql`source | select id, dates | bind saved
+update audit set label = 'moved' where id = 1 | select id | bind moved
+insert into copied from saved | select id`
+						: db.nql`update source set label = 'touched' where id > 0 | select id, dates | bind saved
+update audit set label = 'moved' where id = 1 | select id | bind moved
+insert into copied from saved | select id`;
+				expect(await copy.all()).toHaveLength(4);
+				expect(
+					(
+						await pool.query(`SELECT id, s.dates IS NULL AS missing,
+							pg_catalog.array_send(s.dates) IS NOT DISTINCT FROM pg_catalog.array_send(c.dates) AS equal
+							FROM ${scope}.source s JOIN ${scope}.copied c USING (id) ORDER BY id`)
+					).rows,
+				).toStrictEqual([
+					{ id: 1, missing: false, equal: true },
+					{ id: 2, missing: false, equal: true },
+					{ id: 3, missing: false, equal: true },
+					{ id: 4, missing: true, equal: true },
+				]);
 			} finally {
-				await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
+				await pool.query(
+					`RESET TimeZone; DROP SCHEMA IF EXISTS ${scope} CASCADE`,
+				);
 				await pool.end();
 			}
 		},
 	);
+
+	it('refuses an array of dates that a change of time zone gives another instant', async () => {
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const scope = 'array_binding_zone';
+		try {
+			await pool.query(`CREATE SCHEMA ${scope};
+				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, dates timestamptz[]);
+				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, dates timestamptz[]);
+				CREATE TABLE ${scope}.audit(id integer PRIMARY KEY, zone text);
+				INSERT INTO ${scope}.source VALUES (1, '{"2025-02-03 12:00:00.123456+00"}');
+				INSERT INTO ${scope}.audit VALUES (1, 'old');
+				CREATE FUNCTION ${scope}.move_zone() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN PERFORM pg_catalog.set_config('TimeZone', NEW.zone, true); RETURN NEW; END $$;
+				CREATE TRIGGER move_zone BEFORE UPDATE ON ${scope}.audit
+					FOR EACH ROW EXECUTE FUNCTION ${scope}.move_zone();
+				SET datestyle = 'SQL, MDY'`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const dates = { type: 'text', dbType: 'timestamptz[]' } as const;
+			const model = schema({
+				source: { id, dates },
+				copied: { id, dates },
+				audit: { id, zone: 'text' },
+			});
+			const db = createOrm({
+				schema: model,
+				adapter: createPgAdapter(pool, {
+					model: model.model,
+					schemaName: scope,
+				}),
+			}).withSchema(scope);
+			const copy = (zone: string) =>
+				db.nql`source | select id, dates | bind saved
+update audit set zone = ${zone} where id = 1 | select id | bind moved
+insert into copied from saved | select id`.all();
+			// CST is the abbreviation of both zones.
+			await pool.query("SET TimeZone = 'Asia/Shanghai'");
+			await expect(copy('America/Chicago')).rejects.toMatchObject({
+				code: '22P02',
+				message: expect.stringContaining(
+					'NQL binding saved.dates: PostgreSQL did not replay the returned native array',
+				),
+			});
+			expect(
+				(
+					await pool.query(`SELECT (SELECT zone FROM ${scope}.audit) AS zone,
+						(SELECT count(*)::integer FROM ${scope}.copied) AS copied`)
+				).rows,
+			).toStrictEqual([{ zone: 'old', copied: 0 }]);
+			// The same abbreviation, read back in the zone that wrote it.
+			for (const zone of ['America/Chicago', 'UTC']) {
+				await pool.query(`SET TimeZone = '${zone}'; TRUNCATE ${scope}.copied`);
+				expect(await copy(zone)).toStrictEqual([{ id: 1 }]);
+				expect(
+					(
+						await pool.query(`SELECT pg_catalog.array_send(s.dates) = pg_catalog.array_send(c.dates) AS equal
+							FROM ${scope}.source s JOIN ${scope}.copied c USING (id)`)
+					).rows,
+				).toStrictEqual([{ equal: true }]);
+			}
+		} finally {
+			await pool.query(
+				`RESET datestyle; RESET TimeZone; DROP SCHEMA IF EXISTS ${scope} CASCADE`,
+			);
+			await pool.end();
+		}
+	});
 
 	it('rejects a text-equal array that resolves to a different relation identity (#1641)', async () => {
 		const pool = new Pool({
@@ -580,6 +648,7 @@ insert into copied from saved | select id`.all(),
 				const receipts: unknown[] = [];
 				const mutationIntents: unknown[] = [];
 				const mutationCounts: unknown[] = [];
+				const consumed: unknown[] = [];
 				const hooks = createHookManager()
 					.observeAfterQuery((context, rows) => {
 						if (context.table === 'source')
@@ -597,6 +666,8 @@ insert into copied from saved | select id`.all(),
 						}
 					})
 					.afterMutation((context, rows) => {
+						if (context.table === 'copied')
+							consumed.push([context.sql, context.parameters]);
 						if (context.table === 'source') {
 							receipts.push(['after', context.sql, context.parameters, rows]);
 							mutationIntents.push(context.intent);
@@ -649,6 +720,21 @@ insert into copied from saved | select id`;
 					expect(receipts).toStrictEqual([
 						['observe', submitted[0], parameters, expected],
 						['after', submitted[0], parameters, expected],
+					]);
+					const copies = (sent.mock.calls as readonly unknown[][])
+						.map(([query]) => query as { text: string; values: unknown[] })
+						.filter(
+							(query) =>
+								submittedSql(query)?.includes(`INSERT INTO ${scope}.copied`) ===
+								true,
+						);
+					expect(consumed).toStrictEqual(
+						copies.map(({ text, values }) => [text, values]),
+					);
+					expect(copies).toHaveLength(1);
+					expect(copies[0]?.values).toHaveLength(1);
+					expect(boundRows(copies[0]?.values[0])).toMatchObject([
+						{ c0: '1', c1: producer === 'snapshot' ? 'old' : 'touched' },
 					]);
 					expect(completed.filter((tag) => tag === 'SELECT 1')).toStrictEqual([
 						'SELECT 1',
@@ -1188,8 +1274,13 @@ saved | select id`.all(),
 				source: { id, tags, side },
 				copied: { id, tags },
 			});
+			const writes: unknown[] = [];
+			const hooks = createHookManager().observeAfterMutation(({ sql }) => {
+				writes.push(sql);
+			});
 			const db = createOrm({
 				schema: model,
+				hooks,
 				adapter: createPgAdapter(pool, {
 					model: model.model,
 					schemaName: scope,
@@ -1218,6 +1309,9 @@ insert into copied from saved | select id`.all();
 						),
 						expect.stringContaining(`INSERT INTO ${scope}.copied`),
 					],
+				);
+				expect(writes).toStrictEqual(
+					[2, 3].map((index) => parse.mock.calls[index]?.[0].text),
 				);
 				expect(
 					(await pool.query(`SELECT side::text FROM ${scope}.source`)).rows,
@@ -1600,7 +1694,7 @@ saved | where scalar is null | select id`.all(),
 		{ format: 'text', binary: false },
 		{ format: 'binary', binary: true },
 	])(
-		'replays a JSON null that a configured decoder gives as null or undefined on a $format pool (#1633)',
+		'stores what PostgreSQL returned, whatever a configured decoder gives, on a $format pool (#1633)',
 		async ({ format, binary }) => {
 			const selected = vi.fn();
 			const options: NonNullable<ConstructorParameters<typeof Pool>[0]> & {
@@ -1711,12 +1805,24 @@ insert into copied from saved | select id`.all();
 					{
 						id: 1,
 						scalar: 'null',
-						plain: '{"empty": true}',
+						plain: 'null',
 						padded: true,
+						note: 'null',
+					},
+					{
+						id: 2,
+						scalar: '{"redacted": true}',
+						plain: '{"redacted": true}',
+						padded: null,
+						note: 'kept',
+					},
+					{
+						id: 3,
+						scalar: '{"hidden": true}',
+						plain: '{"hidden": true}',
+						padded: null,
 						note: null,
 					},
-					{ id: 2, scalar: null, plain: null, padded: null, note: 'kept' },
-					{ id: 3, scalar: null, plain: null, padded: null, note: null },
 					{ id: 4, scalar: null, plain: null, padded: null, note: null },
 				]);
 			} finally {
@@ -1970,9 +2076,12 @@ saved | select id`.all();
 				expect(parse.mock.calls.map(([message]) => message.text)).toStrictEqual(
 					[
 						`UPDATE ${scope}.source SET label = $1 WHERE source.id = $2 RETURNING source.id AS id`,
-						'WITH saved(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) SELECT saved.id FROM saved',
+						'WITH saved(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer)) SELECT saved.id FROM saved',
 					],
 				);
+				expect(
+					bind.mock.calls.map(([message]) => message?.values),
+				).toStrictEqual([['touched', 1], ['[{"c0":"1"}]']]);
 				expect(parser).not.toHaveBeenCalled();
 				expect(
 					submitted.mock.calls.some(
@@ -2532,7 +2641,7 @@ insert into copied from saved | select id`;
 		},
 	);
 
-	it('keeps native array bindings within the existing parameter budget', async () => {
+	it('sends 20 000 native arrays in one parameter and reads them with one decoder', async () => {
 		const pool = new Pool({
 			connectionString: process.env.DATABASE_URL,
 			max: 1,
@@ -2543,7 +2652,7 @@ insert into copied from saved | select id`;
 			await pool.query(`CREATE SCHEMA ${scope};
 				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, label text, tags text[]);
 				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, tags text[]);
-				INSERT INTO ${scope}.source SELECT id, 'old', '[0:0]={a}' FROM generate_series(1, 16000) id`);
+				INSERT INTO ${scope}.source SELECT id, 'old', '[0:0]={a}' FROM generate_series(1, 20000) id`);
 			const id = { type: 'integer', primaryKey: true } as const;
 			const tags = { type: 'text', dbType: 'text[]' } as const;
 			const model = schema({
@@ -2576,36 +2685,44 @@ insert into copied from saved | select id`.all();
 					config.values,
 				);
 				return plan.rows.filter((row) =>
-					row['QUERY PLAN'].includes('Function Scan on jsonb_to_record'),
+					row['QUERY PLAN'].includes('Function Scan on json_to_recordset'),
 				).length;
 			};
 			await copy(2);
 			const twoRows = configFor();
-			expect(twoRows.values).toHaveLength(4);
-			const twoRowDecoders = await arrayDecoders(twoRows);
+			expect(twoRows.values).toHaveLength(1);
+			expect(await arrayDecoders(twoRows)).toBe(1);
 			await pool.query(`TRUNCATE ${scope}.copied`);
 			sent.mockClear();
+			// 32 000 values, then more.
 			await copy(16000);
+			expect(await arrayDecoders(configFor())).toBe(1);
+			await pool.query(`TRUNCATE ${scope}.copied`);
+			sent.mockClear();
+			await copy(20000);
 			const config = configFor();
-			expect(config.values).toHaveLength(32000);
-			const { values } = config;
-			for (const id of [1, 2]) {
-				const cell = values.findIndex(
-					(value, index) => index % 2 === 0 && value === id,
-				);
-				expect(cell).toBeGreaterThanOrEqual(0);
-				expect(values[cell + 1]).toBe(
-					'["WzA6MF09e2F9","AAAAAQAAA/EAAAAZAAAAAQAAAAAAAAAZAAAAAQAAAAAAAAABYQ==","UTF8"]',
-				);
+			expect(config.values).toHaveLength(1);
+			const sentRows = boundRows(config.values[0]);
+			expect(sentRows).toHaveLength(20000);
+			for (const id of ['1', '20000']) {
+				expect(sentRows.find((row) => row.c0 === id)).toStrictEqual({
+					c0: id,
+					c1: [
+						'WzA6MF09e2F9',
+						'AAAAAQAAA/EAAAAZAAAAAQAAAAAAAAAZAAAAAQAAAAAAAAABYQ==',
+						'UTF8',
+					],
+				});
 			}
+			expect(config.text).toBe(twoRows.text);
 			expect(config.text.match(/pg_catalog\.convert_from/g)).toHaveLength(1);
-			expect(await arrayDecoders(config)).toBeLessThanOrEqual(twoRowDecoders);
+			expect(await arrayDecoders(config)).toBe(1);
 			expect(
 				(
 					await pool.query(`SELECT count(*)::integer AS rows,
 						bool_and(tags::text IS NOT DISTINCT FROM '[0:0]={a}') AS all_tags FROM ${scope}.copied`)
 				).rows,
-			).toStrictEqual([{ rows: 16000, all_tags: true }]);
+			).toStrictEqual([{ rows: 20000, all_tags: true }]);
 		} finally {
 			sent?.mockRestore();
 			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
@@ -3158,37 +3275,36 @@ insert into copied from saved | select id, tags`;
 			expect((await stored()).rows).toStrictEqual([]);
 			expect((await source()).rows).toStrictEqual([{ label: 'old' }]);
 			const proof =
-				"CAST(pg_catalog.jsonb_extract_path_text(nql_binding_replayed.cell_proofs, 'cell_1') AS pg_catalog.jsonb)";
-			const cell = 'nql_binding_replayed.cell_1';
+				"CAST(pg_catalog.jsonb_extract_path_text(nql_binding_replayed.cell_proofs, 'c1') AS pg_catalog.jsonb)";
+			const cell = 'nql_binding_replayed.c1';
 			const producerText = `pg_catalog.jsonb_extract_path_text(${proof}, '0')`;
 			const producerEncoding = `pg_catalog.jsonb_extract_path_text(${proof}, '2')`;
 			const binary = `pg_catalog.decode(pg_catalog.jsonb_extract_path_text(${proof}, '1'), 'base64')`;
 			const textBytes = `pg_catalog.decode(${producerText}, 'base64')`;
 			const reboundSql = [
 				'WITH __dbsp_write_source_1(id, tags) AS (SELECT NULL::integer AS id, NULL::text[] AS tags WHERE false UNION ALL',
-				`SELECT nql_binding_replayed.cell_0, CASE WHEN ${producerText} IS NULL AND ${cell} IS NULL OR pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) ${producerEncoding} THEN`,
+				`SELECT nql_binding_replayed.c0, CASE WHEN ${producerText} IS NULL AND ${cell} IS NULL OR pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) ${producerEncoding} THEN`,
 				`CASE WHEN CAST(pg_catalog.pg_typeof(${cell}) AS pg_catalog.oid) OPERATOR(pg_catalog.=) '1009'::pg_catalog.oid`,
 				`AND pg_catalog.record_send(ROW(${cell})) OPERATOR(pg_catalog.=) ${binary} THEN ${cell}`,
 				`WHEN CAST(pg_catalog.concat('NQL binding saved.tags: PostgreSQL did not replay the returned native array; array_nulls=', pg_catalog.current_setting('array_nulls'), '; bytes=', pg_catalog.octet_length(${textBytes})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 THEN ${cell} END`,
 				`WHEN CAST(pg_catalog.concat('NQL binding saved.tags: PostgreSQL client encoding differs from the producer; producer=', ${producerEncoding}, ', consumer=', pg_catalog.current_setting('client_encoding')) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 THEN ${cell} END`,
-				'FROM (WITH nql_binding_input(cell_0, cell_1) AS (VALUES (CAST($1 AS integer), CAST($2 AS pg_catalog.text)))',
-				"SELECT nql_binding_input.cell_0 AS cell_0, (SELECT typed_array.cell FROM pg_catalog.jsonb_to_record(pg_catalog.jsonb_build_object('cell', pg_catalog.convert_from(pg_catalog.decode(pg_catalog.jsonb_extract_path_text(CAST(nql_binding_input.cell_1 AS pg_catalog.jsonb), '0'), 'base64'), 'UTF8'))) AS typed_array(cell text[])) AS cell_1, pg_catalog.jsonb_object(ARRAY['cell_1'], ARRAY[nql_binding_input.cell_1]) AS cell_proofs FROM nql_binding_input OFFSET 0) AS nql_binding_replayed)",
+				"FROM (SELECT nql_binding_input.c0 AS c0, (SELECT typed_array.cell FROM pg_catalog.jsonb_to_record(pg_catalog.jsonb_build_object('cell', pg_catalog.convert_from(pg_catalog.decode(pg_catalog.jsonb_extract_path_text(CAST(nql_binding_input.c1 AS pg_catalog.jsonb), '0'), 'base64'), 'UTF8'))) AS typed_array(cell text[])) AS c1, pg_catalog.jsonb_object(ARRAY['c1'], ARRAY[nql_binding_input.c1]) AS cell_proofs FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer, c1 pg_catalog.text) OFFSET 0) AS nql_binding_replayed)",
 				'INSERT INTO array_guard_1338_nql_binding.copied (id, tags)',
 				'SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.tags AS tags FROM __dbsp_write_source_1',
 				'RETURNING copied.id AS id, copied.tags AS tags',
 			].join(' ');
 			const rebound =
-				'["WzA6Ml09e2EsTlVMTCwiTlVMTCJ9","AAAAAQAAA/EAAAAlAAAAAQAAAAEAAAAZAAAAAwAAAAAAAAABYf////8AAAAETlVMTA==","UTF8"]';
+				'[{"c0":"1","c1":["WzA6Ml09e2EsTlVMTCwiTlVMTCJ9","AAAAAQAAA/EAAAAlAAAAAQAAAAEAAAAZAAAAAwAAAAAAAAABYf////8AAAAETlVMTA==","UTF8"]}]';
 			expect(
 				statementCalls(sends.mock.calls).filter(
 					(call: unknown[]) =>
 						typeof call[0] === 'string' && call[0].includes('saved'),
 				),
 			).toStrictEqual([
-				[reboundSql, [1, rebound]],
-				[reboundSql, [1, rebound]],
-				[reboundSql, [1, rebound]],
-				[reboundSql, [1, rebound]],
+				[reboundSql, [rebound]],
+				[reboundSql, [rebound]],
+				[reboundSql, [rebound]],
+				[reboundSql, [rebound]],
 			]);
 		} finally {
 			sends?.mockRestore();
@@ -3359,33 +3475,32 @@ saved | select id, boxes`;
 			expect(
 				sends.mock.calls.flatMap(([query, values]: readonly unknown[]) => {
 					if (!submittedSql(query)?.startsWith('WITH saved(')) return [];
-					const [key, proof] = (
+					const sentValues = (
 						typeof query === 'string'
 							? values
 							: (query as { values?: unknown }).values
-					) as [number, string];
-					const [text, binary, encoding] = JSON.parse(proof) as [
-						string,
-						string,
-						string,
-					];
-					expect(typeof binary).toBe('string');
-					expect(encoding).toBe('UTF8');
-					return [[key, text]];
+					) as unknown[];
+					expect(sentValues).toHaveLength(1);
+					return boundRows(sentValues[0]).map(({ c0, c1 }) => {
+						const [text, binary, encoding] = c1 as string[];
+						expect(typeof binary).toBe('string');
+						expect(encoding).toBe('UTF8');
+						return [c0, text];
+					});
 				}),
 			).toStrictEqual([
-				[1, 'WzA6MF1bLTI6MF09e3tOVUxMLCJOVUxMIixhfX0='],
-				[1, 'WzA6MF1bLTI6MF09e3tOVUxMLCJOVUxMIixhfX0='],
-				[1, 'WzA6MV09eygxLDEpLCgwLDApO05VTEx9'],
-				[1, 'WzA6MV09eygxLDEpLCgwLDApO05VTEx9'],
-				[1, 'WzA6MF1bLTI6MF09e3tOVUxMLCJOVUxMIixhfX0='],
-				[1, 'WzA6MF1bLTI6MF09e3tOVUxMLCJOVUxMIixhfX0='],
-				[1, 'WzA6MV09eygxLDEpLCgwLDApO05VTEx9'],
-				[1, 'WzA6MV09eygxLDEpLCgwLDApO05VTEx9'],
-				[1, 'WzA6MF1bLTI6MF09e3siTlVMTCIsTlVMTHgseC1OVUxMfX0='],
-				[1, 'WzA6MF1bLTI6MF09e3siTlVMTCIsTlVMTHgseC1OVUxMfX0='],
-				[1, 'WzA6MF09eygxLDEpLCgwLDApfQ=='],
-				[1, 'WzA6MF09eygxLDEpLCgwLDApfQ=='],
+				['1', 'WzA6MF1bLTI6MF09e3tOVUxMLCJOVUxMIixhfX0='],
+				['1', 'WzA6MF1bLTI6MF09e3tOVUxMLCJOVUxMIixhfX0='],
+				['1', 'WzA6MV09eygxLDEpLCgwLDApO05VTEx9'],
+				['1', 'WzA6MV09eygxLDEpLCgwLDApO05VTEx9'],
+				['1', 'WzA6MF1bLTI6MF09e3tOVUxMLCJOVUxMIixhfX0='],
+				['1', 'WzA6MF1bLTI6MF09e3tOVUxMLCJOVUxMIixhfX0='],
+				['1', 'WzA6MV09eygxLDEpLCgwLDApO05VTEx9'],
+				['1', 'WzA6MV09eygxLDEpLCgwLDApO05VTEx9'],
+				['1', 'WzA6MF1bLTI6MF09e3siTlVMTCIsTlVMTHgseC1OVUxMfX0='],
+				['1', 'WzA6MF1bLTI6MF09e3siTlVMTCIsTlVMTHgseC1OVUxMfX0='],
+				['1', 'WzA6MF09eygxLDEpLCgwLDApfQ=='],
+				['1', 'WzA6MF09eygxLDEpLCgwLDApfQ=='],
 			]);
 			await expect(
 				db

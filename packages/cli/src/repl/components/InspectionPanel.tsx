@@ -8,23 +8,29 @@
  * Closed by: .close, Esc
  */
 
-import { Box, Text } from 'ink';
-import React from 'react';
+import { Box } from 'ink';
+import React, { useContext } from 'react';
 import type { PanelView } from '../engine/engine-types.js';
-import { ExecutionResultDisplay } from '../result-formatter.js';
+import { describeStep } from '../program-statements.js';
+import {
+	ExecutionResultDisplay,
+	ResultTableWidth,
+} from '../result-formatter.js';
 import type { ExecutionResult, QueryResult } from '../types.js';
 import {
+	MainSqlOutput,
 	ParseTreeOutput,
 	PlanOutput,
 	SeparateQueriesOutput,
-	SqlOutput,
 } from './OutputDisplay.js';
+import { Text } from './Text.js';
 
 interface InspectionPanelProps {
 	view: PanelView;
 	queryResult: QueryResult | null;
 	executionResult: ExecutionResult | null;
 	execMode: boolean;
+	sqlite?: boolean;
 	onViewChange: (view: PanelView) => void;
 }
 
@@ -75,21 +81,23 @@ function PanelContent({
 	queryResult,
 	executionResult,
 	execMode,
+	sqlite,
 }: InspectionPanelProps) {
 	if (!queryResult && !executionResult) {
 		return <Text color="gray">No query result to inspect.</Text>;
 	}
+	const preview = sqlite && queryResult?.sequence !== undefined;
+	const previewLabel = preview && (
+		<Text color="gray">Preview SQL and parameters</Text>
+	);
 
 	switch (view) {
 		case 'sql': {
 			if (!queryResult) return <Text color="gray">No SQL available.</Text>;
 			return (
 				<Box flexDirection="column">
-					<SqlOutput
-						sql={queryResult.sql}
-						params={queryResult.params}
-						label="Main SQL:"
-					/>
+					{previewLabel}
+					<MainSqlOutput result={queryResult} label="Main SQL:" />
 					{queryResult.separateQueries &&
 						queryResult.separateQueries.length > 0 && (
 							<SeparateQueriesOutput queries={queryResult.separateQueries} />
@@ -121,6 +129,22 @@ function PanelContent({
 		case 'params': {
 			if (!queryResult)
 				return <Text color="gray">No parameters available.</Text>;
+			const sequence = preview ? queryResult.sequence : undefined;
+			if (sequence !== undefined) {
+				return (
+					<Box flexDirection="column">
+						{previewLabel}
+						{sequence.map(({ params }, index) => {
+							const step = describeStep(sequence, index);
+							return (
+								<Text key={step}>
+									{step}: {JSON.stringify(params)}
+								</Text>
+							);
+						})}
+					</Box>
+				);
+			}
 			const params = queryResult.params;
 			if (params.length === 0) {
 				return <Text color="gray">No parameters (static query).</Text>;
@@ -143,11 +167,8 @@ function PanelContent({
 				<Box flexDirection="column">
 					{queryResult && (
 						<>
-							<SqlOutput
-								sql={queryResult.sql}
-								params={queryResult.params}
-								label="Main SQL:"
-							/>
+							{previewLabel}
+							<MainSqlOutput result={queryResult} label="Main SQL:" />
 							{queryResult.separateQueries &&
 								queryResult.separateQueries.length > 0 && (
 									<SeparateQueriesOutput
@@ -172,6 +193,10 @@ function PanelContent({
 }
 
 export function InspectionPanel(props: InspectionPanelProps) {
+	const tableWidth = useContext(ResultTableWidth);
+	// The border and padding take two columns on each side.
+	const contentWidth =
+		tableWidth === undefined ? undefined : Math.max(1, tableWidth - 4);
 	return (
 		<Box
 			flexDirection="column"
@@ -182,7 +207,9 @@ export function InspectionPanel(props: InspectionPanelProps) {
 		>
 			<TabBar activeView={props.view} execMode={props.execMode} />
 			<Box flexDirection="column" marginTop={1}>
-				<PanelContent {...props} />
+				<ResultTableWidth value={contentWidth}>
+					<PanelContent {...props} />
+				</ResultTableWidth>
 			</Box>
 		</Box>
 	);

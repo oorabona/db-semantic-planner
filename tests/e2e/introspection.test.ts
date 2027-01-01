@@ -1,3 +1,4 @@
+import type { TableIR } from '@dbsp/types';
 /**
  * Introspection E2E Tests
  *
@@ -29,6 +30,8 @@ import {
 	it,
 	vi,
 } from 'vitest';
+import { informationSchemaModelOf } from '../../packages/adapter-pgsql/src/introspection.js';
+import { createPgAdapter as createSourcePgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
 	closeTestDb,
 	createBlogSchema,
@@ -56,7 +59,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		await closeTestDb();
 	});
 
-	it('includes visible zero-column tables and keeps the existing column descriptor visibility', async () => {
+	it('includes visible zero-column tables, and every column of a table the role may use', async () => {
 		const pool = await getTestPool();
 		const client = await pool.connect();
 		try {
@@ -88,19 +91,35 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				SET LOCAL ROLE zero_column_reader;
 			`);
 			const adapter = createPgAdapter(client, { borrowedClient: true });
-			const catalog = await adapter.introspect({
-				schema: 'zero_column_visibility',
-			});
-			expect(
-				[...catalog.tables].map(([name, table]) => [
+			const columnsOf = (model: { tables: ReadonlyMap<string, TableIR> }) =>
+				[...model.tables].map(([name, table]) => [
 					name,
 					table.columns.map((column) => column.name),
-				]),
+				]);
+			expect(
+				columnsOf(
+					await adapter.introspect({ schema: 'zero_column_visibility' }),
+				),
 			).toEqual([
 				['view_with_column', ['permitted']],
 				['visible_column', ['permitted']],
 				['visible_dropped', []],
 				['visible_empty', []],
+			]);
+			const catalog = await adapter.introspect({
+				schema: 'zero_column_visibility',
+				allColumns: true,
+			});
+			expect(columnsOf(catalog)).toEqual([
+				['view_with_column', ['permitted']],
+				['visible_column', ['permitted', 'hidden']],
+				['visible_dropped', []],
+				['visible_empty', []],
+			]);
+			expect(
+				catalog.warnings.filter((warning) => warning.includes('cannot select')),
+			).toEqual([
+				'Table "visible_column" has columns this role cannot select: "hidden"',
 			]);
 			const filtered = await adapter.introspect({
 				schema: 'zero_column_visibility',
@@ -108,6 +127,212 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				exclude: ['visible_dropped'],
 			});
 			expect([...filtered.tables.keys()]).toEqual(['visible_empty']);
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
+	it('reads keys and columns a role with partial privileges cannot select (#1740)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE SCHEMA partial_privileges;
+				CREATE ROLE partial_reader;
+				CREATE TABLE partial_privileges.departments (id integer PRIMARY KEY, code integer);
+				CREATE TABLE partial_privileges.assignments (
+					employee_id integer, project_id integer, starts_on date,
+					PRIMARY KEY (starts_on, employee_id, project_id));
+				CREATE TABLE partial_privileges.parent (id integer PRIMARY KEY);
+				CREATE TABLE partial_privileges.child (id integer PRIMARY KEY, "parentId" integer,
+					parent_id integer REFERENCES partial_privileges.parent);
+				CREATE TABLE partial_privileges.writers (id integer PRIMARY KEY,
+					note text DEFAULT 'unsigned', region integer);
+				CREATE TABLE partial_privileges."WorkItems" (a integer, b integer, PRIMARY KEY (a, b));
+				CREATE TABLE partial_privileges.kept (id integer PRIMARY KEY, secret text);
+				GRANT USAGE ON SCHEMA partial_privileges TO partial_reader;
+				GRANT SELECT ON partial_privileges.departments, partial_privileges.parent TO partial_reader;
+				GRANT SELECT (employee_id), INSERT (employee_id) ON partial_privileges.assignments TO partial_reader;
+				GRANT SELECT (id, "parentId") ON partial_privileges.child TO partial_reader;
+				GRANT INSERT (note) ON partial_privileges.writers TO partial_reader;
+				GRANT SELECT (a), INSERT (a) ON partial_privileges."WorkItems" TO partial_reader;
+				GRANT SELECT (id), INSERT (id) ON partial_privileges.kept TO partial_reader;
+				DO $$
+				BEGIN
+					IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+						GRANT USAGE ON SCHEMA dbsp_meta TO partial_reader;
+						GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO partial_reader;
+					END IF;
+				END $$;
+				SET LOCAL ROLE partial_reader;
+			`);
+			// The source adapter, so that its model carries the view this module reads.
+			const model = await createSourcePgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: 'partial_privileges', allColumns: true });
+			expect(
+				[...model.tables].map(([name, table]) => ({
+					name,
+					columns: table.columns.map((column) => column.name),
+					primaryKey: table.primaryKey,
+					primaryKeyName: table.primaryKeyName,
+					foreignKeys: table.foreignKeys.map(({ columns, references }) => ({
+						columns,
+						references: references.columns,
+					})),
+				})),
+			).toEqual([
+				{
+					name: 'WorkItems',
+					columns: ['a', 'b'],
+					primaryKey: ['a', 'b'],
+					primaryKeyName: 'WorkItems_pkey',
+					foreignKeys: [],
+				},
+				{
+					name: 'assignments',
+					columns: ['employee_id', 'project_id', 'starts_on'],
+					primaryKey: ['starts_on', 'employee_id', 'project_id'],
+					primaryKeyName: 'assignments_pkey',
+					foreignKeys: [],
+				},
+				{
+					name: 'child',
+					columns: ['id', 'parentId', 'parent_id'],
+					primaryKey: 'id',
+					primaryKeyName: 'child_pkey',
+					foreignKeys: [{ columns: ['parent_id'], references: ['id'] }],
+				},
+				{
+					name: 'departments',
+					columns: ['id', 'code'],
+					primaryKey: 'id',
+					primaryKeyName: 'departments_pkey',
+					foreignKeys: [],
+				},
+				{
+					name: 'kept',
+					columns: ['id', 'secret'],
+					primaryKey: 'id',
+					primaryKeyName: 'kept_pkey',
+					foreignKeys: [],
+				},
+				{
+					name: 'parent',
+					columns: ['id'],
+					primaryKey: 'id',
+					primaryKeyName: 'parent_pkey',
+					foreignKeys: [],
+				},
+				{
+					name: 'writers',
+					columns: ['id', 'note', 'region'],
+					primaryKey: 'id',
+					primaryKeyName: 'writers_pkey',
+					foreignKeys: [],
+				},
+			]);
+			expect(
+				model.tables
+					.get('writers')
+					?.columns.find((column) => column.name === 'note')?.default,
+			).toEqual({ sql: "'unsigned'::text" });
+			expect(model.warnings).toEqual([
+				'Table "WorkItems" has columns this role cannot select: "b"',
+				'Table "assignments" has columns this role cannot select: "project_id", "starts_on"',
+				'Table "child" has columns this role cannot select: "parent_id"',
+				'Table "kept" has columns this role cannot select: "secret"',
+				'Table "writers" has columns this role cannot select: "id", "note", "region"',
+			]);
+			// Convergence reads the tables as information_schema shows them to the role.
+			const view = (table: string) => {
+				const read = informationSchemaModelOf(model).tables.get(table);
+				const key = read?.primaryKey;
+				return {
+					columns: read?.columns.map((column) => column.name),
+					primaryKey: key === undefined ? [] : [key].flat(),
+				};
+			};
+			const shown = await client.query<{
+				table_name: string;
+				column_name: string;
+			}>(`SELECT table_name, column_name FROM information_schema.columns
+				WHERE table_schema = 'partial_privileges' ORDER BY table_name, ordinal_position`);
+			const keys = await client.query<{
+				table_name: string;
+				column_name: string;
+			}>(`SELECT constraints.table_name, usage.column_name
+				FROM information_schema.table_constraints constraints
+				JOIN information_schema.key_column_usage usage
+					USING (constraint_schema, constraint_name, table_name)
+				WHERE constraints.table_schema = 'partial_privileges'
+					AND constraints.constraint_type = 'PRIMARY KEY'
+				ORDER BY constraints.table_name, usage.ordinal_position`);
+			const information = Object.fromEntries(
+				[...model.tables.keys()].map((table) => [
+					table,
+					{
+						columns: shown.rows
+							.filter((row) => row.table_name === table)
+							.map((row) => row.column_name),
+						primaryKey: keys.rows
+							.filter((row) => row.table_name === table)
+							.map((row) => row.column_name),
+					},
+				]),
+			);
+			expect(
+				Object.fromEntries(
+					[...model.tables.keys()].map((table) => [table, view(table)]),
+				),
+			).toEqual(information);
+			expect(information).toEqual({
+				WorkItems: { columns: ['a'], primaryKey: ['a'] },
+				assignments: { columns: ['employee_id'], primaryKey: ['employee_id'] },
+				child: { columns: ['id', 'parentId'], primaryKey: [] },
+				departments: { columns: ['id', 'code'], primaryKey: [] },
+				kept: { columns: ['id'], primaryKey: ['id'] },
+				parent: { columns: ['id'], primaryKey: [] },
+				writers: { columns: ['note'], primaryKey: [] },
+			});
+			// A model that runs queries gives no key that it cannot read whole (#2162),
+			// and keeps a key it reads whole beside a column it cannot.
+			const runtime = await createSourcePgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: 'partial_privileges' });
+			const declined = await createSourcePgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: 'partial_privileges', allColumns: false });
+			const shape = (read: typeof runtime) =>
+				Object.fromEntries(
+					[...read.tables].map(([name, table]) => [
+						name,
+						{
+							columns: table.columns.map((column) => column.name),
+							primaryKey: table.primaryKey,
+						},
+					]),
+				);
+			expect(shape(declined)).toEqual(shape(runtime));
+			expect(declined.warnings).toEqual(runtime.warnings);
+			expect(shape(runtime)).toEqual({
+				WorkItems: { columns: ['a'], primaryKey: undefined },
+				assignments: { columns: ['employee_id'], primaryKey: undefined },
+				child: { columns: ['id', 'parentId'], primaryKey: undefined },
+				departments: { columns: ['id', 'code'], primaryKey: undefined },
+				kept: { columns: ['id'], primaryKey: 'id' },
+				parent: { columns: ['id'], primaryKey: undefined },
+				writers: { columns: ['note'], primaryKey: undefined },
+			});
+			expect(runtime.warnings).toEqual([
+				'Table "WorkItems" has a primary key that this role cannot read whole, so the schema gives it none',
+				'Table "assignments" has a primary key that this role cannot read whole, so the schema gives it none',
+				'Table "child" has a primary key that this role cannot read whole, so the schema gives it none',
+				'Table "departments" has a primary key that this role cannot read whole, so the schema gives it none',
+				'Table "parent" has a primary key that this role cannot read whole, so the schema gives it none',
+				'Table "writers" has a primary key that this role cannot read whole, so the schema gives it none',
+			]);
 		} finally {
 			await client.query('ROLLBACK');
 			client.release();
@@ -148,6 +373,70 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		}
 	});
 
+	it('reads the roles of a policy, and none for a policy of every role', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE ROLE z_introspected; CREATE ROLE a_introspected;
+				CREATE SCHEMA introspection_roles;
+				CREATE TABLE introspection_roles.employees (id integer);
+				CREATE POLICY open_to_all ON introspection_roles.employees;
+				CREATE POLICY restricted ON introspection_roles.employees
+					TO z_introspected, a_introspected;
+			`);
+			const { model } = await getSchemaFromDb(
+				createPgAdapter(client, { borrowedClient: true }),
+				{ schema: 'introspection_roles' },
+			);
+			expect(model.getTable('employees')?.policies).toEqual([
+				{ name: 'open_to_all', command: 'ALL' },
+				{
+					name: 'restricted',
+					command: 'ALL',
+					roles: ['a_introspected', 'z_introspected'],
+				},
+			]);
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
+	it('refuses the roles of a policy that the client does not read as an array', async () => {
+		const client = await (await getTestPool()).connect();
+		const send = client.query.bind(client) as (
+			...args: unknown[]
+		) => Promise<{ rows: Record<string, unknown>[] }>;
+		const query = vi.spyOn(client, 'query').mockImplementation((async (
+			...args: unknown[]
+		) => {
+			const result = await send(...args);
+			for (const row of result.rows ?? [])
+				if ('policy_name' in row) row.roles = '{app_user}';
+			return result;
+		}) as never);
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE SCHEMA introspection_roles;
+				CREATE TABLE introspection_roles.employees (id integer);
+				CREATE POLICY readers ON introspection_roles.employees;
+			`);
+			await expect(
+				createPgAdapter(client, { borrowedClient: true }).introspect({
+					schema: 'introspection_roles',
+				}),
+			).rejects.toThrow(
+				'Cannot read the roles of policy "readers" on table "employees": the pool does not parse text[] as an array.',
+			);
+		} finally {
+			query.mockRestore();
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
 	it('describes the indexes of a schema once, not once per relation (#1952)', async () => {
 		const pool = await getTestPool();
 		const client = await pool.connect();
@@ -163,6 +452,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					 CREATE INDEX employees_${i}_open ON index_description_cost.employees_${i} (name) WHERE status = 'open'`,
 				);
 			}
+			// A temporary table hides the catalogue of the same name from a bare name.
+			await client.query(
+				'CREATE TEMP TABLE pg_index (LIKE pg_catalog.pg_index) ON COMMIT DROP',
+			);
 			query.mockClear();
 			const model = await createPgAdapter(client, {
 				borrowedClient: true,
@@ -195,7 +488,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const loops: number[] = [];
 			const visit = (node: Record<string, unknown>) => {
 				const groupKey = node['Group Key'] as string[] | undefined;
-				if (groupKey?.some((key) => /^i(_\d+)?\.oid$/.test(key)))
+				if (
+					groupKey?.some((key) => /^i(_\d+)?\.oid$/.test(key)) ||
+					node['CTE Name'] === 'described'
+				)
 					loops.push(node['Actual Loops'] as number);
 				for (const child of (node.Plans ?? []) as Record<string, unknown>[])
 					visit(child);
@@ -321,11 +617,11 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					).filter(
 						(statement) =>
 							statement.includes('FOREIGN KEY') ||
-							statement.includes('"pk_child"'),
+							statement.includes('"child_pkey"'),
 					),
 				).toEqual([
-					`CREATE TABLE "${scope}"."child" (\n  "id" INT4 NOT NULL,\n  "parent_id" INT4,\n  CONSTRAINT "pk_child" PRIMARY KEY ("id")\n);`,
-					`ALTER TABLE "${scope}"."child" ADD CONSTRAINT "fk_child_parent_id" FOREIGN KEY ("parent_id") REFERENCES "${scope}"."parent" ("id");`,
+					`CREATE TABLE "${scope}"."child" (\n  "id" INT4 NOT NULL,\n  "parent_id" INT4,\n  CONSTRAINT "child_pkey" PRIMARY KEY ("id")\n);`,
+					`ALTER TABLE "${scope}"."child" ADD CONSTRAINT "pk_child" FOREIGN KEY ("parent_id") REFERENCES "${scope}"."parent" ("id");`,
 				]);
 			} finally {
 				await dropSchema(scope);

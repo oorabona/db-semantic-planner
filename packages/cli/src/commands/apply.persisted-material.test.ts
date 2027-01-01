@@ -96,8 +96,18 @@ vi.mock('@dbsp/core/internal', async (importOriginal) => {
 	};
 });
 
+vi.mock('../utils/db-utils.js', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('../utils/db-utils.js')>();
+	return {
+		...actual,
+		createDbConnection: vi.fn(async () => ({
+			pool: { end: vi.fn(async () => undefined) },
+		})),
+	};
+});
+
 import { transitionPlanDigest } from '@dbsp/core/internal';
-import { formatApplyHuman, runApply } from './apply.js';
+import { applyCommand, formatApplyHuman, runApply } from './apply.js';
 
 const recordedAttemptExecutionId = 'dbsp.generator.execution.recorded-attempt';
 
@@ -418,5 +428,187 @@ describe('apply persisted generator material', () => {
 		} finally {
 			fixture.journalReadError = undefined;
 		}
+	});
+});
+
+describe('creations a replay skipped without comparing them (#1998)', () => {
+	it('AC7/lines: dbsp apply prints the lines, and lists the entries in result.unverified with --format json', async () => {
+		const previous = {
+			events: fixture.journal.events,
+			plan: fixture.journal.plan,
+			planDigest: fixture.journal.run.planDigest,
+		};
+		prepareReplayableGeneratorJournal();
+		const unverified = [
+			{ stepKey: 'generator:0', reason: 'record-without-digest' },
+			{ stepKey: 'generator:1', reason: 'plan-without-digest' },
+			{ stepKey: 'generator:2', reason: 'format-differs' },
+		];
+		executeGeneratorPlan.mockResolvedValue({
+			outcome: 'completed',
+			unverified,
+		});
+		const output = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+		const previousExitCode = process.exitCode;
+		const run = async (...format: string[]) => {
+			output.mockClear();
+			await applyCommand.parseAsync(
+				[
+					fixture.journal.run.runId,
+					'--db',
+					'postgres://must-not-connect',
+					'--plan-digest',
+					fixture.journal.run.planDigest,
+					...format,
+				],
+				{ from: 'user' },
+			);
+			return output.mock.calls.map((call) => String(call[0])).join('\n');
+		};
+		try {
+			expect(await run()).toBe(
+				[
+					`completed: ${fixture.journal.run.runId}`,
+					'step generator:0: not compared with the creation recorded at its address (no comparable creation record); its identity and catalogue checks passed',
+					'step generator:1: not compared with the creation recorded at its address (stored before creation records); its identity and catalogue checks passed',
+					'step generator:2: not compared with the creation recorded at its address (recorded by another dbsp release); its identity and catalogue checks passed',
+				].join('\n'),
+			);
+			expect(JSON.parse(await run('--format', 'json'))).toMatchObject({
+				outcome: 'completed',
+				result: {
+					outcome: 'completed',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+						{ stepKey: 'generator:1', reason: 'plan-without-digest' },
+						{ stepKey: 'generator:2', reason: 'format-differs' },
+					],
+				},
+			});
+
+			// A run that stops after the skip keeps its entries.
+			executeGeneratorPlan.mockResolvedValue({
+				outcome: 'partially-applied',
+				detail: 'step generator:1 failed',
+				completedStepKeys: ['generator:0'],
+				notStartedStepKeys: ['generator:1'],
+				unverified: [
+					{ stepKey: 'generator:0', reason: 'record-without-digest' },
+				],
+			});
+			expect(await run()).toBe(
+				[
+					`partially-applied: ${fixture.journal.run.runId}`,
+					'completed: generator:0',
+					'not started: generator:1',
+					'detail: step generator:1 failed',
+					'step generator:0: not compared with the creation recorded at its address (no comparable creation record); its identity and catalogue checks passed',
+				].join('\n'),
+			);
+			expect(JSON.parse(await run('--format', 'json'))).toMatchObject({
+				outcome: 'partially-applied',
+				result: {
+					outcome: 'partially-applied',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+					],
+				},
+			});
+		} finally {
+			process.exitCode = previousExitCode;
+			output.mockRestore();
+			executeGeneratorPlan.mockReset();
+			fixture.journal.events = previous.events;
+			fixture.journal.plan = previous.plan;
+			fixture.journal.run.planDigest = previous.planDigest;
+		}
+	});
+
+	it('AC7/lines: names each skipped creation with its reason, after the outcome line', () => {
+		expect(
+			formatApplyHuman({
+				outcome: 'completed',
+				runId: 'run-1',
+				result: {
+					outcome: 'completed',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+						{ stepKey: 'generator:1\nforged', reason: 'plan-without-digest' },
+						{ stepKey: 'generator:2', reason: 'format-differs' },
+					],
+				},
+			}),
+		).toBe(
+			[
+				'completed: run-1',
+				'step generator:0: not compared with the creation recorded at its address (no comparable creation record); its identity and catalogue checks passed',
+				'step generator:1\\nforged: not compared with the creation recorded at its address (stored before creation records); its identity and catalogue checks passed',
+				'step generator:2: not compared with the creation recorded at its address (recorded by another dbsp release); its identity and catalogue checks passed',
+			].join('\n'),
+		);
+	});
+
+	it('AC7/lines: prints them after the detail of a refusal that followed the skip', () => {
+		expect(
+			formatApplyHuman({
+				outcome: 'execution-failed',
+				runId: 'run-2',
+				result: {
+					outcome: 'execution-failed',
+					detail: 'refused',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+					],
+				},
+			}),
+		).toBe(
+			[
+				'execution-failed: run-2',
+				'detail: refused',
+				'step generator:0: not compared with the creation recorded at its address (no comparable creation record); its identity and catalogue checks passed',
+			].join('\n'),
+		);
+	});
+
+	it('AC7/lines: prints them after the refusal document of a withheld authority that followed the skip', () => {
+		expect(
+			formatApplyHuman({
+				outcome: 'destructive-authority-refused',
+				runId: 'run-3',
+				result: {
+					outcome: 'destructive-authority-refused',
+					detail: 'refused',
+					unverified: [{ stepKey: 'generator:0', reason: 'format-differs' }],
+				},
+				refusal: {
+					address: {
+						engine: 'postgresql',
+						database: 'app',
+						schema: 'public',
+						kind: 'column',
+						name: 'b',
+						scope: 'schema',
+					},
+					refusal: {
+						code: 'ERR-01',
+						cause: 'a destructive step needs authority',
+						state: 'recorded-plan',
+						withheldAuthority: 'destructive declaration authority',
+						resolvingCommand: 'dbsp apply --accept <id>',
+					},
+				},
+			}),
+		).toBe(
+			[
+				'destructive-authority-refused: run-3',
+				'refusal: a destructive step needs authority',
+				'address: {"engine":"postgresql","database":"app","schema":"public","kind":"column","name":"b","scope":"schema"}',
+				'state: recorded-plan',
+				'withheld authority: destructive declaration authority',
+				'resolving command: dbsp apply --accept <id>',
+				'detail: refused',
+				'step generator:0: not compared with the creation recorded at its address (recorded by another dbsp release); its identity and catalogue checks passed',
+			].join('\n'),
+		);
 	});
 });

@@ -14,7 +14,6 @@ import {
 } from '@dbsp/types';
 import {
 	CAPTURED_ARRAY_SOURCE,
-	createNqlBindingRef,
 	explainUnsupportedNqlBindingIncludeHop,
 	FIELD_REF_INTENT_IDENTITY,
 	issueValue,
@@ -567,7 +566,7 @@ export function validateColumnForTable(
 	column: string,
 ): void {
 	if (table === undefined || column === '*') return;
-	if (isBindingTable(ctx, table)) {
+	if (!writtenRow(ctx, table) && isBindingTable(ctx, table)) {
 		const columns = bindingColumns(ctx, table);
 		if (columns === undefined) return;
 		if (!columns.some((c) => c === column)) {
@@ -579,7 +578,9 @@ export function validateColumnForTable(
 		}
 		return;
 	}
-	ctx.validator?.validateColumn(table, column);
+	if (writtenRow(ctx, table))
+		ctx.validator?.validatePhysicalColumn(table, column);
+	else ctx.validator?.validateColumn(table, column);
 }
 
 /**
@@ -614,6 +615,8 @@ function describeValueExpression(expr: NqlExpression): string {
 			return 'CASE expression';
 		case 'jsonAccess':
 			return 'JSON access expression';
+		case 'path':
+			return 'column';
 		default:
 			return `${expr.type} expression`;
 	}
@@ -670,8 +673,7 @@ export function negatedNumberLiteral(
 
 /**
  * Convert an expression to a plain value for use in intents: a literal, a
- * resolved named parameter, a range literal, or a path carried as a binding
- * reference (which only a `| bind` result resolves). Every
+ * resolved named parameter or a range literal. Every
  * other expression is refused — this function never builds an object that
  * the adapter would bind as data. Positions that compile an expression into
  * SQL lower it first (`expressionToOperand` in compile-select.ts).
@@ -698,27 +700,6 @@ export function expressionToValue(
 			return expr.value;
 		case 'null':
 			return null;
-		case 'path':
-			// Path in value context -> internal field reference for computed columns.
-			if (ctx) {
-				const field = expr.segments.join('.');
-				const isBindingReference =
-					expr.segments.length === 1 && isBindingTable(ctx, field);
-				if (isBindingReference) {
-					return createNqlBindingRef(field);
-				}
-				const sourceTable = ctx.currentFromTable;
-				const isVirtualBindingSource =
-					sourceTable !== undefined && isBindingTable(ctx, sourceTable);
-				if (isVirtualBindingSource) {
-					if (field.includes('.')) {
-						assertNoBindingRelationPath(ctx, sourceTable, field);
-					} else {
-						validateColumnForTable(ctx, sourceTable, field);
-					}
-				}
-			}
-			return createNqlBindingRef(expr.segments.join('.'));
 		case 'unary': {
 			// A negative number literal (-5) is a value; any other unary is an
 			// expression.
@@ -732,6 +713,7 @@ export function expressionToValue(
 			const ub = range.upperInclusive ? ']' : ')';
 			return `${lb}${range.lower},${range.upper}${ub}`;
 		}
+		case 'path':
 		case 'dateRange':
 		case 'function':
 		case 'binary':
@@ -762,6 +744,22 @@ export function expressionToValue(
 /**
  * Convert an expression to a SQL-like string representation.
  */
+/**
+ * Refuse an expression where the intent holds a column name only, naming the
+ * expression and the place (#2009).
+ */
+export function refuseExpressionIn(place: string, expr: NqlExpression): never {
+	const text = valueExpressionText(expr);
+	const kind = ['string', 'number', 'boolean', 'null'].includes(expr.type)
+		? 'constant'
+		: describeValueExpression(expr);
+	const written = `${/^(?!un(?:ary|i))[aeiou]/i.test(kind) ? 'an' : 'a'} ${kind}`;
+	throw new NqlSemanticException(
+		NqlErrorCodes.SEM_INVALID_SYNTAX,
+		`${place} takes a column, and ${text === undefined ? `this is ${written}` : `'${text}' is ${written}`}. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.`,
+	);
+}
+
 export function expressionToSql(expr: NqlExpression): string {
 	switch (expr.type) {
 		case 'namedParam':
@@ -830,29 +828,25 @@ export function expressionToRangeValue(expr: NqlExpression): string {
 }
 
 /**
- * Resolve a filter RHS value, producing FieldRef when inside an aliased relation filter.
- * Outside alias context, delegates to expressionToValue().
+ * Resolve a value a condition compares with: a name is a column of a row the
+ * condition can read, anything else is data.
  */
 export function resolveFilterValue(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	position?: ValuePosition,
 ): unknown {
-	// Only path expressions can produce FieldRef
 	if (expr.type === 'path') {
-		const written = nameInCondition(expr.segments, ctx);
-		if (written.settled || insideAlias(ctx)) {
-			const named = validateNamedField(ctx, written);
-			return issueValue(
-				{
-					kind: 'fieldRef',
-					column: named.name,
-					scope: named.row === 0 ? 'inner' : 'outer',
-					...rowFields(named),
-				} satisfies FieldRef,
-				FIELD_REF_INTENT_IDENTITY,
-			);
-		}
+		const named = validateNamedField(ctx, nameInCondition(expr.segments, ctx));
+		return issueValue(
+			{
+				kind: 'fieldRef',
+				column: named.name,
+				scope: named.row === 0 ? 'inner' : 'outer',
+				...rowFields(named),
+			} satisfies FieldRef,
+			FIELD_REF_INTENT_IDENTITY,
+		);
 	}
 	// Without an alias, a value is data (literals, branded refs, etc.)
 	if (!insideAlias(ctx)) return expressionToValue(expr, ctx, position);
@@ -908,6 +902,21 @@ export function isAggregateFunction(name: string): boolean {
 /** The nearest quantifier around the condition has an alias. */
 function insideAlias(ctx: CompilerContext): boolean {
 	return ctx.quantifiers?.at(-1)?.alias !== undefined;
+}
+
+/**
+ * The query a list reads: its only member is the name of one. In a quantifier
+ * with an alias, a name is a column.
+ */
+export function namedQueryInList(
+	values: readonly NqlExpression[],
+	ctx: CompilerContext,
+): string | undefined {
+	const only = values[0];
+	if (values.length !== 1 || only?.type !== 'path' || insideAlias(ctx))
+		return undefined;
+	const name = only.segments.join('.');
+	return ctx.namedQueries.has(name) ? name : undefined;
 }
 
 /** A name in a condition, without its alias, and the row it starts from. */
@@ -971,7 +980,7 @@ function validateNamedField(
 	ctx: CompilerContext,
 	named: ConditionName,
 ): ConditionName {
-	if (!ctx.quantifiers) {
+	if (!ctx.quantifiers && named.row === 0) {
 		validateWhereField(ctx, named.name);
 		return named;
 	}
@@ -1033,8 +1042,14 @@ export function validateWhereField(ctx: CompilerContext, field: string): void {
 	const table = ctx.currentFromTable;
 	if (table === undefined) return;
 	if (!isPath) validateColumnForTable(ctx, table, field);
-	else if (isBindingTable(ctx, table))
+	else if (!writtenRow(ctx, table) && isBindingTable(ctx, table))
 		assertNoBindingRelationPath(ctx, table, field);
+}
+
+/** `table` is the row that the current write writes, not a binding of its name. */
+/** Whether `table` names the row that the statement writes, not a binding. */
+export function writtenRow(ctx: CompilerContext, table: string): boolean {
+	return ctx.currentFromWritten === true && ctx.currentFromTable === table;
 }
 
 /**

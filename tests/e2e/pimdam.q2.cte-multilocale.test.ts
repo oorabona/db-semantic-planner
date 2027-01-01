@@ -1,7 +1,7 @@
 /**
- * Q2: Products with approved images in BOTH FR and EN (CTE Extraction)
+ * Q2: Products with approved images in BOTH FR and EN
  *
- * Tests CTE extraction when the same relation is accessed multiple times.
+ * Two conditions read the same relation.
  */
 
 import { and, createOrm, eq, exists } from '@dbsp/core';
@@ -16,7 +16,7 @@ import {
 	seedGlobexTenant,
 } from './testkit/index.js';
 
-describe('Q2: Products with approved FR AND EN images (CTE)', () => {
+describe('Q2: Products with approved FR AND EN images', () => {
 	beforeAll(async () => {
 		await dropPimdamSchema('acme');
 		await dropPimdamSchema('globex');
@@ -59,75 +59,20 @@ describe('Q2: Products with approved FR AND EN images (CTE)', () => {
 			)
 			.columns(['id', 'sku']);
 
-	describe('dump() analysis - CTE extraction', () => {
-		it('should trigger CTE extraction (images relation accessed twice)', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({ model: pimdamModel, adapter });
+	it('names no CTE in the plan, as the SQL has none (#2182)', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ model: pimdamModel, adapter });
 
-			const dump = buildQ2Query(orm, 'acme').dump();
+		const { plan, sql } = buildQ2Query(orm, 'acme').dump();
 
-			// CTE extraction should be triggered
-			expect(dump.plan!.ctes).toBeDefined();
-			expect(dump.plan!.ctes.length).toBeGreaterThanOrEqual(1);
-		});
-
-		it('should name CTE based on relation', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({ model: pimdamModel, adapter });
-
-			const dump = buildQ2Query(orm, 'acme').dump();
-
-			// CTE should be named cte_product_images or similar
-			const cteNames = dump.plan!.ctes.map((c) => c.name);
-			expect(
-				cteNames.some(
-					(name) =>
-						name.includes('images') ||
-						name.includes('product_images') ||
-						name.includes('productImages'),
-				),
-			).toBe(true);
-		});
-
-		it('should generate SQL with WITH clause', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({ model: pimdamModel, adapter });
-
-			const dump = buildQ2Query(orm, 'acme').dump();
-
-			// SQL should contain WITH clause
-			// Note: pgsql-adapter compiles multi-EXISTS as flat WHERE conditions,
-			// not CTEs. CTE extraction is a future enhancement (TODO_ADAPTER_PGSQL.md).
-			// Both approaches are semantically equivalent.
-			// expect(dump.sql.toUpperCase()).toContain('WITH');
-			expect(dump.sql.toUpperCase()).toContain('EXISTS');
-		});
-
-		it('should have two EXISTS clauses in SQL', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({ model: pimdamModel, adapter });
-
-			const dump = buildQ2Query(orm, 'acme').dump();
-
-			// Count EXISTS occurrences
-			const existsCount = (dump.sql.toUpperCase().match(/EXISTS/g) || [])
-				.length;
-			expect(existsCount).toBeGreaterThanOrEqual(2);
-		});
-
-		it('should have cte-extraction decision in plan', async () => {
-			const adapter = await getTestAdapter();
-			const orm = createOrm({ model: pimdamModel, adapter });
-
-			const dump = buildQ2Query(orm, 'acme').dump();
-
-			// Should have a decision about CTE extraction
-			expect(dump.plan!.decisions).toContainEqual(
-				expect.objectContaining({
-					type: 'cte-extraction',
-				}),
-			);
-		});
+		expect(sql).toBe(
+			'SELECT products.id, products.sku FROM acme.products WHERE EXISTS (SELECT 1 FROM acme.product_images AS "productImages_exists_0" WHERE products.id = "productImages_exists_0".product_id AND "productImages_exists_0".locale = $1 AND "productImages_exists_0".is_main = $2 AND "productImages_exists_0".status = $3) AND EXISTS (SELECT 1 FROM acme.product_images AS "productImages_exists_1" WHERE products.id = "productImages_exists_1".product_id AND "productImages_exists_1".locale = $4 AND "productImages_exists_1".is_main = $5 AND "productImages_exists_1".status = $6)',
+		);
+		expect(plan!.ctes).toEqual([]);
+		expect(plan!.decisions.map(({ type }) => type)).toEqual([
+			'filter-strategy',
+			'filter-strategy',
+		]);
 	});
 
 	describe('execute() results', () => {

@@ -2,7 +2,7 @@ import { isDate } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	escapeDiagnosticText,
-	getOuterOperandModel,
+	getDeclaringModel,
 	getRelationalReadPolicy,
 	validateTypeName,
 } from '@dbsp/core/internal';
@@ -17,6 +17,7 @@ import type {
 	ResolvedParameter,
 	ResolvedProjection,
 	ResolvedRange,
+	ResolvedRelationPredicate,
 	ResolvedRhs,
 	ResolvedSubqueryBody,
 } from '@dbsp/types';
@@ -99,6 +100,7 @@ import {
 	resolveAddressedColumnMetadata,
 } from './handlers/where/utils.js';
 import {
+	bindJsonCastDocument,
 	isCatalogJsonTypeName,
 	jsonArrayDisposition,
 	serialiseJsonArray,
@@ -108,6 +110,7 @@ import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
+import { provenJsonDocument } from './projection-envelope.js';
 import {
 	identifierText,
 	queryLocal,
@@ -258,11 +261,30 @@ function physicalReadAuthority(
 	};
 }
 
+function readModelAuthority(
+	declared: ModelIR | undefined,
+	current: ModelIR | undefined,
+	schemaName: string | undefined,
+	dbCasing: DbCasing,
+	dialect: CompilerContext['compilerDialect'],
+) {
+	if (declared === undefined || declared === current) return;
+	const identity = dialect?.readModelIdentity;
+	if (
+		identity &&
+		current !== undefined &&
+		identity(declared) === identity(current)
+	)
+		return;
+	return physicalReadAuthority(declared, schemaName, dbCasing);
+}
+
 function issuedReadAuthority(
 	value: object,
 	model: ModelIR | undefined,
 	schemaName: string | undefined,
 	dbCasing: DbCasing = 'preserve',
+	dialect?: CompilerContext['compilerDialect'],
 ) {
 	const issued = getRelationalReadPolicy(value);
 	if (issued === undefined) return undefined;
@@ -276,8 +298,7 @@ function issuedReadAuthority(
 			'query composition',
 			'the issued builder adapter casing must match the statement adapter casing',
 		);
-	if (issued.model === model) return undefined;
-	return physicalReadAuthority(issued.model, schemaName, dbCasing);
+	return readModelAuthority(issued.model, model, schemaName, dbCasing, dialect);
 }
 
 export function withIssuedReadDeps(
@@ -289,13 +310,13 @@ export function withIssuedReadDeps(
 		deps.model,
 		deps.schemaName,
 		deps.dbCasing,
+		deps.compilerDialect,
 	);
 	return authority === undefined
 		? deps
 		: {
 				...deps,
 				...authority,
-				typeLookupModel: deps.typeLookupModel ?? deps.model,
 			};
 }
 
@@ -303,31 +324,32 @@ export function withReadModel(
 	deps: AdapterCompilerDeps,
 	model: ModelIR | undefined,
 ): AdapterCompilerDeps {
-	return model === undefined || model === deps.model
-		? deps
-		: {
-				...deps,
-				typeLookupModel: deps.typeLookupModel ?? deps.model,
-				...physicalReadAuthority(
-					model,
-					deps.schemaName,
-					deps.dbCasing ?? 'preserve',
-				),
-			};
+	const authority = readModelAuthority(
+		model,
+		deps.model,
+		deps.schemaName,
+		deps.dbCasing ?? 'preserve',
+		deps.compilerDialect,
+	);
+	return authority === undefined ? deps : { ...deps, ...authority };
 }
 
-function operandContext(
-	operand: ResolvedColumnOperand,
+/**
+ * A column of an enclosing query, or a relation from it, has the names and types
+ * of the schema that declares it.
+ */
+function declaringContext(
+	read: ResolvedColumnOperand | ResolvedRelationPredicate,
 	ctx: CompilerContext,
 ): CompilerContext {
-	const model =
-		operand.kind === 'outerRef' ? getOuterOperandModel(operand) : undefined;
-	return model === undefined || model === ctx.model
-		? ctx
-		: {
-				...ctx,
-				...physicalReadAuthority(model, ctx.schema, ctx.dbCasing ?? 'preserve'),
-			};
+	const authority = readModelAuthority(
+		getDeclaringModel(read),
+		ctx.model,
+		ctx.schema,
+		ctx.dbCasing ?? 'preserve',
+		ctx.compilerDialect,
+	);
+	return authority === undefined ? ctx : { ...ctx, ...authority };
 }
 
 function address(
@@ -349,7 +371,7 @@ function address(
 			: operand.range.alias;
 	return resolveAddressedColumn(
 		{ ...operand, range: { ...operand.range, alias } },
-		operandContext(operand, ctx),
+		declaringContext(operand, ctx),
 		correlationRelation,
 		enclosing,
 	);
@@ -360,13 +382,16 @@ function column(
 	correlationRelation?: string,
 ): Node {
 	const { binding, identifier } = address(operand, ctx, correlationRelation);
-	return sqlColumnRef(identifier, binding.qualifier);
+	const node = sqlColumnRef(identifier, binding.qualifier);
+	ctx.compilerDialect?.recordResolvedColumn?.(node, operand);
+	return node;
 }
 function metadata(
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
+	ctx = declaringContext(operand, ctx);
 	const { binding } = address(operand, ctx);
 	return resolveAddressedColumnMetadata(
 		binding.pendingOutputNames === undefined
@@ -382,6 +407,7 @@ function columnType(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string | undefined {
+	ctx = declaringContext(operand, ctx);
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -398,6 +424,12 @@ function columnType(
 			if (isKnownNativeArrayType(type)) return arrayAssignmentBaseType(type);
 		}
 	}
+	if (
+		source?.kind === 'expression' &&
+		source.declaredType !== undefined &&
+		isKnownNativeArrayType(source.declaredType)
+	)
+		return arrayAssignmentBaseType(source.declaredType);
 	const col = metadata(operand, ctx, state);
 	if (!col?.originalDbType) return undefined;
 	const type = renderColumnDbType(col, ctx.schema).trim();
@@ -413,13 +445,21 @@ function operandDeclaration(
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
+	ctx = declaringContext(operand, ctx);
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
 		binding.outputsByLogicalKey?.get(operand.column);
 	const source = output?.source;
 	const col =
-		source?.kind === 'modelColumn'
+		(operand.range.source === 'local'
+			? ctx.compilerDialect?.localColumn?.(
+					operand.range.table,
+					operand.column,
+					operand.range,
+				)
+			: undefined) ??
+		(source?.kind === 'modelColumn'
 			? (output?.producerColumn ??
 				resolveAddressedColumnMetadata(source.table, source.column, ctx, state))
 			: output === undefined &&
@@ -433,13 +473,15 @@ function operandDeclaration(
 						ctx,
 						state,
 					)
-				: undefined;
+				: undefined);
 	return { output, col };
 }
 
 type JsonOperand = {
 	/** The name to show in a refusal. */
 	readonly name: string;
+	/** What the name is: a column unless the operand is a cast. */
+	readonly nameKind?: 'type';
 	/** False when an array can be the value of a domain over an SQL array. */
 	readonly arrayIsDocument: boolean;
 };
@@ -457,6 +499,8 @@ function jsonOperand(
 ): JsonOperand | undefined {
 	if (operand === undefined || operand.kind === 'aggregate') return undefined;
 	const { output, col } = operandDeclaration(operand, ctx, state);
+	if (output !== undefined && provenJsonDocument(output))
+		return { name: operand.column, arrayIsDocument: true };
 	if (output !== undefined && output.shape.kind !== 'scalar') return undefined;
 	if (col?.type !== 'json' && col?.type !== 'jsonb') return undefined;
 	const disposition = jsonArrayDisposition(col);
@@ -481,9 +525,9 @@ function jsonDocument(
 	if (operand === undefined) return value;
 	if (Array.isArray(value))
 		return operand.arrayIsDocument
-			? serialiseJsonArray(value, operand.name, 'filter')
+			? serialiseJsonArray(value, operand.name, 'filter', operand.nameKind)
 			: value;
-	validateJsonCollection(value, operand.name, 'filter');
+	validateJsonCollection(value, operand.name, 'filter', operand.nameKind);
 	return value;
 }
 
@@ -514,6 +558,7 @@ function comparisonType(
 	state: CompilerState,
 ): ComparisonParameterType | undefined {
 	if (operand.kind === 'aggregate') return undefined;
+	ctx = declaringContext(operand, ctx);
 	const { output, col } = operandDeclaration(operand, ctx, state);
 	const source = output?.source;
 	const declared =
@@ -553,7 +598,7 @@ function comparisonType(
 			return { cast: base };
 	}
 	if (isArray || col?.type === 'uuid' || builtin) return undefined;
-	const enumType = (ctx.typeLookupModel ?? ctx.model)?.enums?.get(name);
+	const enumType = ctx.model?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
 		return undefined;
@@ -666,14 +711,18 @@ function rangeConstructorName(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string[] {
-	const col = metadata(operand, ctx, state);
+	const { output, col } = operandDeclaration(operand, ctx, state);
+	const declared =
+		output?.source?.kind === 'expression'
+			? output.source.declaredType
+			: col?.originalDbType && renderColumnDbType(col, ctx.schema);
 	const refuse = (detail: string): never => {
 		throw new Error(
 			`A range value { lower, upper } needs a column declared with a range type; '${field}' ${detail}. Declare the column's range type, or use the tuple form with a rangeType.`,
 		);
 	};
-	if (col?.originalDbType) {
-		const rendered = renderColumnDbType(col, ctx.schema).trim();
+	if (declared) {
+		const rendered = declared.trim();
 		validateDbType(rendered);
 		// The structural split tells a type modifier or an array suffix from a
 		// parenthesis inside a quoted identifier.
@@ -685,7 +734,7 @@ function rangeConstructorName(
 				? isPgBuiltInTypeName(base)
 				: isPgBuiltInTypeName(rendered);
 		if (
-			split.isArray ||
+			isKnownNativeArrayType(rendered) ||
 			split.modifier !== undefined ||
 			base.toLowerCase().endsWith('multirange') ||
 			(builtIn && !BUILT_IN_RANGE_TYPES.has(base.toLowerCase()))
@@ -715,7 +764,7 @@ function leftType(
 	);
 }
 function parameter(
-	p: ResolvedParameter,
+	p: Pick<ResolvedParameter, 'value' | 'bound'>,
 	ctx: CompilerContext,
 	state: CompilerState,
 	left?: ResolvedLeftOperand,
@@ -726,6 +775,14 @@ function parameter(
 		return nullConstNode();
 	const index = ++state.paramIndex;
 	recordTemplateParameter(p.value, state.parameters.length);
+	if (ctx.compilerDialect?.encodeComparison && left?.kind === 'column') {
+		const { col } = operandDeclaration(left, ctx, state);
+		if (!col) throw new Error('A typed comparison requires a declared column.');
+		state.parameters.push(
+			ctx.compilerDialect.encodeComparison.parameter(col, p.value),
+		);
+		return createParamRef(index);
+	}
 	state.parameters.push(p.value);
 	return comparisonParamRef(createParamRef(index), p.value, left, ctx, state);
 }
@@ -738,6 +795,12 @@ function rhs(
 	if ('range' in value && 'column' in value) return column(value, ctx);
 	if (value.kind === 'parameter' && 'cast' in value)
 		return parameter(value, ctx, state, left);
+	if (
+		value.kind === 'parameter' &&
+		ctx.compilerDialect?.encodeComparison &&
+		left?.kind === 'column'
+	)
+		return parameter({ value: value.value, bound: true }, ctx, state, left);
 	const compiled = compileResolvedExpressionUnchecked(value, ctx, state);
 	return value.kind === 'parameter'
 		? comparisonParamRef(compiled, value.value, left, ctx, state)
@@ -752,6 +815,7 @@ function comparison(
 	operand?: ResolvedLeftOperand,
 	arrayType?: string,
 	jsonOperandOf = () => jsonOperand(operand, ctx, state),
+	leftThreshold?: ResolvedExpression,
 ): Node {
 	if (right.kind === 'parameter') {
 		const value = jsonDocument(right.value, jsonOperandOf);
@@ -765,9 +829,75 @@ function comparison(
 		);
 		if (nullResult) return nullResult;
 	}
-	if (operator === 'like' || operator === 'ilike')
+	if (operator === 'like' || operator === 'ilike') {
+		if (
+			ctx.compilerDialect?.compileLike &&
+			(right.kind === 'parameter' || right.kind === 'literal')
+		) {
+			return ctx.compilerDialect.compileLike(
+				left,
+				right.value,
+				{ caseInsensitive: operator === 'ilike' },
+				(value) => parameter({ value, bound: true }, ctx, state),
+			);
+		}
 		return compileLike(left, rhs(right, ctx, state), operator === 'ilike');
-	const rightNode = rhs(right, ctx, state, operand);
+	}
+	const encodeAggregateThreshold = (
+		call: Node,
+		threshold: ResolvedRhs | undefined,
+	) =>
+		(threshold?.kind === 'parameter' || threshold?.kind === 'literal') &&
+		'FuncCall' in call
+			? ctx.compilerDialect?.encodeAggregateComparison?.(
+					call,
+					threshold.value,
+					{
+						literal: threshold.kind === 'literal',
+						operator,
+					},
+				)
+			: undefined;
+	const encoded = encodeAggregateThreshold(left, right);
+	const rightNode =
+		encoded === undefined
+			? rhs(right, ctx, state, operand)
+			: parameter({ value: encoded, bound: true }, ctx, state);
+	const encodedLeft = encodeAggregateThreshold(rightNode, leftThreshold);
+	if (encodedLeft !== undefined) {
+		// A resolved parameter on the left already owns its binding slot.
+		if ('ParamRef' in left && left.ParamRef.number !== undefined)
+			state.parameters[left.ParamRef.number - 1] = encodedLeft;
+		else left = parameter({ value: encodedLeft, bound: true }, ctx, state);
+	}
+	const lower = ctx.compilerDialect?.encodeComparison?.predicate;
+	if (lower && operand && operand.kind !== 'aggregate') {
+		const reference =
+			'range' in right && 'column' in right
+				? right
+				: right.kind === 'ref'
+					? right.operand
+					: undefined;
+		const leftColumn = operandDeclaration(operand, ctx, state).col;
+		const rightColumn =
+			reference && operandDeclaration(reference, ctx, state).col;
+		const lowered = lower({
+			operator: op(operator),
+			left,
+			right: rightNode,
+			...(leftColumn && { leftColumn }),
+			...(rightColumn && { rightColumn }),
+			parameters: state.parameters,
+		});
+		if (lowered) return lowered;
+	}
+	const json = ctx.compilerDialect?.compileJsonOperator?.(
+		op(operator),
+		left,
+		rightNode,
+		state.parameters,
+	);
+	if (json) return json;
 	const result = compileComparison(
 		op(operator),
 		left,
@@ -864,12 +994,12 @@ function compileResolvedSubqueryBodyUnchecked(
 		ctx.model,
 		ctx.schema,
 		ctx.dbCasing,
+		ctx.compilerDialect,
 	);
 	if (authority !== undefined)
 		ctx = {
 			...ctx,
 			...authority,
-			typeLookupModel: ctx.typeLookupModel ?? ctx.model,
 		};
 	const selected =
 		body.use === 'in'
@@ -894,6 +1024,12 @@ function compileResolvedSubqueryBodyUnchecked(
 			? andExpr(stmt.whereClause, filter)
 			: filter;
 	}
+	if (stmt.whereClause && ctx.compilerDialect?.lowerPredicateBody)
+		stmt.whereClause = ctx.compilerDialect.lowerPredicateBody(
+			body.range,
+			stmt.whereClause,
+			state.parameters,
+		);
 	if (body.use !== 'exists') {
 		if (body.orderBy.length)
 			stmt.sortClause = body.orderBy.map((o) =>
@@ -1025,6 +1161,7 @@ function compileResolvedExpressionUnchecked(
 			validateTypeName(expr.typeName);
 			{
 				const argument = compile(expr.expression);
+				bindJsonCastDocument(argument, expr.typeName, state.parameters);
 				const cast = typeCast(argument, expr.typeName);
 				return 'ParamRef' in argument && isKnownNativeArrayType(expr.typeName)
 					? guardTypedArrayValue(
@@ -1060,6 +1197,16 @@ function compileResolvedExpressionUnchecked(
 					expr.syntax === 'unary' ? { allowWords: ['NOT'] } : undefined,
 				);
 			const nodes = expr.operands.map(compile);
+			const json =
+				nodes.length === 2
+					? ctx.compilerDialect?.compileJsonOperator?.(
+							expr.operator,
+							nodes[0]!,
+							nodes[1]!,
+							state.parameters,
+						)
+					: undefined;
+			if (json) return json;
 			const nativeType = commonKnownArrayType(
 				expr.operands.map((operand) =>
 					resolvedKnownArrayType(operand, ctx, state),
@@ -1090,6 +1237,15 @@ function compileResolvedExpressionUnchecked(
 		}
 		case 'call': {
 			const args = expr.args.map(compile);
+			const json =
+				!expr.distinct && !expr.filter && !expr.orderBy?.length
+					? ctx.compilerDialect?.compileJsonFunction?.(
+							expr.name,
+							args,
+							state.parameters,
+						)
+					: undefined;
+			if (json) return json;
 			const nativeType =
 				expr.name.toLowerCase() === 'coalesce'
 					? commonKnownArrayType(
@@ -1202,6 +1358,40 @@ function compileResolvedConditionUnchecked(
 		(c: ResolvedLeftOperand, inList = false) =>
 		() =>
 			jsonOperand(c, ctx, state, inList);
+	const jsonDialect = ctx.compilerDialect?.compileJsonOperator;
+	const jsonOperator = (left: Node, right: Node, operator: string): Node => {
+		if (jsonDialect) {
+			const lowered = jsonDialect(operator, left, right, state.parameters);
+			if (lowered) return lowered;
+			assertDialectCapability(
+				ctx.dialectCapabilities,
+				'supportsJsonOperators',
+				'JSON operators are',
+			);
+		}
+		return compileJsonOperator(left, right, operator);
+	};
+	const jsonPath = (
+		root: Node,
+		path: readonly ResolvedParameter[],
+		text: boolean,
+	): Node => {
+		if (!jsonDialect)
+			assertDialectCapability(
+				ctx.dialectCapabilities,
+				'supportsJsonOperators',
+				'JSON operators are',
+			);
+		return path.reduce(
+			(node, key, index) =>
+				jsonOperator(
+					node,
+					parameter(key, ctx, state),
+					text && index === path.length - 1 ? '->>' : '->',
+				),
+			root,
+		);
+	};
 	/** A HAVING alias compiles as its aggregate call, its FILTER bound first. */
 	const left = (c: ResolvedLeftOperand): Node =>
 		c.kind !== 'aggregate'
@@ -1211,6 +1401,24 @@ function compileResolvedConditionUnchecked(
 					...(c.distinct && { distinct: true }),
 					...(c.filter && { filter: visit(c.filter) }),
 				});
+	const dialectMembership = (
+		operand: ResolvedLeftOperand,
+		values: readonly unknown[],
+		negated: boolean,
+	): Node => {
+		if (values.length === 0) return booleanConstNode(negated);
+		if (operand.kind !== 'column')
+			throw new Error('Membership requires a declared column.');
+		const { col: declaration } = operandDeclaration(operand, ctx, state);
+		if (!declaration) throw new Error('Membership requires a declared column.');
+		return ctx.compilerDialect!.compileMembership!(
+			left(operand),
+			declaration,
+			values,
+			negated,
+			(value) => parameter({ value, bound: true }, ctx, state),
+		);
+	};
 	switch (tree.kind) {
 		case 'and':
 		case 'or': {
@@ -1230,22 +1438,8 @@ function compileResolvedConditionUnchecked(
 		case 'comparison': {
 			assertComparisonOperator(tree.operator);
 			let leftNode = left(tree.left);
-			if (tree.jsonPath?.length) {
-				assertDialectCapability(
-					ctx.dialectCapabilities,
-					'supportsJsonOperators',
-					'JSON operators are',
-				);
-				tree.jsonPath.forEach((p, i) => {
-					leftNode = compileJsonOperator(
-						leftNode,
-						parameter(p, ctx, state),
-						i === tree.jsonPath!.length - 1 && tree.jsonMode !== 'json'
-							? '->>'
-							: '->',
-					);
-				});
-			}
+			if (tree.jsonPath?.length)
+				leftNode = jsonPath(leftNode, tree.jsonPath, tree.jsonMode !== 'json');
 			return comparison(
 				tree.operator,
 				leftNode,
@@ -1263,7 +1457,8 @@ function compileResolvedConditionUnchecked(
 			);
 		}
 		case 'like': {
-			const left = col(tree.left);
+			let left = col(tree.left);
+			if (tree.jsonPath?.length) left = jsonPath(left, tree.jsonPath, true);
 			if (!tree.pattern.bound) {
 				const n = compileLiteralNullComparison(
 					tree.caseInsensitive ? 'ilike' : 'like',
@@ -1271,6 +1466,17 @@ function compileResolvedConditionUnchecked(
 					tree.pattern.value,
 				);
 				if (n) return n;
+			}
+			if (ctx.compilerDialect?.compileLike) {
+				return ctx.compilerDialect.compileLike(
+					left,
+					tree.pattern.value,
+					{
+						caseInsensitive: tree.caseInsensitive,
+						...(tree.escape && { escape: tree.escape.value }),
+					},
+					(value) => parameter({ value, bound: true }, ctx, state),
+				);
 			}
 			return compileLike(
 				left,
@@ -1282,6 +1488,11 @@ function compileResolvedConditionUnchecked(
 		case 'any': {
 			if (tree.values.cast !== 'any-array')
 				throw new Error('Resolved ANY requires any-array cast authority');
+			if (
+				ctx.compilerDialect?.compileMembership &&
+				Array.isArray(tree.values.value)
+			)
+				return dialectMembership(tree.left, tree.values.value, false);
 			assertDialectCapability(
 				ctx.dialectCapabilities,
 				'supportsArrayType',
@@ -1291,18 +1502,31 @@ function compileResolvedConditionUnchecked(
 				tree.left.kind === 'aggregate'
 					? undefined
 					: ctx.writeSourceAnyType?.(tree.left);
-			const node = compileAny(
-				left(tree.left),
-				Array.isArray(tree.values.value)
-					? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
-					: [],
-				state,
+			const values = Array.isArray(tree.values.value)
+				? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
+				: [];
+			// First, because it refuses a wrong composite declaration.
+			const type =
 				writeSourceType === 'pg_catalog.uuid'
 					? { cast: writeSourceType }
 					: writeSourceType === 'deferred'
 						? undefined
-						: comparisonType(tree.left, ctx, state),
-			);
+						: comparisonType(tree.left, ctx, state);
+			const arrayType = leftType(tree.left, ctx, state);
+			const isArray =
+				arrayType !== undefined && isKnownNativeArrayType(arrayType);
+			// As for an empty IN list, no operand is compiled.
+			if (isArray && values.length === 0) return booleanConstNode(false);
+			if (isArray)
+				return compileInValues(
+					left(tree.left),
+					state,
+					values,
+					false,
+					arrayType,
+					true,
+				);
+			const node = compileAny(left(tree.left), values, state, type);
 			return writeSourceType === 'deferred'
 				? Object.assign(node, { deferredWriteSourceUuid: true })
 				: node;
@@ -1332,16 +1556,17 @@ function compileResolvedConditionUnchecked(
 				throw new Error(
 					`[in handler] Received a non-array value for operator '${tree.negated ? 'notIn' : 'in'}' on column '${tree.left.kind === 'aggregate' ? tree.left.function : tree.left.column}'. This is a compiler bug: expected a scalar array but received ${values == null ? String(values) : typeof values}. File a bug report.`,
 				);
+			if (ctx.compilerDialect?.compileMembership)
+				return dialectMembership(tree.left, values, tree.negated);
+			const type = comparisonType(tree.left, ctx, state);
 			return compileInValues(
 				left(tree.left),
 				state,
 				jsonDocuments(values, jsonOf(tree.left, true)),
 				tree.negated,
-				tree.operand.parameter.cast === 'column-array'
-					? leftType(tree.left, ctx, state)
-					: undefined,
+				leftType(tree.left, ctx, state),
 				supportsDialectCapability(ctx.dialectCapabilities, 'supportsArrayType'),
-				comparisonType(tree.left, ctx, state),
+				type,
 			);
 		}
 		case 'range': {
@@ -1353,9 +1578,15 @@ function compileResolvedConditionUnchecked(
 				};
 				const arrayType = columnType(tree.left, ctx, state);
 				const checkedBound = (authored: unknown): Node => {
-					state.parameters.push(
-						jsonDocument(unwrapIssuedParamIntent(authored), jsonOf(tree.left)),
-					);
+					const value = unwrapIssuedParamIntent(authored);
+					if (ctx.compilerDialect?.encodeComparison)
+						return parameter(
+							{ value: value ?? null, bound: true },
+							ctx,
+							state,
+							tree.left,
+						);
+					state.parameters.push(jsonDocument(value, jsonOf(tree.left)));
 					const node = createParamRef(++state.paramIndex);
 					return arrayType !== undefined &&
 						isKnownNativeArrayType(arrayType) &&
@@ -1370,21 +1601,54 @@ function compileResolvedConditionUnchecked(
 				};
 				const lower = checkedBound(v.lower),
 					upper = checkedBound(v.upper);
+				const left = col(tree.left);
+				const predicate = ctx.compilerDialect?.encodeComparison?.predicate;
+				if (predicate) {
+					const leftColumn = operandDeclaration(tree.left, ctx, state).col;
+					const lowered = predicate({
+						operator: rangeOperator,
+						left,
+						right: lower,
+						upper,
+						...(leftColumn && { leftColumn }),
+						parameters: state.parameters,
+					});
+					if (lowered) return lowered;
+				}
 				return {
 					A_Expr: {
 						kind: 'AEXPR_BETWEEN',
 						name: [{ String: { sval: 'BETWEEN' } }],
-						lexpr: col(tree.left),
+						lexpr: left,
 						rexpr: { List: { items: [lower, upper] } },
 					},
 				};
+			}
+			const rangeValue = tree.value;
+			const listPredicate =
+				ctx.compilerDialect?.encodeComparison?.listPredicate;
+			if (
+				listPredicate &&
+				tree.operandRole === 'array' &&
+				rangeValue.kind === 'parameter'
+			) {
+				const { col: declaration } = operandDeclaration(tree.left, ctx, state);
+				const lowered =
+					declaration &&
+					listPredicate(
+						rangeOperator,
+						col(tree.left),
+						declaration,
+						rangeValue.value,
+						(value) => parameter({ value, bound: true }, ctx, state),
+					);
+				if (lowered) return lowered;
 			}
 			assertDialectCapability(
 				ctx.dialectCapabilities,
 				'supportsRangeTypes',
 				'Range operators are',
 			);
-			const rangeValue = tree.value;
 			if (rangeValue.kind === 'rangeConstructor') {
 				const name = rangeConstructorName(
 					tree.left,
@@ -1426,13 +1690,16 @@ function compileResolvedConditionUnchecked(
 			);
 		}
 		case 'jsonContains':
-		case 'jsonExists':
-			assertDialectCapability(
-				ctx.dialectCapabilities,
-				'supportsJsonOperators',
-				'JSON operators are',
-			);
-			return compileJsonOperator(
+		case 'jsonExists': {
+			const operator =
+				tree.kind === 'jsonExists' ? '?' : tree.reversed ? '<@' : '@>';
+			if (!jsonDialect || (operator !== '@>' && operator !== '?'))
+				assertDialectCapability(
+					ctx.dialectCapabilities,
+					'supportsJsonOperators',
+					'JSON operators are',
+				);
+			return jsonOperator(
 				col(tree.left),
 				parameter(
 					tree.kind === 'jsonContains'
@@ -1444,14 +1711,14 @@ function compileResolvedConditionUnchecked(
 					ctx,
 					state,
 				),
-				tree.kind === 'jsonExists' ? '?' : tree.reversed ? '<@' : '@>',
+				operator,
 			);
+		}
 		case 'expression': {
 			if (tree.comparison) assertComparisonOperator(tree.comparison.operator);
-			const referenceType =
-				tree.expression.kind === 'ref'
-					? columnType(tree.expression.operand, ctx, state)
-					: undefined;
+			const reference =
+				tree.expression.kind === 'ref' ? tree.expression.operand : undefined;
+			const referenceType = reference && columnType(reference, ctx, state);
 			const arrayType =
 				tree.expression.kind === 'cast' &&
 				isKnownNativeArrayType(tree.expression.typeName)
@@ -1471,15 +1738,20 @@ function compileResolvedConditionUnchecked(
 						tree.comparison.right,
 						ctx,
 						state,
-						undefined,
+						ctx.compilerDialect?.encodeComparison ? reference : undefined,
 						arrayType,
 						() =>
 							tree.expression.kind === 'ref'
 								? jsonOperand(tree.expression.operand, ctx, state)
 								: tree.expression.kind === 'cast' &&
 										isCatalogJsonTypeName(tree.expression.typeName)
-									? { name: tree.expression.typeName, arrayIsDocument: true }
+									? {
+											name: tree.expression.typeName,
+											nameKind: 'type',
+											arrayIsDocument: true,
+										}
 									: undefined,
+						tree.expression,
 					)
 				: left;
 		}
@@ -1504,6 +1776,9 @@ function compileResolvedConditionUnchecked(
 		}
 		case 'relation': {
 			if (tree.vacuous) return booleanConstNode(true);
+			const declaring = declaringContext(tree, ctx);
+			if (declaring !== ctx)
+				return compileResolvedConditionUnchecked(tree, declaring, state);
 			let predicate = tree.predicate && visit(tree.predicate);
 			// A row for which the condition is NULL does not satisfy it.
 			if (predicate && tree.quantifier === 'every')
@@ -1531,7 +1806,11 @@ function compileResolvedConditionUnchecked(
 				const quals = [
 					correlation(link, hop.to, ctx, hop.recursion !== undefined),
 				];
-				if (hop.defaultFilter) quals.push(visit(hop.defaultFilter));
+				const lowerBody = ctx.compilerDialect?.lowerPredicateBody;
+				if (hop.defaultFilter) {
+					const filter = visit(hop.defaultFilter);
+					quals.push(lowerBody?.(hop.to, filter, state.parameters) ?? filter);
+				}
 				if (hop.recursion) {
 					const key = referencedKey(hop.recursion.direction, link.pairs);
 					quals.push(
@@ -1542,7 +1821,10 @@ function compileResolvedConditionUnchecked(
 						),
 					);
 				}
-				if (predicate) quals.push(predicate);
+				if (predicate)
+					quals.push(
+						lowerBody?.(hop.to, predicate, state.parameters) ?? predicate,
+					);
 				predicate = exists(
 					joinRelations(from(hop.to, ctx), joins, ctx, visit),
 					quals,

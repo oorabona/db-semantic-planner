@@ -1,7 +1,11 @@
 import { compileResolvedCondition } from '../resolved-condition-compiler.js';
 /** A recursive include is a correlated scalar aggregate, never a root JOIN. */
 
-import { toColumnList } from '@dbsp/types';
+import {
+	type ResolvedCondition,
+	type ResolvedRange,
+	toColumnList,
+} from '@dbsp/types';
 import type { Node, SelectStmt } from '@pgsql/types';
 import {
 	buildChunkedJsonObject,
@@ -16,6 +20,11 @@ import {
 	stringConstNode,
 	typeCast,
 } from '../ast-helpers.js';
+import {
+	assertDeclaredTableNameable,
+	queryScope,
+	rangeBinding,
+} from '../binding-registry.js';
 import { truncateIdentifier } from '../column-metadata.js';
 import type {
 	CompilerContext,
@@ -33,7 +42,11 @@ import {
 	requireRelationTargetColumns,
 	resolveRelationTarget,
 } from '../relation-target-projection.js';
-import { queryLocal, resolveDeclaredIdentifier } from '../sql-identifier.js';
+import {
+	queryLocal,
+	resolveDeclaredIdentifier,
+	type SqlIdentifier,
+} from '../sql-identifier.js';
 import { buildRecursiveCte } from './cte-compiler.js';
 
 export function compileRecursiveInclude(
@@ -54,6 +67,18 @@ export function compileRecursiveInclude(
 	const target = resolveRelationTarget(queryLocal(table), ctx);
 	if (target.cteName !== undefined)
 		throw new Error('Recursive include of a binding target is not supported');
+	const tableName = resolveDeclaredIdentifier(
+		ctx.declaredNames,
+		ctx.dbCasing ?? 'preserve',
+		{ kind: 'table', table },
+	);
+	assertDeclaredTableNameable(
+		table,
+		tableName,
+		ctx.scope,
+		ctx.bindingNames,
+		ctx.schema !== undefined,
+	);
 	if (decision.columns?.length === 0)
 		throw new Error(
 			'Recursive include option select requires at least one field',
@@ -88,36 +113,67 @@ export function compileRecursiveInclude(
 		});
 	const dbPk = declared(pk[0]!);
 	const dbFk = declared(fk[0]!);
-	const allocate = (base: string) =>
-		queryLocal(
-			allocateScopeAlias(
-				ctx,
-				state,
-				(suffix) => {
-					const postfix = suffix === 0 ? '' : `_${suffix}`;
-					// Reserve the ASCII suffix bytes before shortening the UTF-8 base.
-					return truncateIdentifier(base, 63 - postfix.length) + postfix;
-				},
-				0,
-				[...(ctx.bindingNames ?? []), ...state.ctes.keys()],
-			),
-		);
+	const outer = ctx.currentAlias ?? ctx.rootTable;
+	const cycle = ctx.compilerDialect?.recursiveIncludeCycle;
+	const json = ctx.compilerDialect?.includeJson;
+	const fold = cycle && ctx.compilerDialect?.foldIdentifier;
+	const foldName = fold ?? ((name: string) => name);
+	const scopeNames = [...(ctx.bindingNames ?? []), ...state.ctes.keys()];
+	const privateRanges = fold
+		? new Set(
+				[
+					outer,
+					tableName,
+					...scopeNames,
+					...(ctx.scope?.bindings.keys() ?? []),
+				].map(fold),
+			)
+		: undefined;
+	const allocate = (base: string) => {
+		const candidate = (suffix: number) => {
+			const postfix = suffix === 0 ? '' : `_${suffix}`;
+			// Reserve the ASCII suffix bytes before shortening the UTF-8 base.
+			return truncateIdentifier(base, 63 - postfix.length) + postfix;
+		};
+		if (!fold || !privateRanges)
+			return queryLocal(
+				allocateScopeAlias(ctx, state, candidate, 0, scopeNames),
+			);
+		let alias = candidate(0);
+		for (let suffix = 1; privateRanges.has(fold(alias)); suffix++)
+			alias = candidate(suffix);
+		privateRanges.add(fold(alias));
+		return queryLocal(alias);
+	};
 	const modelColumns = ctx.model?.getTable(table)?.columns;
 	const unavailable = new Set(
-		modelColumns?.flatMap((column) => [column.name, declared(column.name)]) ??
-			walkColumns.flatMap((column) => [column, declared(column)]),
+		(modelColumns?.map((column) => column.name) ?? walkColumns).flatMap(
+			(column) => [foldName(column), foldName(declared(column))],
+		),
 	);
 	const internal = (base: string) => {
 		let candidate = base;
-		for (let suffix = 1; unavailable.has(candidate); suffix++)
+		for (let suffix = 1; unavailable.has(foldName(candidate)); suffix++)
 			candidate = `${base}_${suffix}`;
-		unavailable.add(candidate);
+		unavailable.add(foldName(candidate));
 		return queryLocal(candidate);
 	};
 	const depthName = internal('__depth');
 	const visitedName = internal('__visited');
 	const nodeTextName = internal('__node_text');
 	const parentTextName = internal('__parent_text');
+	let renamedColumns: Map<SqlIdentifier, SqlIdentifier> | undefined;
+	if (cycle?.hasUnstableOutputName) {
+		for (const column of walkColumns) {
+			const name = declared(column);
+			if (cycle.hasUnstableOutputName(name)) {
+				renamedColumns ??= new Map();
+				renamedColumns.set(name, internal('__dbsp_walk_column'));
+			}
+		}
+	}
+	const walkName = (column: SqlIdentifier) =>
+		renamedColumns?.get(column) ?? column;
 	for (const column of walkColumns) {
 		if (
 			modelColumns &&
@@ -127,39 +183,84 @@ export function compileRecursiveInclude(
 				`Recursive include '${relation}' cannot compile column '${column}' on table '${table}'`,
 			);
 	}
+	const declaration = (column: string) => {
+		const field = modelColumns?.find(({ name }) => name === column);
+		if (!field) throw new Error(`Missing declared include column "${column}".`);
+		return field;
+	};
 	const resolved = decision.payloadShape!;
 	const jsonAlias = resolved.outputLabel;
-	const walk = decision.resolvedInclude?.recursiveRanges
-		? queryLocal(decision.resolvedInclude.recursiveRanges.walk.alias)
-		: allocate(`${relation}_walk`);
-	const innerAlias = decision.resolvedInclude?.recursiveRanges
-		? queryLocal(decision.resolvedInclude.recursiveRanges.next.alias)
-		: allocate('__n');
-	const outer = ctx.currentAlias ?? ctx.rootTable;
+	const include = decision.resolvedInclude;
+	const ranges = include?.recursiveRanges;
+	const anchorRange = include?.targetRange;
+	const walk =
+		fold || !ranges
+			? allocate(ranges?.walk.alias ?? `${relation}_walk`)
+			: queryLocal(ranges.walk.alias);
+	const innerAlias =
+		fold || !ranges
+			? allocate(ranges?.next.alias ?? '__n')
+			: queryLocal(ranges.next.alias);
+	const anchorAlias =
+		fold && anchorRange && ranges && anchorRange.alias !== ranges.next.alias
+			? allocate(anchorRange.alias)
+			: innerAlias;
+	const compileFilter = (
+		condition: ResolvedCondition,
+		range: ResolvedRange,
+		alias: SqlIdentifier,
+	) => {
+		if (!cycle) return compileResolvedCondition(condition, ctx, state);
+		const scope = queryScope([]);
+		const filter = compileResolvedCondition(
+			condition,
+			{
+				...ctx,
+				currentAlias: range.alias,
+				scope: {
+					...scope,
+					ranges: new Map([
+						[range.alias, rangeBinding(alias, range.table, undefined)],
+					]),
+				},
+			},
+			state,
+		);
+		return (
+			ctx.compilerDialect?.lowerPredicateBody?.(
+				{ ...range, alias },
+				filter,
+				state.parameters,
+			) ?? filter
+		);
+	};
 	const col = (alias: string, column: string) =>
 		sqlColumnRef(queryLocal(column), queryLocal(alias));
 	const { cte } = buildRecursiveCte({
 		cteAlias: walk,
-		...(decision.resolvedInclude?.recursiveRanges?.anchorDefaultFilter && {
-			anchorWhere: compileResolvedCondition(
-				decision.resolvedInclude.recursiveRanges.anchorDefaultFilter,
-				ctx,
-				state,
+		...(anchorRange &&
+			ranges?.anchorDefaultFilter && {
+				anchorWhere: compileFilter(
+					ranges.anchorDefaultFilter,
+					anchorRange,
+					anchorAlias,
+				),
+			}),
+		...(ranges?.stepDefaultFilter && {
+			stepWhere: compileFilter(
+				ranges.stepDefaultFilter,
+				ranges.next,
+				innerAlias,
 			),
 		}),
-		...(decision.resolvedInclude?.recursiveRanges?.stepDefaultFilter && {
-			stepWhere: compileResolvedCondition(
-				decision.resolvedInclude.recursiveRanges.stepDefaultFilter,
-				ctx,
-				state,
-			),
-		}),
-		internalNames: { node: innerAlias, depth: depthName, visited: visitedName },
-		table: resolveDeclaredIdentifier(
-			ctx.declaredNames,
-			ctx.dbCasing ?? 'preserve',
-			{ kind: 'table', table },
-		),
+		internalNames: {
+			anchor: anchorAlias,
+			node: innerAlias,
+			depth: depthName,
+			visited: visitedName,
+			...(renamedColumns && { columns: renamedColumns }),
+		},
+		table: tableName,
 		pkColumn: dbPk,
 		fkColumn: dbFk,
 		anchor: { mode: 'standalone' },
@@ -191,12 +292,15 @@ export function compileRecursiveInclude(
 	const walkQuery = (
 		cte as { CommonTableExpr: { ctequery: { SelectStmt: SelectStmt } } }
 	).CommonTableExpr.ctequery.SelectStmt;
-	walkQuery.larg!.targetList!.push(...identityTargets(innerAlias));
+	walkQuery.larg!.targetList!.push(...identityTargets(anchorAlias));
 	walkQuery.rarg!.targetList!.push(...identityTargets(innerAlias));
 	const args = resolved.columns.flatMap((column) => {
+		const value = col(walk, walkName(queryLocal(column.physicalName)));
 		return [
 			stringConstNode(column.publicKey),
-			includedValueNode(col(walk, column.physicalName), column),
+			json
+				? json.encodeValue(value, declaration(column.logicalName))
+				: includedValueNode(value, column),
 		];
 	});
 	for (const field of resolved.privateFields!) {
@@ -210,39 +314,50 @@ export function compileRecursiveInclude(
 		);
 		args.push(stringConstNode(field.jsonKey), value);
 	}
-	const payload = buildChunkedJsonObject(args);
-	const aggregate = funcCall('json_agg', [payload], {
+	const payload = json ? json.object(args) : buildChunkedJsonObject(args);
+	const orderFields = [
+		pk[0]!,
+		...toColumnList(ctx.model?.getTable(table)?.primaryKey).filter(
+			(column) => declared(column) !== dbPk,
+		),
+	];
+	const aggregate = funcCall(json?.aggregate ?? 'json_agg', [payload], {
 		orderBy: [
 			sortBy(col(walk, depthName)),
-			sortBy(col(walk, dbPk)),
-			...toColumnList(ctx.model?.getTable(table)?.primaryKey)
-				.map(declared)
-				.filter((column) => column !== dbPk)
-				.map((column) => sortBy(col(walk, column))),
+			...orderFields.flatMap((column) => {
+				const sort = sortBy(col(walk, walkName(declared(column))));
+				return json && 'SortBy' in sort
+					? json.order(sort, declaration(column))
+					: [sort];
+			}),
 		],
 	});
+	const emptyArray = json?.emptyArray ?? emptyJsonArrayNode;
 	// Self is a depth-zero output row, separate from the recursive seed.
 	if (options.omitSelf === false) {
 		const self: SelectStmt = {
 			targetList: walkColumns.map((column) =>
 				sqlResTarget(
 					expressionQualifiedColumnRef(column, outer, ctx),
-					declared(column),
+					walkName(declared(column)),
 				),
 			),
 			fromClause: [],
 		};
+		const selfKey = expressionQualifiedColumnRef(pk[0]!, outer, ctx);
 		self.targetList!.push(
 			sqlResTarget({ A_Const: { ival: { ival: 0 } } }, depthName),
 			sqlResTarget(
-				funcCall('array_remove', [
-					{
-						A_ArrayExpr: {
-							elements: [expressionQualifiedColumnRef(pk[0]!, outer, ctx)],
-						},
-					},
-					nullConstNode(),
-				]),
+				cycle
+					? cycle.seed(selfKey)
+					: funcCall('array_remove', [
+							{
+								A_ArrayExpr: {
+									elements: [selfKey],
+								},
+							},
+							nullConstNode(),
+						]),
 				visitedName,
 			),
 		);
@@ -254,7 +369,7 @@ export function compileRecursiveInclude(
 				all: true,
 				larg: {
 					targetList: walkColumns.map((column) =>
-						sqlResTarget(col(walk, declared(column))),
+						sqlResTarget(col(walk, walkName(declared(column)))),
 					),
 					fromClause: [sqlRangeVar(walk)],
 				},
@@ -288,7 +403,7 @@ export function compileRecursiveInclude(
 				sqlResTarget(
 					coalesceExpr([
 						{ SubLink: { subLinkType: 'EXPR_SUBLINK', subselect: select } },
-						emptyJsonArrayNode(),
+						emptyArray(),
 					]),
 					queryLocal(jsonAlias),
 				),
@@ -307,7 +422,7 @@ export function compileRecursiveInclude(
 			sqlResTarget(
 				coalesceExpr([
 					{ SubLink: { subLinkType: 'EXPR_SUBLINK', subselect: select } },
-					emptyJsonArrayNode(),
+					emptyArray(),
 				]),
 				queryLocal(jsonAlias),
 			),

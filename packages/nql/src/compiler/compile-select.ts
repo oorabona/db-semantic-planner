@@ -56,11 +56,11 @@ import {
 	assertNoBindingRelationPath,
 	coerceToStringKey,
 	expressionToField,
-	expressionToSql,
 	expressionToValue,
 	isAggregateFunction,
 	isBindingTable,
 	negatedNumberLiteral,
+	refuseExpressionIn,
 	refuseValueExpression,
 	resolveBindingRecursiveRelationColumn,
 	resolveBindingRelationColumn,
@@ -430,7 +430,15 @@ function compileSelectExpression(
 				} else if (firstArg.type === 'namedParam') {
 					firstArgAsExtraArg = [expressionToValue(firstArg, ctx)];
 				} else {
-					field = expressionToSql(firstArg);
+					// An expression argument: the aggregate is a function of it (#2009).
+					if (expr.distinct)
+						refuseExpressionIn(`${fn}(distinct ...)`, firstArg);
+					return {
+						kind: 'function',
+						name: fn,
+						args: expr.args.map((a) => expressionToFunctionArg(a, ctx, fns)),
+						...(exprItem.alias !== undefined && { as: exprItem.alias }),
+					};
 				}
 			}
 			const extraArgs =
@@ -485,7 +493,10 @@ function compileSelectExpression(
 		if (windowExpr.args.length > 0) {
 			field =
 				expressionToValidatedField(windowExpr.args[0]!, ctx) ??
-				expressionToSql(windowExpr.args[0]!);
+				refuseExpressionIn(
+					`The argument of ${fn}() over (...)`,
+					windowExpr.args[0]!,
+				);
 		}
 
 		// Extract offset and defaultValue for lag/lead (args[1] and args[2])
@@ -508,7 +519,9 @@ function compileSelectExpression(
 		const partitionBy =
 			windowExpr.partitionBy.length > 0
 				? windowExpr.partitionBy.map((e) => {
-						const f = expressionToValidatedField(e, ctx) ?? expressionToSql(e);
+						const f =
+							expressionToValidatedField(e, ctx) ??
+							refuseExpressionIn('partition by of a window', e);
 						if (ctx.currentFromTable && !f.includes('.') && !f.includes('(')) {
 							validateColumnForTable(ctx, ctx.currentFromTable, f);
 						}
@@ -521,7 +534,7 @@ function compileSelectExpression(
 				? windowExpr.orderBy.map((o) => {
 						const f =
 							expressionToValidatedField(o.expression, ctx) ??
-							expressionToSql(o.expression);
+							refuseExpressionIn('order by of a window', o.expression);
 						if (ctx.currentFromTable && !f.includes('.') && !f.includes('(')) {
 							validateColumnForTable(ctx, ctx.currentFromTable, f);
 						}
@@ -921,9 +934,10 @@ function compileCaseExpression(
 }
 
 /**
- * Compile an NqlExpression to ExpressionIntent for use in CASE results.
+ * Compile an NqlExpression to ExpressionIntent for use in CASE results and in
+ * the expression of an ORDER BY.
  */
-function compileExpressionToIntent(
+export function compileExpressionToIntent(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,
@@ -983,11 +997,10 @@ function compileExpressionToIntent(
  * value core compiles as an expression: a comparison's right side, a CASE
  * condition value, a mutation assignment (#1815).
  *
- * Arithmetic, a function call, a unary minus over a non-literal and a CASE
- * are lowered to the ExpressionIntent a SELECT item compiles to, wrapped as
- * an expression value; everything else goes through `expressionToValue`,
- * which returns a literal or a parameter, carries a path as a binding
- * reference and refuses the rest.
+ * A column, arithmetic, a function call, a unary minus over a non-literal and
+ * a CASE are lowered to the ExpressionIntent a SELECT item compiles to, wrapped
+ * as an expression value; everything else goes through `expressionToValue`,
+ * which returns a literal or a parameter and refuses the rest.
  * A JSON extraction anywhere inside the expression is refused: value
  * positions do not resolve it.
  */
@@ -997,6 +1010,7 @@ export function expressionToOperand(
 	fns: CompilerFns,
 ): unknown {
 	const compiles =
+		expr.type === 'path' ||
 		(expr.type === 'binary' && !['and', 'or'].includes(expr.operator)) ||
 		(expr.type === 'unary' &&
 			expr.operator === '-' &&

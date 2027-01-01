@@ -34,6 +34,7 @@ import {
 	indexDelta,
 	normalizedIndex,
 } from './index-delta.js';
+import { comparablePolicy } from './policy-comparison.js';
 import type { PackRegistry } from './registry.js';
 import { stableJson } from './stable-json.js';
 
@@ -515,8 +516,17 @@ function tableForComparison(
 		pseudoColumns: table.pseudoColumns,
 		comment: table.comment,
 		partition: table.partition,
-		rlsEnabled: table.rlsEnabled,
-		policies: table.policies,
+		// Compared only when the schema declares them; the database leaves them out when off.
+		...(desiredIntentTable.rlsEnabled === undefined
+			? {}
+			: { rlsEnabled: table.rlsEnabled ?? false }),
+		...(desiredIntentTable.policies === undefined
+			? {}
+			: {
+					policies: (table.policies ?? [])
+						.map(comparablePolicy)
+						.sort((left, right) => (left.name < right.name ? -1 : 1)),
+				}),
 	};
 }
 
@@ -525,10 +535,22 @@ function externalTableNames(
 	current: ModelIR,
 ): ReadonlySet<string> {
 	const desiredManagedTables = new Set(desired.tables.keys());
+	// A view or a foreign table the declaration does not name is not dbsp's,
+	// unless it inherits: some changes to its parent reach it.
+	const relations = [...current.tables.values()]
+		.filter(
+			({ catalog }) =>
+				catalog?.relation !== undefined &&
+				catalog.relation !== 'table' &&
+				catalog.ancestors.length === 0 &&
+				catalog.inherits === false,
+		)
+		.map((table) => table.name);
 	return new Set(
 		[
 			...(desired.externalTables ?? []),
 			...(current.externalTables ?? []),
+			...relations,
 		].filter((table) => !desiredManagedTables.has(table)),
 	);
 }

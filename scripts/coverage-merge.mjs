@@ -2,9 +2,9 @@
  * Merge the raw profiles of the unit and E2E runs into one line and branch
  * count per package, written to coverage/measured.json.
  *
- * What is measured: every source that the four packages ship, read from the
+ * What is measured: every source that the measured packages build, read from the
  * source maps of their builds. Type-only modules and test helpers emit nothing
- * into a bundle, so there is no exclusion list to maintain.
+ * into a bundle.
  */
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { posix, resolve } from 'node:path';
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { CoverageReport } from 'monocart-coverage-reports';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const packages = ['types', 'nql', 'core', 'adapter-pgsql'];
+const packages = ['types', 'nql', 'core', 'adapter-pgsql', 'adapter-sqlite'];
 // The unit runs that scripts/run-unit-tests.mjs collects, and the E2E suite:
 // one directory e2e, or one e2e-<shard> per shard.
 const profileRoot = resolve(root, 'coverage/profiles');
@@ -27,7 +27,13 @@ for (const name of packages) {
 	const dist = `packages/${name}/dist`;
 	for (const file of readdirSync(resolve(root, dist)).filter((file) => file.endsWith('.js.map'))) {
 		const { sources } = JSON.parse(readFileSync(resolve(root, dist, file), 'utf8'));
-		for (const source of sources) if (source.endsWith('.ts')) shipped.add(posix.join(dist, source));
+		for (const source of sources) {
+			if (!source.endsWith('.ts')) continue;
+			const path = posix.join(dist, source);
+			// The built-worker ESM and CommonJS tests in adapter-sqlite/src/index.test.ts
+			// execute this bootstrap outside Vitest's coverage session.
+			if (path !== 'packages/adapter-sqlite/src/worker-entry.ts') shipped.add(path);
+		}
 	}
 }
 

@@ -11,9 +11,14 @@
  * standalone unique index that a foreign key references proves equal to its
  * scratch copy.
  *
+ * PostgreSQL can store one predicate in two texts, as after a dump and a
+ * restore. Two predicates that differ are read back through views on the
+ * scratch table and compared again.
+ *
  * The caller holds the parent table lock it needs; this proof takes none.
  */
 import type { IndexIR } from '@dbsp/types';
+import { renamedIndex } from '../expression-provenance.js';
 import { pgScratchDdlRunner } from '../transition/generated-ddl-settings.js';
 import { generateCreateIndex } from './ddl-generator.js';
 import { DEFAULT_DDL_LOCK_TIMEOUT_MS } from './lock-timeout.js';
@@ -178,7 +183,142 @@ function errorCode(error: unknown): string | undefined {
 		: undefined;
 }
 
+/**
+ * Whether PostgreSQL renders two predicates alike once it has read their texts
+ * back. The views are parsed and never planned, so the functions that a
+ * predicate calls do not run; only the types of its literals read their text.
+ * A text that PostgreSQL refuses proves nothing; the caller's savepoint undoes
+ * that failure.
+ */
+async function rereadPredicatesAgree(
+	executor: Queryable,
+	runScratchDdl: ReturnType<typeof pgScratchDdlRunner>,
+	scratchTable: string,
+	suffix: string,
+	predicates: readonly (string | null)[],
+): Promise<boolean> {
+	if (predicates.includes(null)) return false;
+	const views = predicates.map(
+		(_predicate, side) => `dbsp_index_proof_view_${side}_${suffix}`,
+	);
+	for (const [side, view] of views.entries())
+		try {
+			await runScratchDdl(
+				executor,
+				`CREATE TEMP VIEW ${quoteIdent(view, 'table')} AS SELECT (${predicates[side]}) AS dbsp_predicate FROM ${quoteIdent(scratchTable, 'table')}`,
+			);
+		} catch (error) {
+			if (/^(?:22|42)/.test(errorCode(error) ?? '')) return false;
+			throw error;
+		}
+	const row = (
+		await executor.query(
+			'SELECT pg_catalog.pg_get_viewdef($1::pg_catalog.regclass, false) AS live, pg_catalog.pg_get_viewdef($2::pg_catalog.regclass, false) AS expected',
+			views,
+		)
+	).rows[0];
+	return typeof row?.live === 'string' && row.live === row.expected;
+}
+
 let scratchSequence = 0;
+
+export interface PgIndexDefinitionProofInput {
+	readonly schema: string;
+	readonly table: string;
+	readonly name: string;
+	readonly expected: IndexIR;
+	/** When set, the observed parent table must be this OID. */
+	readonly relationOid?: string;
+}
+
+const VALIDITY_FIELDS: ReadonlySet<PgIndexDefinitionField> = new Set([
+	'valid',
+	'ready',
+	'live',
+]);
+
+/**
+ * Whether the live index named `name` on `schema.table` has the expected
+ * definition, valid or not. The caller is inside a transaction or a savepoint
+ * and rolls it back afterwards, whatever the answer: the scratch objects stay
+ * there, and a definition that PostgreSQL refuses leaves the transaction failed.
+ */
+export async function pgIndexHasDefinitionInRolledBackScope(
+	executor: Queryable,
+	input: Omit<PgIndexDefinitionProofInput, 'relationOid'>,
+): Promise<boolean> {
+	const live = await observePgIndex(executor, input);
+	if (!live) return false;
+	const proof = await compareWithScratchIndex(executor, input, live);
+	return (
+		proof.kind === 'match' ||
+		(proof.kind === 'differs' &&
+			proof.differingFields.every((field) => VALIDITY_FIELDS.has(field)))
+	);
+}
+
+/** Build the expected index on a temporary copy of the table and compare. */
+async function compareWithScratchIndex(
+	executor: Queryable,
+	input: PgIndexDefinitionProofInput,
+	live: PgIndexObservation,
+): Promise<PgIndexDefinitionProof> {
+	scratchSequence += 1;
+	const suffix = `${Date.now()}_${scratchSequence}`;
+	const scratchTable = `dbsp_index_proof_table_${suffix}`;
+	const scratchIndex = `dbsp_index_proof_index_${suffix}`;
+	const scratchSql = generateCreateIndex(
+		scratchTable,
+		renamedIndex(input.expected, scratchIndex),
+		undefined,
+	);
+	const privilege = (
+		await executor.query(
+			"SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AS has_temp_privilege",
+		)
+	).rows[0];
+	if (privilege?.has_temp_privilege === false)
+		throw new Error(
+			'converge index definition proof requires database TEMP privilege for its scratch table; grant TEMP and retry',
+		);
+	const runScratchDdl = pgScratchDdlRunner();
+	await runScratchDdl(
+		executor,
+		`CREATE TEMP TABLE ${quoteIdent(scratchTable, 'table')} (LIKE ${quoteIdent(input.schema, 'schema')}.${quoteIdent(input.table, 'table')} INCLUDING DEFAULTS INCLUDING IDENTITY)`,
+	);
+	try {
+		await runScratchDdl(executor, scratchSql);
+	} catch (error) {
+		const code = errorCode(error);
+		if (code !== undefined && NO_LONGER_APPLIES.has(code))
+			return { kind: 'no-longer-applies', ...live };
+		throw error;
+	}
+	const row = (
+		await executor.query(
+			`${PROJECTION_SELECT} WHERE relation.oid = $1::pg_catalog.regclass AND index_relation.relname = $2`,
+			[scratchTable, scratchIndex],
+		)
+	).rows[0];
+	if (!row)
+		throw new Error('converge index definition proof lost its scratch index');
+	const scratch = observation(row).projection;
+	let differingFields = differingDefinitionFields(live.projection, scratch);
+	if (
+		differingFields.includes('predicate') &&
+		(await rereadPredicatesAgree(
+			executor,
+			runScratchDdl,
+			scratchTable,
+			suffix,
+			[live.projection.predicate, scratch.predicate],
+		))
+	)
+		differingFields = differingFields.filter((field) => field !== 'predicate');
+	return differingFields.length === 0
+		? { kind: 'match', ...live }
+		: { kind: 'differs', differingFields, ...live };
+}
 
 /**
  * Prove that the live index named `name` on `schema.table` has the expected
@@ -187,14 +327,7 @@ let scratchSequence = 0;
  */
 export async function provePgIndexDefinition(
 	executor: Queryable,
-	input: {
-		readonly schema: string;
-		readonly table: string;
-		readonly name: string;
-		readonly expected: IndexIR;
-		/** When set, the observed parent table must be this OID. */
-		readonly relationOid?: string;
-	},
+	input: PgIndexDefinitionProofInput,
 ): Promise<PgIndexDefinitionProof> {
 	const live = await observePgIndex(executor, input);
 	if (!live) return { kind: 'absent' };
@@ -203,15 +336,7 @@ export async function provePgIndexDefinition(
 	if (!live.projection.valid || !live.projection.ready || !live.projection.live)
 		return { kind: 'invalid', ...live };
 	scratchSequence += 1;
-	const suffix = `${Date.now()}_${scratchSequence}`;
-	const scratchTable = `dbsp_index_proof_table_${suffix}`;
-	const scratchIndex = `dbsp_index_proof_index_${suffix}`;
-	const savepoint = `dbsp_index_proof_${suffix}`;
-	const scratchSql = generateCreateIndex(
-		scratchTable,
-		{ ...input.expected, name: scratchIndex },
-		undefined,
-	);
+	const savepoint = `dbsp_index_proof_${Date.now()}_${scratchSequence}`;
 	let transactionStarted = false;
 	try {
 		await executor.query(`SAVEPOINT ${quoteIdent(savepoint, 'alias')}`);
@@ -228,48 +353,7 @@ export async function provePgIndexDefinition(
 	let outcome: PgIndexDefinitionProof | undefined;
 	let failure: unknown;
 	try {
-		const privilege = (
-			await executor.query(
-				"SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AS has_temp_privilege",
-			)
-		).rows[0];
-		if (privilege?.has_temp_privilege === false)
-			throw new Error(
-				'converge index definition proof requires database TEMP privilege for its scratch table; grant TEMP and retry',
-			);
-		const runScratchDdl = pgScratchDdlRunner();
-		await runScratchDdl(
-			executor,
-			`CREATE TEMP TABLE ${quoteIdent(scratchTable, 'table')} (LIKE ${quoteIdent(input.schema, 'schema')}.${quoteIdent(input.table, 'table')} INCLUDING DEFAULTS INCLUDING IDENTITY)`,
-		);
-		try {
-			await runScratchDdl(executor, scratchSql);
-		} catch (error) {
-			const code = errorCode(error);
-			if (code !== undefined && NO_LONGER_APPLIES.has(code))
-				outcome = { kind: 'no-longer-applies', ...live };
-			else throw error;
-		}
-		if (outcome === undefined) {
-			const row = (
-				await executor.query(
-					`${PROJECTION_SELECT} WHERE relation.oid = $1::pg_catalog.regclass AND index_relation.relname = $2`,
-					[scratchTable, scratchIndex],
-				)
-			).rows[0];
-			if (!row)
-				throw new Error(
-					'converge index definition proof lost its scratch index',
-				);
-			const differingFields = differingDefinitionFields(
-				live.projection,
-				observation(row).projection,
-			);
-			outcome =
-				differingFields.length === 0
-					? { kind: 'match', ...live }
-					: { kind: 'differs', differingFields, ...live };
-		}
+		outcome = await compareWithScratchIndex(executor, input, live);
 	} catch (error) {
 		failure = error;
 	}

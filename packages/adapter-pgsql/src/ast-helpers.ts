@@ -8,7 +8,12 @@
  * - Accept identifiers only after their authority is established
  */
 
-import type { LockIntent, LockStrength, LockWaitPolicy } from '@dbsp/types';
+import type {
+	ColumnIR,
+	LockIntent,
+	LockStrength,
+	LockWaitPolicy,
+} from '@dbsp/types';
 import type {
 	A_Expr,
 	A_Expr_Kind,
@@ -30,6 +35,7 @@ import type {
 	UpdateStmt,
 } from '@pgsql/types';
 
+import type { IncludeJsonDialect } from './compiler-dialect.js';
 import {
 	identifierText,
 	queryLocal,
@@ -721,6 +727,7 @@ export function sqlDeleteStmt(options: SqlDeleteOptions): Node {
 }
 
 export type SqlJsonAggOptions = {
+	jsonDialect?: IncludeJsonDialect;
 	innerAlias?: SqlIdentifier;
 	columns?: readonly SqlIdentifier[];
 	emptyProjection?: boolean;
@@ -728,6 +735,7 @@ export type SqlJsonAggOptions = {
 	limit?: number;
 	limitedOrder?: readonly {
 		column: SqlIdentifier;
+		declaration?: ColumnIR;
 		direction: 'ASC' | 'DESC';
 		nulls: 'FIRST' | 'LAST' | 'DEFAULT';
 	}[];
@@ -769,6 +777,7 @@ export function sqlJsonAggSubquery(
 ): Node {
 	const innerAlias = options?.innerAlias ?? queryLocal('__t__');
 	const columns = options?.columns;
+	const jsonDialect = options?.jsonDialect;
 	let row: Node;
 	if (
 		columns !== undefined &&
@@ -784,8 +793,19 @@ export function sqlJsonAggSubquery(
 					sqlColumnRef(column, innerAlias),
 			);
 		}
-		row = jsonObjectChunks(args);
+		if (jsonDialect) {
+			for (const { key, node } of options?.childNodes ?? [])
+				args.push(
+					stringConstNode(identifierText(key)),
+					jsonDialect.embed(node),
+				);
+			row = jsonDialect.object(args);
+		} else {
+			row = jsonObjectChunks(args);
+		}
 	} else {
+		if (jsonDialect)
+			throw new Error('This include requires a declared column projection.');
 		row = {
 			FuncCall: {
 				funcname: [stringNode('to_jsonb')],
@@ -811,7 +831,7 @@ export function sqlJsonAggSubquery(
 				args: [row, jsonObjectChunks(args)],
 			} as FuncCall,
 		};
-	} else if (options?.childNodes?.length) {
+	} else if (options?.childNodes?.length && !jsonDialect) {
 		const args: Node[] = [];
 		for (const child of options.childNodes) {
 			args.push(stringConstNode(identifierText(child.key)), child.node);
@@ -825,13 +845,25 @@ export function sqlJsonAggSubquery(
 			},
 		};
 	}
-	const explicitOrder = options?.limitedOrder?.map((entry) =>
-		sortBy(
-			options?.orderByFallback
-				? typeCast(sqlColumnRef(entry.column, innerAlias), 'text')
-				: sqlColumnRef(entry.column, innerAlias),
+	const includeOrder = (
+		entry: NonNullable<SqlJsonAggOptions['limitedOrder']>[number],
+		value: Node,
+		fallback = false,
+	) => {
+		const sort = sortBy(
+			fallback ? typeCast(value, 'text') : value,
 			entry.direction,
 			entry.nulls,
+		);
+		return jsonDialect && entry.declaration && !fallback && 'SortBy' in sort
+			? jsonDialect.order(sort, entry.declaration)
+			: [sort];
+	};
+	const explicitOrder = options?.limitedOrder?.flatMap((entry) =>
+		includeOrder(
+			entry,
+			sqlColumnRef(entry.column, innerAlias),
+			options?.orderByFallback,
 		),
 	);
 	const order =
@@ -851,18 +883,15 @@ export function sqlJsonAggSubquery(
 		alias: queryLocal(`__key${index}`),
 	}));
 	const limited = options?.limit !== undefined;
+	const derivedRow = sqlColumnRef(queryLocal('__row'), limitedAlias);
 	const aggregate: Node = {
 		FuncCall: {
-			funcname: [stringNode('json_agg')],
-			args: [limited ? sqlColumnRef(queryLocal('__row'), limitedAlias) : row],
+			funcname: [stringNode(jsonDialect?.aggregate ?? 'json_agg')],
+			args: [limited ? (jsonDialect?.embed(derivedRow) ?? derivedRow) : row],
 			...(limited
 				? {
-						agg_order: keys?.map((entry) =>
-							sortBy(
-								sqlColumnRef(entry.alias, limitedAlias),
-								entry.direction,
-								entry.nulls,
-							),
+						agg_order: keys?.flatMap((entry) =>
+							includeOrder(entry, sqlColumnRef(entry.alias, limitedAlias)),
 						),
 					}
 				: order !== undefined
@@ -880,12 +909,8 @@ export function sqlJsonAggSubquery(
 				],
 				from: [sqlRangeVar(targetTable, innerAlias, schemaName)],
 				where: whereExpr,
-				orderBy: (keys ?? []).map((entry) =>
-					sortBy(
-						sqlColumnRef(entry.column, innerAlias),
-						entry.direction,
-						entry.nulls,
-					),
+				orderBy: (keys ?? []).flatMap((entry) =>
+					includeOrder(entry, sqlColumnRef(entry.column, innerAlias)),
 				),
 				limit: { A_Const: { ival: { ival: options!.limit! } } },
 			})
@@ -907,7 +932,7 @@ export function sqlJsonAggSubquery(
 	return sqlResTarget(
 		coalesceExpr([
 			{ SubLink: { subLinkType: 'EXPR_SUBLINK', subselect } },
-			emptyJsonArrayNode(),
+			jsonDialect?.emptyArray() ?? emptyJsonArrayNode(),
 		]),
 		alias,
 	);
