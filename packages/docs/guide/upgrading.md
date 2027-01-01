@@ -1621,7 +1621,7 @@ try {
 
 ## Node.js 24 or later
 
-The releases after those named at the top of this page declare `"node": ">=24"` in `engines` and build for Node.js 24.
+The next major release of each package declares `"node": ">=24"` in `engines` and build for Node.js 24.
 Node.js 22 leaves maintenance on 2027-04-30. The 24 line has no lower bound inside it: no dependency asks for more than
 22.12, and the code of the published packages uses nothing newer than Node.js 24.0.0, on which the unit suites run.
 

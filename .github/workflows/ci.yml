@@ -211,7 +211,7 @@ jobs:
 
   # The packages declare `"node": ">=24"`. This job runs the unit suites of the
   # published packages on 24.0.0, the lowest version they accept, while the
-  # other jobs use .nvmrc or the newest 24. `@dbsp/adapter-sqlite` is private
+  # other jobs use .nvmrc or Node.js 24. `@dbsp/adapter-sqlite` is private
   # and needs 24.22.3 or later, `docs` and `gui` are not published.
   node-floor:
     runs-on: ubuntu-latest
@@ -234,9 +234,12 @@ jobs:
           --filter @dbsp/types --filter @dbsp/nql --filter @dbsp/core
           --filter @dbsp/adapter-pgsql --filter @dbsp/cli --filter @dbsp/mcp-server
           test
+      # The suites import the sources; this starts the built executables.
+      - run: node packages/cli/dist/index.js --help
+      - run: node packages/mcp-server/dist/index.js --help
 
   # The compile cache check runs every unit and E2E suite again with each cache
-  # hit compared with a fresh statement, on the newest Node.js 24; the other jobs use
+  # hit compared with a fresh statement, on Node.js 24; the other jobs use
   # .nvmrc, and `node-floor` the lowest version. The unit suites and
   # the E2E shards run apart, and the last job checks their receipts together.
   compile-cache-unit:
