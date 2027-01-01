@@ -40,8 +40,9 @@ export type PanelView = 'sql' | 'plan' | 'results' | 'params' | 'dump';
 export type EngineEvent =
 	| { type: 'query-result'; result: QueryResult }
 	| { type: 'execution-result'; result: ExecutionResult; query: QueryResult }
-	| { type: 'info'; message: string; dbSuccess?: boolean }
-	| { type: 'error'; message: string; dbSuccess?: boolean }
+	/** `leftFile` is a temporary file that the command leaves, named in `message`. */
+	| { type: 'info'; message: string; dbSuccess?: boolean; leftFile?: string }
+	| { type: 'error'; message: string; dbSuccess?: boolean; leftFile?: string }
 	/**
 	 * Emitted by init() when the database connection fails.
 	 * Callers can match on `type === 'init-error'` without string inspection.

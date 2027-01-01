@@ -144,7 +144,13 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 		engine.init();
 		return () => {
 			if (sqlite) void engine.destroy().catch(() => undefined);
-			else engine.destroy();
+			else {
+				// The interface is gone, and the user must know of this file.
+				engine.on((event) => {
+					if ('leftFile' in event) console.error(event.message);
+				});
+				engine.destroy();
+			}
 		};
 	}, [engine, sqlite]);
 

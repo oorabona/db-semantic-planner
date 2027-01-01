@@ -428,21 +428,17 @@ export class ReplEngine {
 		const result = await processDotCommand(input, this.schema, batchState);
 		this.applyDotCommandStateChange(result.stateChange);
 
-		// Treat the result as an error when:
-		//   1. result.error is a non-empty string (explicit error from the handler), OR
-		//   2. result.success is explicitly false (handler signals failure), OR
-		//   3. the output starts with '❌' (handlers that return a failure message
-		//      without setting error/success still need to propagate to batch exit-code).
-		// All three cases emit an 'error' event so mapEventsToBatchResult sets
-		// success:false and batch mode exits non-zero.
+		// A handler that does not give `success` says a failure by an error or by
+		// the ❌ at the start of its output.
 		const isFailure =
-			!!result.error ||
-			result.success === false ||
-			result.output.startsWith('❌');
+			result.success === undefined
+				? !!result.error || result.output.startsWith('❌')
+				: !result.success;
 		this.emit({
 			type: isFailure ? 'error' : 'info',
 			message: result.output,
 			...(result.dbSuccess !== undefined && { dbSuccess: result.dbSuccess }),
+			...(result.leftFile !== undefined && { leftFile: result.leftFile }),
 		});
 	}
 

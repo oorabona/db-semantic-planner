@@ -13,11 +13,17 @@ import {
 	readSqlKeyword,
 	releasePgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
-import type { ModelIR } from '@dbsp/core';
+import {
+	createOrm,
+	InvalidOperationError,
+	type ModelIR,
+	type TableDDL,
+} from '@dbsp/core';
 import { createNqlProgram } from '@dbsp/core/internal';
 import pg from 'pg';
 import { showIncluded } from './exact-values.js';
 import type { NqlCompileOptions } from './nql-executor.js';
+import { FileFailure, TransferFailure } from './transfer.js';
 
 const { Pool } = pg;
 
@@ -26,6 +32,23 @@ const ROW_WRITING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
 
 const COMMIT_ROLLED_BACK =
 	'PostgreSQL rolled the transaction back because one of its statements failed';
+
+/** What a `.dump` or a `.load` can ask of the session that runs it. */
+export interface TransferSession {
+	/**
+	 * Use the CSV helpers of a table, in the open transaction if there is one.
+	 *
+	 * @throws TransferFailure when what `use` does fails.
+	 */
+	onTable<T>(
+		model: ModelIR,
+		table: string,
+		options: NqlCompileOptions,
+		use: (table: Pick<TableDDL, 'exportCsv' | 'importCsv'>) => Promise<T>,
+	): Promise<T>;
+	/** Refuse what would start once the session is being closed. */
+	assertOpen(): void;
+}
 
 export interface DbConnection {
 	/** Execute a raw SQL query */
@@ -43,6 +66,11 @@ export interface DbConnection {
 		model: ModelIR,
 		options?: NqlCompileOptions,
 	): Promise<ExecutionResult>;
+	/**
+	 * Run a transfer with its files. `close()` ends the connection that it uses,
+	 * and waits until `run` has settled.
+	 */
+	runTransfer<T>(run: (session: TransferSession) => Promise<T>): Promise<T>;
 	/** Test the connection */
 	ping(): Promise<boolean>;
 	/** Close the connection */
@@ -138,6 +166,17 @@ function failedExecution(startTime: number, error: unknown): ExecutionResult {
 }
 
 /**
+ * The failure that ended the transfer. The adapter adds the one of the recovery
+ * that follows, and keeps an error of the source of an import apart.
+ */
+function firstFailure(error: unknown): unknown {
+	let first = error;
+	while (first instanceof AggregateError) first = first.errors[0];
+	const { reason } = (first ?? {}) as { readonly reason?: unknown };
+	return reason instanceof FileFailure ? reason : first;
+}
+
+/**
  * Create a database connection from a PostgreSQL URL.
  *
  * @param connectionString - PostgreSQL connection URL (e.g., postgres://localhost/mydb)
@@ -179,13 +218,43 @@ export async function createDbConnection(
 	}
 
 	// The client of an open transaction, whether `.begin` or a raw BEGIN opened
-	// it. In the pool, a pause or a failed statement would close its connection,
-	// and the next write would be committed on another one. If the connection is
+	// it. In the pool, a pause would close its connection, and the next write
+	// would be committed on another one. If the connection is
 	// lost once PostgreSQL has answered in the transaction, the client stays:
 	// every statement is refused until the user ends the transaction.
 	let txClient: pg.PoolClient | null = null;
 	let closing = false;
+	let closed: Promise<void> | undefined;
 	let programInTransaction: Promise<void> | undefined;
+	// The transfers that run, and the clients that they use.
+	const transfers = new Set<Promise<unknown>>();
+	const transferClients = new Set<pg.PoolClient>();
+
+	// The clients that did not answer after a failure: PostgreSQL can still work.
+	const silentClients = new WeakSet<object>();
+
+	/**
+	 * Learn the state of a client after a failure. PostgreSQL sends an error
+	 * before this state, which is known once the client answers again.
+	 */
+	async function learnState(client: pg.PoolClient): Promise<void> {
+		try {
+			await queryPgCheckout(client, () => client.query(''));
+		} catch {
+			silentClients.add(client);
+		}
+	}
+
+	/**
+	 * Give a client back to the pool. After a failure it stays, with the settings
+	 * of the session such as its role, only when PostgreSQL says that it is idle
+	 * outside a transaction. A lost one leaves the pool in every case.
+	 */
+	function giveBack(client: pg.PoolClient, failure?: unknown): void {
+		const idle =
+			!silentClients.has(client) && poolClientTransactionOpen(client) === false;
+		releasePgCheckout(client, idle ? undefined : failure);
+	}
 
 	/**
 	 * Keep the client while its transaction is open, or give it back. A driver
@@ -194,7 +263,7 @@ export async function createDbConnection(
 	function settle(client: pg.PoolClient, begun: boolean, failure?: unknown) {
 		const open = !closing && (poolClientTransactionOpen(client) ?? begun);
 		txClient = open ? client : null;
-		if (!open) releasePgCheckout(client, failure);
+		if (!open) giveBack(client, failure);
 	}
 
 	/** Send on a client, and learn the state of the transaction from its answer. */
@@ -205,9 +274,7 @@ export async function createDbConnection(
 		try {
 			return await queryPgCheckout(client, query);
 		} catch (error) {
-			// PostgreSQL sends the error before the state of the transaction, which
-			// is known once the client answers again. A lost one rejects.
-			await queryPgCheckout(client, () => client.query('')).catch(() => {});
+			await learnState(client);
 			throw error;
 		}
 	}
@@ -229,12 +296,13 @@ export async function createDbConnection(
 			}
 		} catch (error) {
 			failure = error;
+			await learnState(client);
 			throw error;
 		} finally {
 			// Whatever the answer, the transaction ends here. Without an answer,
 			// closing the connection ends it.
 			txClient = null;
-			releasePgCheckout(client, failure);
+			giveBack(client, failure);
 		}
 	}
 
@@ -328,58 +396,79 @@ export async function createDbConnection(
 		}
 	}
 
+	/** Run on an adapter of the session: in its open transaction, if any. */
+	async function onSession<T>(
+		model: ModelIR,
+		{ schemaName, dbCasing }: NqlCompileOptions,
+		run: (
+			adapter: ReturnType<typeof import('@dbsp/adapter-pgsql').createPgAdapter>,
+			client: pg.PoolClient,
+			held: boolean,
+		) => Promise<T>,
+	): Promise<T> {
+		const { createPgAdapter } = await import('@dbsp/adapter-pgsql');
+		assertNotClosing();
+		// What runs opens no transaction that outlives it: a client of the pool
+		// goes back at its end, the client of an open transaction stays.
+		const held = txClient !== null;
+		const client = txClient ?? (await connectPgCheckout(pool));
+		let failure: unknown;
+		let ended = (): void => {};
+		if (held)
+			programInTransaction = new Promise((resolve) => {
+				ended = resolve;
+			});
+		try {
+			assertNotClosing();
+			keepPgCheckoutExclusive(client);
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				managedTransactions: true,
+				model,
+				...(schemaName !== undefined && { schemaName }),
+				...(dbCasing !== undefined && { dbCasing }),
+			});
+			return await run(adapter, client, held);
+		} catch (error) {
+			failure = error;
+			if (!held) await learnState(client);
+			throw error;
+		} finally {
+			ended();
+			if (!held) giveBack(client, failure);
+		}
+	}
+
 	async function executeProgram(
 		nql: string,
 		model: ModelIR,
-		{ schemaName, dbCasing }: NqlCompileOptions = {},
+		options: NqlCompileOptions = {},
 	): Promise<ExecutionResult> {
 		const startTime = performance.now();
 		let shown: Omit<ExecutionResult, 'executionTimeMs'> | undefined;
 		let affectedRows = 0;
 		try {
-			const { createPgAdapter } = await import('@dbsp/adapter-pgsql');
-			assertNotClosing();
-			// The program opens no transaction that outlives it: a client of the
-			// pool goes back at its end, the client of an open transaction stays.
-			const held = txClient !== null;
-			const client = txClient ?? (await connectPgCheckout(pool));
-			let failure: unknown;
-			let ended = (): void => {};
-			if (held)
-				programInTransaction = new Promise((resolve) => {
-					ended = resolve;
-				});
-			try {
-				keepPgCheckoutExclusive(client);
-				const adapter = createPgAdapter(client, {
-					borrowedClient: true,
-					managedTransactions: true,
-					model,
-					...(schemaName !== undefined && { schemaName }),
-					...(dbCasing !== undefined && { dbCasing }),
-				});
-				await createNqlProgram(nql, model, adapter, schemaName, {
-					beforeStatement: assertNotClosing,
-					written(rowCount) {
-						affectedRows += rowCount;
-					},
-					answer({ fields, rows, rowCount }, includes) {
-						// Closed during the last statement: nothing is committed.
-						assertNotClosing();
-						shown = {
-							...readRows(rows, fields),
-							rowCount,
-						};
-						showIncluded({ ...shown, executionTimeMs: 0 }, includes);
-					},
-				}).run();
-			} catch (error) {
-				failure = error;
-				throw describeLoss(client, error);
-			} finally {
-				ended();
-				if (!held) releasePgCheckout(client, failure);
-			}
+			await onSession(model, options, async (adapter, client) => {
+				try {
+					await createNqlProgram(nql, model, adapter, options.schemaName, {
+						beforeStatement: assertNotClosing,
+						written(rowCount) {
+							affectedRows += rowCount;
+						},
+						answer({ fields, rows, rowCount }, includes) {
+							// Closed during the last statement: nothing is committed.
+							assertNotClosing();
+							shown = {
+								...readRows(rows, fields),
+								rowCount,
+							};
+							showIncluded({ ...shown, executionTimeMs: 0 }, includes);
+						},
+					}).run();
+				} catch (error) {
+					throw describeLoss(client, error);
+				}
+			});
 			if (shown === undefined)
 				throw new Error('The program ended without an answer.');
 			return {
@@ -392,9 +481,106 @@ export async function createDbConnection(
 		}
 	}
 
+	/** Say what ended a transfer on this client, from its first failure. */
+	function transferFailure(
+		client: pg.PoolClient,
+		held: boolean,
+		error: unknown,
+	): TransferFailure {
+		const first = firstFailure(error);
+		const lost = lostPgCheckout(client);
+		const answered = first instanceof pg.DatabaseError && lost?.cause !== first;
+		const stopped =
+			first instanceof FileFailure || first instanceof InvalidOperationError;
+		const closedFirst = closing && !answered && !stopped;
+		const byDatabase =
+			!closedFirst &&
+			!stopped &&
+			(first instanceof pg.DatabaseError || lost !== undefined);
+		const reason = describeLoss(client, first);
+		return new TransferFailure(
+			closedFirst
+				? 'The connection is closed'
+				: reason instanceof Error
+					? reason.message
+					: String(reason),
+			first,
+			{ byDatabase, unanswered: byDatabase && !answered && !held },
+		);
+	}
+
+	const transferSession: TransferSession = {
+		assertOpen: assertNotClosing,
+		async onTable(model, table, options, use) {
+			let used: pg.PoolClient | undefined;
+			try {
+				return await onSession(
+					model,
+					options,
+					async (adapter, client, held) => {
+						used = client;
+						transferClients.add(client);
+						try {
+							// Without the default filters: a file has every row.
+							const orm = createOrm({ model, adapter });
+							return await use(orm.tables[table] as TableDDL);
+						} catch (error) {
+							throw transferFailure(client, held, error);
+						}
+					},
+				);
+			} catch (error) {
+				if (used || closing) throw error;
+				const message = error instanceof Error ? error.message : String(error);
+				throw new TransferFailure(message, error, { byDatabase: true });
+			} finally {
+				if (used) transferClients.delete(used);
+			}
+		},
+	};
+
+	async function runTransfer<T>(
+		run: (session: TransferSession) => Promise<T>,
+	): Promise<T> {
+		assertNotClosing();
+		const transfer = run(transferSession);
+		transfers.add(transfer);
+		try {
+			return await transfer;
+		} finally {
+			transfers.delete(transfer);
+		}
+	}
+
+	async function endSession(): Promise<void> {
+		// A statement in progress gives its client back itself.
+		closing = true;
+		// A transfer would go on to its commit, or wait for a lock. The type of a
+		// client of the pool leaves out `end()`, which closes its connection.
+		for (const client of transferClients)
+			void (client as unknown as pg.Client).end().catch(() => undefined);
+		// A program ends its savepoint before the transaction is rolled back.
+		await programInTransaction;
+		const client = txClient;
+		if (client) {
+			try {
+				await queryPgCheckout(client, () => client.query('ROLLBACK'));
+			} catch {
+				// Best-effort rollback on close
+			}
+			if (txClient === client) {
+				txClient = null;
+				releasePgCheckout(client);
+			}
+		}
+		await Promise.allSettled(transfers);
+		await pool.end();
+	}
+
 	return {
 		executeRaw,
 		executeProgram,
+		runTransfer,
 
 		async ping(): Promise<boolean> {
 			try {
@@ -405,24 +591,9 @@ export async function createDbConnection(
 			}
 		},
 
-		async close(): Promise<void> {
-			// A statement in progress gives its client back itself.
-			closing = true;
-			// A program ends its savepoint before the transaction is rolled back.
-			await programInTransaction;
-			const client = txClient;
-			if (client) {
-				try {
-					await queryPgCheckout(client, () => client.query('ROLLBACK'));
-				} catch {
-					// Best-effort rollback on close
-				}
-				if (txClient === client) {
-					txClient = null;
-					releasePgCheckout(client);
-				}
-			}
-			await pool.end();
+		close(): Promise<void> {
+			closed ??= endSession();
+			return closed;
 		},
 
 		getPool(): pg.Pool {
