@@ -2612,6 +2612,55 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 				);
 			}
 		});
+
+		it('refuses a word that means both directions of one hierarchy', () => {
+			const model = staff({
+				ascendantKeyword: 'around',
+				descendantKeyword: 'around',
+			});
+			expect(
+				compile(
+					'staff | select id, mentorId | bind s\ns | select around.name',
+					model,
+					undefined,
+					{
+						pseudoColumnKeywords: ['around'],
+						recursiveKeywords: ['around'],
+					},
+				).errors[0]?.message,
+			).toMatch(
+				/'around' may mean several roles of table 'staff'\. Read a column of one of them by its name: 'mentor_ancestors', 'mentor_descendants'\.$/,
+			);
+		});
+
+		it.each(['hasOne', 'hasMany'] as const)(
+			'lets no %s relation answer for a word that is refused',
+			(type) => {
+				const walk = {
+					name: 'walk',
+					type,
+					source: 'staff',
+					target: 'teams',
+					foreignKey: 'staffId',
+				};
+				const model = staff();
+				const result = read('id', 'walk.*', {
+					getTable: (name: string) =>
+						name === 'teams'
+							? { columns: [{ name: 'id' }, { name: 'staffId' }] }
+							: model.getTable(name),
+					getRelationsFrom: (source: string) => [
+						...model.getRelationsFrom(source),
+						...(source === 'staff' ? [walk] : []),
+					],
+					getRelation: (name: string) =>
+						name === 'staff.walk' ? walk : model.getRelation(name),
+				});
+				expect(result.errors[0]?.message).toMatch(
+					/'walk' may mean several roles of table 'staff'\. Read a column of one of them by its name: 'manager_descendants', 'mentor_ancestors'\.$/,
+				);
+			},
+		);
 	});
 
 	it('uses pseudo metadata as the recursive target key fallback for non-id self-ref bindings', () => {
