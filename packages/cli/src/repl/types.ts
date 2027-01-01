@@ -4,7 +4,10 @@ import type React from 'react';
  */
 
 import type { IntentSummary } from '@dbsp/core';
+import type { DumpSequenceStep } from '@dbsp/types';
 import type { LoadedSchema } from '../utils/schema-loader.js';
+
+export type { ExecutionResult } from './db-connection.js';
 
 /**
  * REPL Configuration passed from CLI command
@@ -14,6 +17,7 @@ export interface ReplConfig {
 	schemaPath: string;
 	/** CLI-020: Optional database connection URL for execution mode */
 	databaseUrl?: string;
+	sqlite?: { readonly path: string | undefined };
 	/** CLI-MUT: Initial schema name for .use (--use flag) */
 	initialSchemaName?: string;
 	/** CLI-MUT: Initial parse mode for .parse (--parse flag) */
@@ -113,9 +117,16 @@ export interface SeparateQueryResult {
 export interface QueryResult {
 	sql: string;
 	params: readonly unknown[];
-	/** The composed NQL statement contains a write. */
+	/** Original values for type assertions when params have been formatted. */
+	boundParameters?: readonly unknown[];
+	/** The NQL program writes, and has several statements. */
 	hasWrites?: true;
-	/** Execution of the composed NQL statement is awaiting a trailing bang. */
+	/**
+	 * The statements of such a program, in order. `sql` and `params` are those
+	 * of the last one.
+	 */
+	sequence?: readonly DumpSequenceStep[];
+	/** Execution of the NQL program is awaiting a trailing bang. */
 	requiresConfirmation?: true;
 	/** Additional queries for SEPARATE strategy relations (manyToMany, hasMany) */
 	separateQueries?: SeparateQueryResult[];
@@ -160,22 +171,4 @@ export interface QueryResult {
 	parsedQuery?: unknown;
 	/** Intent summary for batch assertions + introspection */
 	intent?: IntentSummary;
-}
-
-/**
- * CLI-020: Database execution result
- */
-export interface ExecutionResult {
-	/** Result rows from database */
-	rows: Record<string, unknown>[];
-	/** The text that PostgreSQL sent for each value of `rows`. */
-	texts?: Record<string, string | null>[];
-	/** Column names in order */
-	columns: string[];
-	/** Row count */
-	rowCount: number;
-	/** Execution time in milliseconds */
-	executionTimeMs: number;
-	/** Error message if execution failed */
-	error?: string;
 }

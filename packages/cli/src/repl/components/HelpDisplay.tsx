@@ -3,7 +3,9 @@ import React from 'react';
  * DX-030: REPL Help Display Component
  */
 
-import { Box, Text } from 'ink';
+import { Box } from 'ink';
+import { SQLITE_UNAVAILABLE_DOT_COMMANDS } from '../dot-commands.js';
+import { Text } from './Text.js';
 
 const DOT_COMMANDS = [
 	{ command: '.help', description: 'Show this help' },
@@ -118,14 +120,22 @@ function SimpleTable({
 	);
 }
 
-export function HelpDisplay() {
+export function HelpDisplay({ sqlite = false }: { sqlite?: boolean }) {
+	const commands = sqlite
+		? DOT_COMMANDS.filter(
+				({ command }) =>
+					!SQLITE_UNAVAILABLE_DOT_COMMANDS.has(
+						command.split(' ')[0] ?? command,
+					),
+			)
+		: DOT_COMMANDS;
 	return (
 		<Box flexDirection="column" marginY={1}>
 			<Text bold color="yellow">
 				📚 Dot Commands:
 			</Text>
 			<Box marginTop={1} marginBottom={1} flexDirection="column">
-				<SimpleTable data={DOT_COMMANDS} columns={['command', 'description']} />
+				<SimpleTable data={commands} columns={['command', 'description']} />
 			</Box>
 
 			<Text bold color="cyan">

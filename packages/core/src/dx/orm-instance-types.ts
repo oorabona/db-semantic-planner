@@ -133,7 +133,6 @@ interface OrmOptionsBase<DB = unknown> {
 	 *   adapter,
 	 *   planOptions: {
 	 *     defaultIncludeStrategy: 'json_agg',
-	 *     enableCTEs: true,
 	 *     maxIncludeDepth: 3,
 	 *   },
 	 * });
@@ -329,12 +328,16 @@ export interface RawSqlStatement<T> {
 	execute(): Promise<void>;
 }
 
+/**
+ * The related table of one relation. The condition is not distributed: from 7.1,
+ * TypeScript refuses a distributed `Target` as the table of the column refs.
+ */
 type OrmRelationRef<
 	DB,
 	Inputs,
 	Target extends string,
 	Kind extends RelationType,
-> = Target extends keyof DB
+> = [Target] extends [keyof DB & string]
 	? RelationRef<
 			Target,
 			RelatedRows<DB[Target], Kind>,

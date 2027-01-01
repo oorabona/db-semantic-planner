@@ -1319,6 +1319,26 @@ describe('a relation-path ColumnRef in a recursive start.where (#991)', () => {
 		expect(result.parameters).toEqual(['x']);
 	});
 
+	it('a typed path of another table is refused in a recursive start.where (#1939)', () => {
+		const { leaves } = createOrm({
+			schema: schema({
+				nodes: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+				leaves: {
+					id: { type: 'integer', primaryKey: true },
+					parent_id: ref('nodes', { as: 'parent' }),
+				},
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		}).tables;
+		expect(() =>
+			planRecursive(walk(eq(leaves.parent.label, 'x')), nodeDb.model),
+		).toThrow(
+			new Error(
+				"ColumnRef 'parent.label' starts at table 'leaves', which no query in scope reads. The query reads '__n'.",
+			),
+		);
+	});
+
 	it('AC30 top-level-unchanged recursive start.where', () => {
 		const result = createPgCompileOnlyAdapter().compileRecursive(
 			planRecursive(walk(L()), nodeDb.model),

@@ -20,6 +20,7 @@ import {
 	type ResolvedRelationPredicate,
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
+	type SelectExecution,
 	type WhereFieldRow,
 	type WhereIntent,
 } from '@dbsp/types';
@@ -63,6 +64,7 @@ import {
 	assertNoOperandReadType,
 } from './dx/expression-read-options.js';
 import { validateLimit } from './dx/limit-validation.js';
+import { isPlainDocument } from './dx/mutation-capture.js';
 import {
 	CALLBACK_SCOPE,
 	QUANTIFIER_SCOPE,
@@ -74,12 +76,18 @@ import {
 	ambiguousQualifierMessage,
 	invisibleQualifierMessage,
 	PATH_IN_CASE_TEST,
+	quotedNames,
 } from './range-refusals.js';
 import { recursionForm, testsNothing } from './recursive-predicates.js';
-import { type RelationRange, RelationRanges } from './relation-ranges.js';
+import {
+	followedByJoins,
+	joinedPathRange,
+	type RelationRange,
+	RelationRanges,
+} from './relation-ranges.js';
 import {
 	getRelationalReadPolicy,
-	registerOuterOperandModel,
+	registerDeclaringModel,
 	retainRelationalReadPolicy,
 } from './relational-read-plans.js';
 import { assertScalarBodyConstructs } from './scalar-body.js';
@@ -243,6 +251,46 @@ export function resolveSelectWhere(
 				}
 			: undefined,
 	);
+}
+
+/** Resolve a scalar key against the rows visible to the root WHERE. */
+export function resolveReadWhereColumn(
+	{ rootRange, joins }: SelectExecution,
+	model: ModelIR,
+	key: { readonly table: string | null; readonly column: string },
+): ResolvedColumnOperand | undefined {
+	const visible = [rootRange, ...joins.map(({ range }) => range)];
+	if (key.table !== null) {
+		const sameTable = visible.filter(
+			(range) => range.source === 'declared' && range.table === key.table,
+		);
+		const range = sameTable.includes(rootRange)
+			? rootRange
+			: (sameTable.find(({ alias }) => alias === key.table) ??
+				(sameTable.length === 1 ? sameTable[0] : undefined));
+		return range && { kind: 'column', range, column: key.column };
+	}
+
+	// A NULL predicate resolves the key exactly as a field written in WHERE.
+	const resolved = resolveSelectWhere(
+		{ kind: 'null', field: key.column, operator: 'isNotNull' },
+		rootRange,
+		visible,
+		new RangeAllocator(),
+		model,
+		joins.length,
+	);
+	const predicate =
+		resolved?.kind === 'relation' ? resolved.predicate : resolved;
+	if (predicate?.kind !== 'null' || predicate.left.kind !== 'column') return;
+	if (resolved?.kind !== 'relation') return predicate.left;
+	const range = joinedPathRange(
+		followedByJoins(joins),
+		resolved.source,
+		resolved.path.logicalSegments,
+		'WHERE qualifier',
+	);
+	return range && { ...predicate.left, range };
 }
 
 /** A range whose row cannot be read, and how a read of it is refused. */
@@ -516,6 +564,12 @@ function mark(node: object, key: symbol): unknown {
 	return (node as { readonly [k: symbol]: unknown })[key];
 }
 
+export function isRewrittenSubqueryPredicate(
+	predicate: ResolvedRelationPredicate,
+): boolean {
+	return mark(predicate, REWRITTEN_SUBQUERY) !== undefined;
+}
+
 /**
  * One frame of the position a condition is resolved at (#1014): a query (the
  * statement or a subquery body, with its root and its ranges), a relation
@@ -546,6 +600,8 @@ export interface OriginFrame {
  */
 interface MovedField {
 	readonly field: string;
+	/** The column each condition of a `oneRow` condition reads, where they differ. */
+	readonly columns?: ReadonlyMap<WhereIntent, string>;
 	readonly writtenOn: {
 		readonly current: ResolvedRange;
 		readonly ranges: readonly ResolvedRange[];
@@ -576,6 +632,8 @@ export function resolveConditionContext(
 		readonly include?: boolean;
 		/** The ranges that relations join in this query. */
 		readonly relations?: RelationRanges;
+		/** In an ON, the ranges that relations have joined so far. */
+		readonly joinedSoFar?: () => RelationRanges;
 		/** The include that holds the condition: its key, its range, then its sources. */
 		readonly includeOf?: {
 			readonly publicKey: string;
@@ -614,6 +672,7 @@ export function resolveConditionContext(
 	refuseTypedFunctionObjects(where, false);
 	const label = mode?.label ?? 'WHERE';
 	const labels = [label];
+	let joinedRelations: RelationRanges | undefined;
 	const currentLabel = (): string => labels[labels.length - 1]!;
 	let filterDepth = 0;
 	const within = <T>(position: 'CASE WHEN' | 'FILTER', run: () => T): T => {
@@ -661,6 +720,8 @@ export function resolveConditionContext(
 		}
 		return model;
 	};
+	/** The model that the adapter compiles the current query with. */
+	let compiledModel = model;
 	const callFrame = (): OriginFrame => ({
 		parent: frame,
 		kind: 'call',
@@ -746,7 +807,11 @@ export function resolveConditionContext(
 			candidates = [];
 		}
 		throw new Error(
-			`${written} starts at table '${table}', which no query in scope reads.`,
+			`${written} starts at table '${table}', which no query in scope reads.${
+				atTopLevel()
+					? ` The query reads ${quotedNames(rootScope.map(({ alias }) => alias))}.`
+					: ''
+			}`,
 		);
 	};
 	/** O2: the target of the enclosing quantifier occurrence that issued the token. */
@@ -1014,9 +1079,11 @@ export function resolveConditionContext(
 			range,
 			column: parts.join('.'),
 		};
-		return outer
-			? registerOuterOperandModel(operand, modelFor(range))
-			: operand;
+		// A captured relation keeps its model without changing the compiled one.
+		const declaring = modelFor(range);
+		if (declaring && declaring !== compiledModel)
+			registerDeclaringModel(operand, declaring);
+		return operand;
 	};
 	/** The row an NQL name reads, the scopes from it outwards, and what follows. */
 	const rowOf = (
@@ -1150,6 +1217,11 @@ export function resolveConditionContext(
 			(scope) => writtenQualifiers.get(scope) ?? new Map(),
 		);
 		const relations = scopes.map((scope) => relationsOf.get(scope));
+		for (const range of scopes.flat()) {
+			const declaring = modelFor(range);
+			if (declaring && declaring !== bodyModel)
+				registerDeclaringModel(range, declaring);
+		}
 		const select = planNestedSelect(
 			query,
 			bodyModel,
@@ -1246,6 +1318,8 @@ export function resolveConditionContext(
 		activeNames.add(range.alias);
 		const innerEnclosing = [enclosingScope(ranges), ...enclosing];
 		const previousFrame = frame;
+		const previousModel = compiledModel;
+		compiledModel = bodyModel;
 		frame = {
 			parent: frame,
 			kind: 'query',
@@ -1306,6 +1380,7 @@ export function resolveConditionContext(
 		activeNames.delete(range.alias);
 		if (isExpressionBody) expressionNext.set(query.from, expressionPrior);
 		frame = previousFrame;
+		compiledModel = previousModel;
 		const defaultFilter = resolveScanDefaultFilter(
 			activeFilters,
 			range,
@@ -1414,7 +1489,7 @@ export function resolveConditionContext(
 		enclosing: readonly (readonly ResolvedRange[])[],
 		segments: readonly string[],
 		nested?: WhereIntent,
-		dotted?: { node: WhereIntent & { field: string }; moved: MovedField },
+		dotted?: { node: WhereIntent; field: string; moved: MovedField },
 	): ResolvedCondition => {
 		const model = modelFor(source);
 		if (mode?.unreadableRange && source.id === mode.unreadableRange.id)
@@ -1462,7 +1537,7 @@ export function resolveConditionContext(
 					segments,
 					node.kind,
 					dotted
-						? `condition '${dotted.node.field}'`
+						? `condition '${dotted.field}'`
 						: writtenPredicate(node, segments),
 				);
 		const quantifier =
@@ -1474,7 +1549,9 @@ export function resolveConditionContext(
 		const vacuous =
 			quantifier === 'every' &&
 			(!nested ||
-				(nested.kind === 'and' && nested.conditions.length === 0) ||
+				(nested.kind === 'and' &&
+					!nested.oneRow &&
+					nested.conditions.length === 0) ||
 				(testsNothing(nested) &&
 					path.hops.some((_, i) => recursiveDirection(path, i))));
 		const subqueryScope = `where-relation-${scopeIndex++}`;
@@ -1559,8 +1636,9 @@ export function resolveConditionContext(
 			);
 		// A predicate rewritten from an inSubquery keeps the body's query root.
 		const token = mark(node, QUANTIFIER_SCOPE);
+		const rewritten = mark(node, REWRITTEN_SUBQUERY);
 		const relationFrame: OriginFrame =
-			mark(node, REWRITTEN_SUBQUERY) !== undefined
+			rewritten !== undefined
 				? {
 						parent: frame,
 						kind: 'query',
@@ -1579,6 +1657,8 @@ export function resolveConditionContext(
 						hops: hopRanges.map((hop) => hop.to),
 						...(typeof token === 'object' && token !== null && { token }),
 					};
+		const previousModel = compiledModel;
+		compiledModel = model ?? previousModel;
 		const predicate =
 			vacuous || !(nested || dotted)
 				? undefined
@@ -1588,6 +1668,7 @@ export function resolveConditionContext(
 							? visit(dotted.node, target, innerRanges, outer, dotted.moved)
 							: visit(nested!, target, innerRanges, outer);
 					});
+		compiledModel = previousModel;
 		const resolved: ResolvedRelationPredicate = {
 			kind: 'relation',
 			path,
@@ -1642,6 +1723,10 @@ export function resolveConditionContext(
 			joins: includes,
 			...(predicate && { predicate }),
 		};
+		if (rewritten !== undefined)
+			Object.defineProperty(resolved, REWRITTEN_SUBQUERY, { value: rewritten });
+		if (model && model !== compiledModel)
+			registerDeclaringModel(resolved, model);
 		// A vacuous `every` is the constant true: it reads no role.
 		if (
 			!vacuous &&
@@ -1955,6 +2040,144 @@ export function resolveConditionContext(
 			field,
 			writtenOn: { current, ranges, enclosing, frame },
 		});
+		type FieldNode = Extract<WhereIntent, { readonly field: string }>;
+		// `carrier` is read on the row `lead`'s name reads: `lead` itself, or a
+		// condition whose comparisons all test that one value.
+		const onRow = (lead: FieldNode, carrier: WhereIntent) => {
+			const read = rowOf(lead.field, lead, current, ranges, enclosing);
+			const relations = read.names.slice(0, -1);
+			const field = read.names.at(-1)!;
+			return relations.length === 0
+				? visit(carrier, read.range, ranges, enclosing, move(field))
+				: relation(
+						{ kind: 'exists', relation: relations.join('.') },
+						read.range,
+						ranges,
+						enclosing,
+						relations,
+						undefined,
+						{ node: carrier, field: lead.field, moved: move(field) },
+					);
+		};
+		// Where the name of a condition of a `oneRow` condition leads: the row it
+		// starts from, the relations it follows and the column it ends on.
+		const reach = (child: WhereIntent) => {
+			// Comparisons naming their field; a typed reference through a relation is refused.
+			if (child.kind !== 'comparison' || child.pathRef) return undefined;
+			if (child.row !== undefined || child.rowByName) {
+				const read = rowOf(child.field, child, current, ranges, enclosing);
+				return {
+					range: read.range,
+					relations: read.names.slice(0, -1),
+					column: read.names.at(-1)!,
+				};
+			}
+			const parts = child.field.split('.');
+			const havingAlias =
+				aliasActive(ranges) && mode!.havingAliases!.has(child.field);
+			// A group's aggregate and an include filter open no relation path.
+			if (havingAlias || mode?.include || parts.length === 1)
+				return { range: current, relations: [], column: child.field };
+			const found = matchQualifier(parts[0]!, ranges, false);
+			if (found) parts.shift();
+			const column = parts.pop()!;
+			return { range: found ?? current, relations: parts, column };
+		};
+		// A `oneRow` condition opens its relation path once and reads every one
+		// of its conditions on the related row it reaches (#2011).
+		const oneRowPath = (carrier: Extract<WhereIntent, { kind: 'and' }>) => {
+			const reaches = carrier.conditions.map(reach);
+			const first = reaches[0];
+			const path = first?.relations.join('.');
+			if (
+				first === undefined ||
+				!reaches.every(
+					(r) =>
+						r !== undefined &&
+						r.range === first.range &&
+						r.relations.join('.') === path,
+				)
+			)
+				throw new Error(
+					'A oneRow condition needs comparisons on columns named through the same relation path; write some(relation, condition) to test several conditions on one related row.',
+				);
+			if (first.relations.length === 0) return undefined;
+			const lead = carrier.conditions[0] as FieldNode;
+			return relation(
+				{ kind: 'exists', relation: path! },
+				first.range,
+				ranges,
+				enclosing,
+				first.relations,
+				undefined,
+				{
+					node: carrier,
+					field: lead.field,
+					moved: {
+						...move(first.column),
+						columns: new Map(
+							carrier.conditions.map((c, i) => [c, reaches[i]!.column]),
+						),
+					},
+				},
+			);
+		};
+		const alongPath = (lead: FieldNode, carrier: WhereIntent) => {
+			const parts = lead.field.split('.');
+			const qualifier = parts[0]!;
+			const found = matchQualifier(qualifier, ranges, false);
+			const source = found ?? current;
+			if (found) parts.shift();
+			if (parts.length <= 1) return undefined;
+			const field = parts.pop()!;
+			return relation(
+				{ kind: 'exists', relation: parts.join('.') },
+				source,
+				ranges,
+				enclosing,
+				parts,
+				undefined,
+				{ node: carrier, field: lead.field, moved: move(field) },
+			);
+		};
+		/** A query without a readable row gives its own refusal, from `current`. */
+		const ownOrigin = (table: string, written: string): ResolvedRange =>
+			mode?.unreadableRange ? current : tableOrigin(table, written);
+		/** A typed path of the query itself: a range its relation joins, else a test. */
+		const alongTypedPath = (
+			lead: FieldNode & WhereIntent,
+			table: string,
+		): ResolvedCondition => {
+			const names = lead.field.split('.');
+			const columnName = names.pop()!;
+			joinedRelations ??= mode?.joinedSoFar?.() ?? mode?.relations;
+			const joined = joinedRelations?.readBy(
+				{
+					written: lead.field,
+					relation: names[0]!,
+					table,
+					label: mode?.joinedSoFar ? 'JOIN ON' : currentLabel(),
+				},
+				visible,
+				label === 'CASE WHEN',
+			);
+			if (joined) names.shift();
+			if (joined && names.length === 0)
+				return visit(lead, joined, ranges, enclosing, move(columnName));
+			return relation(
+				{ kind: 'exists', relation: names.join('.') },
+				joined ?? ownOrigin(table, `ColumnRef '${lead.field}'`),
+				ranges,
+				enclosing,
+				names,
+				undefined,
+				{ node: lead, field: lead.field, moved: move(columnName) },
+			);
+		};
+		if (moved === undefined && node.kind === 'and' && node.oneRow) {
+			const reached = oneRowPath(node);
+			if (reached) return reached;
+		}
 		if (
 			current === root &&
 			mode?.rootDefaultFilter &&
@@ -1965,7 +2188,7 @@ export function resolveConditionContext(
 			return {
 				kind: node.kind,
 				conditions: node.conditions.map((c) =>
-					visit(c, current, ranges, enclosing),
+					visit(c, current, ranges, enclosing, moved),
 				),
 			};
 		if (node.kind === 'not')
@@ -2000,6 +2223,17 @@ export function resolveConditionContext(
 					assertAnchorInCallQuery(anchor, written);
 					return relation(node, anchor, ranges, enclosing, rest, node.where);
 				}
+				if (table !== undefined && !mode?.include) {
+					const segments = typeof name === 'string' ? name.split('.') : name;
+					return relation(
+						node,
+						ownOrigin(table, `RelationRef '${segments.join('.')}'`),
+						ranges,
+						enclosing,
+						segments,
+						node.where,
+					);
+				}
 			}
 			return relation(
 				node,
@@ -2014,22 +2248,8 @@ export function resolveConditionContext(
 			moved === undefined &&
 			'field' in node &&
 			(node.row !== undefined || node.rowByName)
-		) {
-			const read = rowOf(node.field, node, current, ranges, enclosing);
-			const relations = read.names.slice(0, -1);
-			const field = read.names.at(-1)!;
-			return relations.length === 0
-				? visit(node, read.range, ranges, enclosing, move(field))
-				: relation(
-						{ kind: 'exists', relation: relations.join('.') },
-						read.range,
-						ranges,
-						enclosing,
-						relations,
-						undefined,
-						{ node, moved: move(field) },
-					);
-		}
+		)
+			return onRow(node, node);
 		if (moved === undefined && 'field' in node) {
 			const token = mark(node, CALLBACK_SCOPE);
 			const pathRef = (node as { readonly pathRef?: true }).pathRef === true;
@@ -2060,7 +2280,7 @@ export function resolveConditionContext(
 					enclosing,
 					rest,
 					undefined,
-					{ node, moved: move(columnName) },
+					{ node, field: node.field, moved: move(columnName) },
 				);
 			}
 		}
@@ -2068,6 +2288,14 @@ export function resolveConditionContext(
 			moved === undefined && 'field' in node && aliasActive(ranges)
 				? mode!.havingAliases!.get(node.field)
 				: undefined;
+		if (!alias && moved === undefined && 'field' in node && !mode?.include) {
+			const { pathRef, pathTable } = node as {
+				readonly pathRef?: true;
+				readonly pathTable?: string;
+			};
+			if (pathRef && pathTable !== undefined)
+				return alongTypedPath(node, pathTable);
+		}
 		if (
 			alias &&
 			(node.kind === 'like' ||
@@ -2086,28 +2314,13 @@ export function resolveConditionContext(
 			'field' in node &&
 			node.field.includes('.')
 		) {
-			const parts = node.field.split('.');
-			const qualifier = parts[0]!;
-			const found = matchQualifier(qualifier, ranges, false);
-			const source = found ?? current;
-			if (found) parts.shift();
-			if (parts.length > 1) {
-				const field = parts.pop()!;
-				return relation(
-					{ kind: 'exists', relation: parts.join('.') },
-					source,
-					ranges,
-					enclosing,
-					parts,
-					undefined,
-					{ node, moved: move(field) },
-				);
-			}
+			const reached = alongPath(node, node);
+			if (reached) return reached;
 		}
 		const left = () => {
 			if (!('field' in node)) throw new Error('Condition requires a column');
 			return column(
-				moved?.field ?? node.field,
+				moved?.columns?.get(node) ?? moved?.field ?? node.field,
 				current,
 				ranges,
 				enclosing,
@@ -2136,7 +2349,7 @@ export function resolveConditionContext(
 				issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) === true &&
 				isFieldRef(value)
 			) {
-				if (value.row !== undefined) {
+				if (value.row !== undefined || value.rowByName) {
 					const { row, names, byTable, range, scopes } = rowOf(
 						value.column,
 						value,
@@ -2185,6 +2398,9 @@ export function resolveConditionContext(
 				return {
 					kind: 'like',
 					left: left(),
+					...(node.jsonPath && {
+						jsonPath: node.jsonPath.map((v) => parameter(v)),
+					}),
 					pattern: parameter(node.pattern),
 					caseInsensitive: node.caseInsensitive === true,
 					...(node.escape !== undefined && { escape: parameter(node.escape) }),
@@ -2258,8 +2474,37 @@ export function resolveConditionContext(
 					value: parameter(node.value),
 					reversed: node.reversed,
 				};
-			case 'jsonExists':
-				return { kind: 'jsonExists', left: left(), key: parameter(node.key) };
+			case 'jsonExists': {
+				const leftColumn = left();
+				const cell = node.key;
+				let key = parameter(cell);
+				// This text-only position also accepts an authored parameter cell.
+				if (
+					!key.bound &&
+					typeof cell === 'object' &&
+					cell !== null &&
+					isPlainDocument(cell) &&
+					Reflect.ownKeys(cell).length === 2
+				) {
+					const kind = Object.getOwnPropertyDescriptor(cell, 'kind');
+					const data = Object.getOwnPropertyDescriptor(cell, 'value');
+					const value: unknown =
+						data && Object.hasOwn(data, 'value') ? data.value : undefined;
+					if (
+						kind &&
+						Object.hasOwn(kind, 'value') &&
+						kind.value === 'param' &&
+						(typeof value === 'string' || value === null)
+					) {
+						key = { ...key, value, bound: true };
+					}
+				}
+				return {
+					kind: 'jsonExists',
+					left: leftColumn,
+					key,
+				};
+			}
 			case 'existsSubquery':
 			case 'notExistsSubquery':
 				if (subqueryRefusal || mode?.include) {

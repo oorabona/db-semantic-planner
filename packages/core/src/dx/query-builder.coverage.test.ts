@@ -27,6 +27,7 @@ import { emitWarning, resetLogger, setLogger, silentLogger } from './logger.js';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
+import { rowNumber } from './window-functions.js';
 
 // ============================================================================
 // Test Schema
@@ -141,6 +142,65 @@ function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 	enableCountReads(adapter);
 	return adapter;
 }
+
+describe('adapter compilation', () => {
+	it('delegates window syntax to the captured compiler', () => {
+		const { adapter, cacheCompile } = createSpyAdapter([], true);
+		adapter.capabilities.supportsWindowFunctions = false;
+		const orm = createOrm({ adapter, schema: testSchema });
+		orm
+			.select('users')
+			.columns([rowNumber().as('position')])
+			.dump();
+		expect(cacheCompile).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				intent: expect.objectContaining({
+					select: {
+						type: 'expressions',
+						columns: [
+							{
+								kind: 'window',
+								function: 'row_number',
+								alias: 'position',
+								over: {},
+							},
+						],
+					},
+				}),
+			}),
+			expect.anything(),
+		);
+		expect(adapter.compile).not.toHaveBeenCalled();
+	});
+
+	it('delegates returned columns to the mutation compiler', () => {
+		const adapter = createSpyAdapter();
+		adapter.capabilities.supportsReturning = false;
+		adapter.compileInsert = vi.fn(() => ({
+			sql: 'INSERT INTO users (id) VALUES ($1) RETURNING id',
+			parameters: [1],
+		}));
+		const orm = createOrm({ adapter, schema: testSchema });
+		const { sql, params } = orm
+			.insert('users')
+			.values({ id: 1 })
+			.returning(['id'])
+			.dump();
+		expect({ sql, params }).toStrictEqual({
+			sql: 'INSERT INTO users (id) VALUES ($1) RETURNING id',
+			params: [1],
+		});
+		expect(adapter.compileInsert).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				type: 'insert',
+				table: 'users',
+				values: [{ id: 1 }],
+				returning: ['id'],
+			}),
+			expect.anything(),
+		);
+	});
+});
 
 describe('fluent compile cache', () => {
 	const point = (orm, value) =>
@@ -2766,7 +2826,7 @@ describe('first() with hooks coverage', () => {
 // ============================================================================
 
 describe('getConfiguredAdapter without adapter', () => {
-	it('should throw when createOrm called without adapter and adapter.dialectCapabilities accessed', () => {
+	it('refuses createOrm without an adapter', () => {
 		const db = schema({
 			users: {
 				id: { type: 'integer', primaryKey: true },
@@ -2774,9 +2834,9 @@ describe('getConfiguredAdapter without adapter', () => {
 			},
 		});
 
-		// createOrm() accesses adapter.dialectCapabilities unconditionally (line 250)
-		// so passing no adapter causes TypeError before the ORM is even created
-		expect(() => createOrm({ schema: db })).toThrow();
+		expect(() => createOrm({ schema: db })).toThrow(
+			'createOrm requires an adapter.',
+		);
 	});
 
 	it('should throw when createOrm called without schema or model', () => {

@@ -213,15 +213,18 @@ orm.select('users').orderBy('createdAt', 'desc').orderBy('id', 'desc').cursorPag
 ```
 :::
 
+A matching composite index can bound a direct resumed page when the ordered
+columns are non-null, use native comparisons and sort in the same direction.
+
 On PostgreSQL, the cursor never removes rows from the input of a window function in the projection, so `rowNumber()` continues from one page to the next instead of restarting. Three points to know:
 
 - Give the window an order without ties, for example `rowNumber().orderBy('score').orderBy('id')`. PostgreSQL may number tied rows differently from one page to the next.
 - PostgreSQL may read every row of the query for each page. From the second page on, it may also evaluate the other projected expressions and included relations for rows outside the page, so a function such as `nextval()` can run for those rows too.
 - `.distinct()` with a window function is refused.
 
-`cursorPaginate()` needs an adapter that returns, beside each row, the database values that order the page. The `PgAdapter` released with this version of `@dbsp/core` does. An adapter that does not declare this support is refused with `InvalidOperationError` before any query: a result column can hold a converted value, and a cursor built from it could skip or repeat rows. Use `paginate()` there, with `withCount: false` if the adapter does not count reads either. If `PgAdapter` itself is refused, align the versions of the `@dbsp` packages and check that only one copy of `@dbsp/types` is installed.
+`cursorPaginate()` uses the database values that order the page. The PostgreSQL and SQLite adapters return these values beside each row, independently of public column conversions. Resume on the database that issued the cursor. For an adapter without this capability, use `paginate()`. Pass `withCount: false` if the adapter also lacks counted reads. Align the versions of the `@dbsp` packages and check that only one copy of `@dbsp/types` is installed if the PostgreSQL or SQLite adapter reports the cursor capability as unavailable.
 
-On PostgreSQL, `cursorPaginate()` reads the ordered source values independently of the public columns. Bare and qualified column names and column references work when they identify the same source used by the sort. If a projection alias shadows the key, use `orderBy(exprRef('users.id'))` to name the source explicitly.
+Bare and qualified column names and column references work when they identify the same source used by the sort. If a projection alias shadows the key, use `orderBy(exprRef('users.id'))` to name the source explicitly. SQLite applies a resumed window page's boundary after computing the window on the qualifying rows.
 
 The resume honors each key's NULL placement in both directions. Use declared scalar columns with exact comparison values, such as text, integers, decimals, floating-point values, UUIDs and timestamps. Restart pagination if an earlier cursor captured the wrong column or lost precision. Computed sorts, positive offsets and `DISTINCT ON` are refused before PostgreSQL executes the page.
 

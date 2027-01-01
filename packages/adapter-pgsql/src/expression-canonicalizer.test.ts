@@ -84,9 +84,7 @@ describe('owned CHECK rendering', () => {
 		const executeRaw = vi.fn(async (sql: string) => {
 			if (sql.includes("current_setting('search_path')"))
 				return [{ search_path: 'app, public' }];
-			if (sql.includes('SELECT pg_catalog.to_regclass'))
-				return [{ exists: true }];
-			if (sql.includes('FROM pg_catalog.pg_constraint c')) return [];
+			if (sql.includes('JOIN pg_catalog.pg_constraint c')) return [];
 			return [];
 		});
 		const scope = {
@@ -120,11 +118,10 @@ describe('owned CHECK rendering', () => {
 		const executeRaw = vi.fn(async (sql: string, parameters?: unknown[]) => {
 			if (sql.includes("current_setting('search_path')"))
 				return [{ search_path: 'app, public' }];
-			if (sql.includes('SELECT pg_catalog.to_regclass'))
-				return [{ exists: true }];
-			if (sql.includes('FROM pg_catalog.pg_constraint c'))
+			if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 				return [
 					{
+						place: '0',
 						name: 'present_check',
 						expression: 'CHECK ((state > 0))',
 						validated: true,
@@ -177,21 +174,22 @@ describe('owned CHECK rendering', () => {
 					return [{ definition: readBack.shift() }];
 				if (sql.includes("current_setting('search_path')"))
 					return [{ search_path: 'app, public' }];
-				if (sql.includes('SELECT pg_catalog.to_regclass'))
-					return [{ exists: true }];
-				if (sql.includes('FROM pg_catalog.pg_constraint c'))
+				if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 					return [
 						{
+							place: '0',
 							name: 'healthy_check',
 							expression: 'CHECK ((state > 0))',
 							validated: true,
 						},
 						{
+							place: '0',
 							name: 'not_valid_check',
 							expression: 'CHECK ((state > 0)) NOT VALID',
 							validated: false,
 						},
 						{
+							place: '0',
 							name: 'different_check',
 							expression: 'CHECK ((state < 0))',
 							validated: true,
@@ -1670,7 +1668,7 @@ describe('canonicalizeCheckConstraints', () => {
 		expect(
 			client.queries.map((q) => normalizeCanonicalizationSql(q.sql)),
 		).toContain(
-			'ALTER TABLE "_dbsp_check_canon_0" ALTER COLUMN "state" TYPE INTEGER',
+			'ALTER TABLE "_dbsp_check_canon_0" ALTER COLUMN "state" TYPE INTEGER USING NULL',
 		);
 	});
 
@@ -2125,9 +2123,7 @@ describe('canonicalizeCheckConstraints', () => {
 			),
 		).rejects.toMatchObject({
 			name: ColumnDefaultCanonicalizationError.name,
-			message: expect.stringContaining(
-				'Could not canonicalize one column default',
-			),
+			message: `Could not canonicalize the default of column "state" on table "jobs" with PostgreSQL. Reason: operational ${code}`,
 		});
 		expect(onWarning).not.toHaveBeenCalled();
 	});
@@ -2558,7 +2554,7 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 		).toContain('(LIKE "public"."jobs") ON COMMIT DROP');
 		expect(client.statements).toContainEqual(
 			expect.stringMatching(
-				/ALTER COLUMN "value" TYPE VARCHAR\(255\) COLLATE "nondeterministic_icu"$/u,
+				/ALTER COLUMN "value" TYPE VARCHAR\(255\) COLLATE "nondeterministic_icu" USING NULL$/u,
 			),
 		);
 	});
@@ -3566,7 +3562,9 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 			adapter.withScratchScope((scratch) =>
 				canonicalizeExpressionSurfaces(scratch, desired, dbModel),
 			),
-		).rejects.toThrow('Could not canonicalize one column default');
+		).rejects.toThrow(
+			'Could not canonicalize the default of column "missing" on table "jobs" with PostgreSQL. Reason: ',
+		);
 	});
 
 	it.each([

@@ -227,6 +227,8 @@ export type ResolvedCondition =
 			readonly kind: 'like';
 			readonly left: ResolvedColumnOperand;
 			readonly pattern: ResolvedParameter;
+			/** Keys of a JSON value whose text the pattern matches. */
+			readonly jsonPath?: readonly ResolvedParameter[];
 			readonly caseInsensitive: boolean;
 			readonly escape?: ResolvedParameter;
 	  }

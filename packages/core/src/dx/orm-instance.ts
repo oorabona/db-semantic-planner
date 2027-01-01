@@ -332,6 +332,8 @@ function buildTableDDL(
 		async truncate(options?: TruncateOptions): Promise<void> {
 			const a = requireAdapter();
 			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
+			if (a.truncateTable)
+				return a.truncateTable(tableName, ddlSchemaName, options);
 			if (!a.generateTruncate) {
 				throw new InvalidOperationError(
 					'truncate',
@@ -364,6 +366,8 @@ function buildTableDDL(
 			validateAdapterIdentifier(adapter, column, 'column');
 			const a = requireAdapter();
 			const ddlSchemaName = resolveDDLSchemaName(schemaName, a);
+			if (a.alterTableColumn)
+				return a.alterTableColumn(tableName, ddlSchemaName, column, options);
 			if (!a.generateAlterColumn) {
 				throw new InvalidOperationError(
 					'alterColumn',

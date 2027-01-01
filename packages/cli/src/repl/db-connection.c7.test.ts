@@ -68,6 +68,17 @@ describe('DbConnection — runTransactionControl (SC-7)', () => {
 		expect(conn.inTransaction).toBe(false);
 	});
 
+	it('commitTransaction refuses an answer of ROLLBACK', async () => {
+		const { conn, mocks } = await makeConnection();
+		await conn.beginTransaction();
+		mocks.clientQuery.mockResolvedValueOnce({ command: 'ROLLBACK', rows: [] });
+		await expect(conn.commitTransaction()).rejects.toThrow(
+			'PostgreSQL rolled the transaction back because one of its statements failed',
+		);
+		expect(mocks.release).toHaveBeenCalledTimes(1);
+		expect(conn.inTransaction).toBe(false);
+	});
+
 	it('rollbackTransaction issues ROLLBACK and releases client', async () => {
 		const { conn, mocks } = await makeConnection();
 		await conn.beginTransaction();

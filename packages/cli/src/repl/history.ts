@@ -128,9 +128,14 @@ export class CommandHistory {
 	 * @param command - Command string to record
 	 * @param persist - Whether to persist to disk (default: true). Pass false for
 	 *   batch-mode queries that should not be saved to ~/.dbsp_history (SEC-13).
+	 * @param trim - Normalizes the whitespace of this command's input language.
 	 */
-	add(command: string, persist = true): void {
-		const trimmed = command.trim();
+	add(
+		command: string,
+		persist = true,
+		trim = (value: string) => value.trim(),
+	): void {
+		const trimmed = trim(command);
 		if (!trimmed) return;
 
 		// Don't add duplicates of the last command

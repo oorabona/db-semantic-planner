@@ -4,7 +4,7 @@ title: Relations & Includes
 
 # Relations and Includes
 
-Includes are the mechanism for eager-loading related records in a single round-trip. You declare which relations to load; the planner chooses the optimal SQL strategy automatically.
+Includes load related records in a single round trip. You declare which relations to load, and the adapter chooses how to read them.
 
 ---
 
@@ -153,7 +153,7 @@ The provisional refusal applies to the query's includes (any strategy, NQL relat
 To-one join includes accept omitted `select`, `select: { type: 'all' }`, or `select: { type: 'fields', fields: [...] }` with plain column names and no `'*'`.
 A non-recursive include refuses `cte`, whether a relation hint or `defaultIncludeStrategy` selects it: only a recursive include reads its relation through a CTE.
 
-A nested include of a `hasMany` relation refuses `lateral` in the same way, at any depth: a lateral join gives flat rows, not the list that nested output needs. Without a hint, a default or an explicit `join`, PostgreSQL reads a nested include with `json_agg`, unless it is recursive. In NQL, the relations that a query reads from a binding always use `json_agg`, whatever their hint. Flat output keeps `lateral`, since it wants one row per related row.
+A nested include of a `hasMany` relation refuses `lateral` in the same way, at any depth: a lateral join gives flat rows, not the list that nested output needs. Flat output keeps `lateral`, since it wants one row per related row.
 
 ### Include Options Reference
 
@@ -316,11 +316,13 @@ To act on the latest hierarchy and keep it unchanged until the transaction ends,
 
 ---
 
-## How the Planner Chooses a Strategy
+<a id="how-the-planner-chooses-a-strategy"></a>
+
+## How PostgreSQL Chooses a Strategy
 
 Nested includes keep their parent's resolved strategy; mixed strategies and includes nested under a CTE are refused (#894).
 
-The planner picks the SQL strategy from the query shape by default:
+PostgreSQL picks the SQL strategy from the requested shape by default:
 
 | Strategy | When used | Notes |
 |----------|-----------|-------|
@@ -332,18 +334,29 @@ Inspect the chosen strategy at any time with `dump()`:
 
 ```typescript
 const dump = orm.select('users').include('posts').dump();
-console.log(dump.plan?.decisions);
-// [{ type: 'include-strategy', context: { relation: 'posts', ... }, choice: 'json_agg', reasoning: '...', ... }]
+const include = dump.plan?.decisions.find((decision) => decision.type === 'include-strategy');
+console.log(include?.choice); // json_agg
 ```
 
 If the planner emits a performance warning (e.g., potential N+1), it appears in `dump.plan?.warnings`.
 
-`defaultIncludeStrategy` applies only to non-recursive includes. Recursive includes always use `cte`; a recursive relation hint must be `auto` or `cte`. A non-recursive include refuses `cte` when it is the strategy selected, from a relation hint or a default (an explicit `join` is selected first), except that an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node) refuses a `cte` hint and does not apply a `cte` default. The first relation step of an NQL read from a bound source (`p | select *, author.*`) is planned as `json_agg` whatever the relation hint. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
+`defaultIncludeStrategy` applies only to non-recursive includes. Recursive includes always use `cte`; a recursive relation hint must be `auto` or `cte`. A non-recursive include refuses `cte` when it is the strategy selected, from a relation hint or a default (an explicit `join` is selected first), except that an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node) refuses a `cte` hint and does not apply a `cte` default. An NQL include read from a bound source (`p | select *, author.posts.*`) is the exception: each of its relation steps is planned as `json_agg`, whatever the hint. For every other non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
 
 Include options are honoured or refused at every depth. Limits must be non-negative
 safe integers. `json_agg` honours field-only `orderBy` with or without a limit;
 its array follows that order, with primary-key tie-breakers last. Ordered includes
-require a provable total order. JSON aggregation limits ordered rows per parent
+require keys that say which row comes first: a primary key, or an `orderBy` that holds a
+`unique` column that is not nullable, or every key column of a UNIQUE constraint or
+unique index. The key columns are not nullable, unless the constraint or index is
+`NULLS NOT DISTINCT`; the constraint is not deferrable; the index is
+on plain columns and without a `where`, and the model does not mark it as not valid or not
+ready (a schema rebuilt from its definition has no such mark). A constraint over several columns counts in
+a schema that declares it or that `getSchemaFromDb()` read, not in the model that
+`adapter.introspect()` returns. The check reads the schema, not the rows. Two rows
+can still be equal in the order when a table inherits from the target (`INHERITS`),
+when a primary key or a constraint on one column is deferrable, when a `NOT NULL`
+is `NOT VALID`, or when an index compares its columns in another way than the
+order. JSON aggregation limits ordered rows per parent
 before aggregation, independently at each nested depth. Omitted null placement uses PostgreSQL defaults
 (ASC: NULLS LAST; DESC: NULLS FIRST); explicit `first`/`last` is preserved.
 Lateral limits order rows inside the subquery before limiting each parent;
@@ -382,7 +395,7 @@ A declared column of an included row has the value that selecting the same colum
 | `numeric[]` | An array with the exact text of each element |
 | Other arrays, `interval`, `point` and other types | What the parser of the connection returns |
 
-`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. `stream()` gives the read values in the transport field.
+`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. A column of a to-many relation or of a hierarchy selected after a `bind` is a list of JSON values: a `bigint` or a `decimal` in it is a number and can lose digits. `stream()` gives the read values in the transport field.
 
 Rows that travel as JSON (`json_agg` and recursive includes) keep the value that JSON holds in two cases:
 

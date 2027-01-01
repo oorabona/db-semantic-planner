@@ -9,13 +9,9 @@ with the subquery bodies of #891 slice 5b.
 ## Context
 
 ARCH-001 splits the *what* from the *how*. Core turns a `QueryIntent` into a resolved execution without importing an
-adapter. Adapters describe what they realise through `DialectCapabilities` (`packages/types/src/dialects.ts:80`), an
-abstract contract that both sides read:
-- the planner uses it to select and validate include strategies (`ARCHITECTURE.md`, "Strategy Selection Algorithm");
-  `validateStrategy` (`packages/core/src/planner.ts:1623`) refuses an explicit strategy whose flag is unavailable;
-- the adapter's NQL text checks use `assertDialectCapability` (`packages/adapter-pgsql/src/dialect-capabilities.ts:18`),
-  which refuses only a flag set explicitly to `false`, as `<feature> not supported by this adapter`. An undeclared flag
-  is accepted, as ADR 0001 decided.
+adapter. `DialectCapabilities` remains a published contract. Adapters can use it in their SQL compilers. The PostgreSQL
+NQL text checks use `assertDialectCapability` and refuse a flag explicitly set to `false`, as
+`<feature> not supported by this adapter`. ADR 0001 defines the treatment of an undeclared flag.
 
 A flag records what an adapter realises today, not what the database engine could do. The MySQL profile sets its lock
 flags to `false` with the comment "revisit MySQL with per-strength caps" (`packages/core/src/dialects/index.ts:87`).
@@ -62,8 +58,25 @@ If `QueryIntent` (or `WhereIntent`, `ExpressionIntent`) accepts a construct, cor
 The resolved form of a nested query is the same as the root's. A subquery body is a nested select execution, resolved
 by the same resolver, not a reduced shape that drops clauses.
 
-Core may still read `DialectCapabilities` to choose how a construct is realised, as the planner does for include
-strategies. It does not read them to decide whether a construct can be represented.
+### The adapter chooses how to realise the request
+
+For an ordinary include, core resolves the relation and passes the compiler the requested output, the include options,
+and the choice required by the author's explicit join, relation hint, or applicable default. The compiler chooses a
+strategy and supplies its reason and candidates, or refuses. Core checks that the choice can preserve the requested
+result and filters candidates against adjacent includes. A free strategy for a nested include preserves the root rows,
+including when a default filter hides a required target. An explicit author choice retains its semantics. The plan
+records the answer used to emit SQL. Fluent reads and ordinary NQL reads without bindings use this route. A captured
+compiler supplies its own answer. A stored plan can be reused in its scope. A replan uses the receiving compiler and
+the issuer's authored options.
+
+Standalone `plan()` and adapters without `resolveIncludeStrategy` use the declarations-based compatibility policy.
+PostgreSQL uses that same policy to preserve its include choices and honors explicit planner and compiler overrides.
+The issuing compiler supplies its effective casing when it registers a builder read.
+
+The published safeguards for set-operation tails and duplicate batch matches, row-lock warnings, `matchInput`, and
+the availability of whole operations such as streaming and transactions still apply. Schema feature negotiation is
+part of the schema API. Recursive include selection and NQL reads with bindings still use their existing paths.
+The next major release can remove declarations that no longer have callers.
 
 ### Refusals of query constructs are of exactly three kinds
 
@@ -76,12 +89,12 @@ execution errors.
    - Example: an `include` whose result is nested hydration (an object or array per row) in a scalar body. A `flat`
      include is a join and has a scalar reading; it is not a semantic refusal.
    - The message names the construct, the position and why it has no meaning there.
-2. **Capability: keyed on `DialectCapabilities`.** The applicable capability contract says the adapter does not
-   realise the construct.
+2. **Capability: the adapter cannot realise the construct.** The compiler refuses at its entry or when it reaches
+   the construct. It can use the published capability contract to make that decision.
    - The flag says what the adapter realises, whatever the cause: an engine limit, a partial translation, or a choice.
-   - The check reads the flag through the abstract contract, in core's planner or in the adapter. How an undeclared
-     flag is read is that check's existing contract; ADR 0001 settles it for the NQL text surface.
-   - Example: an explicit `lateral` include strategy when `supportsLateralJoin` is unavailable (`validateStrategy`).
+   - The declarations-based compatibility policy preserves its handling of unavailable flags. ADR 0001 defines how
+     the NQL text surface reads an undeclared flag.
+   - Example: a compiler that cannot realise a requested `lateral` include refuses the strategy.
 3. **Not yet: temporary, anywhere.** The construct is meaningful in that position, the capability contract does not
    refuse it, and the code path for that construct in that position does not exist yet.
    - A general flag that is true does not prevent it. Example: `supportsRowLevelLocks` is true for PostgreSQL, and

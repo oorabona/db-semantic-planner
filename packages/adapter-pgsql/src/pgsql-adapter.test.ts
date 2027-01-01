@@ -2481,7 +2481,11 @@ describe('owned compiled reads', () => {
 			audits: { id: { type: 'integer', primaryKey: true } },
 		});
 		const pool = createMockPool();
-		const answer = { rows: [{ id: 1 }], rowCount: 1 };
+		const answer = {
+			rows: [['1']],
+			rowCount: 1,
+			fields: [{ name: 'id', dataTypeID: 23 }],
+		};
 		vi.mocked(pool.query).mockResolvedValue(
 			answer as unknown as Awaited<ReturnType<Pool['query']>>,
 		);
@@ -2550,8 +2554,8 @@ owners | where id in (src | select id) | select id`.all();
 			],
 			[
 				positionalSubmission(
-					'WITH src(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) SELECT owners.id FROM owners WHERE owners.id = ANY (SELECT src_subq_0.id FROM src AS src_subq_0)',
-					[1],
+					'WITH src(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer)) SELECT owners.id FROM owners WHERE owners.id = ANY (SELECT src_subq_0.id FROM src AS src_subq_0)',
+					['[{"c0":"1"}]'],
 				),
 			],
 			['COMMIT'],

@@ -8,7 +8,7 @@ import {
 	nullConstNode,
 	typeCast,
 } from './ast-helpers.js';
-import { canonicalDbTypeParts } from './db-type.js';
+import { canonicalDbTypeParts, isDeclaredEnumType } from './db-type.js';
 import { type ResultSlot, slotRead } from './result-projection.js';
 
 type PayloadColumn = IncludePayloadShape['columns'][number];
@@ -37,7 +37,8 @@ export function keepsValueInJson(column: ColumnIR): boolean {
 	const storages = SAME_IN_JSON.get(column.type);
 	if (storages === undefined) return false;
 	if (column.originalDbType === undefined) return true;
-	if (column.originalDbTypeSchema !== undefined) return false;
+	if (column.originalDbTypeSchema !== undefined || isDeclaredEnumType(column))
+		return false;
 	const { base, isArray } = canonicalDbTypeParts(column.originalDbType);
 	return !isArray && storages.includes(base);
 }

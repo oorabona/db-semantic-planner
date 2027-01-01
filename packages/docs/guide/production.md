@@ -804,6 +804,9 @@ console.log(safeParams);
 // → ['[REDACTED]', '[REDACTED]', 42]  — email matched DEFAULT_REDACTION_PATTERNS, api key matched the inline regex, number passed through
 ```
 
+The rows of an NQL binding are one JSON parameter. `redactParams()` replaces it as a whole when one of its cells matches a
+pattern, so one address in 1,000 rows hides them all.
+
 ---
 
 ## Health Checks
@@ -875,7 +878,7 @@ The byte charge covers retained SQL, shape keys, read metadata and parameter pos
 
 ### Include Strategy Selection
 
-For non-recursive includes, the planner resolves explicit `include.join`, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then query shape. Explicit join refuses conflicting `json_agg`, `lateral`, or `cte` hints; a default only fills the gap. A non-recursive include refuses `cte` when it is the strategy selected, from a relation hint or a default, except that an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node) refuses a `cte` hint and does not apply a `cte` default. The first relation step of an NQL read from a bound source (`p | select *, author.*`) is planned as `json_agg` whatever the relation hint.
+For non-recursive includes, the planner resolves explicit `include.join`, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then query shape. Explicit join refuses conflicting `json_agg`, `lateral`, or `cte` hints; a default only fills the gap. A non-recursive include refuses `cte` when it is the strategy selected, from a relation hint or a default, except that an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node) refuses a `cte` hint and does not apply a `cte` default. An NQL include read from a bound source (`p | select *, author.posts.*`) is the exception: each of its relation steps is planned as `json_agg`, whatever the hint.
 
 | Output shape | Automatic strategy | When |
 |--------------|--------------------|------|

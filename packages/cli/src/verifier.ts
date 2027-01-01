@@ -14,7 +14,7 @@ import {
 	type SchemaDiff,
 } from '@dbsp/adapter-pgsql';
 import { foreignKeyDifference } from '@dbsp/adapter-pgsql/internal';
-import type { ForeignKeyIR } from '@dbsp/types';
+import type { ColumnIR, ForeignKeyIR } from '@dbsp/types';
 
 // ============================================================================
 // Types
@@ -59,6 +59,7 @@ export type DriftType =
 	// UNIQUE constraints over several columns
 	| 'missing_unique_constraint'
 	| 'unique_constraint_mismatch'
+	| 'key_option_mismatch'
 	| 'missing_unique_in_schema'
 	// ENUM types
 	| 'missing_enum_in_db'
@@ -85,7 +86,8 @@ export type DriftType =
 	// Row-Level Security
 	| 'rls_enabled_mismatch'
 	| 'missing_policy_in_db'
-	| 'missing_policy_in_schema';
+	| 'missing_policy_in_schema'
+	| 'policy_roles_undeclared';
 
 export interface DriftIssue {
 	/** Issue severity */
@@ -161,6 +163,7 @@ const CHANGE_TO_DRIFT: Record<
 		type: 'unique_constraint_mismatch',
 		severity: 'error',
 	},
+	key_option_mismatch: { type: 'key_option_mismatch', severity: 'warning' },
 	// ENUM types
 	create_enum: { type: 'missing_enum_in_db', severity: 'error' },
 	alter_enum_add_value: { type: 'enum_value_mismatch', severity: 'warning' },
@@ -205,6 +208,10 @@ const CHANGE_TO_DRIFT: Record<
 	disable_rls: { type: 'rls_enabled_mismatch', severity: 'warning' },
 	create_policy: { type: 'missing_policy_in_db', severity: 'warning' },
 	drop_policy: { type: 'missing_policy_in_schema', severity: 'warning' },
+	policy_roles_undeclared: {
+		type: 'policy_roles_undeclared',
+		severity: 'error',
+	},
 };
 
 function changesForeignKeyDeletion(change: SchemaChange): boolean {
@@ -214,6 +221,14 @@ function changesForeignKeyDeletion(change: SchemaChange): boolean {
 		oldFk !== undefined &&
 		fk !== undefined &&
 		foreignKeyDifference(oldFk, fk).deletion
+	);
+}
+
+/** `schema()` cannot declare an identity, so its absence does not ask to remove the live one. */
+export function isUndeclaredIdentity(change: SchemaChange): boolean {
+	return (
+		change.kind === 'alter_column_identity' &&
+		(change.meta?.column as ColumnIR | undefined)?.identity === undefined
 	);
 }
 
@@ -256,7 +271,9 @@ function changeToDriftIssue(change: SchemaChange): DriftIssue {
 				: mapping.type,
 		table: change.table,
 		...(change.column !== undefined ? { column: change.column } : {}),
-		message: change.details,
+		message: isUndeclaredIdentity(change)
+			? `Column "${change.table}"."${change.column}" is an identity column, which a schema file cannot declare`
+			: change.details,
 	};
 }
 
@@ -317,10 +334,12 @@ const RAW_CATALOGUE_TEXT: ReadonlySet<DriftIssue['type']> = new Set([
 	'extension_schema_mismatch',
 	'missing_unique_constraint',
 	'unique_constraint_mismatch',
+	'key_option_mismatch',
 	'missing_unique_in_schema',
 	'enum_value_mismatch',
 	'partition_mismatch',
 	'undeclared_partition',
+	'policy_roles_undeclared',
 ]);
 
 function issueText(issue: DriftIssue): string {
@@ -329,7 +348,10 @@ function issueText(issue: DriftIssue): string {
 		: issue.message;
 }
 
-export function formatVerifyResult(result: VerifyResult): string {
+export function formatVerifyResult(
+	result: VerifyResult,
+	formatIssue = issueText,
+): string {
 	const errors = result.issues.filter((i) => i.severity === 'error');
 	const warnings = result.issues.filter((i) => i.severity === 'warning');
 	const infos = result.issues.filter((i) => i.severity === 'info');
@@ -356,7 +378,7 @@ export function formatVerifyResult(result: VerifyResult): string {
 		if (errors.length > 0) {
 			lines.push(`❌ ${errors.length} error(s):`);
 			for (const issue of errors) {
-				lines.push(`   ${issueText(issue)}`);
+				lines.push(`   ${formatIssue(issue)}`);
 			}
 			lines.push('');
 		}
@@ -364,7 +386,7 @@ export function formatVerifyResult(result: VerifyResult): string {
 		if (warnings.length > 0) {
 			lines.push(`⚠️  ${warnings.length} warning(s):`);
 			for (const issue of warnings) {
-				lines.push(`   ${issueText(issue)}`);
+				lines.push(`   ${formatIssue(issue)}`);
 			}
 			lines.push('');
 		}
@@ -372,7 +394,7 @@ export function formatVerifyResult(result: VerifyResult): string {
 		if (infos.length > 0) {
 			lines.push(`ℹ️  ${infos.length} info:`);
 			for (const issue of infos) {
-				lines.push(`   ${issueText(issue)}`);
+				lines.push(`   ${formatIssue(issue)}`);
 			}
 			lines.push('');
 		}

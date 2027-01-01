@@ -36,7 +36,7 @@
 		"pretest:unit": "pnpm run clean:artifacts",
 		"test:unit": "node scripts/run-unit-tests.mjs",
 		"pretest:e2e": "pnpm run clean:artifacts",
-		"test:e2e": "pnpm --filter @dbsp/adapter-pgsql... build && pnpm vitest run --config tests/e2e/vitest.config.e2e.ts",
+		"test:e2e": "pnpm --filter @dbsp/adapter-sqlite... build && pnpm vitest run --config tests/e2e/vitest.config.e2e.ts",
 		"check:arch": "depcruise --config .dependency-cruiser.cjs --output-type err-long packages",
 		"check:catalog": "node scripts/check-catalog.mjs",
 		"check:docs-ledger": "pnpm tsx tests/docs-verification/check-claim-ledger.ts",

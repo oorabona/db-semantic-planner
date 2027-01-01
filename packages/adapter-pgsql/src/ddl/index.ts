@@ -5,6 +5,13 @@
  */
 
 export {
+	PG_CREATION_DIGEST_FORMAT,
+	pgCreationDigest,
+	pgCreationRecord,
+	recordedPgCreationDigest,
+	withPgCreationDigests,
+} from './creation-digest.js';
+export {
 	canGenerateCreateIndex,
 	generateCreateIndex,
 } from './ddl-generator.js';
@@ -87,6 +94,7 @@ export {
 	type DiffSummary,
 	ExpressionCanonicalizationUnavailableError,
 	type LiveForeignKeyFact,
+	PolicyRolesUndeclaredError,
 	type ReferencedKeyKind,
 	type ReferencedKeyRemovalConflict,
 	ReferencedKeyRemovalError,

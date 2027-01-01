@@ -986,6 +986,7 @@ async function compared(
 	prepared: Prepared,
 	declare: (live: readonly ForeignKeyIR[]) => readonly ForeignKeyIR[],
 	mode: 'physical' | 'logical' = 'physical',
+	keyName: (table: string) => string = (table) => `${table}_pkey`,
 ) {
 	const adapter = createPgAdapter(prepared.pool);
 	const live = await adapter.introspect({ schema: prepared.schema });
@@ -997,7 +998,7 @@ async function compared(
 			model: modelOf(
 				[...live.tables.values()].map((table) => ({
 					...withUniqueKeys(table),
-					primaryKeyName: `${table.name}_pkey`,
+					primaryKeyName: keyName(table.name),
 					foreignKeys:
 						table.name === 'fk_child'
 							? declare(table.foreignKeys)
@@ -1816,8 +1817,9 @@ describe('declared names of foreign keys (#319)', { concurrent: false }, () => {
 	const comparedNames = async (
 		prepared: Prepared,
 		declare: Parameters<typeof compared>[1],
+		keyName?: Parameters<typeof compared>[3],
 	) => {
-		const diff = await compared(prepared, declare, 'logical');
+		const diff = await compared(prepared, declare, 'logical', keyName);
 		return {
 			...diff,
 			changes: diff.changes.filter(({ kind }) => kind !== 'create_index'),
@@ -2070,10 +2072,15 @@ describe('declared names of foreign keys (#319)', { concurrent: false }, () => {
 				{ name: 'manual_fk', clause: TO_PARENT },
 				...others,
 			]);
-			const diff = await comparedNames(prepared, (live) => [
-				...named(name)(),
-				...live.filter(({ columns }) => columns[0] === 'other_id'),
-			]);
+			// The declared key has another name: a schema with one name twice is refused.
+			const diff = await comparedNames(
+				prepared,
+				(live) => [
+					...named(name)(),
+					...live.filter(({ columns }) => columns[0] === 'other_id'),
+				],
+				(table) => `${table}_key`,
+			);
 			expect(diff.changes).toEqual([
 				{
 					kind: 'foreign_key_name_mismatch',

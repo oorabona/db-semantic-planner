@@ -297,6 +297,39 @@ describe('Database execution assertions in a connected batch', () => {
 		).toEqual([{ id: 10 }]);
 	});
 
+	it('read the last of the columns that have the same name (#2055)', async () => {
+		const value = (expected: number) =>
+			`db.value.equals: {"row": 0, "column": "id", "value": ${expected}}`;
+		const { assertions } = await submit([
+			['!SELECT 1 AS id, 2 AS id', `${value(2)}\n${value(1)}`],
+			['!SELECT 1 AS id, 2 AS id', 'db.output:\n| id |\n| 2 |'],
+			['!SELECT 1 AS id, 2 AS id', 'db.output:\n| id |\n| 1 |'],
+		]);
+		expect(assertions.map(({ type, passed }) => [type, passed])).toEqual([
+			['db.value.equals', true],
+			['db.value.equals', false],
+			['db.output', true],
+			['db.output', false],
+		]);
+	});
+
+	it('read the numbers of JavaScript inside a value (#2075)', async () => {
+		const { results, assertions } = await submit([
+			[
+				`!SELECT '{"n":9007199254740993}'::json AS note, ARRAY[9007199254740993, 1.50] AS amounts`,
+				[
+					'db.value.equals: {"row": 0, "column": "note", "value": {"n": 9007199254740992}}',
+					'db.value.equals: {"row": 0, "column": "amounts", "value": [9007199254740992, 1.5]}',
+				].join('\n'),
+			],
+		]);
+		expect(assertions.map(({ passed }) => passed)).toEqual([true, true]);
+		expect(JSON.stringify(results[0]?.rows)).toBe(
+			'[{"note":{"n":9007199254740992},"amounts":[9007199254740992,1.5]}]',
+		);
+		expect(results[0]?.output).toContain('"n": 9007199254740993');
+	});
+
 	it.each(['text', 'json'])(
 		'prints the full %s failure report to a pipe before exiting (#1405)',
 		(format) => {
@@ -728,23 +761,9 @@ describe('REPL terminal NQL mutations', () => {
 		};
 	}
 
-	const bindingError =
-		'NQL compile error: Use orm.nql to execute a final mutation preceded by bindings.';
 	const seededFinal = [{ id: 1, score: 5 }];
 
 	it.each([
-		[
-			'a final mutation after a bound write',
-			'insert into first_rows set id = 11 | select id | bind written\ninsert into final_rows set id = 22 | select id',
-			bindingError,
-			[],
-		],
-		[
-			'a final mutation after a read binding',
-			'source_rows | select id | bind picked\nupdate final_rows set score = 17 where id = 1 | select id, score',
-			bindingError,
-			seededFinal,
-		],
 		[
 			'a standalone insert-from',
 			'insert into final_rows from source_rows where id = 2 | select id, score',
@@ -754,6 +773,18 @@ describe('REPL terminal NQL mutations', () => {
 		[
 			'a standalone upsert-from',
 			'upsert into final_rows on id from source_rows where id = 1 | select id, score',
+			'NQL compile error: Use orm.nql to execute UPSERT FROM.',
+			seededFinal,
+		],
+		[
+			'an insert-from of a read binding',
+			'source_rows | select id, score | bind picked\ninsert into final_rows from picked | select id, score',
+			'NQL compile error: Use orm.nql to execute INSERT FROM.',
+			[],
+		],
+		[
+			'an upsert-from of a read binding',
+			'source_rows | select id, score | bind picked\nupsert into final_rows on id from picked | select id, score',
 			'NQL compile error: Use orm.nql to execute UPSERT FROM.',
 			seededFinal,
 		],
@@ -774,6 +805,44 @@ describe('REPL terminal NQL mutations', () => {
 			first: [],
 			final: initialRows,
 			attempted: false,
+		});
+	});
+
+	it.each([
+		{
+			name: 'a bound write',
+			input:
+				'insert into first_rows set id = 11 | select id | bind written\ninsert into final_rows set id = 22 | select id',
+			rows: [{ id: 22 }],
+			first: [{ id: 11 }],
+			final: [
+				{ id: 1, score: 5 },
+				{ id: 22, score: null },
+			],
+		},
+		{
+			name: 'a read binding',
+			input:
+				'source_rows | select id | bind picked\nupdate final_rows set score = 17 where id = 1 | select id, score',
+			rows: [{ id: 1, score: 17 }],
+			first: [],
+			final: [{ id: 1, score: 17 }],
+		},
+	])('previews and executes a final mutation after $name', async (program) => {
+		const [preview] = await submit([program.input]);
+		expect(preview).toMatchObject({ success: true, type: 'mutation' });
+		expect(preview).not.toHaveProperty('dbSuccess');
+		expect(await observeWrites()).toStrictEqual({
+			first: [],
+			final: seededFinal,
+			attempted: false,
+		});
+		const [confirmed] = await submit([`${program.input}!`]);
+		expect(confirmed).toMatchObject({ dbSuccess: true, rows: program.rows });
+		expect(await observeWrites()).toStrictEqual({
+			first: program.first,
+			final: program.final,
+			attempted: true,
 		});
 	});
 

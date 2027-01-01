@@ -3,6 +3,7 @@ import {
 	type PgMigrateRefusal,
 	PgMigrateRefusalError,
 	type PgMigrateResult,
+	PgSchemaBindingError,
 } from '@dbsp/adapter-pgsql';
 import { ModelIRImpl } from '@dbsp/core';
 import pg from 'pg';
@@ -577,6 +578,12 @@ describe('dbsp migrate outcomes', () => {
 			'drops NOT NULL on eligible managed columns',
 		);
 		expect(singleLineHelp).toContain(
+			'SQLite checks by default and writes with --apply.',
+		);
+		expect(singleLineHelp).toContain(
+			'SQLite outcomes: no-drift (0), applied (0), would-apply (2), failed (1).',
+		);
+		expect(singleLineHelp).toContain(
 			'applied (0): admitted changes, adoptions, or index operations applied',
 		);
 		expect(help).toContain('--external-index <model-table:index>');
@@ -619,6 +626,68 @@ describe('dbsp migrate outcomes', () => {
 			expect(rendered).toContain('<redacted>');
 		}
 	});
+
+	it('redacts the refusal of another schema, and keeps its lines', async () => {
+		const boundTo = {
+			schema: 'hr',
+			uses: [
+				{ table: 'top-secret', default: 'n', objects: ['function hr.f()'] },
+			],
+		};
+		const { value } = await migrate(
+			{ kind: 'no-drift', applied: [] },
+			{
+				migrate: vi
+					.fn()
+					.mockRejectedValue(
+						new PgSchemaBindingError(boundTo, boundTo.uses, 'hr2'),
+					),
+			},
+		);
+		const rendered = formatMigrateHuman(value, db);
+		expect(rendered).not.toContain('top-secret');
+		expect(rendered.split('\n')).toContain(
+			'- default of column "n" of table "<redacted>": function hr.f()',
+		);
+	});
+
+	it.each(['blue"bird', 'blue\\bird'])(
+		'redacts the password %s in the names of a refusal',
+		async (password) => {
+			const url = `postgres://user:${encodeURIComponent(password)}@host/db`;
+			const boundTo = {
+				schema: 'hr',
+				uses: [
+					{
+						table: password,
+						default: 'n',
+						objects: [`function hr."${password.replaceAll('"', '""')}"()`],
+					},
+				],
+			};
+			const value = await runMigrate(
+				'schema.ts',
+				{ db: url },
+				dependencies({
+					createDbConnection: vi
+						.fn()
+						.mockResolvedValue({ pool: new pg.Pool() }),
+					migrate: vi
+						.fn()
+						.mockRejectedValue(
+							new PgSchemaBindingError(boundTo, boundTo.uses, 'hr2'),
+						),
+				}),
+			);
+			for (const rendered of [
+				formatMigrateHuman(value, url),
+				formatMigrateJson(value, url).error ?? '',
+			]) {
+				expect(rendered).not.toMatch(/blue|bird/);
+				expect(rendered).toContain('of table "<redacted>"');
+			}
+		},
+	);
 
 	it('redacts decoded and raw password query values from diagnostics only', async () => {
 		const queryDb =
@@ -722,6 +791,21 @@ describe('dbsp migrate outcomes', () => {
 		expect(value).toMatchObject({ outcome: 'invalid-options', exitCode: 70 });
 		expect(deps.loadSchema).not.toHaveBeenCalled();
 	});
+
+	it.each(['check', 'apply'] as const)(
+		'refuses PostgreSQL --%s before loading or connecting',
+		async (mode) => {
+			const deps = dependencies();
+			const result = await runMigrate('schema.ts', { db, [mode]: true }, deps);
+			expect(result).toMatchObject({
+				outcome: 'invalid-options',
+				exitCode: 70,
+				error: '--check and --apply are only supported for SQLite.',
+			});
+			expect(deps.loadSchema).not.toHaveBeenCalled();
+			expect(deps.createDbConnection).not.toHaveBeenCalled();
+		},
+	);
 
 	it('defines every outcome once and reserves exit zero for success', () => {
 		expect(MIGRATE_OUTCOME_CONTRACT).toContainEqual([

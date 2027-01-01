@@ -6,7 +6,10 @@ import { lowerResolvedIncludes } from './resolved-include-decisions.js';
  * @internal
  */
 
-import { countDistinctRelationPathsByName } from '@dbsp/core/internal';
+import {
+	countDistinctRelationPathsByName,
+	getDeclaringModel,
+} from '@dbsp/core/internal';
 import type {
 	BatchValuesJoinPayload,
 	CompiledQuery,
@@ -51,6 +54,7 @@ import {
 import {
 	type CompilerOptions,
 	compilePlan,
+	PlanCompiler,
 	type PlanDecision,
 	type PrecompiledJoinDecision,
 	type SimplifiedPlanReport,
@@ -183,7 +187,7 @@ export function deduplicateRootProjection(
 	};
 }
 
-function batchValuesElementType(declaration: string): string {
+export function batchValuesElementType(declaration: string): string {
 	const element = stripArraySuffix(declaration).trimEnd();
 	return serialTransportType(element) ?? element;
 }
@@ -369,6 +373,7 @@ function compileJoinIntents(
 	schemaName: string | undefined,
 	deps: AdapterCompilerDeps,
 	rootBatch: BatchValuesJoinPayload | undefined,
+	compilerDialect: AdapterCompilerDeps['compilerDialect'],
 ): PlanDecision[] {
 	if (execution.joins.length === 0) return [];
 	const rootTable = execution.rootRange.table;
@@ -408,10 +413,10 @@ function compileJoinIntents(
 				relationTargetProjections: deps.relationTargetProjections,
 			}),
 			...(deps.model !== undefined && { model: deps.model }),
-			typeLookupModel: deps.typeLookupModel,
 			...(deps.dialectCapabilities !== undefined && {
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
+			...(compilerDialect && { compilerDialect }),
 			maxRecursiveDepth: MAX_DEPTH_LIMIT,
 		};
 		const resolved = join;
@@ -444,17 +449,17 @@ function compileJoinIntents(
 				throw new Error(`Join ${resolved.intentPath} has no values payload`);
 			const alias = resolved.range.alias;
 
-			const { rangeFunction, params: bvParams } = buildBatchValuesRangeFn(
-				bv,
-				1,
-				alias,
-			);
+			const { rangeFunction, params: bvParams } =
+				compilerDialect?.compileBatchRange?.(bv, alias, 1) ??
+				buildBatchValuesRangeFn(bv, 1, alias);
 
 			// Compile the ON condition.
 			// We use a minimal param state with paramIndex already advanced past bvParams
 			// so that any ON condition params (rare for batch joins) get correct indices.
-			// The ON params start at bvParams.length + 1 (1-indexed).
+			// The ON params start at bvParams.length + 1 (1-indexed), after the
+			// arrays: `$N` names the same value here and in the parameter list.
 			const bvOnParamState = createCompilerState();
+			bvOnParamState.parameters.push(...bvParams);
 			bvOnParamState.paramIndex = bvParams.length;
 
 			const onNode = compileResolvedCondition(
@@ -466,10 +471,7 @@ function compileJoinIntents(
 			// Combine bv unnest params + any ON condition params into batchValuesParams.
 			// compileJoinDecision appends these together and offsets the batch range
 			// and ON placeholders by the number of parameters already in the query.
-			const allBvParams: unknown[] = [
-				...bvParams,
-				...bvOnParamState.parameters,
-			];
+			const allBvParams: unknown[] = bvOnParamState.parameters;
 
 			results.push({
 				type: 'join',
@@ -1055,6 +1057,7 @@ function buildSimplifiedPlanReport(
 	plan: PlanReport,
 	allDecisions: PlanDecision[],
 	schemaName: string | undefined,
+	compilerDialect: AdapterCompilerDeps['compilerDialect'],
 	describeBatch?: () => string,
 	assignments?: AssignmentInputs,
 ): SimplifiedPlanReport {
@@ -1064,13 +1067,19 @@ function buildSimplifiedPlanReport(
 	const bvFromSource = plan.intent?.batchValuesSource;
 	const batchValuesFromFields = bvFromSource
 		? (() => {
-				const { rangeFunction, params } = buildBatchValuesRangeFn(
-					bvFromSource,
-					1,
-					undefined,
-					describeBatch,
-					assignments,
-				);
+				const { rangeFunction, params } =
+					compilerDialect?.compileBatchRange?.(
+						bvFromSource,
+						bvFromSource.alias,
+						1,
+					) ??
+					buildBatchValuesRangeFn(
+						bvFromSource,
+						1,
+						undefined,
+						describeBatch,
+						assignments,
+					);
 				return {
 					batchValuesFromNode: rangeFunction,
 					batchValuesFromParams: params,
@@ -1161,8 +1170,11 @@ export function compileSelectEnvelope<T = unknown>(
 		batchBindings.length === 0
 			? deps.scope
 			: withRanges(deps.scope, batchBindings);
+	const prepared = deps.prepareRead?.(plan, nested?.enclosingDialect);
+	const compilerDialect = prepared?.dialect ?? deps.compilerDialect;
 	const compilerOptions: CompilerOptions = {
 		dbCasing: deps.dbCasing ?? 'preserve',
+		...(compilerDialect && { compilerDialect }),
 		...(deps.declaredNames !== undefined && {
 			declaredNames: deps.declaredNames,
 		}),
@@ -1182,7 +1194,6 @@ export function compileSelectEnvelope<T = unknown>(
 		...(resolvedModelForCompiler != null && {
 			model: resolvedModelForCompiler,
 		}),
-		typeLookupModel: deps.typeLookupModel,
 		compileNestedSelect: nestedSelectCompiler(options, deps),
 	};
 
@@ -1214,8 +1225,8 @@ export function compileSelectEnvelope<T = unknown>(
 	// Includes consume execution nodes, independently of this intent view.
 	// buildSimplifiedPlanReport also uses it for batchValuesSource / existsWrap / lock.
 	const planForCompilation: PlanReport =
-		plan.executableIntent !== undefined
-			? { ...plan, intent: plan.executableIntent }
+		plan.executableIntent !== undefined || prepared?.includePlan
+			? { ...plan, ...prepared?.includePlan, intent: executable }
 			: plan;
 	let simplifiedPlan: SimplifiedPlanReport;
 
@@ -1261,6 +1272,14 @@ export function compileSelectEnvelope<T = unknown>(
 					schemaName,
 					deps,
 					execIntent.batchValuesSource,
+					execIntent.batchValuesSource ||
+						plan.execution.rootRange.source === 'local' ||
+						plan.execution.joins.some(
+							({ kind, range }) =>
+								kind === 'values' || range.source === 'local',
+						)
+						? compilerDialect
+						: deps.compilerDialect,
 				)
 			: [];
 
@@ -1288,38 +1307,38 @@ export function compileSelectEnvelope<T = unknown>(
 					if (d.children) relational.children = d.children.map(withoutPayload);
 					return relational;
 				};
-				const projection = compilePlan(
-					{
-						rootTable: plan.rootTable,
-						directConditions: true,
-						...(plan.execution !== undefined && { resolvedExecution: true }),
-						...(expressionConditions && { expressionConditions }),
-						...(rootsResolved && { rootsResolved: true }),
-						...(plan.execution?.expressionSubqueries && {
-							expressionSubqueries: bindExpressionSubqueries(
-								plan.executableIntent ?? plan.intent ?? execIntent,
-								plan.execution.expressionSubqueries,
-							),
-						}),
-						decisions: [
-							...intentToDecisions(
-								{
-									type: 'select',
-									from: plan.rootTable,
-									...(execIntent.select && { select: execIntent.select }),
-								},
-								plan.rootTable,
-							).filter(
-								(d) =>
-									d.type !== 'selectRelationColumn' ||
-									!includedRelations.has(d.relation ?? ''),
-							),
-							...enrichedUnifiedDecisions.map(withoutPayload),
-							...joinIntentDecisions,
-						],
-					},
-					compilerOptions,
-				);
+				const projectionPlan: SimplifiedPlanReport = {
+					rootTable: plan.rootTable,
+					directConditions: true,
+					...(plan.execution !== undefined && { resolvedExecution: true }),
+					...(expressionConditions && { expressionConditions }),
+					...(rootsResolved && { rootsResolved: true }),
+					...(plan.execution?.expressionSubqueries && {
+						expressionSubqueries: bindExpressionSubqueries(
+							plan.executableIntent ?? plan.intent ?? execIntent,
+							plan.execution.expressionSubqueries,
+						),
+					}),
+					decisions: [
+						...intentToDecisions(
+							{
+								type: 'select',
+								from: plan.rootTable,
+								...(execIntent.select && { select: execIntent.select }),
+							},
+							plan.rootTable,
+						).filter(
+							(d) =>
+								d.type !== 'selectRelationColumn' ||
+								!includedRelations.has(d.relation ?? ''),
+						),
+						...enrichedUnifiedDecisions.map(withoutPayload),
+						...joinIntentDecisions,
+					],
+				};
+				const projection = prepared?.dialect.includeJson
+					? new PlanCompiler(compilerOptions).compileAst(projectionPlan)
+					: compilePlan(projectionPlan, compilerOptions);
 				return compiledProjectionLabels(
 					projection.ast,
 					plan.rootTable,
@@ -1328,6 +1347,7 @@ export function compileSelectEnvelope<T = unknown>(
 				);
 			},
 		);
+		prepared?.includePayloads?.(includePayloads);
 		hydrationPlan =
 			includePayloads.length > 0
 				? markPlannedReport({
@@ -1370,6 +1390,7 @@ export function compileSelectEnvelope<T = unknown>(
 			planForCompilation,
 			allDecisions,
 			schemaName,
+			compilerDialect,
 			describeBatch,
 			assignments,
 		);
@@ -1433,8 +1454,8 @@ export function compileSelectEnvelope<T = unknown>(
 	});
 	// A count read returns its own `_count` only: no output of the inner read
 	// describes it, whatever its name.
-	if (simplifiedPlan.countWrap) return baseEnv;
-	return supplementOutputDescriptors(baseEnv, [
+	if (simplifiedPlan.countWrap) return prepared?.complete(baseEnv) ?? baseEnv;
+	const envelope = supplementOutputDescriptors(baseEnv, [
 		...buildJsonAggOutputDescriptors(
 			simplifiedPlan.decisions,
 			resolvedModelForCompiler,
@@ -1452,6 +1473,7 @@ export function compileSelectEnvelope<T = unknown>(
 			deps,
 		),
 	]);
+	return prepared?.complete(envelope) ?? envelope;
 }
 
 export function compileSelect<T = unknown>(
@@ -1506,6 +1528,7 @@ function bindExpressionSubqueries(
 
 /** How a nested select sits in its enclosing statement. */
 export interface NestedSelectScope {
+	readonly enclosingDialect?: AdapterCompilerDeps['compilerDialect'];
 	/** Set when core's alias for the body differs from its table name. */
 	readonly rootAlias?: string;
 	/** The enclosing queries' ranges, innermost first. */
@@ -1572,6 +1595,7 @@ export function nestedSelectCompiler(
 							...named.get(enclosing.alias),
 							binding,
 							emittedAs: enclosing.alias,
+							model: getDeclaringModel(enclosing),
 						};
 					}),
 				),
@@ -1602,13 +1626,23 @@ export function nestedSelectCompiler(
 			bodyDeps,
 			{
 				...(range.alias !== range.table && { rootAlias: range.alias }),
+				...(parent.compilerDialect && {
+					enclosingDialect: parent.compilerDialect,
+				}),
 				enclosingRanges,
 				enclosingBindings,
 			},
 		);
 		if (envelope.ast === undefined)
 			throw new Error('A nested select produced no AST.');
-		return { ast: envelope.ast, parameters: envelope.parameters };
+		return {
+			ast:
+				parent.compilerDialect?.lowerScalarSubquery?.(
+					envelope.ast,
+					select.intent,
+				) ?? envelope.ast,
+			parameters: envelope.parameters,
+		};
 	};
 }
 

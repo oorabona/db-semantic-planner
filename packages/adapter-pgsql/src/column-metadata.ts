@@ -2,10 +2,12 @@ import type {
 	ColumnIR,
 	ColumnJsReadType,
 	ColumnReadFamily,
+	ExpressionIntent,
 	ModelIR,
 	SelectIntent,
 	TableIR,
 } from '@dbsp/types';
+import { getTrustedNqlRelationFilterFields } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import {
 	type DeclaredNameResolver,
@@ -342,6 +344,11 @@ export function aggregateProjectionIdentity(aggregate: {
 	return stableJson([source, as ?? aggregate.function]);
 }
 
+/** The depth of an NQL hierarchy column is not among its enumerable properties. */
+function hierarchyDepth(expr: ExpressionIntent): number | undefined {
+	return getTrustedNqlRelationFilterFields(expr)?.recursive?.maxDepth;
+}
+
 /** Root claims use only public keys fixed by the compiler. */
 export function rootProjectionLabels(
 	select: SelectIntent | undefined,
@@ -392,6 +399,7 @@ export function rootProjectionLabels(
 									: undefined;
 		if (key === '*') return fields(['*']);
 		if (!key) return [];
+		const depth = hierarchyDepth(expr);
 		return [
 			{
 				key,
@@ -402,8 +410,11 @@ export function rootProjectionLabels(
 								identity:
 									expr.kind === 'aggregate'
 										? `aggregate:${aggregateProjectionIdentity(expr)}`
-										: `expression:${stableJson(expr)}`,
-								description: `${expr.kind}:${truncateIdentifier(key, 63)}`,
+										: `expression:${stableJson([expr, depth])}`,
+								description:
+									expr.kind === 'relationColumn' && depth !== undefined
+										? `${expr.relation}[${depth}].${expr.column}`
+										: `${expr.kind}:${truncateIdentifier(key, 63)}`,
 							},
 			},
 		];

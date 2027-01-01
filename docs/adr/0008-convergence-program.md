@@ -110,7 +110,7 @@ without its file output. It is evaluated at every start, like the rest of the pr
 - `'adopt-existing'` then treats, on every call, each declared table and standalone sequence that
   exists as marked `adopt: true`, and each that does not as unmarked. Adoption commits per table, so
   this is what lets a start that stopped part-way resume; it also adopts a table created later outside
-  dbsp with exactly its declared shape.
+  dbsp, under the same checks.
 - Check mode never initialises: with no ledger it refuses `ledger-absent`.
 - The target schema must exist; initialisation creates `dbsp_meta` and the journal, so the converging
   role needs `CREATE` on the database.

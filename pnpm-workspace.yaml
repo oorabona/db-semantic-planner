@@ -14,8 +14,11 @@ catalogMode: strict
 minimumReleaseAge: 20160
 minimumReleaseAgeExclude:
   - '@dbsp/*'
-  # Advisory fix, younger than the age limit.
+  # Advisory fixes, younger than the age limit when they were adopted.
   - hono@4.13.26
+  - ws@8.23.4
+  - minimatch@11.0.25
+  - '@isaacs/nonrecursive-glob-match@1.1.13'
   - '@oorabona/vitest-monocart-coverage@4.0.2'
 # Which dependency build scripts may run. A name absent from this map is
 # undecided, and pnpm reports it on every install until someone decides.
@@ -44,7 +47,10 @@ overrides:
   dompurify: '>=3.3.2'
   'es-toolkit@>=1.26.0 <1.53.1': ^1.53.1
   'hono@>=4.0.0 <4.13.26': ^4.13.26
-  'ws@>=8.0.0 <8.20.1': '>=8.20.1'
+  'ws@>=8.0.0 <8.23.4': ^8.23.4
+  'js-yaml@>=4.0.0 <4.3.3': ^4.3.3
+  'minimatch@>=11.0.0 <11.0.25': ^11.0.25
+  '@isaacs/nonrecursive-glob-match@>=1.0.1 <1.1.11': ^1.1.11
 
 catalog:
   '@biomejs/biome': ^2.5.2
@@ -113,6 +119,7 @@ catalog:
   react-resizable-panels: ^4.12.0
   simple-git-hooks: ^2.13.1
   sonner: ^2.0.7
+  sqlite-vec: 0.1.9
   tailwind-merge: ^3.6.0
   tailwindcss: ^4.3.2
   testcontainers: ^12.0.4

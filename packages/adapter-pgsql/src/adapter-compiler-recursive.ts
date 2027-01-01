@@ -1,7 +1,9 @@
 import {
 	assertRecursiveEmitNotSet,
+	createBindingIncludeDecisions,
 	getRelationalReadPlan,
 	getRelationalReadPolicy,
+	observeIncludeDecisions,
 	planInScope,
 	resolveReportIncludes,
 } from '@dbsp/core/internal';
@@ -25,28 +27,30 @@ import type {
 	CompiledQuery,
 	CompileOptions,
 	CteQueryIntent,
+	DialectCapabilities,
 	ModelIR,
+	NqlBindingRelationFilterMetadata,
 	OutputDescriptor,
 	PlanReport,
 	QueryIntent,
 	RawCteIntent,
 	RecursivePlanReport,
+	ResolvedRange,
+	SelectExecution,
 	SimpleCteIntent,
 	UnnestCteIntent,
 } from '@dbsp/types';
 import type { Node, SelectStmt } from '@pgsql/types';
-import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	type AdapterCompilerDeps,
+	includePlanningScope,
+} from './adapter-compiler-deps.js';
 import {
 	compileSelectEnvelope,
 	deduplicateRootProjection,
 	nestedSelectCompiler,
 } from './adapter-compiler-select.js';
-import {
-	binaryExpr,
-	integerNode,
-	sqlColumnRef,
-	stringNode,
-} from './ast-helpers.js';
+import { binaryExpr, integerNode, sqlColumnRef } from './ast-helpers.js';
 import {
 	emittedBindName,
 	hasBindingName,
@@ -183,20 +187,60 @@ function getRegisteredProjection(
 	return registry.get(name);
 }
 
+/** What the binding that a query reads keeps of its table's relations. */
+export function bindingOf(query: QueryIntent, deps: AdapterCompilerDeps) {
+	const source = deps.relationTargetProjections?.get(query.from);
+	return {
+		relations: source?.bindingRelations,
+		besideWrite: source?.besideWrite,
+		dialectCapabilities: deps.dialectCapabilities,
+		resolveIncludeStrategy: deps.nqlBindingOutputSchemas
+			? deps.resolveIncludeStrategy
+			: undefined,
+	};
+}
+
+/** The plan of a query over a name of the statement: a binding or a WITH. */
 export function createPlanReportForQuery(
 	query: QueryIntent,
 	model: ModelIR | undefined,
 	defaultFilters?: CompileOptions['defaultFilters'],
 	classifySource?: (name: string) => 'local' | 'declared',
+	binding?: {
+		readonly relations: NqlBindingRelationFilterMetadata | undefined;
+		readonly besideWrite: true | undefined;
+		readonly dialectCapabilities: DialectCapabilities | undefined;
+		readonly resolveIncludeStrategy?: AdapterCompilerDeps['resolveIncludeStrategy'];
+	},
 ): PlanReport {
-	const resolution = resolveReportIncludes(query, [], model, {
+	// Only a binding keeps relations; another local name has none to include.
+	const relations = binding?.relations;
+	const included = query.include?.[0];
+	if (binding?.besideWrite && included)
+		throw new InvalidOperationError(
+			'NQL relation read after a write',
+			`'${included.relation}' of the binding '${query.from}' would be read as it was before the write, because both are in one statement. The write must run in an earlier statement.`,
+		);
+	const decisions =
+		model && relations
+			? createBindingIncludeDecisions(
+					query,
+					relations,
+					model,
+					binding.dialectCapabilities,
+					binding.resolveIncludeStrategy,
+					defaultFilters,
+				)
+			: [];
+	const resolution = resolveReportIncludes(query, decisions, model, {
 		...(defaultFilters && { defaultFilters }),
 		skipRootDefaultFilter: true,
+		...(relations && { rootIsBinding: true }),
 		classifySource,
 	});
 	return markPlannedReport({
 		rootTable: query.from,
-		decisions: [],
+		decisions: observeIncludeDecisions(decisions),
 		warnings: [],
 		ctes: [],
 		intent: query,
@@ -218,15 +262,14 @@ export function createPlanReportForQuery(
  * - The plan made when it was issued is reused only when it was planned with
  *   no query-local name and this scope has none either.
  * - Otherwise its issuer plans it here (`planIn`), with the issuer's own plan
- *   options, relation hints and default filters.
+ *   options, relation hints and default filters, and the receiving compiler's strategies.
  * - An intent with a policy and no issuer plan (a raw CTE's outer query) is
  *   planned with that policy's filters; one with no policy, with the compile
  *   options' filters.
  */
 export function issuedReadPlan(
 	query: QueryIntent,
-	bindingNames: AdapterCompilerDeps['bindingNames'],
-	scope: AdapterCompilerDeps['scope'],
+	deps: AdapterCompilerDeps,
 	fallbackFilters: CompileOptions['defaultFilters'],
 	hasRegisteredSource = false,
 ):
@@ -234,13 +277,14 @@ export function issuedReadPlan(
 	| { readonly filters: CompileOptions['defaultFilters'] } {
 	const entry = getRelationalReadPolicy(query);
 	if (entry === undefined) return { filters: fallbackFilters };
+	const { bindingNames, scope } = deps;
 	const scopeHasLocalNames =
 		hasRegisteredSource ||
 		(bindingNames?.size ?? 0) > 0 ||
 		(scope?.sources.size ?? 0) > 0;
 	const issued = scopeHasLocalNames ? undefined : getRelationalReadPlan(query);
 	const report =
-		issued ?? entry.planIn?.(sourceClassifier(bindingNames, scope));
+		issued ?? entry.planIn?.(sourceClassifier(bindingNames, scope), deps);
 	// This entry comes from a compatible builder in the shared read registry.
 	// The public direct-report entry point still checks local plan authority.
 	if (report)
@@ -260,8 +304,7 @@ export function createPlanReportForCteQuery(
 	const classifySource = sourceClassifier(deps.bindingNames, deps.scope);
 	const issued = issuedReadPlan(
 		query,
-		deps.bindingNames,
-		deps.scope,
+		deps,
 		deps.defaultFilters,
 		hasRegisteredSource,
 	);
@@ -272,6 +315,7 @@ export function createPlanReportForCteQuery(
 			deps.model,
 			issued.filters,
 			classifySource,
+			bindingOf(query, deps),
 		);
 	}
 	return planInScope(
@@ -283,7 +327,7 @@ export function createPlanReportForCteQuery(
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
 		},
-		{ classifySource },
+		{ classifySource, ...includePlanningScope(deps) },
 	);
 }
 
@@ -705,8 +749,8 @@ export function compileCteQuery<T = unknown>(
 	);
 }
 
-export function compileCteQueryEnvelope<T = unknown>(
-	intent: CteQueryIntent,
+export function compileCteDefinitions(
+	intent: Pick<CteQueryIntent, 'ctes'>,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 	initialProjectionByName?: CteProjectionRegistry,
@@ -719,7 +763,8 @@ export function compileCteQueryEnvelope<T = unknown>(
 		readonly name: string;
 		readonly inputs: AssignmentInputs;
 	},
-): ProjectionEnvelope<T> {
+	prepareProducer?: (query: QueryIntent, name: string) => QueryIntent,
+) {
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const state = createCompilerState();
 
@@ -834,14 +879,23 @@ export function compileCteQueryEnvelope<T = unknown>(
 			// Unnest-backed CTE: its counter starts after the earlier CTEs' parameters
 			const beforeUnnestParamCount = state.parameters.length;
 			state.paramIndex = allCteParams.length;
-			const { node, declaredOutputs } = buildUnnestCte(
-				cte,
-				state,
-				assignmentSource?.name === cte.name
-					? assignmentSource.inputs
-					: undefined,
-			);
-			const cteParams = state.parameters.slice(beforeUnnestParamCount);
+			const source = deps.compileUnnestSource?.(cte, allCteParams.length + 1);
+			const { node, declaredOutputs } = source
+				? {
+						node: commonTableExpression(emittedCteName, source.statement, {
+							materialized: cte.materialized,
+						}),
+						declaredOutputs: source.declaredOutputs,
+					}
+				: buildUnnestCte(
+						cte,
+						state,
+						assignmentSource?.name === cte.name
+							? assignmentSource.inputs
+							: undefined,
+					);
+			const cteParams =
+				source?.parameters ?? state.parameters.slice(beforeUnnestParamCount);
 			allCteParams.push(...cteParams);
 			cteNodes.push(node);
 			cteProjectionByName.set(
@@ -880,7 +934,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 			// Simple named subquery CTE: ctename AS (inner query tree)
 			const innerCte = cte as SimpleCteIntent;
 			const innerCompiled = compileQueryEnvelope(
-				innerCte.query,
+				prepareProducer?.(innerCte.query, cte.name) ?? innerCte.query,
 				options,
 				bodyScope(cte.name),
 				cteProjectionByName,
@@ -915,6 +969,15 @@ export function compileCteQueryEnvelope<T = unknown>(
 				`PgAdapter.compileCteQuery: Unsupported CTE kind '${kind}'`,
 			);
 		}
+		const relationProof = deps.nqlBindingOutputSchemas?.get(
+			cte.name,
+		)?.relationFilters;
+		const projection = cteProjectionByName.get(emittedCteName);
+		if (relationProof && projection)
+			cteProjectionByName.set(emittedCteName, {
+				...projection,
+				bindingRelations: relationProof,
+			});
 		builtCtes.add(cte.name);
 
 		visibleCteDeps = withBindingProjectionScope(
@@ -923,7 +986,42 @@ export function compileCteQueryEnvelope<T = unknown>(
 			cteProjectionByName,
 		);
 	}
+	return {
+		cteNodes,
+		allCteParams,
+		cteProjectionByName,
+		visibleCteDeps,
+		isRecursive,
+	};
+}
 
+export function compileCteQueryEnvelope<T = unknown>(
+	intent: CteQueryIntent,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+	initialProjectionByName?: CteProjectionRegistry,
+	checkPlan?: CtePlanCheck,
+	assignmentSource?: {
+		readonly name: string;
+		readonly inputs: AssignmentInputs;
+	},
+	prepareProducer?: (query: QueryIntent, name: string) => QueryIntent,
+): ProjectionEnvelope<T> {
+	const {
+		cteNodes,
+		allCteParams,
+		cteProjectionByName,
+		visibleCteDeps,
+		isRecursive,
+	} = compileCteDefinitions(
+		intent,
+		options,
+		deps,
+		initialProjectionByName,
+		checkPlan,
+		assignmentSource,
+		prepareProducer,
+	);
 	// 2. Compile outer query independently ($1, $2, ... relative to outer)
 	const outerRegisteredSource = getRegisteredProjection(
 		cteProjectionByName,
@@ -950,7 +1048,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 		cteNodes,
 		isRecursive,
 	);
-	const sql = deparseQuoted(ast);
+	const sql = deps.compilerDialect?.render(ast) ?? deparseQuoted(ast);
 	const parameters = [...allCteParams, ...outerCompiled.parameters];
 	return {
 		...preserveOneToOne<T>(outerCompiled, { sql, parameters, ast }),
@@ -1153,6 +1251,7 @@ function buildRawCte(
 	// resolves an unqualified table of that name to it: the scope records the
 	// name so every declared scan of the anchor is checked against it.
 	const anchorScope = anchorDeps.scope ?? queryScope();
+	const authoredRead = anchorDeps.authoredRecursiveRead;
 	const baseCompiled = compileQueryEnvelope(
 		baseQuery,
 		options,
@@ -1164,6 +1263,7 @@ function buildRawCte(
 			},
 		},
 		registry,
+		authoredRead && ((report) => authoredRead.checkArm(cte, 'anchor', report)),
 	);
 	// The recursive name enters the step query with the anchor's projected
 	// labels. A name-only binding cannot safely resolve `chain.name`.
@@ -1182,13 +1282,15 @@ function buildRawCte(
 	// Compile step (recursive) query
 	const stepQuery = cte.step as QueryIntent;
 	const issuedStepDeps = withIssuedReadDeps(stepQuery, scopedStepDeps);
+	const stepPlan = createPlanReportForCteQuery(
+		stepQuery,
+		issuedStepDeps,
+		getRegisteredProjection(stepProjectionRegistry, stepQuery.from) !==
+			undefined,
+	);
+	authoredRead?.checkArm(cte, 'step', stepPlan);
 	const rawStepCompiled = compileSelectEnvelope(
-		createPlanReportForCteQuery(
-			stepQuery,
-			issuedStepDeps,
-			getRegisteredProjection(stepProjectionRegistry, stepQuery.from) !==
-				undefined,
-		),
+		stepPlan,
 		options,
 		issuedStepDeps,
 	);
@@ -1210,13 +1312,18 @@ function buildRawCte(
 	];
 	let stepAst = shiftedStepAst;
 	if (cte.maxDepth !== undefined) {
-		// Depth guard: "depthColumn" < $N, ANDed with the step's own WHERE
+		const recursiveRange = recursiveStepRange(
+			stepPlan,
+			baseCompiled,
+			stepProjectionRegistry,
+		);
 		allParams.push(cte.maxDepth);
 		stepAst = withDepthGuard(
 			shiftedStepAst,
 			cte.depthColumn ?? 'depth',
 			allParams.length,
 			cte.name,
+			recursiveRange ? queryLocal(recursiveRange.alias) : undefined,
 		);
 	}
 	const stepSql = deparseQuoted(stepAst);
@@ -1228,7 +1335,12 @@ function buildRawCte(
 
 	const ast = commonTableExpression(
 		emittedBindName(queryLocal(cte.name)),
-		setOperationStatement('union', cte.unionAll === true, baseAst, stepAst),
+		setOperationStatement(
+			'union',
+			cte.unionAll === true,
+			authoredRead?.finishArms(cte, baseAst, stepAst) ?? baseAst,
+			stepAst,
+		),
 	);
 	const cteSql = deparseQuoted(ast);
 
@@ -1252,12 +1364,46 @@ function buildRawCte(
 	};
 }
 
+function recursiveStepRange(
+	plan: PlanReport,
+	anchor: ProjectionEnvelope,
+	bindings: CteProjectionRegistry,
+): ResolvedRange | undefined {
+	const execution = plan.execution;
+	if (!execution) return;
+	const isRecursive = (range: ResolvedRange) =>
+		range.source === 'local' &&
+		getRegisteredProjection(bindings, range.table) === anchor;
+	// A batch can use the spelling of a CTE without reading that binding.
+	if (
+		!(plan.executableIntent ?? plan.intent)?.batchValuesSource &&
+		isRecursive(execution.rootRange)
+	)
+		return execution.rootRange;
+	const join = execution.joins.find(
+		({ kind, range }) => kind !== 'values' && isRecursive(range),
+	);
+	if (join) return join.range;
+	const findJoinedInclude = (
+		includes: SelectExecution['includes'],
+	): ResolvedRange | undefined => {
+		for (const include of includes) {
+			if (include.strategy !== 'join') continue;
+			if (isRecursive(include.targetRange)) return include.targetRange;
+			const child = findJoinedInclude(include.children);
+			if (child) return child;
+		}
+	};
+	return findJoinedInclude(execution.includes);
+}
+
 /** AND `"depthColumn" < $paramNumber` into a step's WHERE, read from its tree. */
 function withDepthGuard(
 	stepAst: Node,
 	depthColumn: string,
 	paramNumber: number,
 	cteName: string,
+	qualifier?: ReturnType<typeof queryLocal>,
 ): Node {
 	const step = (stepAst as { SelectStmt?: SelectStmt }).SelectStmt;
 	if (
@@ -1270,7 +1416,7 @@ function withDepthGuard(
 	}
 	const guard = binaryExpr(
 		'<',
-		{ ColumnRef: { fields: [stringNode(depthColumn)] } },
+		sqlColumnRef(queryLocal(depthColumn), qualifier),
 		createParamRef(paramNumber),
 	);
 	return {
