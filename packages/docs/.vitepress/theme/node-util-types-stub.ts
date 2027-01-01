@@ -20,4 +20,8 @@ export function isDate(value: unknown): value is Date {
 	}
 }
 
-export default { isDate, isProxy };
+export function isUint8Array(value: unknown): value is Uint8Array {
+	return value instanceof Uint8Array;
+}
+
+export default { isDate, isProxy, isUint8Array };
