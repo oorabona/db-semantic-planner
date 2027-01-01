@@ -1655,3 +1655,33 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 | The same program with `.explain on`, when it ends with a read | the plan of the one `WITH` | refused; the message says how to get the plan of one statement | `.explain on` in `--input` files |
 | The same program, when a later statement reads a bind that has an `aclitem[]`, an array that contains NULL under `array_nulls = off`, a date in a `DateStyle` other than ISO, or more than about 536 million UTF-16 code units | ran | refused, and the program is rolled back | programs with such a column in a bind |
 | The same program, when a later statement reads a bind that is read before the write with an array column, `order by` and a row lock such as `for update` together, also with the default settings | ran | refused with `cannot preserve the result order of a row-locking producer`, and rolled back; bind only the key and read the array from the table afterwards, as in [this example](./cli-usage.md#an-array-in-an-ordered-and-locked-bind) | programs with `for update` and `order by` in a bind |
+
+## The next major release
+
+### `exportCsv` and `importCsv` are reserved relation names
+
+`orm.tables.<name>` now has the helpers `exportCsv()` and `importCsv()` (see [table transfer](./ddl-helpers.md#table-transfer-csv)), like `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. So `schema()` refuses `exportCsv` and `importCsv` as the declared name of a relation.
+
+| You are concerned if your schema… | What you see | What to write |
+|---|---|---|
+| names a relation `exportCsv` or `importCsv` with `as`, with `inverse`, as a role of a table that refers to itself, or as the key of a many-to-many relation | `schema()` throws a `SchemaValidationError` whose message starts `Duplicate or invalid relation name <table>.exportCsv: the declared name is reserved.` | another name. Change it in every call that names the relation: `include()`, `join()`, `exists()` and dotted paths. |
+| has a foreign key `exportCsvId` or `importCsvId` without `as`, so that the relation takes its name from the column | nothing at `schema()`. Queries keep working. On `orm.tables.<name>`, `exportCsv` is now the helper, not the relation. | the same name if you only use it in queries. To reach the relation as a reference, use `schema.tables.<name>` (below). Or give the foreign key an `as` with another name. |
+| has a column named `exportCsv` or `importCsv` | nothing at `schema()`. Queries keep working. On `orm.tables.<name>`, `exportCsv` is now the helper, not the column. | the same name if you only use it in queries. To reach the column as a reference, use `schema.tables.<name>` (below). |
+
+Search your code for `exportCsv` and `importCsv`.
+
+### A column or a relation that a helper hides
+
+A helper name hides a column or a derived relation of the same name on `orm.tables.<name>` only. This was already so for `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. `schema.tables.<name>` still gives the reference to it, where `schema` is the value that `schema()` returned:
+
+```typescript
+// doctest: skip — illustrates a table that has a column named like a helper
+import { eq, schema } from '@dbsp/core';
+
+const db = schema({
+  reports: { id: 'integer', exportCsv: { type: 'boolean', nullable: true } },
+});
+
+// `orm.tables.reports.exportCsv` is the helper. The column is here:
+const flagged = eq(db.tables.reports.exportCsv, true);
+```
