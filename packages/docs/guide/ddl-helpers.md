@@ -292,6 +292,7 @@ An import inserts all the rows or none. The promise rejects with the first error
 | a pool | on a connection of its own, until the export has been iterated to its end or the import has settled. An export has a transaction of its own. An import that you feed directly from an export needs two connections. |
 | `orm.transaction()`, nested ones included | in that transaction |
 | a client that you gave with `borrowedClient: true` | in the transaction that is open on it. With none open, one command inserts all the rows of an import (dbsp first sends a `SAVEPOINT`, to learn whether a transaction is open), and an export needs `managedTransactions: true` to open its own: without it, the first read rejects. |
+| a client or a pool in the `pipeline` mode of the driver | refused, because the driver would send other statements inside the `COPY` |
 | `orm.withPinnedConnection()` or an advisory lock | refused with a message that names `transaction()`, when no transaction is open on its connection. With one open (a `transaction()` or your own `BEGIN`), it runs in it. |
 
 A `transaction()` opened from a pinned connection runs a transfer.
@@ -328,8 +329,6 @@ After a failed transfer:
 - the open transaction of a given client stays usable.
 
 The `statement_timeout` of PostgreSQL applies to a transfer as to any statement. The `query_timeout` of the `pg` driver does not apply to the `COPY` itself: it would drop the command while PostgreSQL still runs it. dbsp replaces it there by the longest delay that Node.js takes, about 24 days. The short commands around the `COPY`, such as `BEGIN` and `COMMIT`, keep it.
-
-A client in the `pipeline` mode of the driver is refused.
 
 Under `transactionTimeoutMs`, a nested transaction keeps the rule of [Transactions](./transactions.md): when the limit cannot be kept, the whole transaction is rolled back.
 

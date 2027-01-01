@@ -3,7 +3,7 @@
  * the protocol of `COPY` on one client, and nothing of transactions or scopes.
  */
 
-import { types } from 'node:util';
+import { isUint8Array } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import type { CsvFormat, CsvSource } from '@dbsp/types';
 import type { PoolClient } from 'pg';
@@ -288,7 +288,7 @@ export class CsvSourceReader {
 			this.#finished = true;
 			return undefined;
 		}
-		if (!types.isUint8Array(result.value))
+		if (!isUint8Array(result.value))
 			throw new InvalidOperationError(
 				'importCsv',
 				`importCsv() needs chunks of bytes (Uint8Array), and its source gave a value of type ${typeof result.value}.`,

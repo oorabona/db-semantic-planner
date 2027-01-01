@@ -1282,6 +1282,42 @@ describe('table transfer', () => {
 			expect(await rows('notes', COPY)).toEqual(['(1,a)']);
 		});
 
+		it('an import waits for the catalogue query that runs', async () => {
+			await withClient(false, async (_, client, { sent }) => {
+				const adapter = createPgAdapter(client, {
+					schemaName: SCHEMA,
+					borrowedClient: true,
+				});
+				await client.query('BEGIN');
+				sent.length = 0;
+				const introspection = started(adapter.introspect({ schema: SCHEMA }));
+				while (sent.length === 0)
+					await new Promise((turn) => setImmediate(turn));
+				expect(
+					await ormOn(adapter)
+						.withSchema(COPY)
+						.tables.notes.importCsv([utf8('id,body\n1,a\n')]),
+				).toBe(1);
+				await refused('the introspection', introspection);
+				await client.query('COMMIT');
+			});
+			expect(await rows('notes', COPY)).toEqual(['(1,a)']);
+		});
+
+		it('an export takes an idle given client before an import that is asked for after it', async () => {
+			await withClient(true, async (orm) => {
+				const reader = orm.tables.notes.exportCsv()[Symbol.asyncIterator]();
+				const firstRead = started(reader.next());
+				await refused(
+					'the import',
+					orm.tables.notes.importCsv([utf8('id,body\n8,late\n')]),
+				);
+				expect((await firstRead).done).toBe(false);
+				await reader.return?.();
+			});
+			expect(await rows('notes')).toEqual(NOTES);
+		});
+
 		it('an export that is first read after its transaction rejects', async () => {
 			await withOrm(async (orm) => {
 				let file: CsvExport | undefined;

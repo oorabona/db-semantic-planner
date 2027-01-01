@@ -7721,27 +7721,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 */
 	introspect(options?: IntrospectionOptions): Promise<IntrospectedModelIR> {
 		const catalogExecutor = (adapter: PgAdapter<DB>) => {
-			const executor = adapter.requireConnection('introspect');
+			adapter.requireConnection('introspect');
 			return {
 				// The brand says this executor already carries the savepoint protection
 				// the connection's ownership calls for. A bare PoolClient cannot get here.
 				dbspProtectedCatalogExecutor: true as const,
-				query: async <T extends QueryResultRow = QueryResultRow>(
+				query: <T extends QueryResultRow = QueryResultRow>(
 					sql: string,
 					parameters?: readonly unknown[],
-				) => {
-					const refusal = adapter.openTransferRefusal();
-					if (refusal !== undefined) throw refusal;
-					return adapter.executeConnectionStatement<T>(
-						executor,
-						sql,
-						parameters,
-						{
-							protectBorrowedClientTransaction:
-								adapter.shouldProtectBorrowedClientTransaction(),
-						},
-					);
-				},
+				) => adapter.executeQueryProtectingOpenTransaction<T>(sql, parameters),
 				sequentialCatalogReads: adapter.client !== undefined,
 			};
 		};
@@ -11167,6 +11155,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						{
 							transfer,
 							send: async (client) => {
+								transfer.interruption.check();
 								const copy = copyOut(client, sql, transfer.interruption);
 								transfer.release = copy.discard;
 								open({ copy, transfer });
@@ -11372,37 +11361,35 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	): Promise<T> {
 		this.requireConnection(operation);
 		const { client } = this;
-		if (
-			client === undefined ||
-			(needsTransaction &&
-				!this.adapterManagedTransaction &&
-				poolClientTransactionOpen(client) !== true)
-		) {
-			if (client !== undefined) {
-				this.assertTransferPlace(operation);
-				await this.runningStatement(client, new Interruption());
-			}
-			if (client !== undefined && !this.managedTransactions)
-				throw new InvalidOperationError(
-					operation,
-					`${operation}() needs a transaction, and none is open on this client. Send BEGIN before it, or pass managedTransactions: true to let dbsp open one.`,
-				);
-			return this.transaction((tx) =>
+		const inTransaction = () =>
+			this.transaction((tx) =>
 				(tx as unknown as PgAdapter<DB>).runTransfer(
 					operation,
-					false,
+					needsTransaction,
 					body,
 					onStop,
 				),
 			);
-		}
+		if (client === undefined) return inTransaction();
 		const { transfer, close } = this.openTransfer(client, operation, onStop);
 		try {
 			await this.runningStatement(client, transfer.interruption);
-			return await body(this, transfer);
+			if (
+				!needsTransaction ||
+				this.adapterManagedTransaction ||
+				poolClientTransactionOpen(client) === true
+			)
+				return await body(this, transfer);
+			if (!this.managedTransactions)
+				throw new InvalidOperationError(
+					operation,
+					`${operation}() needs a transaction, and none is open on this client. Send BEGIN before it, or pass managedTransactions: true to let dbsp open one.`,
+				);
 		} finally {
 			close();
 		}
+		// It takes the client before it waits, so nothing comes in between.
+		return inTransaction();
 	}
 
 	/** Reserve the client at once: later operations are refused, and do not wait. */
