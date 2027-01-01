@@ -17,7 +17,6 @@ import {
 import { isRef, type ModelIR, schema, type TableIR } from '@dbsp/core';
 import {
 	casingChanges,
-	exportedPrimaryKey,
 	introspectionWarnings,
 	notExpressedMessage,
 	type RefDefinition,
@@ -403,24 +402,12 @@ export function generateSchemaFileWithDiagnostics(
 		);
 	if (!sqlite)
 		assertPgExportedForeignKeyNames(
-			tables.map((source) => {
-				const table = {
-					...source,
-					foreignKeys: source.foreignKeys.filter(
-						(fk) => !translated.unreadForeignKeys.has(fk),
-					),
-				};
-				// The key that schema() infers depends on the foreign keys of the file.
-				const { primaryKey: _, primaryKeyName: __, ...others } = table;
-				const { columns, name } = exportedPrimaryKey(model, table, casing);
-				return columns.length === 0
-					? others
-					: {
-							...others,
-							primaryKey: columns,
-							...(name !== undefined && { primaryKeyName: name }),
-						};
-			}),
+			tables.map((source) => ({
+				...source,
+				foreignKeys: source.foreignKeys.filter(
+					(fk) => !translated.unreadForeignKeys.has(fk),
+				),
+			})),
 			options.schemaName ?? 'public',
 			databaseName,
 		);

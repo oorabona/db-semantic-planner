@@ -270,8 +270,9 @@ read the schema as the owner of the table; `SELECT` on its columns is not enough
 
 A comparison ignores the name: a key with another name in the database is no change. `.onConflictConstraint(name)` takes the
 declared name. When no constraint is declared as `pk_<table>`, with the name of the
-table in the schema, it also takes that name, and uses the one that dbsp computes for the key of that table. The database
-must have a constraint with the computed name, and `dbsp verify` does not check it.
+table in the schema, it also takes that name, and uses the one that dbsp computes for the key of that table, unless another
+constraint of the table has the computed name. The database must have a constraint with the computed name, and `dbsp verify`
+does not check it.
 
 A comparison never renames a key. When a key stays in the database under a name that a new object needs, such as a CHECK
 constraint of the same table, or an index or a sequence of the schema, generating the SQL of the change fails and names
@@ -424,11 +425,22 @@ expect(await planned([])).toEqual([
 await pool.query('DROP SCHEMA unique_guide CASCADE');
 ```
 
-`dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
-constraint of a column: `employees_area_code_key` on a table `employees` whose column `area_code` is unique. A schema
-that declares both is refused.
-A comparison of the database with that file can then propose to drop the constraint: rename it in the database and export again
-to keep it.
+dbsp computes a name for a constraint that a schema declares without one: `employees_area_code_key` for the UNIQUE
+constraint of column `area_code`, `pk_employees` for a primary key without a `name`. Another object of the database can have such a name:
+PostgreSQL itself calls `UNIQUE (area, code)` `employees_area_code_key`. The schema declares it under that name, and a
+comparison finds no difference.
+
+What is refused is to create the primary key or the column's constraint while another object of the schema has its name.
+`generateDDL()` refuses it. A comparison refuses it when it creates the table, adds the primary key or makes the column
+unique, also when the other object exists already. Rename the declared one. One case is left to PostgreSQL, which refuses
+the second object: the other object is a UNIQUE constraint of several columns that the schema declares on another table.
+A new column is not refused: PostgreSQL gives its constraint a free name. If that name is the one of an object that the
+migration creates later, PostgreSQL refuses that object. Give the declared object another name, or, when it does not use
+the new column, add it in a first migration.
+
+`.onConflictConstraint()` finds a declared constraint by the exact name of its declaration, also when that name is a computed
+one. It refuses any other spelling of a computed name that two constraints of the table have in the schema, and a computed
+name that no constraint declares and that two columns share: use the columns.
 
 A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
 that names both sides and plans nothing:
@@ -787,8 +799,8 @@ The list does not have everything:
 
 A file without `boundTo` is not checked.
 
-**Warnings.** The declaration leaves out what a schema cannot express. `warnings` on the result names the indexes, UNIQUE
-constraints, foreign keys, CHECK constraints, defaults of foreign key columns, enums and sequences left out. Some say that
+**Warnings.** The declaration leaves out what a schema cannot express. `warnings` on the result names the indexes,
+foreign keys, CHECK constraints, defaults of foreign key columns, enums and sequences left out. Some say that
 a comparison with the declaration proposes to remove the object: declare it, or do not apply that change. `model`
 still has the CHECK constraints, all the indexes and the temporal keys. The function prints nothing, and `warnings` is
 absent when there is nothing to say.

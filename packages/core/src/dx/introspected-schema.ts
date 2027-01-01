@@ -68,7 +68,6 @@ export interface NotExpressed {
 		| 'Enum'
 		| 'Sequence'
 		| 'Type'
-		| 'UNIQUE constraint'
 		| 'Index'
 		| 'Expression index'
 		| 'Foreign key';
@@ -118,17 +117,16 @@ function translatedPrimaryKey(
 }
 
 /** The primary key of a translated table: what `schema()` is told, and what it gives. */
-export interface ExportedPrimaryKey {
+interface ExportedPrimaryKey {
 	/** The option that corrects the key of the columns. */
 	readonly option?: NonNullable<SchemaTableOptions['primaryKey']>;
 	/** The columns to mark, in database names. */
 	readonly marked: ReadonlySet<string>;
 	/** The columns of the key of the schema, in database names and in their order. */
 	readonly columns: readonly string[];
-	readonly name?: string;
 }
 
-export function exportedPrimaryKey(
+function exportedPrimaryKey(
 	source: TranslatableModel,
 	table: TableIR,
 	casing: DbCasing,
@@ -148,7 +146,6 @@ export function exportedPrimaryKey(
 					...(name !== undefined && { name }),
 				},
 			}),
-			...(name !== undefined && { name }),
 		};
 	}
 	const inferred = translatedPrimaryKey(table, casing);
@@ -726,41 +723,6 @@ function indexNotExpressed(
 		: entry('Index', ` because the DDL emitter rejected it: ${refusal}`);
 }
 
-/** The schema cannot declare two constraints of one name (#1881). */
-function uniqueNotExpressed(
-	source: TranslatableModel,
-	table: TableIR,
-	constraint: UniqueConstraintIR,
-	casing: DbCasing,
-	answers: SchemaTranslationAnswers,
-): NotExpressed | undefined {
-	const written = (name: string) =>
-		answers.databaseName?.(schemaName(name, casing), casing) ?? name;
-	const tableName = written(table.name);
-	const primaryKey = exportedPrimaryKey(source, table, casing);
-	const column = table.columns.find(
-		({ name, unique }) =>
-			unique === true &&
-			answers.uniqueConstraintName?.(tableName, written(name)) ===
-				constraint.name,
-	);
-	const owner = column
-		? `UNIQUE constraint of column ${JSON.stringify(column.name)}`
-		: primaryKey.columns.length > 0 &&
-				(primaryKey.name ?? answers.primaryKeyName?.(tableName)) ===
-					constraint.name
-			? 'primary key'
-			: undefined;
-	return owner === undefined
-		? undefined
-		: {
-				table: table.name,
-				kind: 'UNIQUE constraint',
-				name: constraint.name,
-				reason: `is left out of the schema: dbsp computes the same name for the ${owner}. A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.`,
-			};
-}
-
 function keepForeignKeys<T extends ModelIR>(
 	source: T,
 	keeps: (fk: ForeignKeyIR, table: TableIR) => boolean,
@@ -1230,14 +1192,10 @@ export function translateIntrospectedModel(
 		]);
 		const uniqueConstraints = [
 			...(table.uniqueConstraints ?? []),
-			...keep(
-				// The caller may have removed a column since the introspection.
-				(model.uniqueConstraints?.get(table.name) ?? []).filter(
-					({ columns, include = [] }) =>
-						[...columns, ...include].every((column) => columnNames.has(column)),
-				),
-				(constraint) =>
-					uniqueNotExpressed(source, table, constraint, casing, answers),
+			// The caller may have removed a column since the introspection.
+			...(model.uniqueConstraints?.get(table.name) ?? []).filter(
+				({ columns, include = [] }) =>
+					[...columns, ...include].every((column) => columnNames.has(column)),
 			),
 		].map((constraint) => translateUnique(constraint, casing));
 		const indexes = keep(table.indexes, (index) =>
