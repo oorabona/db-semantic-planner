@@ -1,4 +1,4 @@
-import { schema } from '@dbsp/core';
+import { ref, schema } from '@dbsp/core';
 import {
 	declarationSetFromModel,
 	recordForeignKeyName,
@@ -769,6 +769,98 @@ describe('createPgPhysicalModel', () => {
 		expect(physical.automaticIndexes.map(({ index }) => index.name)).toEqual([
 			'idx_order_items_owner_id_fk',
 		]);
+	});
+
+	it.each([
+		['alone', { where: 'owner_id IS NOT NULL' }, []],
+		['quoted', { where: '"owner_id" IS NOT NULL' }, []],
+		[
+			'with a second column',
+			{ columns: ['ownerId', 'createdAt'], where: 'owner_id IS NOT NULL' },
+			[],
+		],
+		[
+			'by the model name',
+			{ where: '"ownerId" IS NOT NULL' },
+			['idx_order_items_owner_id'],
+		],
+		[
+			'with a second condition',
+			{ where: 'owner_id IS NOT NULL AND id > 0' },
+			['idx_order_items_owner_id'],
+		],
+		[
+			'in an equivalent form',
+			{ where: 'NOT (owner_id IS NULL)' },
+			['idx_order_items_owner_id'],
+		],
+		[
+			'with an expression',
+			{ expressions: ['(id + 1)'], where: 'owner_id IS NOT NULL' },
+			['idx_order_items_owner_id'],
+		],
+	] as const)(
+		'allocates beside an index on the present keys %s',
+		(_case, index, expected) => {
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: model([
+					{
+						...orderItems,
+						indexes: [{ name: 'ownedItems', columns: ['ownerId'], ...index }],
+					},
+					{
+						name: 'customerAccounts',
+						columns: [{ name: 'id', type: 'integer', nullable: false }],
+						foreignKeys: [],
+						indexes: [],
+					},
+				]),
+				schema: 'app',
+				dbCasing: 'snake_case',
+			});
+			expect(physical.automaticIndexes.map(({ index }) => index.name)).toEqual(
+				expected,
+			);
+			expect(
+				generateDDL(physical).filter((sql) =>
+					sql.startsWith('CREATE INDEX "idx_order_items_owner_id"'),
+				),
+			).toHaveLength(expected.length);
+		},
+	);
+
+	it('keeps the automatic index of a reference to a composite key', () => {
+		const source = schema(
+			{
+				parts: {
+					id: {
+						type: 'string',
+						dbType: 'app.pair',
+						dbTypeKind: 'composite',
+						primaryKey: true,
+					},
+				},
+				uses: {
+					id: { type: 'integer', primaryKey: true },
+					part: ref('parts', { dbType: 'app.pair', nullable: true }),
+				},
+			},
+			{
+				uses: {
+					indexes: [
+						{ name: 'present', columns: ['part'], where: 'part IS NOT NULL' },
+					],
+				},
+			},
+		).model;
+		expect(
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: source,
+				schema: 'app',
+			}).automaticIndexes.map(({ index }) => index.name),
+		).toEqual(['idx_uses_part']);
 	});
 
 	it('accepts a policy name reused by a CHECK on its table', () => {

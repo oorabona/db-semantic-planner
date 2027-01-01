@@ -495,6 +495,10 @@ export function lookupIndexBase(table: string, column: string): string {
 	return `idx_${table}_${column}`;
 }
 
+export function isFullIndex(index: IndexIR): boolean {
+	return index.where === undefined;
+}
+
 export function schemaIndexes(
 	model: ModelIR,
 ): ReadonlyMap<string, readonly (IndexIR & { name: string })[]> {
@@ -526,7 +530,8 @@ export function schemaIndexes(
 				...column,
 				name: sqliteName(column.name),
 			})),
-			indexes: table.indexes.map((index) => ({
+			// A partial index does not replace the automatic index on SQLite.
+			indexes: table.indexes.filter(isFullIndex).map((index) => ({
 				...index,
 				columns: index.columns.map(sqliteName),
 				...(index.method === undefined
