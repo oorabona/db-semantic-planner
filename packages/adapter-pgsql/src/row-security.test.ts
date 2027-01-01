@@ -186,6 +186,18 @@ describe('the comparison with a live table', () => {
 		]);
 	});
 
+	it('takes a backslash written alone and in an escape string as the same text', () => {
+		const of = (using: string) => ({ policies: [{ name: 'own', using }] });
+		const alone = of("(tenant_id = 'a\\b'::text)");
+		const escaped = of("(tenant_id = E'a\\\\b'::text)");
+		expect(kinds(escaped, alone)).toEqual([]);
+		expect(kinds(alone, escaped)).toEqual([]);
+		expect(kinds(of("(tenant_id = E'a\\b'::text)"), alone)).toEqual([
+			'drop_policy',
+			'create_policy',
+		]);
+	});
+
 	it('does not compare the schema that a policy was read from', () => {
 		const bound = {
 			...tenantRows,
@@ -222,6 +234,27 @@ describe('withRowSecurity', () => {
 			...given,
 			model: undefined,
 		});
+	});
+
+	it('gives one table by both ways of a model that is an object with its functions', () => {
+		const given = source();
+		const { tables } = given.model;
+		const secured = withRowSecurity(
+			{
+				...given,
+				model: Object.assign(Object.create(given.model), {
+					tables,
+					getTable: (name: string) => tables.get(name),
+				}) as typeof given.model,
+			},
+			{ employees: { policies: [tenantRows] } },
+		);
+		expect(rowSecurityOf(secured.model.getTable('employees'))).toEqual({
+			policies: [tenantRows],
+		});
+		expect(secured.model.getTable('employees')).toBe(
+			secured.model.tables.get('employees'),
+		);
 	});
 
 	it('keeps the relations of the schema for a query', () => {
