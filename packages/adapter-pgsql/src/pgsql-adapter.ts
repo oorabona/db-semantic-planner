@@ -1,6 +1,8 @@
 import {
+	csvHeaderRecord,
 	includeStrategyOf,
 	planInScope,
+	readCsvHeader,
 	requireServerBoolean,
 	resolveFromlessExpression,
 	selectDeclaredIncludeStrategy,
@@ -8,6 +10,7 @@ import {
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
 import {
+	closePgCheckout,
 	connectPgCheckout,
 	isExclusivePgCheckout,
 	lostPgCheckout,
@@ -52,6 +55,9 @@ import type {
 	CompiledNqlQuery,
 	CompiledQuery,
 	CompileOptions,
+	CsvExport,
+	CsvFormat,
+	CsvSource,
 	CteQueryIntent,
 	DbCasing,
 	DecodedJsonColumns,
@@ -210,6 +216,17 @@ import {
 	type CapturedCompiler,
 	compileReadTemplate,
 } from './compiler-template.js';
+import {
+	assertExportSettings,
+	type CopyOut,
+	type CsvCopyTarget,
+	CsvSourceReader,
+	copyFromSql,
+	copyIn,
+	copyOut,
+	copyToSql,
+	EXPORT_SETTINGS_SQL,
+} from './csv-copy.js';
 import {
 	dbTypeCastTarget,
 	fixedWidthArrayCastTarget,
@@ -750,6 +767,12 @@ const TRANSACTION_SCOPE_ENDED_MESSAGE =
 const PINNED_CONNECTION_SCOPE_ENDED_MESSAGE =
 	'This PostgreSQL pinned connection adapter belongs to a withPinnedConnection() scope that has ended.';
 
+const TRANSFER_OPEN_MESSAGE =
+	'An exportCsv() or importCsv() is open on this PostgreSQL connection. Wait for its end, or leave the export, before another operation.';
+
+const TRANSFER_NOT_AWAITED_MESSAGE =
+	'An exportCsv() or importCsv() was still open when the callback around it ended. Await the import, and read the export to its end or leave it, before the callback returns. The transaction was rolled back.';
+
 const NESTED_TRANSACTION_NOT_AWAITED_MESSAGE =
 	'Nested transactions must be awaited before the transaction callback returns.';
 
@@ -789,10 +812,14 @@ type DbspClientScope = {
 	readonly kind: DbspClientScopeKind;
 	readonly token: DbspScopeToken;
 	readonly state: DbspScopeState;
+	/** Called once, when the scope leaves the client. */
+	onRelease?: () => void;
 };
 
 type DbspScopeState = {
 	poisoned: DbspScopePoison | undefined;
+	/** The transfer open in this scope, or in one nested in it. */
+	transfer: OpenTransfer | undefined;
 	statementLock: DbspScopeStatementLock;
 	children: DbspScopeChildren;
 	closing: boolean;
@@ -843,6 +870,22 @@ type QueryResultMetadata = {
 
 const activeClientScopes = new WeakMap<PoolClient, DbspClientScope[]>();
 
+/** An `exportCsv()` or `importCsv()` that runs on a client others can use. */
+type OpenTransfer = {
+	/** Rejects when a scope around the transfer ends, or the connection does. */
+	readonly stopped: Promise<never>;
+	stop(reason: Error): void;
+	/** Set while `COPY` runs: frees the client from it without an answer. */
+	release: (() => void) | undefined;
+	/** The scopes around the transfer, the innermost last. */
+	readonly scopes: readonly DbspClientScope[];
+};
+
+const openTransfers = new WeakMap<PoolClient, OpenTransfer>();
+
+/** Cursors of `stream()` and `streamRaw()` that a caller has begun to read. */
+const openCursors = new WeakMap<PoolClient, number>();
+
 // Raw aliases can outlive the adapter scope that exposed them. Keep this taint
 // on the physical connection so a later pool checkout cannot replay on a
 // session another caller may have changed.
@@ -890,6 +933,10 @@ type StatementExecutionOptions = {
 	/** Return the text PostgreSQL sent, whatever parsers the application set. */
 	readonly serverText?: boolean;
 	readonly rawSqlStatement?: boolean;
+	/** The transfer that sends this statement: others are refused while it is open. */
+	readonly transfer?: OpenTransfer;
+	/** Runs the statement in place of a query, for the protocol of `COPY`. */
+	readonly send?: (client: PoolClient) => Promise<QueryResult>;
 	readonly arrayInput?: ArrayInputCheck;
 	readonly nqlArrayCapture?: NqlArrayCapture;
 	/** Includes whose values are read with the parsers of the executing client. */
@@ -1921,6 +1968,43 @@ function watchPgTransactionSession(
 	};
 }
 
+type TransferOperation = 'exportCsv' | 'importCsv';
+
+/** The answer of a `COPY`, in the form that the statement checks read. */
+function copyResult(rowCount: number): QueryResult {
+	return { command: 'COPY', rowCount, oid: 0, fields: [], rows: [] };
+}
+
+async function sendRows(
+	client: PoolClient,
+	sql: string,
+	rest: Uint8Array | undefined,
+	reader: CsvSourceReader,
+	transfer: OpenTransfer,
+): Promise<number> {
+	const copy = copyIn(client, sql);
+	transfer.release = () =>
+		copy.abandon(new Error('The import was stopped before its end'));
+	const unlessStopped = <T>(step: Promise<T>): Promise<T> =>
+		Promise.race([step, copy.refused, transfer.stopped]);
+	try {
+		if (rest?.length) await unlessStopped(copy.write(rest));
+		for (;;) {
+			const chunk = await unlessStopped(reader.next());
+			if (chunk === undefined) break;
+			if (chunk.length > 0) await unlessStopped(copy.write(chunk));
+		}
+		return await unlessStopped(copy.finish());
+	} catch (error) {
+		copy.abandon(
+			error instanceof Error ? error : new Error('The source failed'),
+		);
+		throw error;
+	} finally {
+		transfer.release = undefined;
+	}
+}
+
 async function runPgTransactionBody<T>(
 	session: PgTransactionSession,
 	body: () => Promise<T>,
@@ -1958,6 +2042,7 @@ function createScopeState(
 ): DbspScopeState {
 	return {
 		poisoned: undefined,
+		transfer: undefined,
 		statementLock,
 		children: {
 			open: 0,
@@ -4653,6 +4738,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	private readonly adapterManagedPinnedConnection: boolean;
 	private readonly rollbackOnlyScope: boolean;
 	private readonly scopeToken: DbspScopeToken | undefined;
+	/** Whether a `withPinnedConnection()` on a borrowed client gave this adapter. */
+	private pinnedCallback = false;
 	private readonly scopeState: DbspScopeState | undefined;
 	private readonly schemaName: string | undefined;
 	private readonly _dbCasing: DbCasing;
@@ -6915,6 +7002,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		async function* streamGenerator(): AsyncIterableIterator<T> {
 			adapter.requireConnection(operation);
 			if (adapter.client) {
+				const refusal = adapter.openTransferRefusal();
+				if (refusal !== undefined) throw refusal;
 				if (!adapter.managedTransactions) {
 					throw new Error(
 						'stream() requires a PostgreSQL transaction because cursors do not survive outside one. ' +
@@ -6922,14 +7011,20 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							'to let dbsp open a transaction or savepoint for the stream.',
 					);
 				}
-				yield* adapter.streamWithManagedClient<T>(
-					adapter.client,
-					sql,
-					parameters,
-					chunkSize,
-					mapRows,
-					resolvedOptions,
-				);
+				const { client } = adapter;
+				openCursors.set(client, (openCursors.get(client) ?? 0) + 1);
+				try {
+					yield* adapter.streamWithManagedClient<T>(
+						client,
+						sql,
+						parameters,
+						chunkSize,
+						mapRows,
+						resolvedOptions,
+					);
+				} finally {
+					openCursors.set(client, (openCursors.get(client) ?? 1) - 1);
+				}
 				return;
 			}
 
@@ -7587,6 +7682,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	introspect(options?: IntrospectionOptions): Promise<IntrospectedModelIR> {
 		const catalogExecutor = (adapter: PgAdapter<DB>) => {
 			const executor = adapter.requireConnection('introspect');
+			const refusal = adapter.openTransferRefusal();
+			if (refusal !== undefined) throw refusal;
 			return {
 				// The brand says this executor already carries the savepoint protection
 				// the connection's ownership calls for. A bare PoolClient cannot get here.
@@ -7807,13 +7904,28 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (this.scopeToken !== undefined && !this.adapterManagedScopeIsLive()) {
 				return Promise.reject(new Error(this.managedScopeEndedMessage()));
 			}
+			const refusal = this.openTransferRefusal();
+			if (refusal !== undefined) return Promise.reject(refusal);
+			const client = this.client;
 			const childObserver = this.createChildTransactionObserver();
 			return this.observeChildTransaction(
 				(async () => {
 					let scopeFailure: DbspScopeFailure | undefined;
 					try {
-						return await fn(this as unknown as Adapter<DB>);
+						const result = await fn(
+							this.adapterForPinnedCallback() as unknown as Adapter<DB>,
+						);
+						const transfer = openTransfers.get(client);
+						if (transfer !== undefined) {
+							const notAwaited = new Error(TRANSFER_NOT_AWAITED_MESSAGE);
+							transfer.stop(notAwaited);
+							throw notAwaited;
+						}
+						return result;
 					} catch (error) {
+						openTransfers
+							.get(client)
+							?.stop(new Error(TRANSFER_NOT_AWAITED_MESSAGE));
 						scopeFailure = { error };
 						throw error;
 					} finally {
@@ -8006,6 +8118,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	): Promise<T> {
 		const resolvedOptions =
 			options === undefined ? undefined : resolveTransactionOptions(options);
+		const refusal = this.openTransferRefusal();
+		if (refusal !== undefined) return Promise.reject(refusal);
 		const childObserver = this.createChildTransactionObserver();
 		if (this.client) {
 			if (resolvedOptions?.signal !== undefined) {
@@ -8153,6 +8267,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	withScratchScope<T>(
 		fn: (adapter: PgRollbackOnlyScope<DB>) => Promise<T>,
 	): Promise<T> {
+		const refusal = this.openTransferRefusal();
+		if (refusal !== undefined) return Promise.reject(refusal);
 		const childObserver = this.createChildTransactionObserver();
 		if (this.client) {
 			return this.observeChildTransaction(
@@ -9399,6 +9515,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				if (currentStack.length === 0) {
 					activeClientScopes.delete(client);
 				}
+				scope.onRelease?.();
 			} finally {
 				childObserver?.release(failure);
 			}
@@ -9608,6 +9725,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	private closeScope(scopeState: DbspScopeState | undefined): void {
 		if (scopeState !== undefined) {
 			scopeState.closing = true;
+			scopeState.transfer?.stop(new Error(TRANSFER_NOT_AWAITED_MESSAGE));
 		}
 	}
 
@@ -9704,10 +9822,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 		// Create new adapter preserving all configuration, only overriding schemaName
 		const options = this.cloneOptions({ schemaName });
-		return createPgsqlAdapterFromConstructionOptions<DB>(
+		const scoped = createPgsqlAdapterFromConstructionOptions<DB>(
 			this.client ?? this.pool ?? undefined,
 			options,
 		);
+		scoped.pinnedCallback = this.pinnedCallback;
+		return scoped;
 	}
 
 	// =========================================================================
@@ -9844,6 +9964,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		parameters?: readonly unknown[],
 		options: StatementExecutionOptions = {},
 	): Promise<QueryResult<T>> {
+		const refusal = this.openTransferRefusal(options.transfer);
+		if (refusal !== undefined) throw refusal;
 		return this.executeConnectionStatement<T>(
 			this.requireConnection('query execution'),
 			sql,
@@ -9937,20 +10059,23 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		try {
 			const lost = client && lostPgCheckout(client);
 			if (lost) throw lost;
-			const rawResult = await this.issueConnectionQuery<T>(
-				executor,
-				sql,
-				parameters,
-				options.prepareEligible ?? false,
-				this.ownsSerializedClientForPreparedStatementReplay(executor),
-				options.positional ?? false,
-				options.textResults ?? false,
-				options.arrayInput,
-				options.nqlArrayCapture,
-				options.deferParsers,
-				options.serverText,
-				options.includes,
-			);
+			const rawResult =
+				client && options.send
+					? ((await options.send(client)) as QueryResult<T>)
+					: await this.issueConnectionQuery<T>(
+							executor,
+							sql,
+							parameters,
+							options.prepareEligible ?? false,
+							this.ownsSerializedClientForPreparedStatementReplay(executor),
+							options.positional ?? false,
+							options.textResults ?? false,
+							options.arrayInput,
+							options.nqlArrayCapture,
+							options.deferParsers,
+							options.serverText,
+							options.includes,
+						);
 			if (client) {
 				const session = transactionSessions.get(client);
 				if (session?.pendingFailure) delete session.pendingFailure;
@@ -10934,6 +11059,347 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			identifier,
 		]);
 		return Number(result.rows[0]?.size ?? 0);
+	}
+
+	// =========================================================================
+	// Table transfer
+	// =========================================================================
+
+	exportCsv(
+		table: string,
+		schemaName: string,
+		format: CsvFormat,
+		model: ModelIR,
+	): CsvExport {
+		const columns = this.declaredColumnNames(table, model);
+		const sql = copyToSql(
+			this.transferTarget(table, schemaName, columns, model),
+			format,
+		);
+		this.assertTransferPlace('exportCsv');
+		const adapter = this;
+		let begun = false;
+		let rowCount: number | undefined;
+
+		async function* read(): AsyncGenerator<Uint8Array, void, undefined> {
+			type Opened = { readonly copy: CopyOut; readonly transfer: OpenTransfer };
+			let open!: (opened: Opened) => void;
+			const opening = new Promise<Opened>((resolve) => {
+				open = resolve;
+			});
+			const done = adapter.runTransfer(
+				'exportCsv',
+				true,
+				async (held, transfer) => {
+					const settings = await held.executeQueryProtectingOpenTransaction<
+						unknown[]
+					>(EXPORT_SETTINGS_SQL, undefined, { ...SERVER_TEXT, transfer });
+					assertExportSettings(settings.rows[0] ?? []);
+					const result = await held.executeQueryProtectingOpenTransaction(
+						sql,
+						undefined,
+						{
+							transfer,
+							send: async (client) => {
+								const copy = copyOut(client, sql);
+								transfer.release = copy.discard;
+								open({ copy, transfer });
+								try {
+									return copyResult(
+										await Promise.race([copy.confirmed, transfer.stopped]),
+									);
+								} finally {
+									transfer.release = undefined;
+								}
+							},
+						},
+					);
+					return result.rowCount ?? 0;
+				},
+			);
+			done.catch(() => undefined);
+			const opened = await Promise.race([opening, done]);
+			if (typeof opened === 'number')
+				throw new Error('PostgreSQL ended an export before its first byte');
+			const { copy, transfer } = opened;
+			let left = true;
+			try {
+				if (format.header) yield csvHeaderRecord(columns, format);
+				for (;;) {
+					const chunk = await Promise.race([copy.read(), transfer.stopped]);
+					if (chunk === undefined) break;
+					yield chunk;
+				}
+				const count = await done;
+				left = false;
+				rowCount = count;
+			} catch (error) {
+				left = false;
+				// The transaction ends first. Its error says more than that of a read.
+				await done;
+				throw error;
+			} finally {
+				if (left) {
+					if (adapter.client === undefined) {
+						transfer.stop(new Error('The export was left before its end'));
+						await done.catch(() => undefined);
+					} else {
+						copy.discard();
+						await done;
+					}
+				}
+			}
+		}
+
+		return {
+			get rowCount() {
+				return rowCount;
+			},
+			[Symbol.asyncIterator]() {
+				if (begun)
+					throw new InvalidOperationError(
+						'exportCsv',
+						'An export can be read once. Call exportCsv() again for another one.',
+					);
+				begun = true;
+				return read();
+			},
+		};
+	}
+
+	importCsv(
+		table: string,
+		schemaName: string,
+		source: CsvSource,
+		format: CsvFormat,
+		model: ModelIR,
+	): Promise<number> {
+		const imported = this.importRows(
+			table,
+			schemaName,
+			source,
+			format,
+			model,
+			// The scope that ended reports an import that nobody awaits.
+			() => void imported.catch(() => undefined),
+		);
+		return imported;
+	}
+
+	private async importRows(
+		table: string,
+		schemaName: string,
+		source: CsvSource,
+		format: CsvFormat,
+		model: ModelIR,
+		onStop: () => void,
+	): Promise<number> {
+		this.requireConnection('importCsv');
+		this.assertTransferPlace('importCsv');
+		const declared = this.declaredColumnNames(table, model);
+		const reader = new CsvSourceReader(source);
+		const prepare = async (stopped?: Promise<never>) => {
+			const next = () =>
+				stopped === undefined
+					? reader.next()
+					: Promise.race([reader.next(), stopped]);
+			const { columns, rest } = format.header
+				? await readCsvHeader(next, format, declared)
+				: { columns: declared, rest: undefined };
+			const target = this.transferTarget(table, schemaName, columns, model);
+			return { sql: copyFromSql(target, format), rest };
+		};
+		try {
+			// A slow source holds no connection of the pool before its first row.
+			const early = this.client === undefined ? await prepare() : undefined;
+			return await this.runTransfer(
+				'importCsv',
+				false,
+				async (held, transfer) => {
+					transfer.stopped.catch(onStop);
+					const { sql, rest } = early ?? (await prepare(transfer.stopped));
+					const result = await held.executeQueryProtectingOpenTransaction(
+						sql,
+						undefined,
+						{
+							transfer,
+							send: async (client) =>
+								copyResult(await sendRows(client, sql, rest, reader, transfer)),
+						},
+					);
+					return result.rowCount ?? 0;
+				},
+			);
+		} finally {
+			reader.close();
+		}
+	}
+
+	private declaredColumnNames(table: string, model: ModelIR): string[] {
+		return (model.getTable(table)?.columns ?? []).map(({ name }) => name);
+	}
+
+	private transferTarget(
+		table: string,
+		schemaName: string,
+		columns: readonly string[],
+		model: ModelIR,
+	): CsvCopyTarget {
+		return {
+			schema: schemaName,
+			table: this.helperTableName(table, schemaName, model),
+			columns: columns.map((column) =>
+				this.helperColumnName(table, column, schemaName, model),
+			),
+		};
+	}
+
+	/**
+	 * Run a transfer on the connection of this adapter. On a pool, or for an export
+	 * on a client without a transaction, it gets a transaction of its own.
+	 */
+	private async runTransfer<T>(
+		operation: TransferOperation,
+		needsTransaction: boolean,
+		body: (adapter: PgAdapter<DB>, transfer: OpenTransfer) => Promise<T>,
+	): Promise<T> {
+		this.requireConnection(operation);
+		const { client } = this;
+		if (
+			client === undefined ||
+			(needsTransaction &&
+				!this.adapterManagedTransaction &&
+				poolClientTransactionOpen(client) !== true)
+		) {
+			if (client !== undefined && !this.managedTransactions)
+				throw new InvalidOperationError(
+					operation,
+					`${operation}() needs a transaction, and none is open on this client. Send BEGIN before it, or pass managedTransactions: true to let dbsp open one.`,
+				);
+			return this.transaction((tx) =>
+				(tx as unknown as PgAdapter<DB>).runTransfer(operation, false, body),
+			);
+		}
+		const { transfer, close } = this.openTransfer(client, operation);
+		try {
+			await this.runningStatement(client);
+			return await body(this, transfer);
+		} finally {
+			close();
+		}
+	}
+
+	/** Reserve the client at once: later operations are refused, and do not wait. */
+	private openTransfer(
+		client: PoolClient,
+		operation: TransferOperation,
+	): { readonly transfer: OpenTransfer; readonly close: () => void } {
+		const refusal = this.openTransferRefusal();
+		if (refusal !== undefined) throw refusal;
+		const current = this.currentClientScope(client);
+		if (
+			this.scopeToken !== undefined ||
+			current?.kind !== 'statement-savepoint'
+		)
+			this.assertCanUseClient(client);
+		if ((openCursors.get(client) ?? 0) > 0)
+			throw new InvalidOperationError(
+				operation,
+				`${operation}() cannot start while a stream() is open on its connection. Read the stream to its end, or leave it, before.`,
+			);
+		this.assertTransferPlace(operation);
+
+		const scopes = (activeClientScopes.get(client) ?? []).filter(
+			({ kind }) => kind !== 'statement-savepoint',
+		);
+		let refuse!: (reason: Error) => void;
+		const stopped = new Promise<never>((_, reject) => {
+			refuse = reject;
+		});
+		stopped.catch(() => undefined);
+		let closed = false;
+		const transfer: OpenTransfer = {
+			stopped,
+			scopes,
+			release: undefined,
+			stop: (reason) => {
+				if (closed) return;
+				closed = true;
+				// A pinned connection outlives a transaction opened from it.
+				for (const scope of scopes)
+					if (scope.kind !== 'pinned-connection' || scope === scopes.at(-1))
+						this.poisonScopeState(scope.state, reason);
+				const { release } = transfer;
+				if (
+					release !== undefined &&
+					(scopes[0]?.kind === 'pinned-connection' ||
+						!closePgCheckout(client, reason))
+				)
+					release();
+				refuse(reason);
+			},
+		};
+		const onEnd = () =>
+			refuse(
+				lostPgCheckout(client) ??
+					new Error(`The PostgreSQL connection ended during ${operation}()`),
+			);
+		client.on?.('end', onEnd);
+		for (const { state } of scopes) state.transfer = transfer;
+		openTransfers.set(client, transfer);
+		return {
+			transfer,
+			close: () => {
+				closed = true;
+				client.removeListener?.('end', onEnd);
+				for (const { state } of scopes) state.transfer = undefined;
+				openTransfers.delete(client);
+			},
+		};
+	}
+
+	/** Why this adapter cannot send: a transfer, other than its own, is open. */
+	private openTransferRefusal(own?: OpenTransfer): Error | undefined {
+		const open = this.client && openTransfers.get(this.client);
+		return open === undefined || open === own
+			? undefined
+			: new Error(TRANSFER_OPEN_MESSAGE);
+	}
+
+	/** Wait for a statement that runs in its own savepoint on a borrowed client. */
+	private async runningStatement(client: PoolClient): Promise<void> {
+		if (this.scopeToken !== undefined) return;
+		for (;;) {
+			const scope = this.currentClientScope(client);
+			if (scope?.kind !== 'statement-savepoint') return;
+			await new Promise<void>((resolve) => {
+				scope.onRelease = resolve;
+			});
+		}
+	}
+
+	/** Without a transaction, a `COPY` can be confirmed while it is being stopped. */
+	private assertTransferPlace(operation: TransferOperation): void {
+		if (
+			(this.adapterManagedPinnedConnection || this.pinnedCallback) &&
+			this.client !== undefined &&
+			poolClientTransactionOpen(this.client) !== true
+		)
+			throw new InvalidOperationError(
+				operation,
+				`${operation}() does not run on a pinned connection without a transaction. Call it in transaction(), which can be opened from the pinned connection.`,
+			);
+	}
+
+	/** The adapter of a pinned callback on a client that the caller gave. */
+	private adapterForPinnedCallback(): PgAdapter<DB> {
+		if (this.scopeToken !== undefined || this.client === undefined) return this;
+		const pinned = createPgsqlAdapterFromConstructionOptions<DB>(
+			this.client,
+			this.cloneOptions({}),
+		);
+		pinned.pinnedCallback = true;
+		return pinned;
 	}
 
 	/**

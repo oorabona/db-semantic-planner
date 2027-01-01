@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { runInNewContext } from 'node:vm';
 import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 /**
@@ -64,6 +65,13 @@ import {
 const createPgAdapter = withMockDriverRows(createAdapter);
 const PgAdapter = withMockDriverRows(AdapterClass);
 type PgAdapter = AdapterClass;
+
+/** What node-postgres calls on the stream of a COPY ... TO STDOUT. */
+type CopyStream = Readable & {
+	handleCommandComplete(message: { readonly text: string }): void;
+	handleReadyForQuery(): void;
+	handleError(error: Error): void;
+};
 
 // ============================================================================
 // Mock Pool
@@ -6102,6 +6110,122 @@ describe('PgAdapter', () => {
 
 			const compiled = adapter.compile(plan);
 			expect(compiled.sql).toContain('"file.path"');
+		});
+	});
+
+	describe('table transfer', () => {
+		const { model } = schema({ notes: { id: { type: 'integer' } } });
+		const format = {
+			delimiter: ',',
+			quote: '"',
+			nullText: '',
+			header: false,
+		} as const;
+
+		/** A pool whose only client keeps the stream of a COPY for the test. */
+		function copyPool() {
+			let given!: (stream: CopyStream) => void;
+			const copy = new Promise<CopyStream>((resolve) => {
+				given = resolve;
+			});
+			const sent: string[] = [];
+			const client = {
+				_txStatus: 'I',
+				query(text: string | QueryConfig | CopyStream) {
+					if (text instanceof Readable) {
+						given(text);
+						return text;
+					}
+					const sql = typeof text === 'string' ? text : text.text;
+					sent.push(sql);
+					client._txStatus = /^(COMMIT|ROLLBACK)/.test(sql) ? 'I' : 'T';
+					const rows = sql.includes('current_setting')
+						? [['ISO, MDY', 'postgres', 'hex', '1']]
+						: [];
+					return Promise.resolve({
+						command: sql.split(' ')[0],
+						rowCount: rows.length,
+						fields: [],
+						rows,
+					});
+				},
+				on: () => client,
+				removeListener: () => client,
+				release: vi.fn(),
+			};
+			const pool = {
+				connect: () => Promise.resolve(client),
+			} as unknown as Pool;
+			return { pool, copy, sent };
+		}
+
+		async function bytesRead(
+			rows: AsyncIterator<Uint8Array>,
+			copy: Promise<CopyStream>,
+		) {
+			const first = rows.next();
+			const stream = await copy;
+			stream.push('1\n');
+			expect(Buffer.from((await first).value).toString()).toBe('1\n');
+			stream.push(null);
+			stream.handleCommandComplete({ text: 'COPY 1' });
+		}
+
+		it('waits for the confirmation of an export', async () => {
+			const { pool, copy, sent } = copyPool();
+			const exported = new AdapterClass(pool, {}).exportCsv(
+				'notes',
+				'public',
+				format,
+				model,
+			);
+			const rows = exported[Symbol.asyncIterator]();
+			await bytesRead(rows, copy);
+			let ended = false;
+			const last = rows.next().finally(() => {
+				ended = true;
+			});
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(ended).toBe(false);
+			expect(exported.rowCount).toBeUndefined();
+			(await copy).handleReadyForQuery();
+			expect((await last).done).toBe(true);
+			expect(exported.rowCount).toBe(1);
+			expect(sent[0]).toBe('BEGIN');
+			expect(sent.at(-1)).toBe('COMMIT');
+		});
+
+		it('rejects when an error comes in place of the confirmation', async () => {
+			const { pool, copy, sent } = copyPool();
+			const exported = new AdapterClass(pool, {}).exportCsv(
+				'notes',
+				'public',
+				format,
+				model,
+			);
+			const rows = exported[Symbol.asyncIterator]();
+			await bytesRead(rows, copy);
+			const last = rows.next();
+			const refusal = new Error('too late');
+			(await copy).handleError(refusal);
+			await expect(last).rejects.toBe(refusal);
+			expect(exported.rowCount).toBeUndefined();
+			expect(sent.at(-1)).toBe('ROLLBACK');
+		});
+
+		it('needs a connection to transfer', async () => {
+			const adapter = createPgCompileOnlyAdapter() as unknown as AdapterClass;
+			const rows = adapter
+				.exportCsv('notes', 'public', format, model)
+				[Symbol.asyncIterator]();
+			await expect(rows.next()).rejects.toThrow(
+				'Cannot exportCsv: this PgAdapter was constructed without a connection',
+			);
+			await expect(
+				adapter.importCsv('notes', 'public', [], format, model),
+			).rejects.toThrow(
+				'Cannot importCsv: this PgAdapter was constructed without a connection',
+			);
 		});
 	});
 });
