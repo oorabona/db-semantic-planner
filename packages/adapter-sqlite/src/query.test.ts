@@ -9686,6 +9686,8 @@ staff_rows | select id, department.name`;
 	for (const text of [
 		(n: string) => `employees | select id | bind ${n}`,
 		(n: string) => `employees | select id | bind first | bind ${n}`,
+		(n: string) =>
+			`employees | select id | bind first | bind ${n}\nfirst | select id`,
 		(n: string) => `with ${n} as (employees | select id) ${n} | select id`,
 		(n: string) =>
 			`employees | select id | bind picked\nemployees | select id | bind ${n}`,

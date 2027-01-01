@@ -231,6 +231,14 @@ m | select id, skills.fullName as names`,
 				[{ id: 1, names: ['own skill 1', 'own skill 3'] }],
 			],
 			[
+				'reads the query by its name only',
+				'staffMembers',
+				'staff_members',
+				(n) => `staffMembers | where id = 2 | select id, fullName | bind ${n}
+${n} | select id, fullName`,
+				[{ id: 2, fullName: 'own 2' }],
+			],
+			[
 				'writes the values of its own schema',
 				'staffMembers',
 				'staff_members',

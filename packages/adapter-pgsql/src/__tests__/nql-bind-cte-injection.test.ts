@@ -3580,7 +3580,8 @@ describe('a query cannot have the name of a table (#2012, #1013, #1469)', () => 
 		try {
 			run();
 		} catch (error) {
-			return (error as Error).message;
+			if (error instanceof Error) return error.message;
+			throw error;
 		}
 		return undefined;
 	};
@@ -3793,11 +3794,29 @@ describe('a query cannot have the name of a table (#2012, #1013, #1469)', () => 
 		select: { type: 'fields', fields: ['id'] },
 	});
 
+	it('refuses a CTE of a bundle made by hand before it is compiled (A10)', () => {
+		for (const [name, expected] of taken)
+			expect(
+				message(() =>
+					adapter.validateNqlBundle({
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [{ kind: 'simpleCte', name, query: read('other') }],
+							query: read(name),
+						},
+					}),
+				),
+			).toBe(expected);
+	});
+
 	it('refuses a CTE intent given to the adapter (A9)', () => {
 		const walk = {
 			kind: 'rawCte',
 			name: 'walk',
-			base: read('other'),
+			// The names are checked before any body is read.
+			get base(): QueryIntent {
+				throw new Error('The body was read');
+			},
 			step: read('later'),
 			unionAll: true,
 		} as const;

@@ -229,43 +229,51 @@ describe('ResultHydrator', () => {
 			).rejects.toThrow(RelationNotFoundError);
 		});
 
-		it.each(['_recursive_parent_ancestors', '_recursiveParentAncestors'])(
-			'names its query like no table of the schema: %s',
-			async (taken) => {
-				const model = createMockModel({
-					'categories.parent': {
-						name: 'parent',
-						source: 'categories',
-						target: 'categories',
-						foreignKey: 'parent_id',
-						type: 'belongsTo',
-						cardinality: 'one',
-						optionality: 'optional',
+		it.each([
+			['_recursive_1', '_recursive_parent_ancestors'],
+			['_recursive_1', '_recursiveParentAncestors'],
+			// PostgreSQL cuts the one or the other at 63 bytes.
+			['_recursive_1', '_recursive_parent_ance'],
+			['_recursive_1', '_recursive_parent_ancestors_of_the_archive'],
+			['_recursive_2', '_recursiveParentAncestors', '_recursive1'],
+			['_recursive_parent_ancestors', 'recursion'],
+		])('names its query %s beside table %s', async (expected, ...taken) => {
+			const model = createMockModel({
+				'categories.parent': {
+					name: 'parent',
+					source: 'categories',
+					target: 'categories',
+					foreignKey: 'parent_id',
+					type: 'belongsTo',
+					cardinality: 'one',
+					optionality: 'optional',
+				},
+			});
+			const tables = new Map([
+				...model.tables,
+				...taken.map(
+					(name) =>
+						[name, { name, columns: new Map(), primaryKey: [] }] as const,
+				),
+			]);
+			const adapter = createMockAdapter();
+			await new ResultHydrator(
+				{ ...model, tables } as any,
+				'categories',
+			).processRecursiveIncludes(
+				[{ id: 1, name: 'Root' }],
+				[
+					{
+						relation: 'parent',
+						options: { recursive: true, direction: 'ancestors' },
 					},
-				});
-				const tables = new Map([
-					...model.tables,
-					[taken, { name: taken, columns: new Map(), primaryKey: [] }],
-				]);
-				const adapter = createMockAdapter();
-				await new ResultHydrator(
-					{ ...model, tables } as any,
-					'categories',
-				).processRecursiveIncludes(
-					[{ id: 1, name: 'Root' }],
-					[
-						{
-							relation: 'parent',
-							options: { recursive: true, direction: 'ancestors' },
-						},
-					],
-					adapter as any,
-				);
-				expect(adapter.compileRecursive.mock.calls[0]?.[0].intent.cteName).toBe(
-					'_recursive_parent_ancestors_cte',
-				);
-			},
-		);
+				],
+				adapter as any,
+			);
+			expect(adapter.compileRecursive.mock.calls[0]?.[0].intent.cteName).toBe(
+				expected,
+			);
+		});
 
 		it('provides available relations in RelationNotFoundError', async () => {
 			const model = createMockModel(
