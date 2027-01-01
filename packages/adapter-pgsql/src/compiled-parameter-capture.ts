@@ -15,6 +15,7 @@ const jsonWrapperSources = new WeakMap<object, object>();
 const pendingSnapshots = new WeakMap<readonly unknown[], readonly unknown[]>();
 const compiledSnapshots = new WeakMap<object, readonly unknown[]>();
 const assignmentArrays = new WeakSet<object>();
+const capturedArrays = new WeakSet<object>();
 const assignmentJsonSources = new WeakMap<unknown[], unknown[]>();
 const pendingAssignmentAdmissions = new WeakMap<object, () => void>();
 const nativeShapeKeys = new WeakMap<object, readonly PropertyKey[]>();
@@ -76,6 +77,14 @@ export function compiledCaptureFor(
 	query: object,
 ): readonly unknown[] | undefined {
 	return compiledSnapshots.get(query);
+}
+
+/**
+ * Whether this module created the array as part of a private snapshot. False for
+ * an application array kept as it is, and for an assignment array.
+ */
+export function isCapturedArray(array: object): boolean {
+	return capturedArrays.has(array);
 }
 
 /** Preserve the visible object shape without re-reading an accessor for the driver. */
@@ -210,6 +219,7 @@ export function detachedPublishedParameters(
 	const snapshot = parameters.map((value) =>
 		captureParameter(value, observed, true, deferJsonSerializer),
 	);
+	capturedArrays.add(snapshot);
 	const publicCopy = new WeakMap<object, unknown>();
 	const published = snapshot.map((value) => publishedCopy(value, publicCopy));
 	pendingSnapshots.set(published, snapshot);
@@ -441,8 +451,11 @@ export function captureParameter(
 	if (
 		!(nativeArrays && Array.isArray(value)) &&
 		hasCustomPostgresSerializer(value)
-	)
+	) {
+		// The caller holds this value, even an array that an earlier snapshot created.
+		capturedArrays.delete(value);
 		return value;
+	}
 	if (consumeGuardObservations && Array.isArray(value)) {
 		const observations = guardedArrays.get(value);
 		if (observations?.length) {
@@ -491,6 +504,7 @@ export function captureParameter(
 	}
 	if (Array.isArray(value)) {
 		const copy = new Array<unknown>(value.length);
+		capturedArrays.add(copy);
 		seen.set(value, copy);
 		for (let index = 0; index < value.length; index++) {
 			if (index in value)

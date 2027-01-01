@@ -17,12 +17,22 @@ import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
  *  - listIndexes() / storageSize() schema fallback branches
  */
 
-import { type Adapter, createOrm, exists, plan, ref, schema } from '@dbsp/core';
+import {
+	type Adapter,
+	cast,
+	createOrm,
+	exists,
+	param,
+	plan,
+	ref,
+	schema,
+} from '@dbsp/core';
 import type { CreateIndexOptions, TransactionOptions } from '@dbsp/types';
 import {
 	compiledQueryFromProjection,
 	projectionlessCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
+import { createNqlBindingRef } from '@dbsp/types/internal';
 import { Pool, type PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -6957,5 +6967,234 @@ describe('PgAdapter.stream — chunkSize validation (FIX-4a)', () => {
 		const calls = queryCalls(streamClient.query as ReturnType<typeof vi.fn>);
 		const fetchCall = calls.find((q) => q.startsWith('FETCH FORWARD'));
 		expect(fetchCall).toMatch(/^FETCH FORWARD 100 FROM /);
+	});
+});
+
+describe('binding reference check of captured parameters', () => {
+	const employees = schema({
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			name: { type: 'text', notNull: true },
+		},
+	});
+	const rows = Array.from({ length: 60 }, (_, index) => ({
+		id: index + 1,
+		name: `Employee ${index + 1}`,
+	}));
+	const survived = (path: string) =>
+		`NQL binding reference marker 'leaked' survived into emitted SQL parameters at ${path} while compiling`;
+
+	/** A pool whose driver writes a marker into the first array it receives. */
+	function writingPool(answer: 'rows' | 'plan' | 'error' = 'rows'): Pool {
+		const write = (input: unknown, parameters?: unknown) => {
+			const values = (
+				typeof input === 'string'
+					? parameters
+					: (input as { values?: unknown }).values
+			) as unknown[] | undefined;
+			if (Array.isArray(values?.[0]))
+				values[0][0] = createNqlBindingRef('leaked');
+			if (answer === 'error')
+				return Promise.reject(new Error('the statement failed'));
+			return Promise.resolve(
+				answer === 'plan'
+					? {
+							rows: [['Result']],
+							fields: [{ name: 'QUERY PLAN' }],
+							rowCount: 1,
+						}
+					: { rows: [], fields: [], rowCount: 0 },
+			);
+		};
+		const client = {
+			query: vi.fn(write),
+			release: vi.fn(),
+		} as unknown as PoolClient;
+		return {
+			query: vi.fn(write),
+			connect: vi.fn().mockResolvedValue(client),
+			end: vi.fn(),
+		} as unknown as Pool;
+	}
+
+	function batchInsert(adapter: PgAdapter) {
+		return adapter.compileInsert(
+			{ type: 'insert', table: 'employees', values: rows },
+			{ model: employees.model },
+		);
+	}
+
+	/** The parameter arrays of the first statement that carried some. */
+	function receivedArrays(query: unknown): unknown[][] {
+		for (const [input, parameters] of (query as ReturnType<typeof vi.fn>).mock
+			.calls) {
+			const values =
+				typeof input === 'string'
+					? parameters
+					: (input as { values?: unknown }).values;
+			if (Array.isArray(values) && values.length > 0)
+				return values as unknown[][];
+		}
+		throw new Error('The driver received no parameter');
+	}
+
+	it('checks each cell of a batch insert once between compilation and execution', async () => {
+		const pool = makePool({ rows: [] });
+		const query = pool.query;
+		const orm = createOrm({
+			schema: employees,
+			adapter: createPgAdapter(pool, { model: employees.model }),
+		});
+		const visits = vi.spyOn(Object, 'getOwnPropertyDescriptor');
+		let reads: unknown[][];
+		try {
+			await orm.into(orm.tables.employees).values(rows).execute();
+			reads = visits.mock.calls.slice();
+		} finally {
+			visits.mockRestore();
+		}
+		expect(query).toHaveBeenCalledTimes(1);
+		const arrays = receivedArrays(query);
+		expect(arrays).toHaveLength(2);
+		for (const array of arrays) {
+			expect(array).toHaveLength(60);
+			expect(
+				reads
+					.filter(([target, key]) => target === array && key !== 'toPostgres')
+					.map(([, key]) => key),
+			).toEqual(Array.from({ length: 60 }, (_, index) => index));
+		}
+	});
+
+	it('refuses a marker that the driver wrote during the first execution', async () => {
+		const pool = writingPool();
+		const query = pool.query;
+		const adapter = createPgAdapter(pool) as PgAdapter;
+		const compiled = batchInsert(adapter);
+		await adapter.execute(compiled);
+
+		await expect(adapter.execute(compiled)).rejects.toThrow(
+			survived('parameters[0][0]'),
+		);
+		expect(query).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		{ first: 'a rejected execute', next: 'execute' },
+		{ first: 'explain', next: 'execute' },
+		{ first: 'execute', next: 'explain' },
+	] as const)(
+		'refuses a marker that the driver wrote during $first when $next follows',
+		async ({ first, next }) => {
+			const pool = writingPool(
+				first === 'explain' ? 'plan' : first === 'execute' ? 'rows' : 'error',
+			);
+			const query = pool.query;
+			const adapter = createPgAdapter(pool) as PgAdapter;
+			const compiled = batchInsert(adapter);
+			if (first === 'a rejected execute')
+				await expect(adapter.execute(compiled)).rejects.toThrow(
+					'the statement failed',
+				);
+			else await adapter[first](compiled);
+
+			await expect(adapter[next](compiled)).rejects.toThrow(
+				survived('parameters[0][0]'),
+			);
+			expect(query).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it('refuses a marker that the driver wrote into a query built outside the adapter', async () => {
+		const pool = writingPool();
+		const query = pool.query;
+		const adapter = createPgAdapter(pool) as PgAdapter;
+		const built = testQuery('SELECT $1::text[]', [['first']]);
+		await adapter.execute(built);
+
+		await expect(adapter.execute(built)).rejects.toThrow(
+			survived('parameters[0][0]'),
+		);
+		expect(query).toHaveBeenCalledTimes(1);
+	});
+
+	it('checks a streamed query, then refuses a marker that the driver wrote', async () => {
+		const pool = writingPool();
+		const adapter = createPgAdapter(pool, {
+			model: employees.model,
+		}) as PgAdapter;
+		const compiled = adapter.compileSelectExpression(
+			cast(param(['first', 'second']), 'text[]').intent,
+		);
+		const visits = vi.spyOn(Object, 'getOwnPropertyDescriptor');
+		let stream: AsyncIterableIterator<unknown>;
+		let reads: unknown[][];
+		try {
+			stream = adapter.stream(compiled);
+			reads = visits.mock.calls.slice();
+		} finally {
+			visits.mockRestore();
+		}
+		expect(
+			reads.filter(
+				([target, key]) =>
+					Array.isArray(target) && target[1] === 'second' && key === 1,
+			),
+		).toHaveLength(1);
+		for await (const _row of stream);
+
+		await expect(adapter.execute(compiled)).rejects.toThrow(
+			survived('parameters[0][0]'),
+		);
+		expect(() => adapter.stream(compiled)).toThrow(
+			survived('parameters[0][0]'),
+		);
+		expect(pool.connect).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		{ kept: 'directly', path: 'parameters[0][0]' },
+		{ kept: 'inside another array', path: 'parameters[0][0][0]' },
+		{ kept: 'after the driver received it', path: 'parameters[0][0]' },
+	])(
+		'refuses a marker written after compilation into an array with its own serializer, kept $kept',
+		async ({ kept, path }) => {
+			const pool = makePool({ rows: [] });
+			const query = pool.query;
+			const adapter = createPgAdapter(pool, {
+				model: employees.model,
+			}) as PgAdapter;
+			let tags: unknown[] = ['first'];
+			if (kept === 'after the driver received it') {
+				const earlier = adapter.compileSelectExpression(param(tags).intent);
+				await adapter.execute(earlier).catch(() => undefined);
+				tags = receivedArrays(query)[0]!;
+			}
+			const sent = vi.mocked(query).mock.calls.length;
+			Object.assign(tags, { toPostgres: () => '{first}' });
+			const compiled = adapter.compileSelectExpression(
+				param(kept === 'inside another array' ? [tags] : tags).intent,
+			);
+			tags[0] = createNqlBindingRef('leaked');
+
+			await expect(adapter.execute(compiled)).rejects.toThrow(survived(path));
+			expect(query).toHaveBeenCalledTimes(sent);
+		},
+	);
+
+	it('refuses a marker in a query built outside the adapter', async () => {
+		const pool = makePool({ rows: [] });
+		const adapter = createPgAdapter(pool) as PgAdapter;
+		const compiled = batchInsert(adapter);
+		const copied = testQuery(compiled.sql, [
+			[1, createNqlBindingRef('leaked')],
+			...compiled.parameters.slice(1),
+		]);
+
+		await expect(adapter.execute(copied)).rejects.toThrow(
+			survived('parameters[0][1]'),
+		);
+		expect(() => adapter.stream(copied)).toThrow(survived('parameters[0][1]'));
+		expect(pool.query).not.toHaveBeenCalled();
 	});
 });

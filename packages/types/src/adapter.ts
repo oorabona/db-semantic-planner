@@ -1117,6 +1117,10 @@ export type IndexInfo = {
  * Mixin for adapters that can generate table-scoped DDL SQL strings.
  * When present on an adapter, buildTableDDL in core delegates SQL generation
  * to these methods instead of generating SQL inline.
+ *
+ * Each method takes an optional last `model`: the model of the calling ORM, which
+ * declares the names in the other arguments. An adapter that has a model of its
+ * own can resolve them with that one. A direct call can omit it.
  */
 export interface TableDDLGeneratorAdapter {
 	/** Truncate a table when the adapter must check live state within the write. */
@@ -1124,6 +1128,7 @@ export interface TableDDLGeneratorAdapter {
 		table: string,
 		schemaName: string,
 		options?: TruncateOptions,
+		model?: ModelIR,
 	): Promise<void>;
 
 	/** Alter a column when the adapter must check live state within the write. */
@@ -1132,6 +1137,7 @@ export interface TableDDLGeneratorAdapter {
 		schemaName: string,
 		column: string,
 		options: AlterColumnOptions,
+		model?: ModelIR,
 	): Promise<void>;
 
 	/**
@@ -1141,6 +1147,7 @@ export interface TableDDLGeneratorAdapter {
 		table: string,
 		schemaName: string,
 		options?: TruncateOptions,
+		model?: ModelIR,
 	): string;
 
 	/**
@@ -1150,6 +1157,7 @@ export interface TableDDLGeneratorAdapter {
 		table: string,
 		schemaName: string,
 		options?: VacuumOptions,
+		model?: ModelIR,
 	): string;
 
 	/**
@@ -1160,6 +1168,7 @@ export interface TableDDLGeneratorAdapter {
 		schemaName: string,
 		column: string,
 		options: AlterColumnOptions,
+		model?: ModelIR,
 	): string;
 
 	/**
@@ -1172,6 +1181,7 @@ export interface TableDDLGeneratorAdapter {
 		schemaName: string,
 		options: CreateIndexOptions,
 		purpose?: 'execute',
+		model?: ModelIR,
 	): string;
 
 	/**
@@ -1188,6 +1198,7 @@ export interface TableDDLGeneratorAdapter {
 		schemaName: string,
 		options?: DropIndexOptions,
 		table?: string,
+		model?: ModelIR,
 	): Promise<void>;
 
 	/**
@@ -1197,19 +1208,29 @@ export interface TableDDLGeneratorAdapter {
 		table: string,
 		schema?: string,
 		options?: { namePattern?: string },
+		model?: ModelIR,
 	): Promise<IndexInfo[]>;
 
 	/**
 	 * Check whether the table has an index that the name designates, with the
 	 * same matching as `dropIndex()`.
 	 */
-	indexExists?(name: string, table: string, schema?: string): Promise<boolean>;
+	indexExists?(
+		name: string,
+		table: string,
+		schema?: string,
+		model?: ModelIR,
+	): Promise<boolean>;
 
 	/**
 	 * Return the total storage size of a table in bytes.
 	 * Requires a live pool connection — compile-only adapters must throw.
 	 */
-	storageSize?(table: string, schema?: string): Promise<number>;
+	storageSize?(
+		table: string,
+		schema?: string,
+		model?: ModelIR,
+	): Promise<number>;
 }
 
 // ============================================================================
