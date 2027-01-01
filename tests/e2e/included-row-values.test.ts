@@ -1069,6 +1069,19 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 		expect(valuesOf(await query.all())).toEqual([`${WIDE}`, '3']);
 	});
 
+	it.each([
+		['by the next statement', ''],
+		['through another binding', ' | bind r\nr | select id, v'],
+	])('has its values after a write, %s', async (_name, rest) => {
+		const program = `update shops set opened = '2026-02-03' where id = 1 | select id | bind u
+shops | select id | where id = 1 | bind s
+s | select id, sales.amount as v${rest}`;
+		const query = ormOn(await getTestPool()).nql(
+			Object.assign([program], { raw: [program] }),
+		);
+		expect(await query.all()).toEqual([{ id: 1, v: first }]);
+	});
+
 	it('reads every list of a star', async () => {
 		const rows = await (await nql('l | where id = 1')).all();
 		expect(rows).toEqual([

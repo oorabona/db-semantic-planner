@@ -14,6 +14,7 @@ published together: `@dbsp/types` 11.0.0, `@dbsp/nql` 6.0.0, `@dbsp/core` 12.0.0
 3. [What stops with an error or no longer compiles](#what-stops-with-an-error-or-no-longer-compiles): the compiler, a
    test or the first run tells you.
 4. [The order to follow](#the-order-to-follow).
+5. [What later releases changed](#what-later-releases-changed), if you install a newer version than those above.
 
 Each change below names the pull request that made it; its description has the full detail.
 
@@ -1101,12 +1102,20 @@ adapter `dbCasing: 'preserve'` (column and table names only), or pass the model 
 
 A file that `dbsp introspect` writes can differ from the former one in these cases only:
 
+- `information_schema` hides part of a table from the role of the connection: the role holds privileges on some
+  columns only, or holds only `SELECT` on the table, which hides its constraints. The file has every column of the
+  table and its whole primary key, and it can have more of the foreign keys to the tables that are read and of the CHECK
+  constraints: those a schema can declare. `introspect` warns about the columns the role cannot select.
+  `getSchemaFromDb()` keeps only the columns `information_schema` shows the role, so its names can differ from the
+  file's for such a table. It gives no primary key that the role reads in part: an include that took the part read as
+  the key gives a list of every row, where it gave one object for the rows that share that part.
 - A table has several foreign keys to itself: each one gets its own `ancestors` and `descendants`, such as
   `manager_ancestors`. The former file did not load.
 - A table with a foreign key to itself has a column named `ancestors` or `descendants`: the relation takes another name.
 - One column references its own table and another table: the key to its own table now has relations too.
-- A UNIQUE constraint over several columns has the name that dbsp computes for the primary key, `pk_<table>`: it is left
-  out, with a warning. With the former file, `createOrm()` refused every query.
+- A UNIQUE constraint over several columns has the name that dbsp computes for the primary key, `pk_<table>`:
+  `@dbsp/cli` 9.0.0 leaves it out, with a warning, and later versions that write the name of the key keep it. With the
+  former file, `createOrm()` refused every query.
 
 A recursive include through the inverse of a UNIQUE foreign key to its own table, declared in `foreignKeys` with a
 name, now walks down to the referencing rows, as an array, with `direction: 'descendants'`. Before, that include took
@@ -1317,8 +1326,14 @@ Copy each one into the second argument of `schema()`, under the name of its tabl
 
 An extension is declared with its schema: `{ name: 'vector', schema: 'public' }` instead of `'vector'`
 ([#1867](https://github.com/oorabona/db-semantic-planner/pull/1867)). Use the schema where it is installed. Every
-generated creation writes `WITH SCHEMA`, and `migratePg` and `dbsp verify` report an extension installed in another
-schema.
+generated creation writes `WITH SCHEMA`. When an extension is installed in another schema than the one declared, a
+comparison with the declaration refuses: `migratePg` throws, `dbsp apply --schema-file` fails, `dbsp plan` is blocked,
+and `dbsp verify` exits 1 with an `extension_schema_mismatch` error, or with an error the comparison meets before its
+differences, such as an expression of the declaration that cannot be compared. The message names both schemas. The
+extension and the tables are left as they were; `migratePg` with `initialize: 'pristine'` can have created dbsp's
+ledger before it refuses. An extension that can be relocated moves with `ALTER EXTENSION ... SET SCHEMA`. If it cannot, or stays
+where it is, declare its real schema, or remove its declaration: an extension that is not declared is not compared, so
+dbsp no longer checks it.
 
 **Find it:** `extensions:` in your schema, against where the database installed each one:
 
@@ -1620,3 +1635,32 @@ try {
 To go back, `@dbsp/adapter-pgsql` 13.2 can check, migrate and adopt on a database that this version has used, with a
 model written for 13.2. Finish any interrupted migration or stored plan first. It does not see the attributes of
 foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it reports no drift on them.
+
+## What later releases changed
+
+### `@dbsp/adapter-pgsql` 14.1.1
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A `date`, `timestamp` or `timestamptz` in a binding that a later statement of an NQL program reads, when PostgreSQL returned it in another form than ISO, the default `DateStyle`; NULL and `infinity` are accepted ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | stored or compared as NULL, without an error | refused, and the program is rolled back; run `SET datestyle = 'ISO'`, or leave the column out of the binding | `datestyle` in the role, the database or the connection string |
+| The rows of a binding in the parameters that hooks receive ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | one parameter for each value | one JSON text for each binding that has rows; `redactParams()` hides it as a whole when one cell matches | hooks that read `parameters` by position |
+
+### `@dbsp/cli` 9.1.1
+
+"Before" is what the versions up to 9.1.0 do.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| An NQL program that writes and then reads, in `dbsp repl` ([#2174](https://github.com/oorabona/db-semantic-planner/issues/2174)) | one `WITH`, and the read showed the rows from before the write | the statements run one after the other, and the read shows what the program wrote; `sql` and `params` are those of the last statement, and `sequence` in the JSON report has them all | assertion files with `sql.equals`, `sql.matches` or `params` on such a program |
+| The same program with `.explain on`, when it ends with a read | the plan of the one `WITH` | refused; the message says how to get the plan of one statement | `.explain on` in `--input` files |
+| The same program, when a later statement reads a bind that has an `aclitem[]`, an array that contains NULL under `array_nulls = off`, a date in a `DateStyle` other than ISO, or more than about 536 million UTF-16 code units | ran | refused, and the program is rolled back | programs with such a column in a bind |
+| The same program, when a later statement reads a bind that is read before the write with an array column, `order by` and a row lock such as `for update` together, also with the default settings | ran | refused with `cannot preserve the result order of a row-locking producer`, and rolled back; bind only the key and read the array from the table afterwards, as in [this example](./cli-usage.md#an-array-in-an-ordered-and-locked-bind) | programs with `for update` and `order by` in a bind |
+
+### `@dbsp/adapter-pgsql` 15.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A column of a to-many relation or of a hierarchy selected after a `bind` in NQL, which is a list ([#2145](https://github.com/oorabona/db-semantic-planner/pull/2145)) | the values of the JSON that PostgreSQL sends: `9007199254740992` for the `bigint` 9007199254740993, `0.1` for the `decimal` 0.10, a string for a date or a `bytea`, the string `'NaN'` | the values that a direct select of the column returns: `9007199254740993n`, `'0.10'`, a `Date`, a `Buffer`, `NaN` | NQL programs with `bind` and a selected `relation.column`; `JSON.stringify()` of their rows, which refuses a `bigint`; the type given to `orm.nql<T>`, which the compiler cannot check |
+| The same list of a `bigint` column declared `js: 'number'`, when a value does not fit in a number | rounded, without an error | refused, as a direct select of the column does | columns declared `js: 'number'` in such a list |
+
+[Lists after a `bind`](./includes.md#lists-after-a-bind) says which lists keep their JSON values.

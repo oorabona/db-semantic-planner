@@ -168,11 +168,13 @@ export function jsonText(value: string | Uint8Array): string {
 	return text.startsWith('\u0001') ? text.slice(1) : text;
 }
 
-/** Write each number of a JSON text as a string, which keeps all its digits. */
-function numbersAsText(json: string): string {
-	return json.replace(/"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*/g, (token) =>
-		token.startsWith('"') ? token : `"${token}"`,
-	);
+/** Keep each number of a JSON text as PostgreSQL wrote it, with all its digits. */
+function numberAsText(
+	_key: string,
+	value: unknown,
+	context?: { readonly source?: string },
+): unknown {
+	return typeof value === 'number' ? (context?.source ?? value) : value;
 }
 
 /** `2026-01-02T03:04:05+00:00` as the ISO `DateStyle` writes it outside JSON. */
@@ -206,7 +208,8 @@ export function readList(
 	parserOf: TextParserOf,
 ): unknown {
 	const values: unknown = JSON.parse(
-		NUMBER_OIDS.has(list.typeOid) ? numbersAsText(json) : json,
+		json,
+		NUMBER_OIDS.has(list.typeOid) ? numberAsText : undefined,
 	);
 	if (!Array.isArray(values)) return JSON.parse(json);
 	const { conversion, numeric } = slotRead(
