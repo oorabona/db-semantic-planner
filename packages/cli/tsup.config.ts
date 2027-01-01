@@ -11,6 +11,6 @@ export default defineConfig({
 	dts: true,
 	sourcemap: true,
 	clean: true,
-	target: 'node22',
+	target: 'node24',
 	// Note: shebang is already in src/index.ts, no banner needed
 });

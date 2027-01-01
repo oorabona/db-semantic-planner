@@ -209,9 +209,41 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD' }}
 
+  # The packages declare `"node": ">=24"`. This job runs the unit suites of the
+  # published packages on 24.0.0, the lowest version they accept, while the
+  # other jobs use .nvmrc or Node.js 24. `@dbsp/adapter-sqlite` is private
+  # and needs 24.22.3 or later, `docs` and `gui` are not published.
+  node-floor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.0.0
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C packages/types build
+      - run: pnpm -C packages/nql build
+      - run: pnpm -C packages/core build
+      - run: pnpm -C packages/adapter-pgsql build
+      - run: pnpm -C packages/cli build
+      - run: pnpm -C packages/mcp-server build
+      - run: >-
+          pnpm -r
+          --filter @dbsp/types --filter @dbsp/nql --filter @dbsp/core
+          --filter @dbsp/adapter-pgsql --filter @dbsp/cli --filter @dbsp/mcp-server
+          test
+      # The suites import the sources; this starts the built executables.
+      - name: Start the built executables
+        shell: bash
+        run: |
+          node packages/cli/dist/index.js --help | grep -F 'Usage: dbsp'
+          node packages/mcp-server/dist/index.js --help | grep -F 'dbsp-mcp --schema'
+
   # The compile cache check runs every unit and E2E suite again with each cache
-  # hit compared with a fresh statement, on Node.js 24, the lowest major that the
-  # next major release supports; the other jobs use .nvmrc. The unit suites and
+  # hit compared with a fresh statement, on Node.js 24; the other jobs use
+  # .nvmrc, and `node-floor` the lowest version. The unit suites and
   # the E2E shards run apart, and the last job checks their receipts together.
   compile-cache-unit:
     runs-on: ubuntu-latest

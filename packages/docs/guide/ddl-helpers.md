@@ -18,6 +18,9 @@ Helper arguments use the names declared by your schema. With PostgreSQL
 `alterColumn('displayName', ...)` address `user_profiles.display_name`.
 `indexes.create()` gives a declared index its database name and uses any other
 name as given.
+The names come from the schema given to `createOrm()`, as in a query, unless the
+adapter was created with a `model` of its own, which then gives them. The
+PostgreSQL schema is chosen separately: see [Schema Scoping](#schema-scoping).
 
 On PostgreSQL, `indexes.drop()`, `indexes.exists()` and `orm.ddl.dropIndex()` read the live
 indexes first. The table helpers look at the indexes of their table, and
@@ -131,7 +134,10 @@ orm.ddl.dropIndex(name, options)  // name: string, options?: DropIndexOptions �
 ### Schema Scoping
 
 PostgreSQL DDL methods use the adapter's configured schema.
-`orm.withSchema('public')` or a tenant schema overrides it. The default is `public`.
+`orm.withSchema('public')` or a tenant schema overrides it. The default is `public`,
+whatever the `search_path`. A query without a configured schema follows the
+`search_path` instead: configure the schema when the two differ, so that queries
+and helpers use the same one.
 
 ```typescript
 // doctest: skip — exec-only DDL operation; requires a real PostgreSQL connection and table bootstrap
@@ -324,6 +330,6 @@ console.log(`embeddings table: ${(size / 1024 / 1024).toFixed(1)} MB`)
 - **`expression` in `CreateIndexOptions` is raw SQL** — it is not parameterized, and identifiers inside it are not rewritten. Use database column names after `dbCasing`; wrap non-function expression keys in their own parentheses as PostgreSQL requires.
 - **`using` and SQL-form `setDefault` in `AlterColumnOptions` are raw SQL** — `using`, `setDefault: { sql }` and a `setDefault` string ending in `()` are emitted as SQL, not parameterized. Write them in code; never build them from request data.
 - **`storageSize()` uses `pg_total_relation_size`** — this includes the table heap, indexes, and TOAST storage. For heap-only size use `pg_relation_size`.
-- **The adapter generates SQL for these DDL helpers.** Truncate, vacuum and alter-column require the corresponding adapter generator. Both index-drop helpers require the adapter's `dropIndex()`, which reads the live indexes before it removes one. PostgreSQL wrappers forward the `'execute'` argument when delegating `generateCreateIndex()` from an executing helper.
+- **The adapter generates SQL for these DDL helpers.** Truncate, vacuum and alter-column require the corresponding adapter generator. Both index-drop helpers require the adapter's `dropIndex()`, which reads the live indexes before it removes one. PostgreSQL wrappers forward the `'execute'` argument when delegating `generateCreateIndex()` from an executing helper. The ORM passes its model as the last argument of every helper method: a wrapper that forwards arguments one by one forwards it too, otherwise a PostgreSQL adapter without a `model` of its own takes the names as database names.
 - **Adapter-backed identifier checks use the adapter's diagnostic.** PostgreSQL reports `InvalidIdentifierError` with the authored name and its role.
 - **`alterColumn` with `setNotNull: true`** triggers a full table scan in PostgreSQL to validate the constraint. On large tables, prefer adding a CHECK constraint first and then promoting it.

@@ -23,7 +23,12 @@ import {
 	sqliteEnumType,
 	withSqliteEnum,
 } from '../values/enum.js';
-import { generateDDL, lookupIndexBase, schemaIndexes } from './ddl.js';
+import {
+	generateDDL,
+	isFullIndex,
+	lookupIndexBase,
+	schemaIndexes,
+} from './ddl.js';
 import { canonicalKeyDefault, readDefault, renderDefault } from './defaults.js';
 import {
 	primaryColumns,
@@ -632,11 +637,12 @@ function retainedLookups(
 				: [],
 		),
 	);
+	const full = { ...desired, indexes: desired.indexes.filter(isFullIndex) };
 	const lookups = new Set(
 		desired.foreignKeys.flatMap(({ columns: [column, ...rest] }) =>
 			column !== undefined &&
 			rest.length === 0 &&
-			!shouldEmitAutoFkIndex(desired, column) &&
+			!shouldEmitAutoFkIndex(full, column) &&
 			live.foreignKeys.some(
 				({ columns }) => columns.length === 1 && columns[0] === column,
 			)

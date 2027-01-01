@@ -9833,6 +9833,92 @@ describe('PostgreSQL schema migration', () => {
 		}
 	});
 
+	it('creates one index for a nullable foreign key with an authored index on its present keys (#2348)', async () => {
+		const pool = await getTestPool();
+		const target = `converge_present_keys_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		const later = `${target}_later`;
+		const automatic = 'idx_employees_department_id';
+		const authored = 'idx_employees_department_present';
+		const program = (directory: string, indexed: boolean) => ({
+			physical: createPgPhysicalModel({
+				mode: 'logical' as const,
+				schema: directory,
+				dbCasing: 'snake_case' as const,
+				model: defineSchema(
+					{
+						departments: { id: { type: 'integer', primaryKey: true } },
+						employees: {
+							id: { type: 'integer', primaryKey: true },
+							departmentId: ref('departments', {
+								nullable: true,
+								onDelete: 'SET NULL',
+							}),
+						},
+					},
+					indexed
+						? {
+								employees: {
+									indexes: [
+										{
+											name: authored,
+											columns: ['departmentId'],
+											where: 'department_id IS NOT NULL',
+										},
+									],
+								},
+							}
+						: {},
+				).model,
+			}),
+			existingTableIndexes: 'build-in-transaction' as const,
+		});
+		const indexes = async (directory: string) =>
+			(
+				await pool.query<{ name: string; oid: string }>(
+					`SELECT c.relname AS name, c.oid::text AS oid FROM pg_index i
+					 JOIN pg_class c ON c.oid = i.indexrelid
+					 WHERE i.indrelid = $1::regclass AND NOT i.indisprimary ORDER BY c.relname`,
+					[`${directory}.employees`],
+				)
+			).rows;
+		await createSchema(target);
+		await createSchema(later);
+		try {
+			await expect(
+				migratePg(pool, program(target, true), { initialize: 'pristine' }),
+			).resolves.toMatchObject({ kind: 'applied' });
+			expect((await indexes(target)).map(({ name }) => name)).toEqual([
+				authored,
+			]);
+
+			// A database that already has the automatic index keeps it.
+			await migratePg(pool, program(later, false), { initialize: 'pristine' });
+			const [prior] = await indexes(later);
+			expect(prior?.name).toBe(automatic);
+			await expect(
+				migratePg(pool, program(later, true)),
+			).resolves.toMatchObject({ kind: 'applied', applied: ['create_index'] });
+			expect(await indexes(later)).toEqual([
+				prior,
+				{ name: authored, oid: expect.any(String) },
+			]);
+
+			for (const directory of [target, later]) {
+				const before = await indexes(directory);
+				await expect(
+					migratePg(pool, program(directory, true), { mode: 'check' }),
+				).resolves.toEqual({ kind: 'no-drift' });
+				await expect(
+					migratePg(pool, program(directory, true)),
+				).resolves.toEqual({ kind: 'no-drift', applied: [] });
+				expect(await indexes(directory)).toEqual(before);
+			}
+		} finally {
+			await dropSchema(target);
+			await dropSchema(later);
+		}
+	});
+
 	it('adopts a physical snapshot with catalog primary-key and CHECK names without renaming either', async () => {
 		const pool = await getTestPool();
 		const adoptionSchema = `converge_physical_names_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
@@ -9895,7 +9981,7 @@ describe('PostgreSQL schema migration', () => {
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
-				'converge refuses fresh foreign keys without a declared foreign key index: fk_auto_index_refusal_child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column',
+				'converge refuses fresh foreign keys without a declared foreign key index: fk_auto_index_refusal_child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column',
 			),
 		});
 		for (const tableName of [
@@ -9957,7 +10043,7 @@ describe('PostgreSQL schema migration', () => {
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
-				`converge refuses fresh foreign keys without a declared foreign key index: ${unindexedChild}.parent_id; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column`,
+				`converge refuses fresh foreign keys without a declared foreign key index: ${unindexedChild}.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column`,
 			),
 		});
 		await expect(
@@ -18077,7 +18163,7 @@ describe('PostgreSQL schema migration', () => {
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
-					'converge refuses fresh foreign keys without a declared foreign key index: child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column',
+					'converge refuses fresh foreign keys without a declared foreign key index: child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column',
 			});
 			await expect(foreignKeys(target)).resolves.toEqual([]);
 		});
@@ -18108,6 +18194,54 @@ describe('PostgreSQL schema migration', () => {
 				kind: 'applied',
 				applied: ['add_foreign_key', 'validate_constraint'],
 			});
+		});
+
+		it('F3 / index on the present keys: a multi-column one admits the foreign key, one on fewer keys does not', async () => {
+			const pool = await getTestPool();
+			const index = (where: string) => [
+				{ name: 'child_present', columns: ['parent_id', 'id'], where },
+			];
+			const present = index('parent_id IS NOT NULL');
+			const fewer = index('parent_id IS NOT NULL AND id > 0');
+			const migrate = (target: string, indexes: ReturnType<typeof index>) =>
+				migratePgInternal(
+					pool,
+					model([
+						parentTable(),
+						childTable([fkTo('parent_id', 'parent')], indexes),
+					]),
+					{ schema: target, fkAutoIndex: false },
+				);
+
+			const existing = await managedTables([
+				parentTable(),
+				childTable([], present),
+			]);
+			await expect(migrate(existing, present)).resolves.toEqual({
+				kind: 'applied',
+				applied: ['add_foreign_key', 'validate_constraint'],
+			});
+			const refused = await managedTables([
+				parentTable(),
+				childTable([], fewer),
+			]);
+			await expect(migrate(refused, fewer)).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: expect.stringContaining('child.parent_id'),
+			});
+			await expect(foreignKeys(refused)).resolves.toEqual([]);
+
+			const fresh = await managedTables([parentTable()]);
+			await expect(migrate(fresh, fewer)).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: expect.stringContaining('child.parent_id'),
+			});
+			await expect(migrate(fresh, present)).resolves.toMatchObject({
+				kind: 'applied',
+			});
+			await expect(foreignKeys(fresh)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: true },
+			]);
 		});
 
 		it('F3 / owned referencing index: an index an after-generated-ddl assert owns admits the foreign key', async () => {

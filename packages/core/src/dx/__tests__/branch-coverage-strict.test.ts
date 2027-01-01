@@ -48,6 +48,9 @@ import { subquery } from '../subquery-builder.js';
 import { stringMutationOrm } from '../test-compat/issue-441.js';
 import { createMockAdapter } from '../test-utils.js';
 
+/** The model of the calling ORM, which every helper hands to the adapter. */
+const MODEL = { tables: {} } as never;
+
 // ============================================================================
 // Shared schema + adapter factory
 // ============================================================================
@@ -217,6 +220,7 @@ describe('wrapTablesProxyWithDDL edge cases', () => {
 			{ [sym]: 'symbol-value' } as object,
 			undefined,
 			undefined,
+			MODEL,
 		) as Record<symbol, unknown>;
 		expect(proxy[sym]).toBe('symbol-value');
 	});
@@ -226,6 +230,7 @@ describe('wrapTablesProxyWithDDL edge cases', () => {
 			{ nullTable: null } as object,
 			undefined,
 			undefined,
+			MODEL,
 		) as Record<string, unknown>;
 		expect(proxy.nullTable).toBeNull();
 	});
@@ -235,6 +240,7 @@ describe('wrapTablesProxyWithDDL edge cases', () => {
 			{ missingTable: undefined } as object,
 			undefined,
 			undefined,
+			MODEL,
 		) as Record<string, unknown>;
 		expect(proxy.missingTable).toBeUndefined();
 	});
@@ -245,6 +251,7 @@ describe('wrapTablesProxyWithDDL edge cases', () => {
 			{ users: tableRef } as object,
 			undefined,
 			undefined,
+			MODEL,
 		) as Record<string, unknown>;
 		const first = proxy.users;
 		const second = proxy.users;

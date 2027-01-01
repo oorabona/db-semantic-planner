@@ -1,5 +1,26 @@
 # Changelog
 
+## [14.2.1](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v14.2.0...adapter-pgsql-v14.2.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Count an index on present keys as the foreign key lookup ([#2353](https://github.com/oorabona/db-semantic-planner/issues/2353)) ([f3f9691](https://github.com/oorabona/db-semantic-planner/commit/f3f96919235aaa972f09052afb05cc2f95c4f359)), closes [#2348](https://github.com/oorabona/db-semantic-planner/issues/2348)
+* **core,adapter-pgsql:** Reach the table the ORM reads from the table helpers ([#2355](https://github.com/oorabona/db-semantic-planner/issues/2355)) ([56b9c4d](https://github.com/oorabona/db-semantic-planner/commit/56b9c4d8de07534663cb26abbc705d36c2156561)), closes [#2347](https://github.com/oorabona/db-semantic-planner/issues/2347)
+
+
+### Performance Improvements
+
+* **adapter-pgsql:** Check insert parameters for binding markers once ([#2352](https://github.com/oorabona/db-semantic-planner/issues/2352)) ([47b17cd](https://github.com/oorabona/db-semantic-planner/commit/47b17cd815e7f27d422ede65b4cd8315814ad1e9)), closes [#2349](https://github.com/oorabona/db-semantic-planner/issues/2349)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 12.2.1
+    * @dbsp/types bumped to 11.2.1
+
 ## [14.2.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v14.1.1...adapter-pgsql-v14.2.0) (2026-12-31)
 
 
