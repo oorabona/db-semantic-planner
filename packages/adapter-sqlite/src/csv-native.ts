@@ -3,7 +3,7 @@
  * of the file are written and read by core.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	csvField,
@@ -13,6 +13,7 @@ import {
 } from '@dbsp/core/internal';
 import type { ColumnIR, CsvFormat } from '@dbsp/types';
 import { withPlace } from './driver-errors.js';
+import { openNativeDatabase } from './native-open.js';
 import { verifySqliteStorage } from './read.js';
 import { type ColumnRow, pragma, type TableRow } from './schema/introspect.js';
 import { quoteIdentifier, sqliteName } from './schema/sql.js';
@@ -20,12 +21,19 @@ import type { SqliteColumnType } from './values/column-type.js';
 import { encodeSqliteValue, type SqliteValue } from './values/encode.js';
 import { decodeSqliteVector } from './values/vector.js';
 
+const SQLITE_CONSTRAINT_DATATYPE = 3091;
+
 /** Bytes after which a block of rows ends, at the end of a row. */
 export const sqliteBlockBytes = 65_536;
 
 export interface SqliteCsvColumn {
 	readonly column: ColumnIR;
 	readonly type: SqliteColumnType;
+}
+
+/** A declared column, and what the real table says of it. */
+interface SqliteCsvPhysicalColumn extends SqliteCsvColumn {
+	readonly row: ColumnRow;
 }
 
 /** What a transfer needs of the model and of the options. Plain data, for the worker. */
@@ -50,7 +58,11 @@ export function checkSqliteCsvTable(
 	database: DatabaseSync,
 	operation: 'exportCsv' | 'importCsv',
 	{ table, columns }: SqliteCsvTarget,
-): ReadonlyMap<string, ColumnRow> {
+): {
+	readonly strict: boolean;
+	/** By declared name. */
+	readonly columns: ReadonlyMap<string, SqliteCsvPhysicalColumn>;
+} {
 	const refuse = (reason: string): never => {
 		throw new InvalidOperationError(
 			operation,
@@ -58,7 +70,7 @@ export function checkSqliteCsvTable(
 		);
 	};
 	const key = sqliteName(table);
-	const tables = pragma<TableRow>(database, 'table_list');
+	const tables = pragma<TableRow>(database, 'table_list', table);
 	if (!tables) throw new Error('SQLite did not expose the live table list.');
 	const live = tables.find(({ name }) => sqliteName(name) === key);
 	if (!live) return refuse('is not in the database.');
@@ -75,19 +87,22 @@ export function checkSqliteCsvTable(
 		throw new Error(
 			`SQLite did not expose columns of ${quoteIdentifier(table)}.`,
 		);
-	const physical = new Map<string, ColumnRow>();
-	for (const {
-		column: { name },
-	} of columns) {
-		const row = rows.find((item) => sqliteName(item.name) === sqliteName(name));
+	const physical = new Map(rows.map((row) => [sqliteName(row.name), row]));
+	/** The declared name that took each column. */
+	const taken = new Map<ColumnRow, string>();
+	const found = new Map<string, SqliteCsvPhysicalColumn>();
+	for (const { column, type } of columns) {
+		const { name } = column;
+		const row = physical.get(sqliteName(name));
 		if (!row) return refuse(`has no column "${name}".`);
 		if (row.hidden !== 0) return refuse(`generates its column "${name}".`);
-		for (const [other, { name: taken }] of physical)
-			if (taken === row.name)
-				return refuse(`has one column for "${other}" and "${name}".`);
-		physical.set(name, row);
+		const other = taken.get(row);
+		if (other !== undefined)
+			return refuse(`has one column for "${other}" and "${name}".`);
+		taken.set(row, name);
+		found.set(name, { column, type, row });
 	}
-	return physical;
+	return { strict: live.strict === 1, columns: found };
 }
 
 export function sqliteCsvSelect({ table, columns }: SqliteCsvTarget): string {
@@ -167,6 +182,10 @@ export function sqliteCsvWriter({ table, columns, format }: SqliteCsvTarget) {
 			for (const [index, { column, type }] of columns.entries()) {
 				const value = row[index];
 				verifySqliteStorage(table, column, type, value);
+				if (value === null && (column.autoIncrement || column.identity))
+					throw new TypeError(
+						`"${table}.${column.name}" holds a NULL, which an import refuses in a generated column.`,
+					);
 				let field: string;
 				try {
 					field = csvField(
@@ -198,8 +217,8 @@ export function sqliteCsvWriter({ table, columns, format }: SqliteCsvTarget) {
 	};
 }
 
-const floatText = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
-const bytesText = /^\\x(?:[\da-f]{2})*$/i;
+const floatText = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+const bytesText = /^\\x(?:[\da-fA-F]{2})*$/;
 
 /** The value that the codec of an assignment takes for the text of a cell. */
 function cellValue({ column, type }: SqliteCsvColumn, text: string): unknown {
@@ -255,33 +274,54 @@ function boundStorage({
 
 /**
  * Whether each column can store a bound value in another storage class. SQLite
- * answers, on a copy of the columns. A failure is undone with the transaction.
+ * answers, in a database of its own: on the connection of the import, the
+ * question would change what its triggers and defaults see.
  */
 function convertingColumns(
-	database: DatabaseSync,
-	table: string,
-	columns: readonly SqliteCsvColumn[],
+	columns: readonly SqliteCsvPhysicalColumn[],
+	strict: boolean,
 ): boolean[] {
-	const copy = '"dbsp_csv_columns"';
-	const names = columns.map(({ column }) => quoteIdentifier(column.name));
-	database.exec(
-		`CREATE TEMP TABLE ${copy} AS SELECT ${names.join(', ')} FROM "main".${quoteIdentifier(table)} LIMIT 0`,
-	);
-	const insert = database.prepare(
-		`INSERT INTO "temp".${copy} VALUES (${names.map(() => '?').join(', ')}) RETURNING ${storageClasses(names)}`,
-	);
-	insert.setReturnArrays(true);
-	const stored: unknown = insert.get(
-		...columns.map((column) => boundStorage(column)[1]),
-	);
-	database.exec(`DROP TABLE "temp".${copy}`);
-	if (!Array.isArray(stored))
-		throw new Error(
-			`SQLite did not say how ${quoteIdentifier(table)} stores a value.`,
+	const database = openNativeDatabase(':memory:');
+	try {
+		// Between quotes, a type can hold any character and keeps its affinity.
+		const declarations = columns.map(
+			({ row }, index) =>
+				`c${index}${row.type === '' ? '' : ` ${quoteIdentifier(row.type)}`}`,
 		);
-	return columns.map(
-		(column, index) => stored[index] !== boundStorage(column)[0],
+		database.exec(
+			`CREATE TABLE t (${declarations.join(', ')})${strict ? ' STRICT' : ''}`,
+		);
+		return columns.map((column, index) => {
+			const [given, value] = boundStorage(column);
+			try {
+				const stored = database
+					.prepare(
+						`INSERT INTO t (c${index}) VALUES (?) RETURNING typeof(c${index}) AS class`,
+					)
+					.get(value);
+				return stored?.class !== given;
+			} catch (error) {
+				// A STRICT column refuses this class, and will refuse it in the table.
+				if (strict && hasDatatypeCode(error)) return false;
+				throw error;
+			}
+		});
+	} finally {
+		database.close();
+	}
+}
+
+function hasDatatypeCode(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		'errcode' in error &&
+		error.errcode === SQLITE_CONSTRAINT_DATATYPE
 	);
+}
+
+function closeStatement(statement: StatementSync): void {
+	if ('close' in statement && typeof statement.close === 'function')
+		statement.close();
 }
 
 function storageClasses(names: readonly string[]): string {
@@ -290,37 +330,38 @@ function storageClasses(names: readonly string[]): string {
 
 /**
  * Inserts the records of a file. `names` are the columns of the file, in the
- * order of its cells, when it has a header.
+ * order of its cells, when it has a header. `cancellation` is read before each
+ * record: once it is not 0, no other record is started, and the caller that set it
+ * undoes the rows that are in.
  */
 export function sqliteCsvImport(
 	database: DatabaseSync,
 	target: SqliteCsvTarget,
 	names: readonly string[] | undefined,
+	cancellation: Int32Array,
 ) {
 	const { table, format } = target;
-	const physical = checkSqliteCsvTable(database, 'importCsv', target);
-	const columns =
-		names?.flatMap((name) =>
-			target.columns.filter(({ column }) => column.name === name),
-		) ?? target.columns;
-	const converts = convertingColumns(database, table, columns);
+	const real = checkSqliteCsvTable(database, 'importCsv', target);
+	const columns = names?.flatMap((name) => real.columns.get(name) ?? []) ?? [
+		...real.columns.values(),
+	];
+	const converts = convertingColumns(columns, real.strict);
 	// There, SQLite can store a new key or a default in place of a NULL.
-	const replacesNull = columns.map(({ column }) => {
-		const row = physical.get(column.name);
-		return row !== undefined && (row.notnull !== 0 || row.pk !== 0);
-	});
+	const replacesNull = columns.map(
+		({ row }) => row.notnull !== 0 || row.pk !== 0,
+	);
 	const quoted = columns.map(({ column }) => quoteIdentifier(column.name));
 	const sql = `INSERT INTO "main".${quoteIdentifier(table)} (${quoted.join(', ')}) VALUES (${quoted.map(() => '?').join(', ')})`;
 	const insert = database.prepare(sql);
-	const checkedInsert = database.prepare(
-		`${sql} RETURNING ${storageClasses(quoted)}`,
-	);
-	checkedInsert.setReturnArrays(true);
+	/** Needs to read the table, which the other rows do without. */
+	let checkedInsert: StatementSync | undefined;
 	let inserted = 0;
+	const stopped = new Error('The import was stopped.');
 	/** The column that a refusal is about, when it is known. */
 	let place: string | undefined;
 
 	function insertRecord(cells: readonly (string | null)[]): void {
+		if (Atomics.load(cancellation, 0) !== 0) throw stopped;
 		const values = columns.map((column, index) => {
 			place = column.column.name;
 			const cell = cells[index] ?? null;
@@ -338,6 +379,12 @@ export function sqliteCsvImport(
 		) {
 			inserted += Number(insert.run(...values).changes);
 			return;
+		}
+		if (!checkedInsert) {
+			checkedInsert = database.prepare(
+				`${sql} RETURNING ${storageClasses(quoted)}`,
+			);
+			checkedInsert.setReturnArrays(true);
 		}
 		const stored: unknown = checkedInsert.get(...values);
 		// A trigger has skipped the row.
@@ -361,6 +408,7 @@ export function sqliteCsvImport(
 		try {
 			step();
 		} catch (error) {
+			if (error === stopped) return;
 			const column = place === undefined ? '' : `, column ${place}`;
 			throw withPlace(
 				error,
@@ -376,6 +424,10 @@ export function sqliteCsvImport(
 		finish(): number {
 			atRecord(() => reader.end());
 			return inserted;
+		},
+		close(): void {
+			closeStatement(insert);
+			if (checkedInsert) closeStatement(checkedInsert);
 		},
 	};
 }

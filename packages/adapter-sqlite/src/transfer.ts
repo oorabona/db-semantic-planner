@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { setImmediate } from 'node:timers/promises';
 import { InvalidOperationError } from '@dbsp/core';
 import {
+	CsvSourceFailure,
 	CsvSourceReader,
 	Interruption,
 	readCsvHeader,
@@ -22,6 +23,7 @@ import {
 	sqliteBlockBytes,
 	sqliteCsvSelect,
 } from './csv-native.js';
+import { sourceReason } from './driver-errors.js';
 import { streamSqliteRows } from './stream.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { sqliteEnumModel } from './values/enum.js';
@@ -98,7 +100,16 @@ export function exportSqliteCsv(
 	};
 }
 
-/** `onStop` is called when the scope or the adapter ends before the import. */
+/** Its failures say nothing of the connection, which must not look at them. */
+async function fromSource<T>(ask: () => T | Promise<T>): Promise<T> {
+	try {
+		return await ask();
+	} catch (error) {
+		throw new CsvSourceFailure(error);
+	}
+}
+
+/** `onStop` is called when what the import runs in ends before it. */
 export async function importSqliteCsv(
 	connection: SqliteConnection,
 	scope: SqliteScope | undefined,
@@ -109,6 +120,10 @@ export async function importSqliteCsv(
 	const { port } = connection;
 	const { format } = target;
 	const interruption = new Interruption();
+	/** The same stop, for the worker to read between two rows of a block. */
+	const cancellation = new Int32Array(
+		new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+	);
 	// The source is code of the caller, not of the transaction of the import.
 	const inCallerContext = AsyncLocalStorage.snapshot();
 	let closeSource: (() => void) | undefined;
@@ -118,14 +133,19 @@ export async function importSqliteCsv(
 			check: () => interruption.check(),
 			stop(reason) {
 				onStop();
+				Atomics.store(cancellation, 0, 1);
 				interruption.fail(reason);
 			},
 			async prepare() {
-				const reader = inCallerContext(() => new CsvSourceReader(source));
+				const reader = await fromSource(() =>
+					inCallerContext(() => new CsvSourceReader(source)),
+				);
 				closeSource = () => inCallerContext(() => reader.close());
 				const next = async () => {
 					interruption.check();
-					return interruption.until(inCallerContext(() => reader.next()));
+					return interruption.until(
+						fromSource(() => inCallerContext(() => reader.next())),
+					);
 				};
 				const header = format.header
 					? await readCsvHeader(
@@ -138,7 +158,12 @@ export async function importSqliteCsv(
 			},
 			async insert({ next, header }) {
 				try {
-					await port.call('openCsvImport', target, header?.columns);
+					await port.call(
+						'openCsvImport',
+						target,
+						header?.columns,
+						cancellation,
+					);
 					let bytes: Uint8Array | undefined = header?.rest ?? (await next());
 					while (bytes !== undefined) {
 						for (
@@ -167,7 +192,9 @@ export async function importSqliteCsv(
 	} catch (error) {
 		// A lost worker rejects the import while its source is still asked.
 		interruption.fail(error);
-		throw error;
+		// The transaction rejects with this loss too, and can be the only one awaited.
+		if (scope && port.failure) onStop();
+		throw sourceReason(error);
 	} finally {
 		closeSource?.();
 	}

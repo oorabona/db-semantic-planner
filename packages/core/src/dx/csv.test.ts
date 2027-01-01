@@ -403,6 +403,12 @@ describe('csvRecordReader()', () => {
 			'has two kinds of line ends.',
 		],
 		[
+			'two kinds of line ends, LF first',
+			'1,a\n2,b\r\n',
+			2,
+			'has two kinds of line ends.',
+		],
+		[
 			'bytes that are not UTF-8',
 			badText,
 			3,
