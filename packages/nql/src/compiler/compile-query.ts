@@ -15,7 +15,6 @@ import {
 	type NqlBindingColumnTypeInfo,
 	type NqlBindingColumnUntypeableReason,
 	type NqlBindingOutputSchema,
-	type NqlBindingRelationFilterMetadata,
 	type NqlBindingVirtualRelation,
 	type OrderByIntent,
 	type OutputDescriptor,
@@ -74,6 +73,7 @@ import {
 } from './expression-utils.js';
 import { applyIncludeLimit, buildNestedIncludes } from './include-builder.js';
 import type {
+	BindingRelationFilters,
 	ColumnValidatorPseudoColumn,
 	CompilerContext,
 	CompilerFns,
@@ -530,8 +530,10 @@ function recursiveVirtualRelationForBinding(
 	pseudoColumns: readonly ColumnValidatorPseudoColumn[],
 ):
 	| {
-			readonly named: NqlBindingVirtualRelation;
-			readonly generic: NqlBindingVirtualRelation | undefined;
+			/** The generic word that may stand for this hierarchy. */
+			readonly word: string | undefined;
+			/** Absent when the binding lacks the column that the walk starts from. */
+			readonly named: NqlBindingVirtualRelation | undefined;
 	  }
 	| undefined {
 	const direction = recursiveDirection(relation?.recursive);
@@ -581,14 +583,14 @@ function recursiveVirtualRelationForBinding(
 				: [DEFAULT_RELATION_TARGET_COLUMN],
 	);
 	if (!selfRefColumn || !targetKeyColumn) return undefined;
-	const keyword = pseudoColumnKeyword(pseudoColumn, direction);
+	const word = pseudoColumnKeyword(pseudoColumn, direction);
 	const seedColumn = direction === 'up' ? selfRefColumn : targetKeyColumn;
 	const sourceProjection = findDirectSourceProjection(
 		sourceTable,
 		seedColumn,
 		directProjectionLineage,
 	);
-	if (!sourceProjection) return undefined;
+	if (!sourceProjection) return { word, named: undefined };
 	const named: NqlBindingVirtualRelation = {
 		relation: relation.name,
 		sourceTable,
@@ -605,11 +607,7 @@ function recursiveVirtualRelationForBinding(
 			targetKeyColumn,
 		},
 	};
-	return {
-		named,
-		generic:
-			keyword === undefined ? undefined : { ...named, relation: keyword },
-	};
+	return { word, named };
 }
 
 function scalarVirtualRelationForBinding(
@@ -674,7 +672,7 @@ function getBindingRelationFilterMetadata(
 		readonly directProjectionLineage: readonly NqlBindingColumnLineage[];
 	},
 	bindingDependencies: readonly string[],
-): NqlBindingRelationFilterMetadata {
+): BindingRelationFilters {
 	const unsafeReason = unsafeBindingRelationReason(
 		intent,
 		ctx,
@@ -690,8 +688,11 @@ function getBindingRelationFilterMetadata(
 	const sourceTable = intent.from;
 	const relations: NqlBindingVirtualRelation[] = [];
 	const hierarchies: NqlBindingVirtualRelation[] = [];
-	const genericHierarchies: NqlBindingVirtualRelation[] = [];
 	const hierarchyNames = new Set<string>();
+	// The hierarchy that each generic word stands for, undefined when the binding
+	// lacks the column it starts from.
+	const generic = new Map<string, NqlBindingVirtualRelation | undefined>();
+	const roles = new Map<string, string[]>();
 	const scalarRelations: NqlBindingVirtualRelation[] = [];
 	const relationNames = new Set(
 		ctx.validator
@@ -710,9 +711,11 @@ function getBindingRelationFilterMetadata(
 			ctx.validator?.getPseudoColumns(sourceTable) ?? [],
 		);
 		if (recursiveRelation) {
-			hierarchies.push(recursiveRelation.named);
-			if (recursiveRelation.generic) {
-				genericHierarchies.push(recursiveRelation.generic);
+			const { word, named } = recursiveRelation;
+			if (named) hierarchies.push(named);
+			if (word !== undefined) {
+				generic.set(word, named);
+				roles.set(word, [...(roles.get(word) ?? []), relationName]);
 			}
 		}
 		const virtualRelation = virtualRelationForBinding(
@@ -728,18 +731,26 @@ function getBindingRelationFilterMetadata(
 		);
 		if (scalarRelation) scalarRelations.push(scalarRelation);
 	}
+	const sharedWords = new Map(
+		[...roles].filter(([, names]) => names.length > 1),
+	);
 	return {
 		sourceTable,
 		directProjectionLineage: outputSchema.directProjectionLineage,
 		relations,
-		// The first match answers: a generic keyword follows the first hierarchy.
+		sharedWords,
 		scalarRelations: [
 			...hierarchies,
-			// A hierarchy that has the name of the keyword never gives way to another.
-			...genericHierarchies.filter(
-				({ relation }) => !hierarchyNames.has(relation),
+			// A hierarchy that has the name of a generic word never gives way to it.
+			...[...generic].flatMap(([word, named]) =>
+				named && !sharedWords.has(word) && !hierarchyNames.has(word)
+					? [{ ...named, relation: word }]
+					: [],
 			),
-			...scalarRelations,
+			// Another relation does not answer for a word that is refused.
+			...scalarRelations.filter(
+				({ relation }) => !sharedWords.has(relation.toLowerCase()),
+			),
 		],
 	};
 }

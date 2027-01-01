@@ -1,5 +1,20 @@
 # Changelog
 
+## [12.2.1](https://github.com/oorabona/db-semantic-planner/compare/core-v12.2.0...core-v12.2.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **core,adapter-pgsql:** Reach the table the ORM reads from the table helpers ([#2355](https://github.com/oorabona/db-semantic-planner/issues/2355)) ([56b9c4d](https://github.com/oorabona/db-semantic-planner/commit/56b9c4d8de07534663cb26abbc705d36c2156561)), closes [#2347](https://github.com/oorabona/db-semantic-planner/issues/2347)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 6.1.1
+    * @dbsp/types bumped to 11.2.1
+
 ## [12.2.0](https://github.com/oorabona/db-semantic-planner/compare/core-v12.1.1...core-v12.2.0) (2026-12-31)
 
 
