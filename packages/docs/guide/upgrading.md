@@ -1642,7 +1642,7 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 
 | Change | Before | Now | Find it |
 |---|---|---|---|
-| `ascendant` or `descendant` after a `bind`, on a table with several foreign keys to itself ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | read the first hierarchy that the schema declares, or a relation to another table that has this name | refused; the message lists the roles to write, for example `manager_descendants.id` in place of `descendant.id`. The key in the row changes with it, unless the column has an alias. With one hierarchy the words still work | `ascendant.` and `descendant.` in NQL that reads a `bind` |
+| A column or a `*` of `ascendant` or `descendant` in the `select` after a `bind`, on a table with several foreign keys to itself ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | read the first hierarchy of the schema whose column the binding selects, or a relation to another table that has this name | refused; the message lists the roles to write, for example `manager_descendants.id` in place of `descendant.id`. The key in the row changes with it, unless the column has an alias. A word that means one role still works, and so does a role that has the word for its own name | `ascendant` and `descendant`, also with a depth such as `descendant[1]`, in NQL that reads a `bind` |
 
 ### `@dbsp/adapter-pgsql` 14.1.1
 

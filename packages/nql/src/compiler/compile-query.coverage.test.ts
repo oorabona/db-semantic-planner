@@ -2613,6 +2613,49 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 			}
 		});
 
+		it('names no role of another word that has the same foreign key', () => {
+			const roles = [
+				['manager_team', 'managerId', 'id', 'walk'],
+				['mentor_team', 'mentorId', 'id', 'walk'],
+				['coded_team', 'mentorId', 'code', 'below'],
+			] as const;
+			const down = roles.map(([name, foreignKey, targetKey]) => ({
+				name,
+				type: 'hasMany' as const,
+				source: 'staff',
+				target: 'staff',
+				foreignKey,
+				targetKey,
+				recursive: { direction: 'down' },
+			}));
+			const model = {
+				getTable: () => ({
+					columns: ['id', 'code', 'managerId', 'mentorId'].map((name) => ({
+						name,
+					})),
+					pseudoColumns: roles.map(
+						([name, foreignKeyColumn, targetColumn, descendantKeyword]) => ({
+							table: 'staff',
+							foreignKeyColumn,
+							targetColumn,
+							parentRole: `${name}_parent`,
+							childRole: `${name}_children`,
+							descendantKeyword,
+						}),
+					),
+				}),
+				getRelationsFrom: () => down,
+				getRelation: (qualifiedName: string) =>
+					down.find(({ name }) => `staff.${name}` === qualifiedName),
+			};
+			for (const column of ['walk.id', 'walk.*']) {
+				expect(read('id, code', column, model).errors[0]?.message).toMatch(
+					/'walk' may mean several roles of table 'staff'\. Read a column of one of them by its name: 'manager_team', 'mentor_team'\.$/,
+				);
+			}
+			expect(read('id, code', 'below.id', model).errors).toEqual([]);
+		});
+
 		it('refuses a word that means both directions of one hierarchy', () => {
 			const model = staff({
 				ascendantKeyword: 'around',

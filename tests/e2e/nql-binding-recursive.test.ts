@@ -440,7 +440,7 @@ describe('NQL binding over a table with several hierarchies', () => {
 		['descendant', "'manager_descendants', 'mentor_descendants'"],
 		['Descendant', "'manager_descendants', 'mentor_descendants'"],
 	])(
-		'lets no other relation answer for %s, which is refused',
+		'selects no other relation for %s, which is refused',
 		async (word, names) => {
 			const team = schema({
 				units: { id },

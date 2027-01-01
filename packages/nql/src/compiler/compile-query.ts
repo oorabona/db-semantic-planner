@@ -15,7 +15,6 @@ import {
 	type NqlBindingColumnTypeInfo,
 	type NqlBindingColumnUntypeableReason,
 	type NqlBindingOutputSchema,
-	type NqlBindingRelationFilterMetadata,
 	type NqlBindingVirtualRelation,
 	type OrderByIntent,
 	type OutputDescriptor,
@@ -74,6 +73,7 @@ import {
 } from './expression-utils.js';
 import { applyIncludeLimit, buildNestedIncludes } from './include-builder.js';
 import type {
+	BindingRelationFilters,
 	ColumnValidatorPseudoColumn,
 	CompilerContext,
 	CompilerFns,
@@ -672,7 +672,7 @@ function getBindingRelationFilterMetadata(
 		readonly directProjectionLineage: readonly NqlBindingColumnLineage[];
 	},
 	bindingDependencies: readonly string[],
-): NqlBindingRelationFilterMetadata {
+): BindingRelationFilters {
 	const unsafeReason = unsafeBindingRelationReason(
 		intent,
 		ctx,
@@ -692,7 +692,7 @@ function getBindingRelationFilterMetadata(
 	// The hierarchy that each generic word stands for, undefined when the binding
 	// lacks the column it starts from.
 	const generic = new Map<string, NqlBindingVirtualRelation | undefined>();
-	const ambiguousWords = new Set<string>();
+	const roles = new Map<string, string[]>();
 	const scalarRelations: NqlBindingVirtualRelation[] = [];
 	const relationNames = new Set(
 		ctx.validator
@@ -714,8 +714,8 @@ function getBindingRelationFilterMetadata(
 			const { word, named } = recursiveRelation;
 			if (named) hierarchies.push(named);
 			if (word !== undefined) {
-				if (generic.has(word)) ambiguousWords.add(word);
 				generic.set(word, named);
+				roles.set(word, [...(roles.get(word) ?? []), relationName]);
 			}
 		}
 		const virtualRelation = virtualRelationForBinding(
@@ -731,21 +731,25 @@ function getBindingRelationFilterMetadata(
 		);
 		if (scalarRelation) scalarRelations.push(scalarRelation);
 	}
+	const sharedWords = new Map(
+		[...roles].filter(([, names]) => names.length > 1),
+	);
 	return {
 		sourceTable,
 		directProjectionLineage: outputSchema.directProjectionLineage,
 		relations,
+		sharedWords,
 		scalarRelations: [
 			...hierarchies,
 			// A hierarchy that has the name of a generic word never gives way to it.
 			...[...generic].flatMap(([word, named]) =>
-				named && !ambiguousWords.has(word) && !hierarchyNames.has(word)
+				named && !sharedWords.has(word) && !hierarchyNames.has(word)
 					? [{ ...named, relation: word }]
 					: [],
 			),
 			// Another relation does not answer for a word that is refused.
 			...scalarRelations.filter(
-				({ relation }) => !ambiguousWords.has(relation.toLowerCase()),
+				({ relation }) => !sharedWords.has(relation.toLowerCase()),
 			),
 		],
 	};
