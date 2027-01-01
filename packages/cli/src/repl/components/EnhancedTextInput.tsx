@@ -14,7 +14,7 @@
 import { Box, Text, useInput, usePaste, useStdin, useStdout } from 'ink';
 import React, { useEffect, useRef, useState } from 'react';
 import { terminalText } from '../../utils/output.js';
-import { isTransferCommand, readPastedStatements } from '../batch-internals.js';
+import { readPastedStatements } from '../batch-internals.js';
 
 interface EnhancedTextInputProps {
 	/** Current value (controlled) */
@@ -194,10 +194,7 @@ export function EnhancedTextInput({
 				}
 				// Backslash continuation: if line ends with \, replace \ with newline
 				if (val.endsWith('\\') && !isRawSqlInput?.(val)) {
-					// The engine reads the lines of a transfer as a batch does.
-					const line =
-						sqliteEditor && isTransferCommand(val) ? val : val.slice(0, -1);
-					const newValue = `${line}\n`;
+					const newValue = `${val.slice(0, -1)}\n`;
 					updateValue(newValue, newValue.length);
 					return;
 				}

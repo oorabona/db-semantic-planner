@@ -6859,16 +6859,12 @@ describe('.dump and .load on SQLite', () => {
 						'--null-text <text>, --no-header)',
 					])
 						await waitForText(shown);
-					// Lines that go on, typed one after the other, then pasted.
-					await submit('.dump --delimiter ;\\');
-					await submit('notes notes.csv');
+					await submit('.dump --delimiter ; notes notes.csv');
 					await waitForText(
 						'✅ Dumped 3 rows, 2 columns from main.notes to notes.csv',
 					);
-					await submit('.load --delimiter ; \\\rnotes_copy \\\rnotes.csv');
+					await submit('.load --delimiter ; notes_copy notes.csv');
 					await waitForText('✅ Loaded 3 rows into main.notes_copy');
-					await submit('.dump notes a.csv\r.dump notes b.csv');
-					await waitForText('Submit SQLite terminal commands one at a time.');
 				});
 				expect(await read('notes.csv')).toBe('id;body\n1;\n2;""\n3;a,b\n');
 				expect(stored('notes_copy')).toStrictEqual([
@@ -6876,6 +6872,27 @@ describe('.dump and .load on SQLite', () => {
 					[2, ''],
 					[3, 'a,b'],
 				]);
+			}, 60_000);
+
+			it('and refuses a .dump pasted with a second line', async () => {
+				const { path, inTerminal } = await project(
+					'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)',
+				);
+				await inTerminal(async ({ submit, waitForText }) => {
+					for (const pasted of [
+						'.dump notes notes.csv\r# every month',
+						'.dump notes \\\rnotes.csv',
+					]) {
+						await submit(pasted);
+						await waitForText('Submit SQLite terminal commands one at a time.');
+					}
+					// A command that ran would have ended before this one.
+					await submit('.dump notes last.csv');
+					await waitForText('from main.notes to last.csv');
+				});
+				expect(
+					(await readdir(path('.'))).filter((file) => file.endsWith('.csv')),
+				).toEqual(['last.csv']);
 			}, 60_000);
 
 			it('and stops a .load at the first Ctrl-C', async () => {
@@ -7051,18 +7068,29 @@ describe('.dump and .load on SQLite', () => {
 					workers.Worker.prototype.emit = function (event, ...args) {
 						if (event !== 'message' || args[0].id !== commit) return emit.call(this, event, ...args);
 						fs.writeFileSync('committed.log', '');
-						setTimeout(() => emit.call(this, event, ...args), 1500);
+						const held = setInterval(() => {
+							if (!fs.existsSync('go')) return;
+							clearInterval(held);
+							emit.call(this, event, ...args);
+						}, 20);
 						return true;
 					};`,
 				);
 				await write('notes.csv', 'id,body\n1,a\n');
-				await inTerminal(async ({ terminal, submit, waitForText }) => {
+				await inTerminal(async ({ terminal, submit, waitForText, shown }) => {
 					await submit('.load notes notes.csv');
 					await vi.waitFor(
 						() => expect(existsSync(path('committed.log'))).toBe(true),
 						{ timeout: 8_000, interval: 10 },
 					);
+					expect(shown()).not.toContain('\x1b[?25h');
 					terminal.stdin.write('\x03');
+					// The interface gives the cursor back when it goes.
+					await vi.waitFor(() => expect(shown()).toContain('\x1b[?25h'), {
+						timeout: 8_000,
+						interval: 10,
+					});
+					await write('go', '');
 					await waitForText('✅ Loaded 1 rows into main.notes');
 					await waitForText('Terminal input mode restored');
 				});
@@ -7308,7 +7336,7 @@ describe('.dump and .load on SQLite', () => {
 			['commit', [[1, 'a']]],
 			['finishCsvImport', []],
 		])(
-			'or that a load is not confirmed: a worker lost after its %s',
+			'or that the worker is lost at the step %s of a load',
 			async (step, rows) => {
 				// The worker does this step, and its answer is lost with it.
 				const { inTerminal, write, stored } = await project(

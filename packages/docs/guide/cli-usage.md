@@ -512,7 +512,8 @@ same rules for paths and temporary files. The differences:
   begun, it ends as usual before the process does; if it fails, the path of the temporary file is shown. A `.load` leaves
   no row of the file, unless its commit had begun: the answer of SQLite is then shown before the process ends. When the
   message says that SQLite did not confirm the load, look at the table.
-- **Several lines.** In the terminal too, a line of a `.dump` or a `.load` that ends with `\` goes on with the next one.
+  A source that stays silent, such as a named pipe that no producer has opened, can hold the process until it answers.
+- **One line.** In the SQLite terminal, a `.dump` or a `.load` stands on one line; a batch file can continue it with `\`.
 
 ## Published internal adapter export
 
