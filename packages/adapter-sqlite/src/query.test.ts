@@ -9668,6 +9668,66 @@ staff_rows | select id, department.name`;
 		),
 	).toThrow(refusal);
 
+	// What NQL emits for a text when its model does not have the table.
+	const { model: lacking } = schema({
+		employees: { id, departmentId: 'integer' },
+	});
+	const program = (text: string) => {
+		const emitted = vi.spyOn(adapter, 'validateNqlBundle');
+		try {
+			createOrm({ model: lacking, adapter }).nql`${nqlRaw(text)}`.dump();
+			return emitted.mock.calls[0]![0];
+		} finally {
+			emitted.mockRestore();
+		}
+	};
+	const change =
+		'update employees set departmentId = 2 where id = 7 | select id | bind';
+	for (const text of [
+		(n: string) => `employees | select id | bind ${n}`,
+		(n: string) => `employees | select id | bind first | bind ${n}`,
+		(n: string) => `with ${n} as (employees | select id) ${n} | select id`,
+		(n: string) =>
+			`employees | select id | bind picked\nemployees | select id | bind ${n}`,
+		(n: string) => `${change} w\nemployees | select id | bind ${n}`,
+		(n: string) => `employees | select id | bind picked\n${change} ${n}`,
+	]) {
+		expect(() =>
+			adapter.validateNqlBundle?.(program(text('departments')), { model }),
+		).toThrow(refusal);
+		expect(() =>
+			adapter.validateNqlBundle?.(program(text('others')), { model }),
+		).not.toThrow();
+		if (!text('').includes('update')) {
+			expect(() =>
+				adapter.compile(program(text('departments')), { model }),
+			).toThrow(refusal);
+			expect(() =>
+				adapter.compile(program(text('others')), { model }),
+			).not.toThrow();
+		}
+	}
+	expect(() =>
+		adapter.validateNqlBundle?.(
+			{
+				mutation: write,
+				nqlProgramSequence: [
+					{
+						kind: 'mutation',
+						bindName: 'departments',
+						mutation: write,
+						final: true,
+					},
+				],
+			},
+			{ model },
+		),
+	).toThrow(refusal);
+	// Without a model, the checks of shape stay.
+	expect(() =>
+		adapter.validateNqlBundle?.({ query, returning: ['id'] }),
+	).toThrow('NQL outside a read-only query');
+
 	const ctes = [
 		{ kind: 'simpleCte', name: 'departments', query: read('employees') },
 	] as const;

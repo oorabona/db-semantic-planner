@@ -617,14 +617,19 @@ describe('a query cannot have the name of a table (#2012)', () => {
 	});
 
 	it('compiles a free name after a refusal, with the same compiler', () => {
+		const read = {
+			type: 'select',
+			from: 'users',
+			select: { type: 'fields', fields: ['id'] },
+		};
 		const compiler = new NqlCompiler(undefined, model);
 		const [, first] = forms[1]!;
 		expect(() => compiler.compile(parse(first('orders')).ast!)).toThrow(
 			"A query cannot be named 'orders'",
 		);
-		expect(compiler.compile(parse(first('picked')).ast!)).toEqual(
-			compile(first('picked'), model).ast,
-		);
+		const { query, bindings } = compiler.compile(parse(first('picked')).ast!);
+		expect(query).toEqual(read);
+		expect([...bindings!]).toEqual([['picked', read]]);
 	});
 
 	it('shows a name with a line break on one line', () => {

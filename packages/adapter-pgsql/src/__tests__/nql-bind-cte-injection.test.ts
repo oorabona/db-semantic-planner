@@ -3549,12 +3549,14 @@ describe('a query cannot have the name of a table (#2012, #1013, #1469)', () => 
 			id,
 			fullName: 'text',
 			teamId: ref('teams', { as: 'team', inverse: 'staff' }),
+			unitId: ref('orgUnits', { as: 'unit', inverse: 'staff' }),
 			bossId: ref('staffMembers', {
 				nullable: true,
 				roles: { parent: 'boss', children: 'reports' },
 			}),
 		},
 		staffLinks: { fromId: 'integer', toId: 'integer' },
+		orgUnits: { id },
 		teams: { id },
 		skills: { id },
 		other: { id },
@@ -3590,7 +3592,14 @@ describe('a query cannot have the name of a table (#2012, #1013, #1469)', () => 
 	const bind = (name: string) =>
 		`other | select id | bind ${name}\nteams | select id`;
 
-	it.each(taken)('refuses %s in the three APIs (A11)', (name, expected) => {
+	const snake = [adapter, 'snake_case'] as const;
+	const preserve = [preserving, 'preserve'] as const;
+	it.each([
+		...taken.map((row) => [...row, ...snake] as const),
+		['staffMembers', declared('staffMembers'), ...preserve],
+		['skills', declared('skills'), ...preserve],
+		['staff_members', undefined, ...preserve],
+	] as const)('%s in the three APIs: %s (A11)', (name, expected, adapter) => {
 		for (const schemaName of schemas) {
 			const root = createOrm({ model, adapter });
 			const orm = schemaName ? root.withSchema(schemaName) : root;
@@ -3612,7 +3621,8 @@ describe('a query cannot have the name of a table (#2012, #1013, #1469)', () => 
 						.dump(),
 			};
 			for (const run of Object.values(runs))
-				expect(message(run)).toContain(expected);
+				if (expected === undefined) expect(message(run)).toBeUndefined();
+				else expect(message(run)).toContain(expected);
 		}
 	});
 
@@ -3692,6 +3702,32 @@ describe('a query cannot have the name of a table (#2012, #1013, #1469)', () => 
 		}
 		const free = ast(text('picked_rows'));
 		expect(message(() => adapter.validateNqlBundle(free))).toBeUndefined();
+		expect(message(() => adapter.compile(free))).toBeUndefined();
+	});
+
+	it('refuses a name that only the steps of a program hold (A10)', () => {
+		const written: UpdateIntent = {
+			type: 'update',
+			table: 'other',
+			set: { id: 1 },
+			returning: ['id'],
+		};
+		for (const [name, expected] of taken)
+			expect(
+				message(() =>
+					adapter.compile({
+						mutation: written,
+						nqlProgramSequence: [
+							{
+								kind: 'mutation',
+								bindName: name,
+								mutation: written,
+								final: true,
+							},
+						],
+					}),
+				),
+			).toBe(expected);
 	});
 
 	it('reads the tables of options.model, else of the adapter (A10)', () => {
@@ -3886,6 +3922,12 @@ describe('a query cannot have the name of a table (#2012, #1013, #1469)', () => 
 			['staff_links', edges('out'), links],
 			['staff_links', edges('both'), links],
 			['teams', adjacency, declared('teams'), exists('team')],
+			[
+				'org_units',
+				adjacency,
+				"A query cannot be named 'org_units': it is the name of table 'orgUnits' in the database. Give the query another name.",
+				exists('unit'),
+			],
 			['skills', adjacency, declared('skills')],
 		] as const)
 			for (const schemaName of schemas)
@@ -3897,6 +3939,16 @@ describe('a query cannot have the name of a table (#2012, #1013, #1469)', () => 
 					),
 				).toBe(expected);
 		const lacking = schema({ free: { id } }).model;
+		// The model of the adapter does not decide either.
+		const unaware = createPgCompileOnlyAdapter({ model: lacking });
+		expect(
+			message(() =>
+				unaware.compileRecursive(report('skills', adjacency), model),
+			),
+		).toBe(declared('skills'));
+		expect(
+			message(() => unaware.compileRecursive(report('free', adjacency), model)),
+		).toBeUndefined();
 		expect(
 			message(() =>
 				adapter.compileRecursive(report('skills', adjacency), model, {

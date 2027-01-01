@@ -229,42 +229,43 @@ describe('ResultHydrator', () => {
 			).rejects.toThrow(RelationNotFoundError);
 		});
 
-		it('names its query like no table of the schema', async () => {
-			const model = createMockModel({
-				'categories.parent': {
-					name: 'parent',
-					source: 'categories',
-					target: 'categories',
-					foreignKey: 'parent_id',
-					type: 'belongsTo',
-					cardinality: 'one',
-					optionality: 'optional',
-				},
-			});
-			const table = model.getTable.getMockImplementation();
-			model.getTable.mockImplementation((name: string) =>
-				name === '_recursive_parent_ancestors'
-					? { name, columns: [] }
-					: table?.(name),
-			);
-			const adapter = createMockAdapter();
-			await new ResultHydrator(
-				model as any,
-				'categories',
-			).processRecursiveIncludes(
-				[{ id: 1, name: 'Root' }],
-				[
-					{
-						relation: 'parent',
-						options: { recursive: true, direction: 'ancestors' },
+		it.each(['_recursive_parent_ancestors', '_recursiveParentAncestors'])(
+			'names its query like no table of the schema: %s',
+			async (taken) => {
+				const model = createMockModel({
+					'categories.parent': {
+						name: 'parent',
+						source: 'categories',
+						target: 'categories',
+						foreignKey: 'parent_id',
+						type: 'belongsTo',
+						cardinality: 'one',
+						optionality: 'optional',
 					},
-				],
-				adapter as any,
-			);
-			expect(adapter.compileRecursive.mock.calls[0]?.[0].intent.cteName).toBe(
-				'__recursive_parent_ancestors',
-			);
-		});
+				});
+				const tables = new Map([
+					...model.tables,
+					[taken, { name: taken, columns: new Map(), primaryKey: [] }],
+				]);
+				const adapter = createMockAdapter();
+				await new ResultHydrator(
+					{ ...model, tables } as any,
+					'categories',
+				).processRecursiveIncludes(
+					[{ id: 1, name: 'Root' }],
+					[
+						{
+							relation: 'parent',
+							options: { recursive: true, direction: 'ancestors' },
+						},
+					],
+					adapter as any,
+				);
+				expect(adapter.compileRecursive.mock.calls[0]?.[0].intent.cteName).toBe(
+					'_recursive_parent_ancestors_cte',
+				);
+			},
+		);
 
 		it('provides available relations in RelationNotFoundError', async () => {
 			const model = createMockModel(

@@ -197,7 +197,11 @@ export class ResultHydrator<TResult = unknown> {
 
 		// Build RecursiveIntent
 		let cteName = `_recursive_${relation}_${direction}`;
-		while (this.model.getTable(cteName) !== undefined) cteName = `_${cteName}`;
+		// A table can have a name of another casing in the database, so the name
+		// stays apart from every table without regard to case or underscores.
+		const plain = (name: string) => name.replaceAll('_', '').toLowerCase();
+		const tables = new Set([...this.model.tables.keys()].map(plain));
+		while (tables.has(plain(cteName))) cteName += '_cte';
 		const recursiveIntent = this.buildRecursiveIntent(
 			cteName,
 			relationMeta,
