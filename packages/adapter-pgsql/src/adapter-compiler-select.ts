@@ -75,6 +75,7 @@ import {
 	isCatalogJsonTypeName,
 	serialiseJsonArray,
 } from './json-array-cells.js';
+import { columnListRead, type ListRead } from './list-values.js';
 import { type AssignmentInputs, createTypeCastParamRef } from './param-ref.js';
 import {
 	finalizeEnvelope,
@@ -845,7 +846,7 @@ function buildTrustedRelationColumnOutputDescriptor(
 	decision: PlanDecision,
 	model: ModelIR | undefined,
 	deps: AdapterCompilerDeps,
-): OutputDescriptor | undefined {
+): (OutputDescriptor & { readonly list?: ListRead }) | undefined {
 	if (decision.type !== 'selectRelationColumn') return undefined;
 	const trusted = getTrustedNqlRelationFilterFields(decision);
 	if (trusted?.selectedColumn === undefined) return undefined;
@@ -860,13 +861,28 @@ function buildTrustedRelationColumnOutputDescriptor(
 				trusted.selectedColumn,
 	);
 	if (table === undefined || column === undefined) return undefined;
+	const source = modelColumnReadSource(table.name, column);
+	const { js, readFamily } = source;
+	const list =
+		shape.kind === 'array'
+			? columnListRead(
+					column,
+					js && {
+						table: source.table,
+						column: source.column,
+						js,
+						...(readFamily && { readFamily }),
+					},
+				)
+			: undefined;
 	return {
 		outputKey:
 			decision.alias ??
 			declaredColumnName(deps.declaredNames, table.name, column.name),
 		logicalKey: decision.alias ?? column.name,
-		source: modelColumnReadSource(table.name, column),
+		source,
 		shape,
+		...(list && { list }),
 	};
 }
 

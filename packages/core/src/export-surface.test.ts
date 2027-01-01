@@ -201,7 +201,6 @@ const internalAdditions = [
 	'introspectionWarnings',
 	'notExpressedMessage',
 	'schemaName',
-	'exportedPrimaryKey',
 	'translateIntrospectedModel',
 	'withoutTemporalForeignKeys',
 	// Adapter schema admission shares the legacy feature detectors (#2257).

@@ -1657,6 +1657,23 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 
 ## What later releases changed
 
+### The next major release: computed constraint names
+
+dbsp computes a name for the constraint of a `unique: true` column, `<table>_<column>_key`, and for a primary key without a
+declared name, `pk_<table>`. The name now counts only when dbsp creates the object
+([#2067](https://github.com/oorabona/db-semantic-planner/pull/2067)).
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A model where an object has the computed name of another one | `createPgPhysicalModel()` threw `PgPhysicalNameCollisionError` | the model is built; `generateDDL()` throws the error, and so does a comparison that creates the table, adds the key or makes the column unique | tests and `catch` blocks around `createPgPhysicalModel(` |
+| `PgPhysicalModel` | no `computedNameCollisions` | a required field: a copy made field by field must carry it | objects typed `PgPhysicalModel` |
+| `dbsp introspect` and `getSchemaFromDb()`, for a UNIQUE constraint over several columns with the computed name of a column | left out, with a warning | declared; export the schema again, or a comparison with the former file still proposes to drop the constraint | the warning `is left out of the schema: dbsp computes the same name` |
+| `.onConflictConstraint('pk_<table>')` when no constraint is declared under that exact name, and another constraint of the table has it once `dbCasing` maps it: `pk_userAccounts` for a table whose key is named `user_accounts_pkey` and whose UNIQUE constraint is named `pk_user_accounts` | used that other constraint | refused: `is absent from the physical model`; write the real name, or the columns | `onConflictConstraint('pk_` |
+| The SQL that adds a CHECK constraint, when a constraint of another kind has its name | succeeded without creating the CHECK | PostgreSQL refuses it with `duplicate_object` | stored copies of this SQL, and snapshots: its text changed |
+| `dbsp apply <run-id>`, when the stored run creates a CHECK that exists already, and one of the two was planned by an earlier version and the other by this one | the two creations were compared | their records have different formats, so the identity and the definition of the CHECK decide; when they match, the output names the skipped creation, and `--format json` lists it in `result.unverified` with the reason `format-differs`; a run or a record that has [nothing to compare](./cli-usage.md) keeps its own reason | scripts that read `result.unverified` |
+| `PG_CREATION_DIGEST_FORMAT` | the format of every result of `pgCreationDigest()` | the format for every object but a CHECK, which has 2; read `format` in the result | `PG_CREATION_DIGEST_FORMAT` |
+| `SchemaTranslationAnswers` | `primaryKeyName`, `uniqueConstraintName` | removed; nothing reads them | adapters that implement `schemaTranslation` |
+
 ### `@dbsp/core` 13.0.0
 
 | Change | Before | Now | Find it |
@@ -1690,6 +1707,15 @@ To find what to declare, run `migratePg()` with `mode: 'check'`, as the role tha
 ledger. The `changes` of the refusal name the columns and the keys. A refused adoption names those of one table: correct it
 and run the check again until no refusal is left. Without `SELECT` on the whole table, write a default that is an
 expression as the refusal shows it (`abs(1)`, not `ABS(1)`).
+
+### `@dbsp/adapter-pgsql` 15.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A column of a to-many relation or of a hierarchy selected after a `bind` in NQL, which is a list ([#2145](https://github.com/oorabona/db-semantic-planner/pull/2145)) | the values of the JSON that PostgreSQL sends: `9007199254740992` for the `bigint` 9007199254740993, `0.1` for the `decimal` 0.10, a string for a date or a `bytea`, the string `'NaN'` | the values that a direct select of the column returns: `9007199254740993n`, `'0.10'`, a `Date`, a `Buffer`, `NaN` | NQL programs with `bind` and a selected `relation.column`; `JSON.stringify()` of their rows, which refuses a `bigint`; the type given to `orm.nql<T>`, which the compiler cannot check |
+| The same list of a `bigint` column declared `js: 'number'`, when a value does not fit in a number | rounded, without an error | refused, as a direct select of the column does | columns declared `js: 'number'` in such a list |
+
+[Lists after a `bind`](./includes.md#lists-after-a-bind) says which lists keep their JSON values.
 
 ### `@dbsp/adapter-pgsql` 14.1.1
 

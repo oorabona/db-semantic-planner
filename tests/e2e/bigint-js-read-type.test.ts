@@ -4014,13 +4014,13 @@ b | select extra`.all(),
 		await expect(namedCount.all()).resolves.toEqual([{ count: 1n }]);
 	});
 
-	it('returns a relayed json_agg cell as an array', async () => {
+	it('reads a relayed list as its declared column', async () => {
 		const { orm } = await local();
 		expect(
 			await orm.nql`users | select id | bind u
 u | select id, authored.amount as amount | bind b
 b | select amount as seen`.all(),
-		).toEqual([{ seen: [39, 42] }]);
+		).toEqual([{ seen: [39n, 42n] }]);
 	});
 
 	it('converts a relation column read through a binding root (#1237)', async () => {

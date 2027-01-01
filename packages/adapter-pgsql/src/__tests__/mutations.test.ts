@@ -740,8 +740,8 @@ describe('insert returning matchInput', () => {
 		);
 	});
 
-	it('reads pk_<table> as the UNIQUE constraint that has that name once mapped', () => {
-		const dump = createOrm({
+	it('refuses pk_<table> when a UNIQUE constraint has that name once mapped', () => {
+		const upsert = createOrm({
 			model: new ModelIRImpl(
 				new Map([
 					[
@@ -761,19 +761,11 @@ describe('insert returning matchInput', () => {
 			.upsert('tBox')
 			.values(shortRows)
 			.onConflictConstraint('pk_tBox')
-			.doNothing()
-			.returning(['id', 'k'], enabled)
-			.dump();
-		expect(dump.sql).toBe(
-			expectedUpsert
-				.replace(
-					'ON CONFLICT (k) DO NOTHING',
-					'ON CONFLICT ON CONSTRAINT pk_t_box DO NOTHING',
-				)
-				.replace('INSERT INTO t (', 'INSERT INTO t_box (')
-				.replaceAll('upsert on t:', 'upsert on tBox:')
-				.replaceAll(' t.', ' t_box.'),
-		);
+			.doNothing();
+		for (const statement of [upsert, upsert.returning(['id', 'k'], enabled)])
+			expect(() => statement.dump()).toThrow(
+				"Declared constraint 'tBox.pk_tBox' is absent from the physical model.",
+			);
 	});
 
 	it('refuses batch and CTE sources, including after where', () => {

@@ -10,6 +10,7 @@ import type {
 	ColumnSource,
 	CompiledColumnMetadata,
 } from '@dbsp/types/internal';
+import type { ListRead } from './list-values.js';
 import type { RequestedRead } from './result-projection.js';
 import {
 	identifierText,
@@ -41,6 +42,8 @@ export type RelationBindingOutput = OutputDescriptor & {
 	readonly numericCandidates?: readonly CompiledColumnMetadata[];
 	readonly everyCandidateIsString?: true;
 	readonly requestedRead?: RequestedRead;
+	/** The output is a JSON list of one column's values. */
+	readonly list?: ListRead;
 };
 
 export type RelationBinding = {

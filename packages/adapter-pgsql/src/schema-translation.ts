@@ -11,11 +11,7 @@ import { generateCreateIndex } from './ddl/ddl-generator.js';
 import { createEnumSQL } from './ddl/phases/enum-types.js';
 import { formatSqlDefault, quoteIdent } from './ddl/phases/utils.js';
 import { mapColumnType } from './ddl/type-mapping.js';
-import {
-	pgDatabaseName,
-	pgPrimaryKeyName,
-	pgUniqueConstraintName,
-} from './physical-model/index.js';
+import { pgDatabaseName } from './physical-model/index.js';
 import { validateCheckExpression, validateIdentifier } from './validate.js';
 
 /** The message of what `emit` throws, or nothing. */
@@ -72,8 +68,6 @@ function columnType(column: ColumnIR, enums: readonly EnumIR[]) {
 /** What core asks PostgreSQL's adapter to translate an introspected model. */
 export const pgSchemaTranslationAnswers: SchemaTranslationAnswers = {
 	databaseName: pgDatabaseName,
-	primaryKeyName: pgPrimaryKeyName,
-	uniqueConstraintName: pgUniqueConstraintName,
 	indexRefusal: (table, index) =>
 		refusalOf(() => generateCreateIndex(table, index, undefined)),
 	columnType,

@@ -84,7 +84,6 @@ export {
 } from './dx/index.js';
 export {
 	casingChanges,
-	exportedPrimaryKey,
 	introspectionWarnings,
 	type NotExpressed,
 	notExpressedMessage,

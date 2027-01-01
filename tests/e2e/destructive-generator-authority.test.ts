@@ -4466,7 +4466,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 				}
 				await pool.query(`DROP DATABASE ${quote(otherDatabase)}`);
 			}
-			// Recorded with format 1: a change to one rendering without a format
+			// Recorded with format 1, and 2 for a CHECK: a change to one rendering without a format
 			// change fails here. Each row is planned on two databases.
 			const RECORDED_DIGESTS = {
 				'AC1/unique-include': [
@@ -4798,9 +4798,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_id_positive',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+									'19450a36be115a041f3fd57b81d99ffa74bf76a3b5a0e9838cd2a1105050647b',
 							},
 						],
 					],
@@ -4808,9 +4808,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_id_positive',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+									'19450a36be115a041f3fd57b81d99ffa74bf76a3b5a0e9838cd2a1105050647b',
 							},
 						],
 					],

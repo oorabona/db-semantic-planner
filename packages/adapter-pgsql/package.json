@@ -58,6 +58,7 @@
 		"pg-copy-streams": "catalog:"
 	},
 	"devDependencies": {
+		"@duckdb/node-api": "catalog:",
 		"@types/node": "catalog:",
 		"@types/pg": "catalog:",
 		"@types/pg-copy-streams": "catalog:",

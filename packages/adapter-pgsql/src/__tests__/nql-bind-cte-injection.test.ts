@@ -2767,6 +2767,17 @@ describe('characterisation: relation columns and bindings over local relations (
 			],
 		]);
 	});
+
+	it('leaves the SQL of a list as it is', () => {
+		expect(
+			compiled(
+				'users | select id | bind u\nu | select id, authored.amount as amount',
+			),
+		).toMatchObject({
+			sql: `WITH u AS (SELECT users.id FROM users) SELECT u.id, (SELECT COALESCE(json_agg(rc_0.amount ORDER BY CAST(rc_0.amount AS text) NULLS LAST), '[]'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS amount FROM u`,
+			parameters: [],
+		});
+	});
 });
 
 describe('a relation of a binding', () => {

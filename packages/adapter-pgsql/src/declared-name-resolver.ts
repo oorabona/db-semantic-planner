@@ -171,9 +171,25 @@ export function createDeclaredNameResolver(
 		name: string,
 	): string | undefined => {
 		const physicalTable = get({ kind: 'table', schema, name: table });
-		return physicalTable === undefined || name !== `pk_${table}`
-			? undefined
-			: pgReplacedPrimaryKeyName(physicalModel, physicalTable);
+		if (physicalTable === undefined || name !== `pk_${table}`) return undefined;
+		const replaced = pgReplacedPrimaryKeyName(physicalModel, physicalTable);
+		const isReplaced = (claim: {
+			readonly namespace: string;
+			readonly table?: string;
+			readonly physicalName: string;
+		}) =>
+			claim.namespace === 'constraint' &&
+			claim.table === physicalTable &&
+			claim.physicalName === replaced;
+		// Once mapped, the name can be the one of another constraint, which is not the key.
+		const taken =
+			physicalModel.computedNameCollisions.some(({ collision }) =>
+				isReplaced(collision),
+			) ||
+			(physicalModel.model.getTable(physicalTable)?.primaryKeyName !==
+				replaced &&
+				physicalModel.claims.some(isReplaced));
+		return taken ? undefined : replaced;
 	};
 
 	const resolver = Object.freeze({
@@ -192,17 +208,8 @@ export function createDeclaredNameResolver(
 		isPrimaryKey: (table: string, name: string) => {
 			const declared = get({ kind: 'constraint', schema, table, name });
 			const physicalTable = get({ kind: 'table', schema, name: table });
-			const replaced =
-				declared === undefined ? replacedPrimaryKey(table, name) : undefined;
 			return declared === undefined
-				? replaced !== undefined &&
-						// Once mapped, the name can be the one of a declared constraint.
-						!inventory.entries.some(
-							({ logical, physical }) =>
-								logical.kind === 'constraint' &&
-								logical.table === table &&
-								physical === replaced,
-						)
+				? replacedPrimaryKey(table, name) !== undefined
 				: physicalTable !== undefined &&
 						physicalModel.model.getTable(physicalTable)?.primaryKeyName ===
 							declared;
