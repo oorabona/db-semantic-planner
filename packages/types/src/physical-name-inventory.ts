@@ -11,7 +11,7 @@ export type LogicalNameAddress =
 			readonly name: string;
 	  }
 	| {
-			readonly kind: 'column' | 'index' | 'constraint' | 'policy';
+			readonly kind: 'column' | 'index' | 'constraint';
 			readonly schema: string;
 			readonly table: string;
 			readonly name: string;

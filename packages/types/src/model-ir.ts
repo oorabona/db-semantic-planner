@@ -415,39 +415,6 @@ export interface UniqueConstraintIR {
 }
 
 /**
- * Row-Level Security policy definition.
- *
- * Models PostgreSQL's CREATE POLICY. Other dialects (Oracle VPD, MSSQL security predicates)
- * use fundamentally different mechanisms — this interface captures the PG-style model which
- * is the most common. Adapters without RLS support skip policies via capability negotiation.
- *
- * @example
- * ```typescript
- * {
- *   name: 'tenant_isolation',
- *   command: 'ALL',
- *   roles: ['app_user'],
- *   using: "tenant_id = current_setting('app.current_tenant')::uuid",
- *   withCheck: "tenant_id = current_setting('app.current_tenant')::uuid",
- * }
- * ```
- */
-export interface PolicyIR {
-	/** Policy name (must be unique per table) */
-	readonly name: string;
-	/** SQL command the policy applies to (default: ALL) */
-	readonly command?: 'ALL' | 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE';
-	/** Database roles the policy applies to (default: PUBLIC) */
-	readonly roles?: readonly string[];
-	/** Whether the policy is permissive or restrictive (default: PERMISSIVE) */
-	readonly permissive?: boolean;
-	/** USING expression — SQL predicate for row visibility (SELECT, UPDATE, DELETE). Column names in this physical SQL use database names after `dbCasing`; identifiers inside it are not rewritten. */
-	readonly using?: string;
-	/** WITH CHECK expression — SQL predicate for new/modified rows (INSERT, UPDATE). Column names in this physical SQL use database names after `dbCasing`; identifiers inside it are not rewritten. */
-	readonly withCheck?: string;
-}
-
-/**
  * Table partition configuration (parent table only).
  * Child partition management is out of scope (DDL-PARTITION-MGMT).
  */
@@ -599,12 +566,6 @@ export interface TableIR {
 	 * omit them: a table without them is not assumed to be free of partitions.
 	 */
 	readonly catalog?: TableCatalogIR;
-
-	/** Whether Row-Level Security is enabled on this table */
-	readonly rlsEnabled?: boolean;
-
-	/** Row-Level Security policies */
-	readonly policies?: readonly PolicyIR[];
 }
 
 /** One endpoint of an authored table re-addressing declaration. */
@@ -726,7 +687,6 @@ export type SchemaUse = {
 	| { /** The column whose type is one of them. */ readonly type: string }
 	| { /** The CHECK constraint that uses them. */ readonly check: string }
 	| { /** The index that uses them. */ readonly index: string }
-	| { /** The RLS policy that uses them. */ readonly policy: string }
 );
 
 /** What a model that was read from a database still takes from its schema. */

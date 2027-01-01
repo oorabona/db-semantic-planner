@@ -803,8 +803,9 @@ The list does not have everything:
 
 A file without `boundTo` is not checked.
 
-**Policies.** Only `model` has the row-level security policies, so `model.boundTo` can list them, and `extras` and the
-file do not. dbsp refuses another schema for a policy that:
+**Policies.** A [policy](/guide/rls-policies) has its own list, `boundTo: { schema, objects }` in the policy itself, in the
+file of `dbsp introspect` and in the model of the adapter's `introspect()`. The `definition` of `getSchemaFromDb()` has no
+policies. dbsp refuses another schema for a policy that:
 
 - calls a function or reads another table of the source schema, also when you share that object on purpose;
 - uses such an object when the source schema is in the `search_path`: its SQL can then have the name without the schema;
@@ -812,10 +813,11 @@ file do not. dbsp refuses another schema for a policy that:
 - has a type or a collation of the source schema in its expression. PostgreSQL can add it to a comparison: for an enum column,
   `status = 'open'` has the type of `'open'`, and a comparison of a `varchar` column has the collation of that column.
 
-Any other policy that reads only the columns of its own row is accepted. Write the expressions of a listed policy for the new
-schema, or remove the policy from the model and create it yourself. To share the object, check that its name has the
-schema. In each case, remove the entry: `Object.assign(model, { boundTo: { ...model.boundTo, uses } })`, where `uses` is the list
-without it.
+Any other policy that reads only the columns of its own row is accepted. For a refused policy, do one of these, then remove its
+`boundTo`, which changes no SQL:
+
+- To keep the link to the source, write the schema of each listed object where the SQL leaves it out.
+- To use the objects of the new schema, write the expressions for that schema.
 
 **Warnings.** The declaration leaves out what a schema cannot express. `warnings` on the result names the indexes,
 foreign keys, CHECK constraints, defaults of foreign key columns, enums and sequences left out. Some say that
@@ -839,6 +841,8 @@ that is `NOT VALID`, and comments.
 
 `dbsp apply` leaves alone an identity that the file does not declare, except on a table with a directive such as `adopt`. See
 [What a schema file cannot declare](/guide/schema-versioning#what-a-schema-file-cannot-declare).
+
+The file of `dbsp introspect` declares row-level security and its policies, so the command has no warning about them.
 
 These warnings are about the declaration. `model` has some of these facts, such as row-level security, and the DDL of a physical
 model made from it creates them. Read the schema with a role that can read all the facts, such as the owner: the warnings do

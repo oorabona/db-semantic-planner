@@ -50,9 +50,10 @@ already exists in the transition pack.
 
 ### The managed scope is bounded by what the DSL can declare
 
-`TableIR` carries facts the DDL path can emit and the `schema()` inputs cannot express —
-`rlsEnabled` and `policies`, the table `comment`, `partition`, `logicalIdentity`,
-`pseudoColumns`. An object dbsp cannot declare is never adopted, never claimed, never proposed
+`TableIR` carries facts the DDL path can emit and the `schema()` inputs cannot express — the
+table `comment`, `partition`, `logicalIdentity`, `pseudoColumns`. Row-level security is not
+there: only the PostgreSQL adapter knows it, `withRowSecurity()` declares it, and managed plans
+refuse every change of it. An object dbsp cannot declare is never adopted, never claimed, never proposed
 for change, **and never removed or altered by a managed plan**: a mutation affecting an
 undeclarable kind is excluded from managed plans entirely, so the differ's `drop_policy` and
 `drop_comment` outputs never reach managed execution. Widening the DSL widens the managed scope

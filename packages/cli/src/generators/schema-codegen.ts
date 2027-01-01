@@ -11,7 +11,9 @@ import {
 } from '@dbsp/adapter-pgsql';
 import {
 	assertPgExportedForeignKeyNames,
+	generateCreatePolicy,
 	pgSchemaTranslationAnswers,
+	rowSecurityOf,
 	truncatePgIdentifier,
 } from '@dbsp/adapter-pgsql/internal';
 import { isRef, type ModelIR, schema, type TableIR } from '@dbsp/core';
@@ -72,6 +74,8 @@ export type SchemaCodegenDiagnosticsOptions = SchemaCodegenOptions;
 export interface SchemaCodegenResult {
 	readonly code: string;
 	readonly warnings: readonly string[];
+	/** Whether the file declares row-level security, with a function of the adapter. */
+	readonly rowSecurity: boolean;
 }
 
 /**
@@ -320,6 +324,43 @@ function emitExtras({ extras }: TranslatedSchema): string | undefined {
 	return `{\n${blocks.join(',\n')},\n}`;
 }
 
+/** The row-level security of the tables, as the second argument of withRowSecurity(). */
+function emitRowSecurity(
+	tables: readonly TableIR[],
+	casing: DbCasing,
+): string | undefined {
+	const entries = tables.flatMap((table) => {
+		const entry = rowSecurityOf(table);
+		if (entry === undefined) return [];
+		const policies = entry.policies.map(
+			(policy) => `\t\t\t${emitObject(policy)},\n`,
+		);
+		return [
+			`\t${quoteKey(schemaName(table.name, casing))}: {\n${
+				entry.enabled === false ? '\t\tenabled: false,\n' : ''
+			}\t\tpolicies: [${policies.length === 0 ? '' : `\n${policies.join('')}\t\t`}],\n\t},`,
+		];
+	});
+	return entries.length === 0 ? undefined : `{\n${entries.join('\n')}\n}`;
+}
+
+/** The policies that the DDL refuses, with the reason that it gives. */
+function policyWarnings(tables: readonly TableIR[]): string[] {
+	return tables.flatMap((table) =>
+		(rowSecurityOf(table)?.policies ?? []).flatMap((policy) => {
+			try {
+				// Only the policy is checked here: the name of its table has its own check.
+				generateCreatePolicy('t', policy, undefined);
+				return [];
+			} catch (error) {
+				return [
+					`dbsp generate ddl refuses the policy ${JSON.stringify(policy.name)} of table ${JSON.stringify(table.name)}: ${error instanceof Error ? error.message : String(error)}`,
+				];
+			}
+		}),
+	);
+}
+
 /** Refuse a name that dbCasing turns into the name of something else. */
 function dbCasingWarnings(
 	tables: readonly TableIR[],
@@ -416,7 +457,11 @@ export function generateSchemaFileWithDiagnostics(
 			...introspectionWarnings(model),
 			...translated.notExpressed.map(notExpressedMessage),
 			...casingWarnings,
-			...translated.unsaid.map(({ text }) => text),
+			...policyWarnings(tables),
+			// The file declares the row-level security of the model.
+			...translated.unsaid
+				.filter(({ inModel }) => inModel !== true)
+				.map(({ text }) => text),
 		]),
 	];
 	for (const warning of warnings) {
@@ -469,13 +514,21 @@ export function generateSchemaFileWithDiagnostics(
 		coreImports.push('ref');
 	}
 	lines.push(`import { ${coreImports.join(', ')} } from '@dbsp/core';`);
-	if (!sqlite && options.dbCasing && options.dbCasing !== 'preserve') {
-		lines.push("import { createPgAdapter } from '@dbsp/adapter-pgsql';");
-	}
+	const rowSecurity = emitRowSecurity(tables, casing);
+	const adapterImports = [
+		...(casing === 'preserve' ? [] : ['createPgAdapter']),
+		...(rowSecurity === undefined ? [] : ['withRowSecurity']),
+	];
+	if (adapterImports.length > 0)
+		lines.push(
+			`import { ${adapterImports.join(', ')} } from '@dbsp/adapter-pgsql';`,
+		);
 	lines.push('');
 
 	// Schema definition.
-	lines.push('export const dbSchema = schema({');
+	lines.push(
+		`export const dbSchema = ${rowSecurity === undefined ? '' : 'withRowSecurity('}schema({`,
+	);
 
 	// Generate each table
 	lines.push(
@@ -492,12 +545,16 @@ export function generateSchemaFileWithDiagnostics(
 			? `{\n${constraintBlocks.join(',\n\n')}\n}`
 			: undefined;
 	const extrasCode = emitExtras(translated);
-	lines.push(
+	const schemaEnd =
 		extrasCode !== undefined
-			? `}, ${constraintsCode ?? 'undefined'}, undefined, ${extrasCode});`
+			? `}, ${constraintsCode ?? 'undefined'}, undefined, ${extrasCode})`
 			: constraintsCode !== undefined
-				? `}, ${constraintsCode});`
-				: '});',
+				? `}, ${constraintsCode})`
+				: '})';
+	lines.push(
+		rowSecurity === undefined
+			? `${schemaEnd};`
+			: `${schemaEnd}, ${rowSecurity});`,
 	);
 	lines.push('');
 
@@ -537,5 +594,6 @@ export function generateSchemaFileWithDiagnostics(
 	return {
 		code: lines.join('\n'),
 		warnings,
+		rowSecurity: rowSecurity !== undefined,
 	};
 }

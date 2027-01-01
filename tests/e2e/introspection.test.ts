@@ -14,6 +14,7 @@ import {
 	createPgPhysicalModel,
 	generateDDL,
 } from '@dbsp/adapter-pgsql';
+import { rowSecurityOf } from '@dbsp/adapter-pgsql/internal';
 import {
 	createOrm,
 	schema as declareSchema,
@@ -306,7 +307,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				sequences: [...(model.sequences?.keys() ?? [])],
 				enums: [...(model.enums?.keys() ?? [])],
 				checks: employees?.checkConstraints?.map(({ name }) => name),
-				policies: employees?.policies?.map(({ name }) => name),
+				policies: employees?.rowSecurity?.policies.map(({ name }) => name),
 			}).toEqual({
 				sequences: ['Badge_seq', 'badge_seq', 'ticket_seq'],
 				enums: ['grade', 'status'],
@@ -335,7 +336,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				createPgAdapter(client, { borrowedClient: true }),
 				{ schema: 'introspection_roles' },
 			);
-			expect(model.getTable('employees')?.policies).toEqual([
+			expect(rowSecurityOf(model.getTable('employees'))?.policies).toEqual([
 				{ name: 'open_to_all', command: 'ALL' },
 				{
 					name: 'restricted',

@@ -8,6 +8,7 @@ import {
 import type { PgAdapter } from '../pgsql-adapter.js';
 import { pgIndexInventory } from '../physical-model/automatic-indexes.js';
 import { createPgPhysicalModel } from '../physical-model/index.js';
+import type { PgTableIR } from '../row-security.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import type {
 	CheckConstraintNewEnumValueError as CheckConstraintNewEnumValueErrorType,
@@ -87,7 +88,9 @@ function makeCol(name: string, overrides: Partial<ColumnIR> = {}): ColumnIR {
 	};
 }
 
-function makeTable(overrides: Partial<TableIR> & { name: string }): TableIR {
+function makeTable(
+	overrides: Partial<PgTableIR> & { name: string },
+): PgTableIR {
 	return {
 		columns: [makeCol('id')],
 		foreignKeys: [],
@@ -1593,8 +1596,15 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		it('returns a policy whose roles the schema does not declare', async () => {
 			const jobs = { name: 'jobs', indexes: [pending] };
 			const diff = await compare(
-				[[makeTable({ ...jobs, policies: [{ name: 'p' }] })]],
-				[[makeTable({ ...jobs, policies: [{ name: 'p', roles: ['app'] }] })]],
+				[[makeTable({ ...jobs, rowSecurity: { policies: [{ name: 'p' }] } })]],
+				[
+					[
+						makeTable({
+							...jobs,
+							rowSecurity: { policies: [{ name: 'p', roles: ['app'] }] },
+						}),
+					],
+				],
 			);
 			expect(diff.changes.map(({ kind }) => kind)).toEqual([
 				'policy_roles_undeclared',

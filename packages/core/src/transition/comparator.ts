@@ -34,7 +34,6 @@ import {
 	indexDelta,
 	normalizedIndex,
 } from './index-delta.js';
-import { comparablePolicy } from './policy-comparison.js';
 import type { PackRegistry } from './registry.js';
 import { stableJson } from './stable-json.js';
 
@@ -516,17 +515,6 @@ function tableForComparison(
 		pseudoColumns: table.pseudoColumns,
 		comment: table.comment,
 		partition: table.partition,
-		// Compared only when the schema declares them; the database leaves them out when off.
-		...(desiredIntentTable.rlsEnabled === undefined
-			? {}
-			: { rlsEnabled: table.rlsEnabled ?? false }),
-		...(desiredIntentTable.policies === undefined
-			? {}
-			: {
-					policies: (table.policies ?? [])
-						.map(comparablePolicy)
-						.sort((left, right) => (left.name < right.name ? -1 : 1)),
-				}),
 	};
 }
 
@@ -1481,6 +1469,11 @@ export function createComparator(registry: PackRegistry): Comparator {
 				desired,
 				currentForComparison,
 			);
+			for (const [key, table] of desired.tables) {
+				const live = currentForComparison.getTable(key);
+				if (registry.differsBeyondTableIR(table, live))
+					unsupported.push(resourceForColumn(engine, table.name));
+			}
 			if (
 				unsupported.length === 0 &&
 				stableJson(desiredComparison) === stableJson(currentComparison)

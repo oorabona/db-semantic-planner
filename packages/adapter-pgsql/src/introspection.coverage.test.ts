@@ -40,8 +40,7 @@ function createMockPool(
 	partitions: QueryResult<any> = { rows: [] },
 	extensions: QueryResult<any> = { rows: [] },
 	sequences: QueryResult<any> = { rows: [] },
-	rlsState: QueryResult<any> = { rows: [] },
-	policies: QueryResult<any> = { rows: [] },
+	rowSecurity: QueryResult<any> = { rows: [] },
 	formattedColumnTypes: QueryResult<any> = { rows: [] },
 	compositeUniques: QueryResult<any> = { rows: [] },
 	schemaUses: QueryResult<any> = { rows: [] },
@@ -60,8 +59,7 @@ function createMockPool(
 			.mockResolvedValueOnce(partitions) // partition configs (pg_partitioned_table)
 			.mockResolvedValueOnce(extensions) // extensions (pg_extension)
 			.mockResolvedValueOnce(sequences) // sequences (pg_sequences)
-			.mockResolvedValueOnce(rlsState) // RLS enabled state per table
-			.mockResolvedValueOnce(policies) // RLS policies
+			.mockResolvedValueOnce(rowSecurity) // row-level security and policies per table
 			.mockResolvedValueOnce(formattedColumnTypes) // formatted column types
 			.mockResolvedValueOnce(compositeUniques) // multi-column unique constraints
 			.mockResolvedValueOnce(schemaUses) // uses of the objects of the schema
@@ -124,7 +122,7 @@ describe('introspection — column type mapping', () => {
 				?.columns.find((column) => column.name === 'not_generated')
 				?.autoIncrement,
 		).toBeUndefined();
-		expect(pool.query).toHaveBeenCalledTimes(17);
+		expect(pool.query).toHaveBeenCalledTimes(16);
 	});
 
 	it('fails when the objects that the items use cannot be read', async () => {
@@ -2083,8 +2081,8 @@ describe('introspection — hierarchy detection', () => {
 			before.getTime(),
 		);
 		expect(model.introspectedAt.getTime()).toBeLessThanOrEqual(after.getTime());
-		// Default schema = 'public' (passed to queries); 14 catalog queries plus the logical-identity carrier probe.
-		expect(pool.query).toHaveBeenCalledTimes(17);
+		// Default schema = 'public' (passed to queries); 15 catalog queries plus the logical-identity carrier probe.
+		expect(pool.query).toHaveBeenCalledTimes(16);
 		expect(pool.query.mock.calls[0][1]).toEqual(['public']);
 	});
 

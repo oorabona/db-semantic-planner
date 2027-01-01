@@ -268,9 +268,10 @@ declared predicate `sku <> 'out  of stock'`. Changing the literal to
 comment also counts as delimiter padding.
 
 Schema generation, comparison and migration name the first unsupported table
-field. Row-level security uses PostgreSQL's `rlsEnabled` and `policies` fields.
-For SQLite, omit those fields. Use a default filter for query selection or
-one database file per tenant for isolation.
+field. SQLite has no row-level security: a schema that declares it with
+`withRowSecurity()` of `@dbsp/adapter-pgsql` is refused here. Queries do not
+refuse it, and apply no policy. Use a default filter for query selection or one
+database file per tenant for isolation.
 
 A translated `now()` uses SQLite's statement clock, so two writes in one
 transaction can receive different times. Generated clock values use six
@@ -2151,7 +2152,7 @@ try {
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
-| `rlsEnabled`, `policies`, and row-security capability | `ALTER TABLE … ENABLE ROW LEVEL SECURITY`, `CREATE POLICY`, database roles | SQLite has no server-side row policy. Give SQLite a model without these fields and use a default filter for query selection or a file per tenant for isolation | PostgreSQL-specific |
+| Row-level security, declared with `withRowSecurity()` of `@dbsp/adapter-pgsql` | `ALTER TABLE … ENABLE ROW LEVEL SECURITY`, `CREATE POLICY`, database roles | SQLite has no server-side row policy. Give SQLite a schema without it and use a default filter for query selection or a file per tenant for isolation | PostgreSQL-specific |
 | Roles, GRANT/REVOKE and session-role operators | PostgreSQL role and privilege statements | SQLite relies on application authorization and file access, with separate files where isolation is needed | PostgreSQL-specific |
 | `withSchema()`, qualified names and cross-schema defaults | PostgreSQL named schemas and search path | SQLite adapter targets `main`. ATTACH is a separate multi-file capability with cross-file atomicity and constraint rules | One database per bound adapter |
 | `withAdvisoryLock()` | `pg_advisory_*` via session or transaction scope | Serialize a writer transaction for SQLite writes. A lease spanning transactions needs its own contract | No matching native lock |

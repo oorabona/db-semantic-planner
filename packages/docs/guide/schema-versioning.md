@@ -118,7 +118,7 @@ its statements.
   PostgreSQL refuses it, and the error's hint says to use two migrations: the
   first frees the name, the second creates the new object and what uses it.
 - A policy that reads a removed column must be in the plan too. When the schema
-  does not declare `policies` for that table, dbsp does not compare them, and
+  does not declare the row-level security of that table, dbsp does not compare its policies, and
   PostgreSQL refuses the column.
 - `generateDDL({ includeDropStatements: true })` drops the tables it is about to
   create, with their partitions.

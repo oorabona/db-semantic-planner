@@ -20,6 +20,7 @@ import type {
 	RuleRef,
 	SemanticArtifactRef,
 	StepJournal,
+	TableIR,
 	TransactionalCompletionRecord,
 	TransitionCompositionFact,
 	TransitionRule,
@@ -287,6 +288,14 @@ export interface TransitionPack {
 	readonly equivalence?: EquivalenceCapability;
 	readonly capabilityDescriptors?: readonly CapabilityDescriptor[];
 	readonly comparatorNameNormalizer?: ComparatorNameNormalizer;
+	/**
+	 * Whether a live table differs from the declared one in something that
+	 * `TableIR` does not have. The difference blocks the plan.
+	 */
+	readonly differsBeyondTableIR?: (
+		declared: TableIR,
+		live: TableIR | undefined,
+	) => boolean;
 	readonly compositionFactKinds?: CompositionFactSatisfactionOwner['compositionFactKinds'];
 	readonly satisfiesCompositionFact?: CompositionFactSatisfactionOwner['satisfiesCompositionFact'];
 	readonly rulePrecedence?: readonly RulePrecedenceFact[];
@@ -491,6 +500,7 @@ export class PackRegistry {
 	>;
 	private readonly capabilityDescriptors: readonly CapabilityDescriptor[];
 	private readonly nameNormalizer: ComparatorNameNormalizer | undefined;
+	private readonly packs: readonly TransitionPack[];
 	private readonly privilegeMergers: readonly NonNullable<
 		ObservationIssuer['mergeObservationPrivileges']
 	>[];
@@ -500,6 +510,7 @@ export class PackRegistry {
 	>;
 
 	constructor(packs: readonly TransitionPack[]) {
+		this.packs = [...packs];
 		this.rules = packs.flatMap((pack) => [...pack.rules]);
 		this.operationSemantics = packs.flatMap((pack) => [
 			...pack.operationSemantics,
@@ -678,6 +689,12 @@ export class PackRegistry {
 
 	comparatorNameNormalizer(): ComparatorNameNormalizer | undefined {
 		return this.nameNormalizer;
+	}
+
+	differsBeyondTableIR(declared: TableIR, live: TableIR | undefined): boolean {
+		return this.packs.some(
+			(pack) => pack.differsBeyondTableIR?.(declared, live) === true,
+		);
 	}
 
 	resolveRule(ref: RuleRef): TransitionRule | undefined {

@@ -56,7 +56,7 @@ const { sql, params } = orm.select('users').where(eq('active', true)).dump();
 - **DDL provisioning** — build one `PgPhysicalModel` with `createPgPhysicalModel()`, then use pure model-to-model `compareSchemata()` + `generateDDL()` with 12-phase topological sort; use live `comparePgDatabaseSchema()` when provisioning from an introspected PostgreSQL database
 - **Schema migrations** — `generateMigrationSQL()` consumes the physical-model comparison with UP/DOWN sections and destructive-change safety gate
 - **Schema introspection** — Reflect live database structure back into `ModelIR`
-- **Row-Level Security** — `rlsEnabled` + `policies[]` on `TableIR`, compiled to `CREATE POLICY` DDL
+- **Row-Level Security** — `withRowSecurity(schema, entries)` declares the policies of each table, compiled to `CREATE POLICY` DDL
 - **Streaming & cursors** — `orm.select(...).stream()` and server-side cursor support
 - **Indexes** — Create/drop/list indexes including GIN, HNSW, BM25 via `orm.tables.<name>.indexes`
 - **Runtime DDL helpers** — `truncate()`, `vacuum()`, `storageSize()`, `alterColumn()`

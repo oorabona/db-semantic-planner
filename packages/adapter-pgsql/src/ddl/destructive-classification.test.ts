@@ -4,7 +4,8 @@ import type { ChangeKind } from './schema-diff.js';
 
 type FrozenClassification =
 	| ReturnType<typeof classifyGeneratedMutation>
-	| 'refuses';
+	| 'refuses'
+	| 'refuses row security';
 
 const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	Record<ChangeKind, FrozenClassification>
@@ -43,10 +44,10 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	create_sequence: 'non-destructive',
 	alter_sequence: 'non-destructive',
 	drop_sequence: 'removal',
-	enable_rls: 'refuses',
-	disable_rls: 'refuses',
-	create_policy: 'refuses',
-	drop_policy: 'refuses',
+	enable_rls: 'refuses row security',
+	disable_rls: 'refuses row security',
+	create_policy: 'refuses row security',
+	drop_policy: 'refuses row security',
 	foreign_key_not_enforced: 'refuses',
 	foreign_key_name_mismatch: 'refuses',
 	foreign_key_name_taken: 'refuses',
@@ -70,6 +71,12 @@ describe('generated mutation destructive classification', () => {
 			if (expected === 'refuses')
 				expect(() => classifyGeneratedMutation(kind)).toThrow(
 					'non-declarable changes have no execution classification',
+				);
+			else if (expected === 'refuses row security')
+				expect(() => classifyGeneratedMutation(kind)).toThrow(
+					new Error(
+						`generator planning refuses ${kind}: dbsp does not execute changes of row-level security. On a new schema, execute the SQL of generateDDL() for the same model, which dbsp generate ddl prints. On an existing one, write the change yourself, then check it with dbsp verify.`,
+					),
 				);
 			else expect(classifyGeneratedMutation(kind)).toBe(expected);
 		}

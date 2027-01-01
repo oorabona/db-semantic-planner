@@ -8,8 +8,7 @@ import type { UnsaidFact, UnsaidFactKind } from '@dbsp/types/internal';
 
 /** The facts whose absence costs a protection or data. */
 const COSTLY: readonly UnsaidFactKind[] = [
-	'rowSecurity',
-	'forcedRowSecurity',
+	'accessControl',
 	'trigger',
 	'rule',
 	'exclusion',
@@ -53,7 +52,8 @@ function inOrder(left: UnsaidFact, right: UnsaidFact): number {
 		) ||
 		compare(left.relation ?? '', right.relation ?? '') ||
 		compare(a.fact, b.fact) ||
-		compare(left.text, right.text)
+		// The adapter gives the facts of access control in their order.
+		(left.kind === 'accessControl' ? 0 : compare(left.text, right.text))
 	);
 }
 
@@ -83,28 +83,11 @@ function tableFacts(
 	table: TableIR,
 	declaredKey: readonly string[],
 	noun: string,
-	rowSecurity: boolean,
 ): UnsaidFact[] {
 	const subject = `${noun} ${JSON.stringify(table.name)}`;
 	const facts: UnsaidFact[] = [];
 	const say = (kind: UnsaidFactKind, text: string) =>
 		facts.push({ kind, relation: table.name, text: `${subject} ${text}` });
-
-	const policies = (table.policies ?? []).map(({ name }) => name);
-	const named = `${policies.length > 1 ? 'policies' : 'policy'} ${sorted(policies)}`;
-	const them = policies.length > 1 ? 'them' : 'it';
-	if (rowSecurity)
-		say(
-			'rowSecurity',
-			policies.length === 0
-				? 'has row-level security. A copy does not have it, so a role that may read the table reads every row.'
-				: `has row-level security with the ${named}. A copy does not have them, so a role that may read the table reads every row.`,
-		);
-	else if (policies.length > 0)
-		say(
-			'rowSecurity',
-			`has the ${named}, and row-level security is not enabled. A copy does not have ${them}.`,
-		);
 
 	const key = [table.primaryKey ?? []].flat();
 	if (declaredKey.length > 0 && quoted(key) !== quoted(declaredKey))
@@ -174,9 +157,7 @@ export function unsaidFacts(
 	for (const { relation, kind } of unsaid)
 		if (relation !== undefined)
 			kinds.set(relation, (kinds.get(relation) ?? new Set()).add(kind));
-	const own = new Set<string>();
 	const facts = [...tables].flatMap((table) => {
-		own.add(table.name);
 		const kind = kinds.get(table.name);
 		return tableFacts(
 			table,
@@ -186,19 +167,7 @@ export function unsaidFacts(
 				: kind?.has('foreignTable')
 					? 'Foreign table'
 					: 'Table',
-			table.rlsEnabled === true || kind?.has('rowSecurity') === true,
 		);
 	});
-	return [
-		// Row-level security and its policies are one fact.
-		...unsaid.filter(
-			({ kind, relation }) =>
-				!(
-					kind === 'rowSecurity' &&
-					relation !== undefined &&
-					own.has(relation)
-				),
-		),
-		...facts,
-	].sort(inOrder);
+	return [...unsaid, ...facts].sort(inOrder);
 }

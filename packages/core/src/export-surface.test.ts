@@ -189,8 +189,6 @@ const internalAdditions = [
 	'describeForeignKeyProblem',
 	'foreignKeyAttributeProblem',
 	'statedForeignKeyAttributes',
-	// What makes two row-level security policies the same, shared by core and the adapter (#2150).
-	'comparablePolicy',
 	// The words of a refused reference, shared by core and the adapter (#770).
 	'ambiguousQualifierMessage',
 	'elsewhereMessage',

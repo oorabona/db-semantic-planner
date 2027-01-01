@@ -1610,6 +1610,90 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 		);
 	});
 
+	describe('row-level security of a declared adoption (#2122)', () => {
+		/** An unmanaged table with one policy, and the schema file that adopts it with this predicate. */
+		async function securedTable(using: string) {
+			const { pool, schemas: names } = await fixture();
+			const schema = names[0]!;
+			await pool.query(`
+				CREATE TABLE ${quote(schema)}.orders (id integer PRIMARY KEY);
+				ALTER TABLE ${quote(schema)}.orders ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY own ON ${quote(schema)}.orders USING (id > 0)`);
+			const schemaFile = `${process.cwd()}/.unit13-${unique('adoption-policy')}.mjs`;
+			await writeFile(
+				schemaFile,
+				[
+					"import { withRowSecurity } from '@dbsp/adapter-pgsql';",
+					"import { schema } from '@dbsp/core';",
+					'export default withRowSecurity(',
+					"  schema({ orders: { id: { type: 'integer', primaryKey: true } } }, { orders: { adopt: true } }),",
+					`  { orders: { policies: [{ name: 'own', using: ${JSON.stringify(using)} }] } },`,
+					');',
+					'',
+				].join('\n'),
+				'utf8',
+			);
+			schemaFiles.push(schemaFile);
+			const apply = () =>
+				runNoArgumentApply(
+					{ db: process.env.DATABASE_URL!, schemaFile, schema, yes: true },
+					async () => true,
+					(runId, options) => runApply(runId, options, pool),
+				);
+			const events = async () =>
+				(
+					await pool.query(
+						`SELECT event_kind, coalesce(declared, observed) #> '{shape,rowSecurity}' AS entry
+						 FROM ${quote(schema)}.dbsp_ledger_event
+						 WHERE address_name = 'orders' ORDER BY event_kind DESC`,
+					)
+				).rows;
+			return { events, apply, pool, schema };
+		}
+
+		it('adopts a table with the same policy, and records its entry', async () => {
+			const { events, apply } = await securedTable('(id > 0)');
+			await expect(apply()).resolves.toMatchObject({ outcome: 'completed' });
+			const entry = { policies: [{ name: 'own', using: '(id > 0)' }] };
+			expect(await events()).toEqual([
+				{ event_kind: 'adopt-intent', entry },
+				{ event_kind: 'adopt', entry },
+			]);
+		});
+
+		it('refuses to adopt a table with another predicate', async () => {
+			const { events, apply } = await securedTable('(id > 1)');
+			await expect(apply()).resolves.toMatchObject({
+				outcome: 'adoption-refused',
+			});
+			expect(await events()).toEqual([]);
+		});
+
+		it('refuses the adoption when the predicate changes after the locks', async () => {
+			const { events, apply, pool, schema } = await securedTable('(id > 0)');
+			let reached = 0;
+			reviewedRunObserver = async (point) => {
+				if (point !== 'post-lock-integrity-before-append') return;
+				reached += 1;
+				await pool.query(
+					`ALTER POLICY own ON ${quote(schema)}.orders USING (true)`,
+				);
+			};
+			try {
+				await expect(apply()).resolves.toMatchObject({
+					outcome: 'adoption-refused',
+				});
+			} finally {
+				reviewedRunObserver = undefined;
+			}
+			expect(reached).toBe(1);
+			expect((await events()).map(({ event_kind }) => event_kind)).toEqual([
+				'refused',
+				'adopt-intent',
+			]);
+		});
+	});
+
 	describe('live foreign-key state of a declared adoption', () => {
 		const FOREIGN_KEY = 'fk_orders_customer_id';
 

@@ -10,14 +10,9 @@
  * - Destructive filtering edge cases
  */
 
-import type {
-	ColumnIR,
-	ForeignKeyIR,
-	IndexIR,
-	PolicyIR,
-	TableIR,
-} from '@dbsp/types';
+import type { ColumnIR, ForeignKeyIR, IndexIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
+import type { PgPolicy } from '../row-security.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import type { SchemaChange, SchemaDiff } from './schema-diff.js';
 
@@ -1227,7 +1222,7 @@ describe('generateMigrationSQL — error paths & edge cases', () => {
 
 describe('create_policy SQL injection prevention', () => {
 	it('rejects semicolon in USING expression', () => {
-		const policy: PolicyIR = {
+		const policy: PgPolicy = {
 			name: 'bad',
 			using: 'true; DROP TABLE users',
 		};
@@ -1243,11 +1238,11 @@ describe('create_policy SQL injection prevention', () => {
 					},
 				]),
 			),
-		).toThrow('Unsafe SQL expression in USING expression');
+		).toThrow('Unsafe SQL expression in policy USING expression');
 	});
 
 	it('rejects -- comment in USING expression', () => {
-		const policy: PolicyIR = {
+		const policy: PgPolicy = {
 			name: 'bad',
 			using: '1=1 -- ignore rest',
 		};
@@ -1263,11 +1258,11 @@ describe('create_policy SQL injection prevention', () => {
 					},
 				]),
 			),
-		).toThrow('Unsafe SQL expression in USING expression');
+		).toThrow('Unsafe SQL expression in policy USING expression');
 	});
 
 	it('rejects /* comment in WITH CHECK expression', () => {
-		const policy: PolicyIR = {
+		const policy: PgPolicy = {
 			name: 'bad',
 			withCheck: '/* injected */ true',
 		};
@@ -1283,11 +1278,11 @@ describe('create_policy SQL injection prevention', () => {
 					},
 				]),
 			),
-		).toThrow('Unsafe SQL expression in WITH CHECK expression');
+		).toThrow('Unsafe SQL expression in policy WITH CHECK expression');
 	});
 
 	it('rejects backslash in WITH CHECK expression', () => {
-		const policy: PolicyIR = {
+		const policy: PgPolicy = {
 			name: 'bad',
 			withCheck: 'owner_id = 1; DROP TABLE users',
 		};
@@ -1303,11 +1298,11 @@ describe('create_policy SQL injection prevention', () => {
 					},
 				]),
 			),
-		).toThrow('Unsafe SQL expression in WITH CHECK expression');
+		).toThrow('Unsafe SQL expression in policy WITH CHECK expression');
 	});
 
 	it('accepts safe expressions without throwing', () => {
-		const policy: PolicyIR = {
+		const policy: PgPolicy = {
 			name: 'safe',
 			using: 'owner_id = current_user_id()',
 			withCheck: 'tenant_id = get_tenant_id()',

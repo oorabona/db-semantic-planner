@@ -14,7 +14,6 @@ import type {
 	ForeignKeyIR,
 	IndexIR,
 	ModelIR,
-	PolicyIR,
 	TableIR,
 } from '@dbsp/types';
 import type { NamingPlugin } from '../naming-plugin.js';
@@ -31,6 +30,7 @@ import {
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
+import { checkedRowSecurity, type PgPolicy } from '../row-security.js';
 import { assertModelTarget } from '../schema-binding.js';
 import {
 	escapeDiagnosticText,
@@ -168,6 +168,7 @@ export function generateDDL(
 			`generateDDL cannot recreate a temporal foreign key (PERIOD): ${temporal.join(', ')}`,
 		);
 	for (const table of schema.tables.values()) {
+		checkedRowSecurity(table);
 		validateIdentifier(table.name, 'alias');
 		for (const column of table.columns)
 			validateIdentifier(column.name, 'alias');
@@ -635,11 +636,11 @@ export function canGenerateCreateIndex(
  */
 export function generateCreatePolicy(
 	tableName: string,
-	policy: PolicyIR,
+	policy: PgPolicy,
 	schemaName: string | undefined,
 ): string {
 	const qualifiedTable = qualifyTable(tableName, schemaName);
-	const policyName = quoteIdentifier(policy.name);
+	const policyName = quoteCatalogIdentifier(policy.name);
 	const ALLOWED_RLS_COMMANDS = [
 		'ALL',
 		'SELECT',

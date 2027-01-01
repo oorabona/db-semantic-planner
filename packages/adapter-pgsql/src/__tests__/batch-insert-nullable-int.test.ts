@@ -25,8 +25,6 @@ function buildModel(): ModelIR {
 		primaryKey: 'id',
 		foreignKeys: [],
 		indexes: [],
-		rlsEnabled: false,
-		policies: [],
 	} as unknown as TableIR;
 
 	const tables = new Map([['variable_uses', table]]);
@@ -71,8 +69,6 @@ function buildModelWithOriginalDbType(): ModelIR {
 		primaryKey: 'id',
 		foreignKeys: [],
 		indexes: [],
-		rlsEnabled: false,
-		policies: [],
 	} as unknown as TableIR;
 
 	const tables = new Map([['variable_uses', table]]);
@@ -214,8 +210,6 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			primaryKey: 'id',
 			foreignKeys: [],
 			indexes: [],
-			rlsEnabled: false,
-			policies: [],
 		} as unknown as TableIR;
 		const tables = new Map([['events', table]]);
 		const model = {
@@ -263,8 +257,6 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			primaryKey: 'id',
 			foreignKeys: [],
 			indexes: [],
-			rlsEnabled: false,
-			policies: [],
 		} as unknown as TableIR;
 		const tables = new Map([['flags', table]]);
 		const model = {
@@ -309,8 +301,6 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			primaryKey: 'id',
 			foreignKeys: [],
 			indexes: [],
-			rlsEnabled: false,
-			policies: [],
 		} as unknown as TableIR;
 		const adapter = createPgCompileOnlyAdapter({
 			model: buildSingleTableModel(table),
@@ -359,8 +349,6 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			primaryKey: 'id',
 			foreignKeys: [],
 			indexes: [],
-			rlsEnabled: false,
-			policies: [],
 		} as unknown as TableIR;
 		const adapter = createPgCompileOnlyAdapter({
 			model: buildSingleTableModel(table),
@@ -435,8 +423,6 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			primaryKey: 'id',
 			foreignKeys: [],
 			indexes: [],
-			rlsEnabled: false,
-			policies: [],
 		} as unknown as TableIR;
 		const adapter = createPgCompileOnlyAdapter({
 			model: buildSingleTableModel(table),
@@ -496,8 +482,6 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			primaryKey: 'id',
 			foreignKeys: [],
 			indexes: [],
-			rlsEnabled: false,
-			policies: [],
 		} as unknown as TableIR;
 		const adapter = createPgCompileOnlyAdapter({
 			model: buildSingleTableModel(table),
@@ -536,8 +520,6 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			primaryKey: 'id',
 			foreignKeys: [],
 			indexes: [],
-			rlsEnabled: false,
-			policies: [],
 		} as unknown as TableIR;
 		const adapter = createPgCompileOnlyAdapter({
 			model: buildSingleTableModel(table),

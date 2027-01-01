@@ -17,6 +17,7 @@ import { markEngineCanonicalCheck } from '../expression-provenance.js';
 import type { NamingPlugin } from '../naming-plugin.js';
 import { camelCaseNaming } from '../naming-plugin.js';
 import { createPgPhysicalModel } from '../physical-model/index.js';
+import type { PgTableIR } from '../row-security.js';
 import {
 	SequenceNameCollisionError,
 	SequenceNameMapKeyMismatchError,
@@ -1649,7 +1650,7 @@ describe('ENUM types in DDL', () => {
 			foreignKeys: [],
 			indexes: [],
 		};
-		const jobsTable: TableIR = {
+		const jobsTable: PgTableIR = {
 			name: 'jobQueue',
 			columns: [
 				{ name: 'id', type: 'integer', nullable: false },
@@ -1680,7 +1681,7 @@ describe('ENUM types in DDL', () => {
 					expression: 'CHECK ((priority >= 0))',
 				},
 			],
-			rlsEnabled: true,
+			rowSecurity: { policies: [] },
 			comment: 'Job queue',
 		};
 		const model = new ModelIRImpl(

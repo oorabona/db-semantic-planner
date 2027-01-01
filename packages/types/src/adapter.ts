@@ -43,7 +43,6 @@ import type {
 	RelationIR,
 	SchemaBinding,
 	SequenceIR,
-	TableIR,
 	UniqueConstraintIR,
 } from './model-ir.js';
 import type { OutputDescriptor } from './output-provenance.js';
@@ -807,13 +806,10 @@ export interface IntrospectionOptions {
 }
 
 /**
- * What a fact is about. The order of the warnings depends on it. `rowSecurity`
- * says that row-level security is enabled: for a table of the model, one warning
- * with its policies replaces the text of the fact.
+ * What a fact is about. The order of the warnings depends on it.
  */
 export type UnsaidFactKind =
-	| 'rowSecurity'
-	| 'forcedRowSecurity'
+	| 'accessControl'
 	| 'trigger'
 	| 'rule'
 	| 'exclusion'
@@ -841,6 +837,8 @@ export interface UnsaidFact {
 	readonly kind?: UnsaidFactKind;
 	/** The table, or the relation of another kind, that has it. */
 	readonly relation?: string;
+	/** The model has it, so only a schema that leaves the model out loses it. */
+	readonly inModel?: true;
 }
 
 /**
@@ -1425,8 +1423,7 @@ export type DDLFeature =
 	| 'indexInclude'
 	| 'partialIndex'
 	| 'expressionIndex'
-	| 'indexNullsNotDistinct'
-	| 'rowLevelSecurity';
+	| 'indexNullsNotDistinct';
 
 /** A declared schema feature that an adapter cannot support. */
 export interface UnsupportedSchemaFeature {
@@ -1486,8 +1483,6 @@ export interface DDLFeatureElementMap {
 	partialIndex: IndexIR;
 	expressionIndex: IndexIR;
 	indexNullsNotDistinct: IndexIR;
-	/** Table with rlsEnabled and/or policies (ENABLE ROW LEVEL SECURITY + CREATE POLICY) */
-	rowLevelSecurity: TableIR;
 }
 
 /**

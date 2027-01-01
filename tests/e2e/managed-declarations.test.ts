@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import {
+	type PgTableIR,
 	readPgCatalogueIdentity,
 	readTransitionJournal,
 } from '@dbsp/adapter-pgsql';
-import { admitRecordedIdentity, type ModelIR, type TableIR } from '@dbsp/core';
+import { admitRecordedIdentity, type ModelIR } from '@dbsp/core';
 import { declarationSetFromModel } from '@dbsp/core/internal';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { runApply } from '../../packages/cli/src/commands/apply.js';
@@ -31,7 +32,7 @@ function emptyModel(): ModelIR {
 	};
 }
 
-function fixtureTable(): TableIR {
+function fixtureTable(): PgTableIR {
 	return {
 		name: 'users',
 		columns: [{ name: 'id', type: 'integer', nullable: false }],
@@ -44,8 +45,9 @@ function fixtureTable(): TableIR {
 		pseudoColumns: [],
 		comment: 'out-of-band-comment',
 		partition: { strategy: 'HASH', columns: ['id'] },
-		rlsEnabled: true,
-		policies: [{ name: 'out-of-band-policy', using: 'true' }],
+		rowSecurity: {
+			policies: [{ name: 'out-of-band-policy', using: 'true' }],
+		},
 	};
 }
 

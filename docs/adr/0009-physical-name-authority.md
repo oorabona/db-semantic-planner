@@ -41,7 +41,9 @@ query compilation resolves declared names through it as well; queries still name
 logical names (#762).
 
 The model records the physical name of every table, column, index (explicit, default and automatic
-foreign-key), primary-key, foreign-key, CHECK and column-unique constraint, standalone sequence, enum and policy.
+foreign-key), primary-key, foreign-key, CHECK and column-unique constraint, standalone sequence and enum. A policy
+has no logical name: its declaration gives the name of the database, as the one of a UNIQUE constraint over several
+columns does, so the model does not map it and has no record of it.
 Derived names are composed from already-physical parts with one template each (`pk_<table>`,
 `fk_<table>_<columns>`, `idx_<table>_<columns>`), and the 63-byte rule is applied to every mapped and derived
 name. Names PostgreSQL chooses itself — the sequence behind a serial column (`<table>_<column>_seq`) and the
@@ -51,7 +53,8 @@ introspected catalog records only the names its IR carries and predicts none: th
 sequence names are whatever PostgreSQL holds, and PostgreSQL already keeps them collision-free.
 
 The model checks every claim in its PostgreSQL namespace when it is built: `pg_class` and `pg_type` (row types and
-implicit array types included) per effective schema, and columns, constraints and policies per table. A collision
+implicit array types included) per effective schema, and columns and constraints per table. Two policies with one
+name on a table are refused when the declaration is checked. A collision
 refuses the model with `PgPhysicalNameCollisionError`, naming the namespace, the physical name and both logical origins,
 unless one of the names is the predicted name of a primary key or of a column `UNIQUE`. The name that a schema declares
 for a primary key is not a prediction.

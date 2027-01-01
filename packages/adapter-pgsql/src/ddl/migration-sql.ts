@@ -16,7 +16,6 @@ import type {
 	ForeignKeyIR,
 	IndexIR,
 	ModelIR,
-	PolicyIR,
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
@@ -38,6 +37,7 @@ import {
 } from '../physical-model/index.js';
 import type { PgObservedKeyOptions } from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
+import type { PgPolicy } from '../row-security.js';
 import { sqlStringLiteral } from '../sql-string-literal.js';
 import {
 	assertString,
@@ -46,9 +46,11 @@ import {
 	validateCheckExpression,
 	validateDbTypeName,
 	validateIdentifier,
-	validateSchemaExpression,
 } from '../validate.js';
-import { assertPartitionStrategy } from './ddl-generator.js';
+import {
+	assertPartitionStrategy,
+	generateCreatePolicy,
+} from './ddl-generator.js';
 import {
 	foreignKeyClausesSQL,
 	foreignKeyDifference,
@@ -75,10 +77,8 @@ import {
 	quoteCollation,
 	quoteExtensionName,
 	quoteIdent,
-	quoteRoleName,
 	validateEnumLabel,
 } from './phases/utils.js';
-import { renderPolicyClauses } from './policy-clauses.js';
 import { escapeCanonicalSqlLiterals, writableSql } from './rendered-sql.js';
 import {
 	collectReferencedKeyRemovalConflicts,
@@ -199,83 +199,6 @@ function requiredPhysicalIndexName(
 	if (name === undefined)
 		throw new Error(`physical index name is missing for ${table}`);
 	return name;
-}
-
-/** Build a CREATE POLICY SQL statement from a PolicyIR. */
-function buildPolicySQL(
-	tableName: string,
-	policy: PolicyIR,
-	schemaName?: string,
-): string {
-	const policyName = quoteIdent(policy.name, 'alias');
-	const qt = qualifyTable(tableName, schemaName);
-	const ALLOWED_RLS_COMMANDS = [
-		'ALL',
-		'SELECT',
-		'INSERT',
-		'UPDATE',
-		'DELETE',
-	] as const;
-	// Snapshot-once: read command ONCE before typeof guard + toUpperCase so a
-	// getter-backed forged value cannot switch between the guard and the render.
-	const rawCommand = policy.command;
-	if (
-		rawCommand !== undefined &&
-		rawCommand !== null &&
-		typeof rawCommand !== 'string'
-	) {
-		throw new Error(
-			`RLS policy command must be a string, got ${typeof rawCommand}.`,
-		);
-	}
-	const rlsCommand = rawCommand ? rawCommand.toUpperCase() : 'ALL';
-	if (
-		!ALLOWED_RLS_COMMANDS.includes(
-			rlsCommand as (typeof ALLOWED_RLS_COMMANDS)[number],
-		)
-	) {
-		throw new Error(
-			`Invalid RLS policy command "${rawCommand}". ` +
-				`Must be one of: ${ALLOWED_RLS_COMMANDS.join(', ')}.`,
-		);
-	}
-	const forClause = rlsCommand !== 'ALL' ? ` FOR ${rlsCommand}` : ' FOR ALL';
-	const asClause =
-		policy.permissive === false ? ' AS RESTRICTIVE' : ' AS PERMISSIVE';
-	// M-4: role names use quoteRoleName() (allows spaces, blocks injection vectors)
-	// rather than quoteIdent() (which only allows \w$ characters).
-	const toClause =
-		policy.roles && policy.roles.length > 0
-			? ` TO ${policy.roles.map((r) => quoteRoleName(r)).join(', ')}`
-			: '';
-	// Snapshot-once: read each field EXACTLY ONCE into a local const, validate and render
-	// only that local. A getter-backed forged object could return a safe value on the
-	// first read (validation) and a malicious value on the second read (render).
-	const usingExpr = policy.using;
-	if (usingExpr !== undefined && usingExpr !== null && usingExpr !== '') {
-		if (typeof usingExpr !== 'string') {
-			throw new Error(
-				`RLS policy USING: expression must be a plain string, got ${typeof usingExpr}.`,
-			);
-		}
-		validateSchemaExpression(usingExpr, 'USING expression');
-	}
-	const withCheckExpr = policy.withCheck;
-	if (
-		withCheckExpr !== undefined &&
-		withCheckExpr !== null &&
-		withCheckExpr !== ''
-	) {
-		if (typeof withCheckExpr !== 'string') {
-			throw new Error(
-				`RLS policy WITH CHECK: expression must be a plain string, got ${typeof withCheckExpr}.`,
-			);
-		}
-		validateSchemaExpression(withCheckExpr, 'WITH CHECK expression');
-	}
-	const usingClause = usingExpr ? ` USING (${usingExpr})` : '';
-	const withCheckClause = withCheckExpr ? ` WITH CHECK (${withCheckExpr})` : '';
-	return `CREATE POLICY ${policyName} ON ${qt}${renderPolicyClauses(asClause, forClause, toClause, usingClause, withCheckClause)};`;
 }
 
 /**
@@ -433,12 +356,6 @@ function isChangeSupported(
 			return caps.supportsDDLIdentityColumns === true;
 		case 'alter_column_auto_increment':
 			return false;
-		case 'enable_rls':
-		case 'disable_rls':
-		case 'create_policy':
-		case 'drop_policy':
-		case 'policy_roles_undeclared':
-			return caps.supportsDDLRowLevelSecurity === true;
 		default:
 			return true;
 	}
@@ -1898,15 +1815,15 @@ function changeToUpSQL(
 		case 'disable_rls':
 			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DISABLE ROW LEVEL SECURITY;`;
 		case 'create_policy': {
-			const policy = change.meta?.policy as PolicyIR;
+			const policy = change.meta?.policy as PgPolicy;
 			return policy
-				? buildPolicySQL(change.table, policy, schemaName)
+				? generateCreatePolicy(change.table, policy, schemaName)
 				: undefined;
 		}
 		case 'drop_policy': {
-			const policy = change.meta?.policy as PolicyIR;
+			const policy = change.meta?.policy as PgPolicy;
 			return policy
-				? `DROP POLICY IF EXISTS ${quoteIdent(policy.name, 'alias')} ON ${qualifyTable(change.table, schemaName)};`
+				? `DROP POLICY IF EXISTS ${quoteCatalogIdentifier(policy.name)} ON ${qualifyTable(change.table, schemaName)};`
 				: undefined;
 		}
 		case 'policy_roles_undeclared':
@@ -2521,21 +2438,21 @@ function changeToDownSQL(
 			};
 
 		case 'create_policy': {
-			const policy = change.meta?.policy as PolicyIR;
+			const policy = change.meta?.policy as PgPolicy;
 			if (!policy) return { sql: undefined, destructive: true };
 			// UP may have stopped before installing the new or replacement policy.
 			return {
-				sql: `DROP POLICY IF EXISTS ${quoteIdent(policy.name, 'alias')} ON ${qualifyTable(change.table, schemaName)};`,
+				sql: `DROP POLICY IF EXISTS ${quoteCatalogIdentifier(policy.name)} ON ${qualifyTable(change.table, schemaName)};`,
 				destructive: true,
 			};
 		}
 
 		case 'drop_policy': {
 			// DOWN: recreate the policy that was dropped
-			const policy = change.meta?.policy as PolicyIR;
+			const policy = change.meta?.policy as PgPolicy;
 			if (!policy) return { sql: undefined, destructive: true };
 			return {
-				sql: buildPolicySQL(change.table, policy, schemaName),
+				sql: generateCreatePolicy(change.table, policy, schemaName),
 				// Allowlisted: re-creates the dropped RLS policy from metadata.
 				destructive: false,
 			};

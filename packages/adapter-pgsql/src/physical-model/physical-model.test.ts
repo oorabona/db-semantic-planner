@@ -11,6 +11,7 @@ import {
 	generateDownSQL,
 	generateMigrationSQL,
 } from '../index.js';
+import type { PgTableIR } from '../row-security.js';
 import {
 	createPgPhysicalModel,
 	PgPhysicalModelInputError,
@@ -18,7 +19,7 @@ import {
 } from './index.js';
 import { pgObservedConstraints } from './observed-constraints.js';
 
-function model(tables: readonly TableIR[]): ModelIR {
+function model(tables: readonly PgTableIR[]): ModelIR {
 	const tableMap = new Map(tables.map((table) => [table.name, table]));
 	return {
 		tables: tableMap,
@@ -31,7 +32,7 @@ function model(tables: readonly TableIR[]): ModelIR {
 	};
 }
 
-const orderItems: TableIR = {
+const orderItems: PgTableIR = {
 	name: 'orderItems',
 	columns: [
 		{ name: 'id', type: 'integer', nullable: false, identity: 'always' },
@@ -63,13 +64,14 @@ const orderItems: TableIR = {
 	],
 	checkConstraints: [{ name: 'positiveId', expression: 'id > 0' }],
 	comment: 'preserve this comment',
-	rlsEnabled: true,
-	policies: [
-		{
-			name: 'tenantIsolation',
-			using: "tenant_id = current_setting('app.tenant')",
-		},
-	],
+	rowSecurity: {
+		policies: [
+			{
+				name: 'tenantIsolation',
+				using: "tenant_id = current_setting('app.tenant')",
+			},
+		],
+	},
 	partition: { strategy: 'RANGE', columns: ['createdAt'] },
 };
 
@@ -544,8 +546,10 @@ describe('createPgPhysicalModel', () => {
 						checkConstraints: [
 							{ name: 'widgets_positive', expression: 'id > 0' },
 						],
-						policies: [{ name: 'widgets_read', roles: ['app_user'] }],
-					},
+						rowSecurity: {
+							policies: [{ name: 'widgets_read', roles: ['app_user'] }],
+						},
+					} satisfies PgTableIR,
 				]),
 				externalTables: new Set(['outside']),
 			},
@@ -635,11 +639,11 @@ describe('createPgPhysicalModel', () => {
 			(table.indexes[0]!.with as Record<string, string>).fillfactor = '80';
 		}).toThrow();
 		expect(() => {
-			(table.policies?.[0]?.roles as string[])[0] = 'other_user';
+			(table.rowSecurity?.policies[0]?.roles as string[])[0] = 'other_user';
 		}).toThrow();
 		expect(Object.isFrozen(table.columns[0]!.default!)).toBe(true);
 		expect(Object.isFrozen(table.indexes[0]!.with!)).toBe(true);
-		expect(Object.isFrozen(table.policies?.[0]?.roles!)).toBe(true);
+		expect(Object.isFrozen(table.rowSecurity?.policies[0]?.roles!)).toBe(true);
 	});
 
 	it('physicalizes identifiers once while retaining metadata and expression text', () => {
@@ -677,11 +681,11 @@ describe('createPgPhysicalModel', () => {
 		]);
 		expect(table.indexes[1]?.opclass).toEqual({ created_at: 'timestamp_ops' });
 		expect(table.checkConstraints?.[0]?.expression).toBe('id > 0');
-		expect(table.policies?.[0]?.using).toBe(
+		expect(table.rowSecurity?.policies[0]?.using).toBe(
 			"tenant_id = current_setting('app.tenant')",
 		);
 		expect(table.comment).toBe('preserve this comment');
-		expect(table.rlsEnabled).toBe(true);
+		expect(table.rowSecurity?.policies[0]?.name).toBe('tenantIsolation');
 		expect(
 			physical.inventory.get({
 				kind: 'constraint',
@@ -861,37 +865,6 @@ describe('createPgPhysicalModel', () => {
 				schema: 'app',
 			}).automaticIndexes.map(({ index }) => index.name),
 		).toEqual(['idx_uses_part']);
-	});
-
-	it('accepts a policy name reused by a CHECK on its table', () => {
-		const source = model([
-			{
-				name: 'audits',
-				columns: [],
-				foreignKeys: [],
-				indexes: [],
-				checkConstraints: [{ name: 'tenantGuard', expression: 'true' }],
-				policies: [{ name: 'tenantGuard' }],
-			},
-		]);
-		expect(() =>
-			createPgPhysicalModel({ mode: 'logical', model: source, schema: 'app' }),
-		).not.toThrow();
-	});
-
-	it('refuses two policies with the same name on one table', () => {
-		const source = model([
-			{
-				name: 'audits',
-				columns: [],
-				foreignKeys: [],
-				indexes: [],
-				policies: [{ name: 'tenantGuard' }, { name: 'tenantGuard' }],
-			},
-		]);
-		expect(() =>
-			createPgPhysicalModel({ mode: 'logical', model: source, schema: 'app' }),
-		).toThrow(PgPhysicalNameCollisionError);
 	});
 
 	it.each([

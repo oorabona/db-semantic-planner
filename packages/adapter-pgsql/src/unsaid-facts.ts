@@ -3,13 +3,12 @@
  */
 
 import type { UnsaidFact, UnsaidFactKind } from '@dbsp/types/internal';
+import { type PgTableIR, rowSecurityOf } from './row-security.js';
 
 /** One object that a relation of the schema has, or one thing that it is. */
 export interface RawUnsaidFact {
 	readonly fact:
 		| 'relation'
-		| 'row security'
-		| 'forced row security'
 		| 'trigger'
 		| 'rule'
 		| 'exclusion'
@@ -53,8 +52,7 @@ export const keyOptionsSql = `pg_catalog.concat_ws(', ',
 		       )`;
 
 export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
-	SELECT c.oid, c.relname::text AS name, c.relkind::text AS relkind, c.relrowsecurity,
-	       c.relforcerowsecurity, c.relpersistence, c.reloptions, c.reltoastrelid, c.relispartition
+	SELECT c.oid, c.relname::text AS name, c.relkind::text AS relkind, c.relpersistence, c.reloptions, c.reltoastrelid, c.relispartition
 	FROM pg_catalog.pg_class c
 	JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 	WHERE n.nspname = $1
@@ -70,12 +68,6 @@ export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 ), fact AS (
 	SELECT 'relation' AS fact, oid AS relid, NULL AS name, NULL AS detail, NULL::text[] AS used_by, NULL::boolean AS own_default
 	FROM relation WHERE relkind IN ('v', 'm', 'f')
-	UNION ALL
-	SELECT 'row security', oid, NULL, NULL, NULL, NULL
-	FROM relation WHERE relkind = 'p' AND relrowsecurity
-	UNION ALL
-	SELECT 'forced row security', oid, NULL, NULL, NULL, NULL
-	FROM relation WHERE relforcerowsecurity
 	UNION ALL
 	SELECT 'trigger', relation.oid, t.tgname::text, NULL, NULL, NULL
 	FROM relation
@@ -238,16 +230,6 @@ const FACTS: Readonly<
 		Texts
 	>
 > = {
-	'row security': {
-		kind: 'rowSecurity',
-		say: () =>
-			'has row-level security. A copy does not have it, so a role that may read the table reads every row.',
-	},
-	'forced row security': {
-		kind: 'forcedRowSecurity',
-		say: () =>
-			'has the option FORCE ROW LEVEL SECURITY. A copy does not have it.',
-	},
 	trigger: { kind: 'trigger', say: listed('trigger', 'triggers') },
 	rule: { kind: 'rule', say: listed('rule', 'rules') },
 	exclusion: {
@@ -325,6 +307,44 @@ function relationFact(
 		relation,
 		text: `${JSON.stringify(relation)} is ${noun}. A copy ${declared ? 'has an ordinary table' : 'does not have it'}.`,
 	};
+}
+
+/** The row-level security of each table of the model, then its option FORCE. */
+export function rowSecurityFacts(
+	tables: ReadonlyMap<string, PgTableIR>,
+	rows: readonly { readonly table_name: string; readonly forced?: boolean }[],
+): UnsaidFact[] {
+	const forced = new Set(
+		rows.flatMap((row) => (row.forced ? [row.table_name] : [])),
+	);
+	return [...tables.values()].flatMap((table) => {
+		const subject = `Table ${JSON.stringify(table.name)}`;
+		const fact = { kind: 'accessControl', relation: table.name } as const;
+		const facts: UnsaidFact[] = [];
+		const entry = rowSecurityOf(table);
+		if (entry !== undefined) {
+			const names = entry.policies.map(({ name }) => name).sort(byText);
+			const several = names.length > 1;
+			const named = `the ${several ? 'policies' : 'policy'} ${names.map((name) => JSON.stringify(name)).join(', ')}`;
+			facts.push({
+				...fact,
+				inModel: true,
+				text: `${subject} ${
+					names.length === 0
+						? 'has row-level security. A copy does not have it, so a role that may read the table reads every row.'
+						: entry.enabled === false
+							? `has ${named}, and row-level security is not enabled. A copy does not have ${several ? 'them' : 'it'}.`
+							: `has row-level security with ${named}. A copy does not have them, so a role that may read the table reads every row.`
+				}`,
+			});
+		}
+		if (forced.has(table.name))
+			facts.push({
+				...fact,
+				text: `${subject} has the option FORCE ROW LEVEL SECURITY. A copy does not have it.`,
+			});
+		return facts;
+	});
 }
 
 /** The facts of the relations that `selects` accepts, one for all the objects of a kind. */

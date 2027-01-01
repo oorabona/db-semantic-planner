@@ -241,17 +241,12 @@ function checkTableFeatures(table: TableIR): void {
 			'comment',
 			'Keep table comments in the application schema documentation.',
 		);
-	const rlsField =
-		table.rlsEnabled === true
-			? 'rlsEnabled'
-			: table.policies?.length
-				? 'policies'
-				: undefined;
-	if (rlsField)
-		reject(
-			rlsField,
-			'Row-level security is a PostgreSQL feature. Remove the field from the SQLite model. Use a default filter for query selection or one database file per tenant for isolation.',
-		);
+	for (const field of ['rlsEnabled', 'policies', 'rowSecurity'])
+		if ((table as unknown as Record<string, unknown>)[field] !== undefined)
+			reject(
+				field,
+				'SQLite has no row-level security. Remove the field from the SQLite model. Use a default filter for query selection or one database file per tenant for isolation.',
+			);
 	if (table.adopt)
 		reject(
 			'adopt',

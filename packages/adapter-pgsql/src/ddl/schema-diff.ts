@@ -9,7 +9,6 @@
 
 import {
 	assertDeclaredEnumMapIdentity,
-	comparablePolicy,
 	readForeignKeyName,
 	recordForeignKeyName,
 	validateSchemaIndexOptions,
@@ -23,7 +22,6 @@ import type {
 	ForeignKeyIR,
 	IndexIR,
 	ModelIR,
-	PolicyIR,
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
@@ -70,6 +68,7 @@ import {
 	type PgObservedKeyOptions,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
+import { rowSecurityChanges } from '../row-security.js';
 import {
 	defaultFactsOf,
 	isLiveGeneratedDefault,
@@ -96,7 +95,6 @@ import {
 	isQualifyingUniqueIndex,
 	sameColumnSet,
 } from './key-column-set.js';
-import { writableSql } from './rendered-sql.js';
 import {
 	addUniqueConstraintChange,
 	compareUniqueConstraints,
@@ -747,26 +745,7 @@ export function compareSchemata(
 					});
 				}
 			}
-			// Emit RLS enable + policies for new table (after table creation)
-			if (sup(caps?.supportsDDLRowLevelSecurity)) {
-				if (schemaTable.rlsEnabled) {
-					changes.push({
-						kind: 'enable_rls',
-						table: name,
-						destructive: false,
-						details: `Enable RLS on table "${name}"`,
-					});
-				}
-				for (const policy of schemaTable.policies ?? []) {
-					changes.push({
-						kind: 'create_policy',
-						table: name,
-						destructive: false,
-						details: `Create policy "${policy.name}" on "${name}"`,
-						meta: { policy },
-					});
-				}
-			}
+			changes.push(...rowSecurityChanges(schemaTable, undefined));
 			// Reuse the ordinary comment diff against a comment-free version of the
 			// newly-created table. Keep only the comments that CREATE TABLE would
 			// emit: a new table has no existing comment for a falsy value to drop.
@@ -854,9 +833,7 @@ export function compareSchemata(
 			compareComments(schemaTable, dbTable, changes);
 		}
 		comparePartitions(schemaTable, dbTable, changes);
-		if (sup(caps?.supportsDDLRowLevelSecurity)) {
-			comparePolicies(schemaTable, dbTable, changes);
-		}
+		changes.push(...rowSecurityChanges(schemaTable, dbTable));
 	}
 
 	// 2. Tables that exist in DB but not in schema → drop_table, unless the table
@@ -4206,128 +4183,6 @@ function compareSequences(
 				destructive: true,
 				details: `Drop sequence "${name}"`,
 				meta: { sequence: seq },
-			});
-		}
-	}
-}
-
-// ============================================================================
-// RLS Policy Comparison
-// ============================================================================
-
-/** PostgreSQL writes a backslash of a literal alone, and a declaration writes it in `E'…'`. */
-function withWritableSql(policy: PolicyIR): PolicyIR {
-	return {
-		...policy,
-		...(policy.using === undefined ? {} : { using: writableSql(policy.using) }),
-		...(policy.withCheck === undefined
-			? {}
-			: { withCheck: writableSql(policy.withCheck) }),
-	};
-}
-
-function comparePolicies(
-	schema: TableIR,
-	db: TableIR,
-	changes: SchemaChange[],
-): void {
-	// RLS and policies have no declarable managed representation.  An omitted
-	// property is therefore *not* a request to remove live access controls.
-	// Keep the two aspects independently opt-in so a future producer that can
-	// declare one of them does not accidentally start managing the other.
-	const managesRls = schema.rlsEnabled !== undefined;
-	const managesPolicies = schema.policies !== undefined;
-	if (!managesRls && !managesPolicies) return;
-	const schemaRlsEnabled = schema.rlsEnabled;
-	const dbRlsEnabled = db.rlsEnabled ?? false;
-
-	// RLS enabled state changed
-	if (managesRls && schemaRlsEnabled && !dbRlsEnabled) {
-		changes.push({
-			kind: 'enable_rls',
-			table: schema.name,
-			destructive: false,
-			details: `Enable RLS on table "${schema.name}"`,
-		});
-	} else if (managesRls && !schemaRlsEnabled && dbRlsEnabled) {
-		changes.push({
-			kind: 'disable_rls',
-			table: schema.name,
-			destructive: false,
-			details: `Disable RLS on table "${schema.name}"`,
-		});
-	}
-
-	if (!managesPolicies) return;
-	const schemaPolicies = schema.policies!;
-	const dbPolicies = (db.policies ?? []).map(withWritableSql);
-
-	const schemaMap = new Map<string, PolicyIR>(
-		schemaPolicies.map((p) => [p.name, p]),
-	);
-	const dbMap = new Map<string, PolicyIR>(dbPolicies.map((p) => [p.name, p]));
-
-	// In schema but not in DB → create
-	for (const [name, policy] of schemaMap) {
-		if (!dbMap.has(name)) {
-			changes.push({
-				kind: 'create_policy',
-				table: schema.name,
-				destructive: false,
-				details: `Create policy "${name}" on "${schema.name}"`,
-				meta: { policy },
-			});
-		} else {
-			// Policy exists in both — compare all fields; if changed → drop + recreate
-			const dbPolicy = dbMap.get(name)!;
-			// A schema without roles says nothing about them.
-			const live = comparablePolicy(dbPolicy);
-			if (!policy.roles?.length && live.roles.length > 0) {
-				const roles = `[${dbPolicy.roles!.map((role) => JSON.stringify(role)).join(', ')}]`;
-				changes.push({
-					kind: 'policy_roles_undeclared',
-					table: schema.name,
-					destructive: false,
-					details: `policy "${name}" on "${schema.name}": the database limits it to the roles ${roles}, and the schema does not declare its roles; write roles: ${roles} to keep them, or roles: ["public"] to open the policy to all roles`,
-					meta: { policy, livePolicy: dbPolicy },
-				});
-				continue;
-			}
-			const declared = comparablePolicy(withWritableSql(policy));
-			const changed =
-				declared.command !== live.command ||
-				declared.using !== live.using ||
-				declared.withCheck !== live.withCheck ||
-				declared.permissive !== live.permissive ||
-				JSON.stringify(declared.roles) !== JSON.stringify(live.roles);
-			if (changed) {
-				changes.push({
-					kind: 'drop_policy',
-					table: schema.name,
-					destructive: false,
-					details: `Drop policy "${name}" on "${schema.name}" (changed)`,
-					meta: { policy: dbPolicy },
-				});
-				changes.push({
-					kind: 'create_policy',
-					table: schema.name,
-					destructive: false,
-					details: `Create policy "${name}" on "${schema.name}"`,
-					meta: { policy },
-				});
-			}
-		}
-	}
-
-	// In DB but not in schema → drop
-	for (const [name, policy] of dbMap) {
-		if (!schemaMap.has(name)) {
-			changes.push({
-				kind: 'drop_policy',
-				table: schema.name,
-				destructive: false,
-				details: `Drop policy "${name}" on "${schema.name}"`,
-				meta: { policy },
 			});
 		}
 	}

@@ -242,6 +242,10 @@ export const introspectCommand = new Command('introspect')
 					console.log(`✅ Generated schema: ${outPath}`);
 					console.log(`   Tables: ${tableCount}`);
 					console.log(`   Relations: ${relationCount}`);
+					if (generated.rowSecurity)
+						console.log(
+							'   Row-level security: the file imports withRowSecurity() from @dbsp/adapter-pgsql, which its project must have.',
+						);
 				} finally {
 					// Close database connection
 					await pool.end();

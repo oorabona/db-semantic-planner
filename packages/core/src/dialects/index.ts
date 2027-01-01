@@ -59,7 +59,6 @@ export const POSTGRESQL_CAPABILITIES: DialectCapabilities = {
 	supportsDDLIndexNullsNotDistinct: true,
 	supportsDDLPartialIndexes: true,
 	supportsDDLExpressionIndexes: true,
-	supportsDDLRowLevelSecurity: true,
 
 	// Syntax
 	recursivePathStyle: 'array',
@@ -233,7 +232,6 @@ const FEATURE_TO_FLAG: Record<DDLFeature, string> = {
 	partialIndex: 'supportsDDLPartialIndexes',
 	expressionIndex: 'supportsDDLExpressionIndexes',
 	indexNullsNotDistinct: 'supportsDDLIndexNullsNotDistinct',
-	rowLevelSecurity: 'supportsDDLRowLevelSecurity',
 };
 
 /**
