@@ -197,17 +197,17 @@ export class ResultHydrator<TResult = unknown> {
 
 		// Build RecursiveIntent
 		let cteName = `_recursive_${relation}_${direction}`;
-		// The database can hold a table name in another casing, and cut a long name.
-		// So a name that is the start of the other, without regard to case or
-		// underscores, is taken: a short name replaces it, which nothing cuts.
+		// The database can hold a table name in another casing, and it cuts a name
+		// at 63 bytes. A short name replaces one that a table may then have.
 		const plain = (name: string) => name.replaceAll('_', '').toLowerCase();
-		const tables = [...this.model.tables.keys()].map(plain);
-		const long = plain(cteName);
-		if (tables.some((name) => name.startsWith(long) || long.startsWith(name))) {
+		const tables = new Set([...this.model.tables.keys()].map(plain));
+		for (
 			let n = 1;
-			do cteName = `_recursive_${n++}`;
-			while (tables.includes(plain(cteName)));
-		}
+			tables.has(plain(cteName)) ||
+			new TextEncoder().encode(cteName).length >= 63;
+			n++
+		)
+			cteName = `_recursive_${n}`;
 		const recursiveIntent = this.buildRecursiveIntent(
 			cteName,
 			relationMeta,
