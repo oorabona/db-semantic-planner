@@ -7,6 +7,13 @@ const BYTE_ORDER_MARK = [0xef, 0xbb, 0xbf];
 
 const encoder = new TextEncoder();
 
+const CSV_OPTIONS: ReadonlySet<string> = new Set([
+	'delimiter',
+	'quote',
+	'nullText',
+	'header',
+]);
+
 /** Whether every character is from U+0001 to U+007F, LF and CR apart. */
 function isPlainAscii(text: string): boolean {
 	for (let index = 0; index < text.length; index++) {
@@ -40,6 +47,14 @@ export function resolveCsvFormat(
 			operation,
 			'the options must be an object.',
 		);
+	}
+	for (const option of Object.keys(options ?? {})) {
+		if (!CSV_OPTIONS.has(option)) {
+			throw new InvalidOperationError(
+				operation,
+				`there is no option ${JSON.stringify(option)}. The options are ${[...CSV_OPTIONS].join(', ')}.`,
+			);
+		}
 	}
 	const {
 		delimiter = ',',
@@ -158,7 +173,8 @@ export async function readCsvHeader(
 			(name) => encoder.encode(quoted(name, format.quote)).length,
 		),
 	);
-	const columns: string[] = [];
+	const known = new Set(declared);
+	const columns = new Set<string>();
 	let cell: number[] = [];
 	let inQuotes = false;
 	let afterCr = false;
@@ -174,15 +190,15 @@ export async function readCsvHeader(
 			return refuseHeader('has a name that is not valid UTF-8.');
 		}
 		const name = cellName(text, format.quote);
-		if (name === undefined || !declared.includes(name)) {
+		if (name === undefined || !known.has(name)) {
 			return refuseHeader(
 				`has the name ${JSON.stringify(name ?? text)}, which the table does not declare.`,
 			);
 		}
-		if (columns.includes(name)) {
+		if (columns.has(name)) {
 			return refuseHeader(`has the name ${JSON.stringify(name)} twice.`);
 		}
-		columns.push(name);
+		columns.add(name);
 		cell = [];
 	};
 
@@ -197,7 +213,10 @@ export async function readCsvHeader(
 				if (byte === LF) {
 					endCell();
 					// `slice()` of a Buffer is a view, which the source may write again.
-					return { columns, rest: new Uint8Array(chunk.subarray(index + 1)) };
+					return {
+						columns: [...columns],
+						rest: new Uint8Array(chunk.subarray(index + 1)),
+					};
 				}
 				if (byte === CR) {
 					afterCr = true;
@@ -218,7 +237,7 @@ export async function readCsvHeader(
 			}
 			if (
 				!markRead &&
-				columns.length === 0 &&
+				columns.size === 0 &&
 				cell.length === BYTE_ORDER_MARK.length &&
 				BYTE_ORDER_MARK.every((value, position) => cell[position] === value)
 			) {
@@ -229,9 +248,9 @@ export async function readCsvHeader(
 	}
 	if (afterCr) refuseHeader('has a carriage return without a line feed.');
 	if (inQuotes) refuseHeader('has a name whose quote is not closed.');
-	if (columns.length === 0 && cell.length === 0) {
+	if (columns.size === 0 && cell.length === 0) {
 		refuseHeader('is missing: the source is empty.');
 	}
 	endCell();
-	return { columns, rest: new Uint8Array(0) };
+	return { columns: [...columns], rest: new Uint8Array(0) };
 }

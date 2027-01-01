@@ -240,7 +240,7 @@ Pass the same object to both methods. The call reads it once: a later change of 
 | `nullText` | empty text | characters from U+0001 to U+007F, without the `delimiter`, the `quote`, LF or CR, and not `\.` |
 | `header` | `true` | `true` or `false` |
 
-Anything else is refused before the adapter is called, a value of another type included. PostgreSQL receives exactly the characters that you give.
+Anything else is refused before the adapter is called, a value of another type and the name of an unknown option included. PostgreSQL receives exactly the characters that you give.
 
 ### What the file holds
 
@@ -291,7 +291,7 @@ An import inserts all the rows or none. The promise rejects with the first error
 |---|---|
 | a pool | on a connection of its own, until the export has been iterated to its end or the import has settled. An export has a transaction of its own. An import that you feed directly from an export needs two connections. |
 | `orm.transaction()`, nested ones included | in that transaction |
-| a client that you gave with `borrowedClient: true` | in the transaction that is open on it. With none open, an import runs as one statement, and an export needs `managedTransactions: true` to open its own: without it, the first read rejects. |
+| a client that you gave with `borrowedClient: true` | in the transaction that is open on it. With none open, one command inserts all the rows of an import (dbsp first sends a `SAVEPOINT`, to learn whether a transaction is open), and an export needs `managedTransactions: true` to open its own: without it, the first read rejects. |
 | `orm.withPinnedConnection()` or an advisory lock | refused with a message that names `transaction()`, when no transaction is open on its connection. With one open (a `transaction()` or your own `BEGIN`), it runs in it. |
 
 A `transaction()` opened from a pinned connection runs a transfer.
@@ -308,9 +308,9 @@ On a connection that you hold (a `transaction()` or a given client), a transfer 
 
 Await every transfer, and read every export to its end or leave the loop. When a scope of dbsp ends while a transfer is open on its connection, the transfer rejects, and so do the `transaction()` and the scopes of dbsp around it, even when a callback catches the error. No write of them stays. A scope is a `transaction()`, or a `withPinnedConnection()` or an advisory lock used in one. It ends when its callback returns or throws, or when its `AbortSignal` fires. An import is open until PostgreSQL has confirmed it. So an `importCsv()` that you forget to await, in a callback that then returns, loses the whole transaction. Nothing waits for the source of an import or for the reader of an export.
 
-When such a scope ends, dbsp stops the transfer on the connection. On a connection that the outermost scope took from a pool, it closes the connection. On a client that you gave, the client stays open and what dbsp opened is rolled back. This waits for the answer of PostgreSQL, and the client is not given back before it. What you did before, such as a `BEGIN` and a write, stays. When this recovery fails, the error says so.
+When such a scope ends, dbsp stops the transfer on the connection. On a connection that the outermost scope took from a pool, it closes the connection. On a client that you gave, the client stays open and what dbsp opened is rolled back. This waits for the answer of PostgreSQL, and the client is not given back before it. What you did before, such as a `BEGIN` and a write, stays. In a `withPinnedConnection()` or an advisory lock inside your own `BEGIN`, dbsp opened no transaction: the other writes of the callback stay in yours, and you commit it or roll it back. When this recovery fails, the error says so.
 
-An export that you do not read keeps its connection. On a pool, outside a transaction, that is a connection taken from the pool until you finish the loop.
+An export that you have begun to read keeps its connection until you have read it to its end or left it, also when PostgreSQL has sent all its bytes. On a pool, outside a transaction, that is a connection taken from the pool.
 
 Leaving an export early (`break`, `return()`) is not an error. The transaction stays usable with its earlier writes, and leaving can mean reading the rest of the rows first. When reading the rest fails, `return()` rejects with that error, and the transaction is as after a failed statement. On a pool, outside a `transaction()`, the connection can be closed instead.
 
@@ -326,6 +326,8 @@ After a failed transfer:
 - a `transaction()` is aborted;
 - a nested `transaction()` goes back to its savepoint;
 - the open transaction of a given client stays usable.
+
+The `statement_timeout` of PostgreSQL applies to a transfer as to any statement. The `query_timeout` of the `pg` driver does not: it would drop the command while PostgreSQL still runs it.
 
 Under `transactionTimeoutMs`, a nested transaction keeps the rule of [Transactions](./transactions.md): when the limit cannot be kept, the whole transaction is rolled back.
 
