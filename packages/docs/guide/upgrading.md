@@ -1670,6 +1670,27 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 | A column of `ascendant` or `descendant` in the `select` after a `bind`, where several hierarchies of the table share the word; with `schema()`, all of them do ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | read the first hierarchy of the schema whose column the binding selects | refused; the message lists the roles to write, for example `manager_descendants.id` in place of `descendant.id`. The key in the row changes with it, unless the column has an alias. A word that means one role still works, and so does a role that has the word for its own name | `ascendant` and `descendant`, also with a depth such as `descendant[1]`, in NQL that reads a `bind` |
 | On such a table, a relation to another table that is itself named `ascendant` or `descendant`, read in the `select` after a `bind` by a column or by `*` ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | could read the other table | refused; give the relation another name in the schema, for example `as: 'team'`, and read `team.*` | relations declared with one of these two names |
 
+### The next major release: columns the role cannot read
+
+`migratePg()` compared a table with the columns and the key members `information_schema` shows the role that runs it. It
+now compares every column and the whole primary key
+([#2161](https://github.com/oorabona/db-semantic-planner/issues/2161)). You are concerned if that role does not have the
+privileges of the owner of a declared table, and the schema leaves out a column or the key of that table, or a part of
+the key.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `migratePg()` adopting a table, when the schema leaves out a column, a key or a key member that `information_schema` does not show the role | `adopt_table`, when the schema matched what the role could see | refused `adoption-refused`, `declared adoption for <table> refuses live shape mismatch`; declare the column and the whole key | `adopt: true`, `initialize: 'adopt-existing'` |
+| `migratePg()` on a table it manages, adopted that way or not, with the same omission | `no-drift`, when the schema matched what the role could see | refused `unsupported-change`, `converge refuses change` with `drop_column`, `drop_primary_key` or `add_primary_key`; declare the column and the whole key, and the difference is gone | `migratePg(` |
+| `migratePg()` when the schema declares a column or a key that `information_schema` does not show the role | a difference, as if the table lacked it | no difference when the definition matches | |
+
+A managed partition can still leave out the primary key that it inherits from a declared table.
+
+To find what to declare, run `migratePg()` with `mode: 'check'`, as the role that migrates, on a schema that has its
+ledger. The `changes` of the refusal name the columns and the keys. A refused adoption names those of one table: correct it
+and run the check again until no refusal is left. Without `SELECT` on the whole table, write a default that is an
+expression as the refusal shows it (`abs(1)`, not `ABS(1)`).
+
 ### `@dbsp/adapter-pgsql` 14.1.1
 
 | Change | Before | Now | Find it |

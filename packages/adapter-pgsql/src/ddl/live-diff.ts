@@ -36,10 +36,7 @@ import type {
 	IntrospectionOptions,
 	SchemaScopeOptions,
 } from '../introspection.js';
-import {
-	informationSchemaModelOf,
-	pgLiveForeignKeyFacts,
-} from '../introspection.js';
+import { pgLiveForeignKeyFacts } from '../introspection.js';
 import { createPgAdapter, type PgAdapter } from '../pgsql-adapter.js';
 import {
 	observedPgIndexes,
@@ -149,12 +146,6 @@ export interface ComparePgDeclaredAdoptionSchemaInput {
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 	/** Shares one catalogue read with the other comparisons given this object. */
 	readonly catalogRead?: PgAdoptionCatalogRead;
-	/**
-	 * Compare with what information_schema shows the role: without the columns it holds
-	 * no privilege on, and with the key members key_column_usage gives of a key whose
-	 * constraint table_constraints shows.
-	 */
-	readonly informationSchemaView?: true;
 }
 
 /**
@@ -578,19 +569,13 @@ async function compareDeclaredAdoptionSchema(
 		options?: IntrospectionOptions,
 	): Promise<IntrospectedModelIR> => {
 		const shared = input.catalogRead;
-		let read: Promise<IntrospectedModelIR>;
 		if (shared === undefined)
-			read = adapter.introspect({ ...options, allColumns: true });
-		else {
-			shared.introspected ??= adapter.introspect({
-				...options,
-				allColumns: true,
-			});
-			read = shared.introspected;
-		}
-		return input.informationSchemaView === true
-			? read.then(informationSchemaModelOf)
-			: read;
+			return adapter.introspect({ ...options, allColumns: true });
+		shared.introspected ??= adapter.introspect({
+			...options,
+			allColumns: true,
+		});
+		return shared.introspected;
 	};
 	const declarationScopedAdapter = new Proxy(adapter, {
 		get(target, property, receiver) {
