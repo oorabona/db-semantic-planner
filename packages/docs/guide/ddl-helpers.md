@@ -308,7 +308,7 @@ On a connection that you hold (a `transaction()` or a given client), a transfer 
 
 Await every transfer, and read every export to its end or leave the loop. When a scope of dbsp ends while a transfer is open on its connection, the transfer rejects, and so do the `transaction()` and the scopes of dbsp around it, even when a callback catches the error. No write of them stays. A scope is a `transaction()`, or a `withPinnedConnection()` or an advisory lock used in one. It ends when its callback returns or throws, or when its `AbortSignal` fires. An import is open until PostgreSQL has confirmed it. So an `importCsv()` that you forget to await, in a callback that then returns, loses the whole transaction. Nothing waits for the source of an import or for the reader of an export.
 
-When such a scope ends, dbsp stops the transfer on the connection. On a connection that the outermost scope took from a pool, it closes the connection. On a client that you gave, the client stays open and what dbsp opened is rolled back. This waits for the answer of PostgreSQL, and the client is not given back before it. What you did before, such as a `BEGIN` and a write, stays. In a `withPinnedConnection()` or an advisory lock inside your own `BEGIN`, dbsp opened no transaction: the other writes of the callback stay in yours, and you commit it or roll it back. When this recovery fails, the error says so.
+When such a scope ends, dbsp stops the transfer on the connection. On a connection that the outermost scope took from a pool, it closes the connection. On a client that you gave, the client stays open and what dbsp opened is rolled back. This waits for the answer of PostgreSQL, and the client is not given back before it. What you did before, such as a `BEGIN` and a write, stays. In a `withPinnedConnection()` or an advisory lock inside your own `BEGIN`, dbsp opened no transaction: the other writes of the callback stay in yours, and you commit it or roll it back. When this recovery fails, the error says so: this is the case of an advisory lock taken in a `transaction()` on a client that you gave. The session still holds the lock after the rollback, and you release it.
 
 An export that you have begun to read keeps its connection until you have read it to its end or left it, also when PostgreSQL has sent all its bytes. On a pool, outside a transaction, that is a connection taken from the pool.
 
@@ -327,7 +327,9 @@ After a failed transfer:
 - a nested `transaction()` goes back to its savepoint;
 - the open transaction of a given client stays usable.
 
-The `statement_timeout` of PostgreSQL applies to a transfer as to any statement. The `query_timeout` of the `pg` driver does not: it would drop the command while PostgreSQL still runs it.
+The `statement_timeout` of PostgreSQL applies to a transfer as to any statement. The `query_timeout` of the `pg` driver does not apply to the `COPY` itself: it would drop the command while PostgreSQL still runs it. dbsp replaces it there by the longest delay that Node.js takes, about 24 days. The short commands around the `COPY`, such as `BEGIN` and `COMMIT`, keep it.
+
+A client in the `pipeline` mode of the driver is refused.
 
 Under `transactionTimeoutMs`, a nested transaction keeps the rule of [Transactions](./transactions.md): when the limit cannot be kept, the whole transaction is rolled back.
 

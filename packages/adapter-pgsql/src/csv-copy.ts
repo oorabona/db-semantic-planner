@@ -213,7 +213,7 @@ export interface CopyIn {
 	/** Say that there are no more bytes. Gives the number of inserted rows. */
 	finish(): Promise<number>;
 	/** Make PostgreSQL refuse the command. Does not wait for its answer. */
-	abandon(reason: Error): void;
+	abandon(): void;
 }
 
 /** A refusal of PostgreSQL interrupts the transfer. */
@@ -245,10 +245,21 @@ export function copyIn(
 					);
 				}),
 			),
-		abandon(reason) {
-			if (!over) stream.destroy(reason);
+		abandon() {
+			// PostgreSQL logs this text: it says nothing of the source.
+			if (!over) stream.destroy(new Error('The import was stopped'));
 		},
 	};
+}
+
+/**
+ * A failure of the source of an import. It can be an error of another database,
+ * which says nothing of the connection that the import runs on.
+ */
+export class CsvSourceFailure extends Error {
+	constructor(readonly reason: unknown) {
+		super('The source of the import failed');
+	}
 }
 
 /** Reads the source of an import, one chunk at a time. */

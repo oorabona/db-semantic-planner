@@ -7,7 +7,7 @@ const BYTE_ORDER_MARK = [0xef, 0xbb, 0xbf];
 
 const encoder = new TextEncoder();
 
-const CSV_OPTIONS: ReadonlySet<string> = new Set([
+const CSV_OPTIONS: ReadonlySet<PropertyKey> = new Set([
 	'delimiter',
 	'quote',
 	'nullText',
@@ -41,18 +41,18 @@ export function resolveCsvFormat(
 	}
 	if (
 		options !== undefined &&
-		(typeof options !== 'object' || options === null)
+		(typeof options !== 'object' || options === null || Array.isArray(options))
 	) {
 		throw new InvalidOperationError(
 			operation,
 			'the options must be an object.',
 		);
 	}
-	for (const option of Object.keys(options ?? {})) {
+	for (const option of Reflect.ownKeys(options ?? {})) {
 		if (!CSV_OPTIONS.has(option)) {
 			throw new InvalidOperationError(
 				operation,
-				`there is no option ${JSON.stringify(option)}. The options are ${[...CSV_OPTIONS].join(', ')}.`,
+				`there is no option ${JSON.stringify(String(option))}. The options are ${[...CSV_OPTIONS].map(String).join(', ')}.`,
 			);
 		}
 	}
