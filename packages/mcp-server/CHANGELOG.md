@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.32](https://github.com/oorabona/db-semantic-planner/compare/mcp-server-v2.0.31...mcp-server-v2.0.32) (2027-01-01)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 12.2.1
+    * @dbsp/types bumped to 11.2.1
+
 ## [2.0.31](https://github.com/oorabona/db-semantic-planner/compare/mcp-server-v2.0.30...mcp-server-v2.0.31) (2026-12-31)
 
 
