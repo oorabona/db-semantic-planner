@@ -170,7 +170,7 @@ a complete trigger body.
 
 ## Table Transfer (CSV)
 
-`exportCsv()` writes the rows of a table as a stream of CSV bytes. `importCsv()` inserts the rows of such a stream and returns their number. Both are on `orm.tables.<name>`, and the PostgreSQL adapter provides them. An adapter without them refuses: `exportCsv()` throws an `InvalidOperationError` that names the helper, and `importCsv()` rejects with it. The SQLite adapter does not provide them.
+`exportCsv()` writes the rows of a table as a stream of CSV bytes. `importCsv()` inserts the rows of such a stream and returns their number. Both are on `orm.tables.<name>`, and the PostgreSQL and SQLite adapters provide them, with the same options and the same file. The sections below describe PostgreSQL. [Transfers with SQLite](#transfers-with-sqlite) says what differs there. An adapter without them refuses: `exportCsv()` throws an `InvalidOperationError` that names the helper, and `importCsv()` rejects with it.
 
 What you export with some options, you import with the same options, into an empty copy of the table: you get the same rows back. That holds when the role may run `COPY FROM` on the copy, when no trigger of the copy changes the rows, and when the table:
 
@@ -412,7 +412,39 @@ PostgreSQL holds an `ACCESS SHARE` lock on the table for an export and a `ROW EX
 - **A given client.** dbsp does not see what you send on the client itself: see "While a transfer is open".
 - **Settings that an export refuses.** Where to set them: see "Settings that an export refuses".
 - **Order of the rows.** An export promises none.
-- **Other databases.** The file is for a database of the same kind. Loading it into another database is not promised.
+- **Other databases.** The file goes between PostgreSQL and SQLite for the kinds of column that [Transfers with SQLite](#transfers-with-sqlite) lists. Loading it into another database is not promised.
+
+### Transfers with SQLite
+
+The SQLite adapter writes and reads the same file, with the same options. An import inserts all the rows or none.
+
+Between SQLite and PostgreSQL, the file carries the same values for integers, `decimal`, floats, booleans, `text`, `varchar`, `uuid`, enums, `date`, `time`, `timestamp`, `timestamptz`, `json`, `jsonb` and bytes. A `json` keeps its text. A `jsonb` keeps its JSON value, and its text may be the one that PostgreSQL writes. A list is written as its JSON text and a vector as the JSON list of its numbers: only another SQLite table is promised to read them.
+
+| | PostgreSQL | SQLite |
+|---|---|---|
+| `NaN`, an infinite number or date, a date out of years 1 to 9999, an array `{a,b}` | written and read | refused by the import |
+| a float `-0` | keeps its sign | `0`, in the file and after an import. A vector keeps it. |
+| a transfer outside a transaction | on a connection of its own | on the only connection of the adapter, where other operations are refused |
+| an import fed by an export | two connections of the pool | two connections on the file, promised in `wal` mode. Otherwise, go through a file. |
+| other connections during an import | read and write | read only. In a journal mode other than `wal`, they cannot even read once the import is large. |
+| a refusal after the first row was sent, in a `transaction()` | the transaction is aborted | it stays usable with its earlier writes, unless SQLite ended it, as `RAISE(ROLLBACK)` in a trigger does |
+| a row that comes before the row that it refers to, in a `transaction()` | accepted | refused, unless you run `PRAGMA defer_foreign_keys = ON` in the transaction first |
+| several tables that agree | `repeatable read` | `transaction(..., { readOnly: true })` |
+| generated keys after an import | the sequence does not move | the rules of the table for a given key. The import does not reset a counter. |
+
+**The connection.** A transfer holds the connection of its adapter from the first read of an export, or the call of an import, until its end. Operations that came before it go first, and a `transaction()` that is already open goes on to its end. An operation that comes after it is refused at once, from every adapter on the same borrowed connection. To keep answering requests during a transfer, as a server does, open a second adapter on the same file for it.
+
+**An import on its own** runs in one transaction. It takes the writer once the header is accepted, and does not wait for it: when another connection holds it, the import is refused. It accepts its rows in any order, and its commit checks the foreign keys. In a `transaction()`, it runs in a savepoint.
+
+**Where a transfer is refused.** Both methods refuse an adapter without a connection, a callback of `migrateSqlite()` and a connection on which you ran `BEGIN` yourself. An import also refuses a read-only transaction, a connection with `query_only`, and `journal_mode = off`, where SQLite could not undo it. `withSchema()` and `withPinnedConnection()` are refused, as for any operation of this adapter.
+
+**The table.** Both methods look at the real table first. They refuse a view, a virtual table and the tables that belong to it, a table of SQLite itself, a declared column that the table lacks or generates, and two declared names of one column.
+
+**The values.** An export refuses a stored value that a typed read refuses, with the table and the column. An import applies the rules of an `insert`, and refuses a value that the column would change: a decimal in a `NUMERIC` column that SQLite would store as a float, or a `NULL` that the table replaces by a key or a default. Leave the column out of the file to get a new key or the default. A `timestamptz` without an offset is read in UTC. Neither side takes a cell of more than 536,870,888 bytes, the longest text of Node.js, counted as the file writes it.
+
+**The errors.** When an import refuses a record, its error has a property `where`, such as `importCsv notes, record 151, column id`. Records are counted after the header. When the commit is refused, `where` is `importCsv notes, at the commit`. An error of SQLite keeps its `errcode`, and an error of your source comes back unchanged. When the connection is lost before it confirms the commit, the error has `outcomeUnknown: true`: the rows can be there or not.
+
+**The rules of the table** apply as for any insert. Under `ON CONFLICT REPLACE`, a row of the file takes the place of the row that has its key. An authorizer that ignores the inserts of an import makes its count wrong. A stored text that is not valid UTF-8 is written as reads give it, with U+FFFD, and the import cannot give its bytes back.
 - **Files from other tools.** Only the forms listed under "What the file holds" are read as written there.
 
 ## Examples

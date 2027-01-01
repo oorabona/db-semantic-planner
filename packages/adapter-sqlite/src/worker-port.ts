@@ -260,17 +260,19 @@ export class SqliteWorkerPort implements SqlitePort {
 	private fail(cause: Error, startupRefused = false): void {
 		if (this.failure) return;
 		let guidance = '';
+		let outcomeUnknown = false;
 		if (!startupRefused) {
 			const issued = [...this.pending.values()];
-			if (issued.some(({ outcome }) => outcome === 'commit'))
+			if (issued.some(({ outcome }) => outcome === 'commit')) {
 				guidance = ' The commit outcome is unknown.';
-			else if (issued.some(({ outcome }) => outcome === 'statement'))
+				outcomeUnknown = true;
+			} else if (issued.some(({ outcome }) => outcome === 'statement'))
 				guidance =
 					' The outcome of the raw statement is unknown. Its effects may have persisted.';
 		}
-		this.failure = new Error(
-			`SQLite worker failed: ${cause.message}${guidance}`,
-			{ cause },
+		this.failure = Object.assign(
+			new Error(`SQLite worker failed: ${cause.message}${guidance}`, { cause }),
+			outcomeUnknown && { outcomeUnknown },
 		);
 		for (const { reject } of this.pending.values()) reject(this.failure);
 		for (const reject of this.operations) reject(this.failure);

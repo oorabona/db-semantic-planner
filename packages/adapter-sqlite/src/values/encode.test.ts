@@ -371,3 +371,18 @@ it('stores civil dates and times, and shifts instants through UTC without losing
 		'instant: expected a valid',
 	);
 });
+
+it('reads an offset with seconds', () => {
+	for (const [text, stored] of [
+		['1900-01-01 00:00:00+00:09:21', '1899-12-31T23:50:39.000000Z'],
+		['1900-01-01 00:00:00-00:09:21', '1900-01-01T00:09:21.000000Z'],
+		['1900-01-01 00:00:00', '1900-01-01T00:00:00.000000Z'],
+	])
+		expect(encode('instant', text)).toBe(stored);
+	for (const text of [
+		'1900-01-01 00:00:00+00:00:60',
+		'9999-12-31 23:00:00-02',
+		'0001-01-01 00:00:00+01',
+	])
+		expect(() => encode('instant', text)).toThrow(TypeError);
+});

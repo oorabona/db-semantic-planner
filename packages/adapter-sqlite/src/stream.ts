@@ -35,11 +35,12 @@ export function validateSqliteStreamOptions(
 	if (signal !== undefined) AbortSignal.prototype.throwIfAborted.call(signal);
 }
 
+/** Without a projection, a row is what the native stream gives for it. */
 export function streamSqliteRows<T>(
 	connection: SqliteConnection,
 	scope: SqliteScope | undefined,
 	statement: Omit<SqliteStreamRequest, 'cancellation'>,
-	projection: SqliteReadProjection,
+	projection: SqliteReadProjection | undefined,
 	lockTable: string | undefined,
 	options: AdapterTypedStreamOptions | undefined,
 ): AsyncIterableIterator<T> {
@@ -144,11 +145,14 @@ export function streamSqliteRows<T>(
 				const block = await connection.port.call('pullReadStream', size);
 				if (terminal) return;
 				if (!decode) {
-					if (!block.columns)
+					if (projection && !block.columns)
 						throw new Error(
 							'SQLite stream is missing its positional projection.',
 						);
-					decode = sqliteRowDecoder<T>(block.columns, projection);
+					decode =
+						projection && block.columns
+							? sqliteRowDecoder<T>(block.columns, projection)
+							: (row) => row as T;
 				}
 				for (const row of block.rows) {
 					if (terminal) return;

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { type SqliteCsvTarget, sqliteCsvImport } from './csv-native.js';
 import {
 	SqliteConnectionCleanupError,
 	writeDriverError,
@@ -74,6 +75,7 @@ export function hasSqliteCode(error: unknown, code: number): boolean {
 
 export class SqliteNative {
 	private readStream: ReturnType<typeof prepareNativeStream> | undefined;
+	private csvImport: ReturnType<typeof sqliteCsvImport> | undefined;
 	private readonly checkedLockTables = new Set<string>();
 	private checkedLockSchemaVersion: number | undefined;
 	private lockReadOnly = false;
@@ -99,6 +101,14 @@ export class SqliteNative {
 		this.exec(`PRAGMA ${pragma} = ${value}`);
 		if (this.getFlag(pragma) !== value)
 			throw new Error(`SQLite did not set PRAGMA ${pragma} to ${value}.`);
+	}
+
+	/** Whether SQLite keeps nothing to undo the writes of a statement or a savepoint. */
+	lacksJournal(): boolean {
+		return (
+			prepareSqliteMetadata(this.database, 'PRAGMA main.journal_mode').get()
+				?.journal_mode === 'off'
+		);
 	}
 
 	isTransaction(): boolean {
@@ -235,6 +245,30 @@ export class SqliteNative {
 		const stream = this.readStream;
 		this.readStream = undefined;
 		stream?.close();
+	}
+
+	openCsvImport(
+		target: SqliteCsvTarget,
+		names: readonly string[] | undefined,
+	): void {
+		this.csvImport = sqliteCsvImport(this.database, target, names);
+	}
+
+	writeCsvImport(bytes: Uint8Array): void {
+		this.openedCsvImport().write(bytes);
+	}
+
+	finishCsvImport(): number {
+		return this.openedCsvImport().finish();
+	}
+
+	closeCsvImport(): void {
+		this.csvImport = undefined;
+	}
+
+	private openedCsvImport() {
+		if (!this.csvImport) throw new Error('No SQLite import is open.');
+		return this.csvImport;
 	}
 
 	statement(inTransaction: boolean, request: SqliteStatement) {

@@ -1,11 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { InvalidOperationError } from '@dbsp/core';
 import type { TransactionBeginOptions, TransactionOptions } from '@dbsp/types';
 import { registerSqliteReadFunctions } from './dialect.js';
 import { directSqlitePort, type SqlitePort } from './driver.js';
 import {
 	readDriverError,
 	SqliteConnectionCleanupError,
+	withPlace,
 } from './driver-errors.js';
 import { endedTransactionMessage, SqliteNative } from './native.js';
 import type { SqliteStreamRequest } from './native-stream.js';
@@ -54,6 +56,18 @@ export interface SqliteStreamLifetime {
 	stop(reason: Error): void;
 }
 
+/** An `importCsv()`, which the connection runs in a transaction or a savepoint. */
+export interface SqliteImport<Prepared> {
+	readonly table: string;
+	/** Throw when the import was stopped. */
+	check(): void;
+	stop(reason: Error): void;
+	/** Read the source up to its rows, before the writer is taken. */
+	prepare(): Promise<Prepared>;
+	/** Insert the rows, and return their number. */
+	insert(prepared: Prepared): Promise<number>;
+}
+
 export class SqliteScope {
 	readonly queue = new Queue();
 	open = true;
@@ -62,6 +76,13 @@ export class SqliteScope {
 		readonly root: TransactionRoot,
 		readonly parent?: SqliteScope,
 	) {}
+
+	/** Whether this scope runs inside `outer`, or inside the connection itself. */
+	isInside(outer: SqliteScope | undefined): boolean {
+		let scope = this.parent;
+		while (scope && scope !== outer) scope = scope.parent;
+		return scope === outer;
+	}
 
 	hasOpenScope(): boolean {
 		for (
@@ -118,6 +139,11 @@ function transactionSettings(
 	return { readOnly, lockTimeoutMs };
 }
 
+const openStreamMessage =
+	'Finish or close the active SQLite stream before using this connection.';
+const openTransferMessage =
+	'An exportCsv() or importCsv() is open on this SQLite connection. Wait for its end, or leave the export, before another operation.';
+
 export function borrowSqliteConnection(
 	database: DatabaseSync,
 ): SqliteConnection {
@@ -158,10 +184,12 @@ export function borrowSqliteConnection(
 export class SqliteConnection {
 	private readonly queue = new Queue();
 	private readonly streams = new Map<
-		SqliteStreamLifetime,
+		Pick<SqliteStreamLifetime, 'stop'>,
 		SqliteScope | undefined
 	>();
-	private streaming = false;
+	/** The scopes of the transfers that are open, those that wait included. */
+	private readonly transfers = new Set<SqliteScope | undefined>();
+	private active: 'stream' | 'transfer' | undefined;
 	private unusable?: Error;
 	private rebuilding = false;
 	private closing?: Promise<void>;
@@ -213,11 +241,24 @@ export class SqliteConnection {
 			if (this.closing)
 				throw new Error('This SQLite adapter is closing or closed.');
 		}
-		if (this.streaming)
-			throw new Error(
-				'Finish or close the active SQLite stream before using this connection.',
-			);
+		if (this.active === 'stream') throw new Error(openStreamMessage);
+		// A transaction that a transfer waits for goes on.
+		if (
+			this.active === 'transfer' ||
+			[...this.transfers].some((transfer) => !scope?.isInside(transfer))
+		)
+			throw new Error(openTransferMessage);
 		return scope?.queue ?? this.queue;
+	}
+
+	/** Admit a transfer. What comes after it is refused until it ends. */
+	private admitTransfer(scope: SqliteScope | undefined): Queue {
+		const queue = this.admission(scope);
+		// A stream can wait for a statement, and hold the connection after it.
+		if ([...this.streams.values()].includes(scope))
+			throw new Error(openStreamMessage);
+		this.transfers.add(scope);
+		return queue;
 	}
 
 	private checkRootWaiting(): void {
@@ -293,7 +334,9 @@ export class SqliteConnection {
 		lifetime: SqliteStreamLifetime,
 	): Promise<void> {
 		const settings = transactionSettings(options, scope !== undefined);
-		const queue = this.admission(scope);
+		const queue = request.csv
+			? this.admitTransfer(scope)
+			: this.admission(scope);
 		this.streams.set(lifetime, scope);
 		const run = async (active: SqliteScope | undefined) => {
 			if (lifetime.stopped) return lifetime.finished;
@@ -344,7 +387,7 @@ export class SqliteConnection {
 					if (lifetime.stopped) return;
 					this.assertUsable();
 					lifetime.admit();
-					this.streaming = true;
+					this.active = request.csv ? 'transfer' : 'stream';
 					let transactionStarted = false;
 					try {
 						if (scope || (options === undefined && lockTable === undefined))
@@ -373,13 +416,95 @@ export class SqliteConnection {
 						)
 							throw error;
 					} finally {
-						this.streaming = false;
+						this.active = undefined;
 					}
 				}),
 			);
 		} finally {
+			if (request.csv) this.transfers.delete(scope);
 			this.streams.delete(lifetime);
 		}
+	}
+
+	/** Run an import, in its own transaction or in a savepoint of the scope. */
+	async runImport<Prepared>(
+		scope: SqliteScope | undefined,
+		transfer: SqliteImport<Prepared>,
+	): Promise<number> {
+		const queue = this.admitTransfer(scope);
+		this.streams.set(transfer, scope);
+		try {
+			return await this.port.hold(
+				queue.add(async () => {
+					this.assertUsable();
+					this.active = 'transfer';
+					try {
+						await this.checkImportPlace(scope);
+						transfer.check();
+						const prepared = await transfer.prepare();
+						if (!scope) return await this.importAlone(transfer, prepared);
+						const count = await this.savepoint(scope, () =>
+							transfer.insert(prepared),
+						);
+						transfer.check();
+						return count;
+					} finally {
+						this.active = undefined;
+					}
+				}),
+			);
+		} finally {
+			this.transfers.delete(scope);
+			this.streams.delete(transfer);
+		}
+	}
+
+	/** Refuse what the place forbids, before the source is asked for anything. */
+	private async checkImportPlace(
+		scope: SqliteScope | undefined,
+	): Promise<void> {
+		if (scope) await this.checkTransaction(scope.root);
+		else await this.port.call('checkRoot');
+		if (
+			scope?.root.readOnly ||
+			(await this.port.call('getFlag', 'query_only')) === 1
+		)
+			throw new InvalidOperationError(
+				'importCsv',
+				'the SQLite connection or transaction is read-only.',
+			);
+		if (await this.port.call('lacksJournal'))
+			throw new InvalidOperationError(
+				'importCsv',
+				'SQLite cannot undo a refused import under journal_mode = off. Use another journal mode.',
+			);
+	}
+
+	private importAlone<Prepared>(
+		transfer: SqliteImport<Prepared>,
+		prepared: Prepared,
+	): Promise<number> {
+		return this.rootTransaction(
+			{ readOnly: false, lockTimeoutMs: 0 },
+			async () => {
+				// A row can come before the one that it refers to. SQLite puts this
+				// setting off at the end of the transaction.
+				await this.port.call('exec', 'PRAGMA defer_foreign_keys = ON');
+				return transfer.insert(prepared);
+			},
+			false,
+			undefined,
+			async () => {
+				transfer.check();
+				try {
+					return await this.port.call('commit');
+				} catch (error) {
+					throw error === this.port.failure
+						? error
+						: withPlace(error, `importCsv ${transfer.table}, at the commit`);
+				}
+			},
+		);
 	}
 
 	async runStatement<T>(
@@ -666,6 +791,7 @@ export class SqliteConnection {
 		callback: (scope: SqliteScope) => Promise<T>,
 		requiresWritableHandle = false,
 		beforeBegin?: () => void,
+		commit = () => this.port.call('commit'),
 	): Promise<T> {
 		this.assertUsable();
 		await this.port.call('checkRoot');
@@ -693,7 +819,7 @@ export class SqliteConnection {
 			};
 			const result = await this.runScope(root, callback);
 			if (root.failure) throw root.failure;
-			if (!(await this.port.call('commit'))) this.ended(root);
+			if (!(await commit())) this.ended(root);
 			outcome = { result };
 		} catch (error) {
 			if (this.port.failure) throw this.port.failure;
