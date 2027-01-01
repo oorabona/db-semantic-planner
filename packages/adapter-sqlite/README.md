@@ -1004,8 +1004,10 @@ JSON include, SQLite reads the selected roots and their related records in a
 single statement. Each parent gets its own target default filter, order and
 limit. Root `first()`, `limit()`, `offset()` and pagination
 select roots. The generated schema adds an index on an ordinary foreign key
-such as `employees.departmentId`. Declare a composite index if a query also
-needs to satisfy frequent child filtering and ordering from that index.
+such as `employees.departmentId`, unless a declared key or index already starts
+with that column and has no predicate other than `departmentId IS NOT NULL`.
+Declare a composite index if a query also needs to satisfy frequent child
+filtering and ordering from that index.
 
 For a flat NQL include, `| limit employees 1` selects at most one related row
 per department. SQLite uses the declared primary key to join the selected

@@ -1,7 +1,4 @@
-import {
-	compareSchemata as compareStructure,
-	shouldEmitAutoFkIndex,
-} from '@dbsp/adapter-pgsql/internal';
+import { compareSchemata as compareStructure } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl } from '@dbsp/core';
 import {
 	enumAddDelta,
@@ -23,7 +20,12 @@ import {
 	sqliteEnumType,
 	withSqliteEnum,
 } from '../values/enum.js';
-import { generateDDL, lookupIndexBase, schemaIndexes } from './ddl.js';
+import {
+	generateDDL,
+	lookupIndexBase,
+	missingLookup,
+	schemaIndexes,
+} from './ddl.js';
 import { canonicalKeyDefault, readDefault, renderDefault } from './defaults.js';
 import {
 	primaryColumns,
@@ -632,11 +634,12 @@ function retainedLookups(
 				: [],
 		),
 	);
+	const lacksLookup = missingLookup(desired);
 	const lookups = new Set(
 		desired.foreignKeys.flatMap(({ columns: [column, ...rest] }) =>
 			column !== undefined &&
 			rest.length === 0 &&
-			!shouldEmitAutoFkIndex(desired, column) &&
+			!lacksLookup(column) &&
 			live.foreignKeys.some(
 				({ columns }) => columns.length === 1 && columns[0] === column,
 			)

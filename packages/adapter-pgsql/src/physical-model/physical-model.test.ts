@@ -771,6 +771,46 @@ describe('createPgPhysicalModel', () => {
 		]);
 	});
 
+	it.each([
+		['owner_id IS NOT NULL', undefined, []],
+		['"ownerId" IS NOT NULL', undefined, ['idx_order_items_owner_id']],
+		['owner_id IS NOT NULL', 'composite', ['idx_order_items_owner_id']],
+	] as const)(
+		'allocates beside an index WHERE %s on a %s column: %j',
+		(where, kind, expected) => {
+			const columns = orderItems.columns.map((column) => {
+				const copy = { ...column };
+				if (kind !== undefined && column.name === 'ownerId')
+					Object.defineProperty(copy, 'originalDbTypeKind', { value: kind });
+				return copy;
+			});
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: model([
+					{
+						...orderItems,
+						columns,
+						indexes: [{ name: 'ownedItems', columns: ['ownerId'], where }],
+					},
+					{
+						name: 'customerAccounts',
+						columns: [{ name: 'id', type: 'integer', nullable: false }],
+						foreignKeys: [],
+						indexes: [],
+					},
+				]),
+				schema: 'app',
+				dbCasing: 'snake_case',
+			});
+			expect(physical.automaticIndexes.map(({ index }) => index.name)).toEqual(
+				expected,
+			);
+			expect(
+				generateDDL(physical).filter((sql) => sql.includes('"owner_id")')),
+			).toHaveLength(1 + expected.length + 1);
+		},
+	);
+
 	it('accepts a policy name reused by a CHECK on its table', () => {
 		const source = model([
 			{

@@ -53,6 +53,42 @@ describe('hasDeclaredFkIndexCoverage', () => {
 				],
 			}),
 		],
+		[
+			'leading partial index on the present rows',
+			table({
+				indexes: [
+					{ columns: ['project_id', 'path'], where: 'project_id IS NOT NULL' },
+				],
+			}),
+		],
+		[
+			'unique partial index on the present rows',
+			table({
+				indexes: [
+					{
+						columns: ['project_id'],
+						unique: true,
+						where: 'project_id is not null',
+					},
+				],
+			}),
+		],
+		[
+			'partial index in the form PostgreSQL reports',
+			table({
+				indexes: [
+					{ columns: ['project_id'], where: '(project_id IS NOT NULL)' },
+				],
+			}),
+		],
+		[
+			'partial index with a quoted column',
+			table({
+				indexes: [
+					{ columns: ['project_id'], where: '"project_id" IS NOT NULL' },
+				],
+			}),
+		],
 	] as const)('covers by %s', (_reason, declared) => {
 		expect(hasDeclaredFkIndexCoverage(declared, 'project_id')).toBe(true);
 		expect(shouldEmitAutoFkIndex(declared, 'project_id')).toBe(false);
@@ -67,10 +103,66 @@ describe('hasDeclaredFkIndexCoverage', () => {
 		],
 		['gin index', { columns: ['project_id'], method: 'gin' }],
 		['hash index', { columns: ['project_id'], method: 'hash' }],
+		[
+			'non-leading index on the present rows',
+			{ columns: ['path', 'project_id'], where: 'project_id IS NOT NULL' },
+		],
+		[
+			'hash index on the present rows',
+			{
+				columns: ['project_id'],
+				method: 'hash',
+				where: 'project_id IS NOT NULL',
+			},
+		],
+		[
+			'index on the absent rows',
+			{ columns: ['project_id'], where: 'project_id IS NULL' },
+		],
+		[
+			'index on some of the present rows',
+			{
+				columns: ['project_id'],
+				where: 'project_id IS NOT NULL AND path IS NOT NULL',
+			},
+		],
+		[
+			'index on the present rows of another column',
+			{ columns: ['project_id'], where: '"Project_id" IS NOT NULL' },
+		],
 	] as const)('does not cover by %s', (_reason, index) => {
 		const declared = table({ indexes: [index satisfies IndexIR] });
 		expect(hasDeclaredFkIndexCoverage(declared, 'project_id')).toBe(false);
 		expect(shouldEmitAutoFkIndex(declared, 'project_id')).toBe(true);
+	});
+});
+
+describe('a partial index on the present rows', () => {
+	it.each([
+		['departmentId', '"departmentId" IS NOT NULL', true],
+		['departmentId', 'departmentId IS NOT NULL', false],
+		['null', '"null" IS NOT NULL', true],
+		['null', 'null IS NOT NULL', false],
+		['say"so', '"say""so" IS NOT NULL', true],
+	] as const)(
+		'reads column %s in %s as PostgreSQL does',
+		(name, where, covered) => {
+			const declared = table({
+				columns: [{ name, type: 'integer', nullable: true }],
+				indexes: [{ columns: [name], where }],
+			});
+			expect(hasDeclaredFkIndexCoverage(declared, name)).toBe(covered);
+		},
+	);
+
+	it('does not cover a composite-type column', () => {
+		const column = { name: 'project_id', type: 'unknown', nullable: true };
+		Object.defineProperty(column, 'originalDbTypeKind', { value: 'composite' });
+		const declared = table({
+			columns: [column as TableIR['columns'][number]],
+			indexes: [{ columns: ['project_id'], where: 'project_id IS NOT NULL' }],
+		});
+		expect(hasDeclaredFkIndexCoverage(declared, 'project_id')).toBe(false);
 	});
 });
 

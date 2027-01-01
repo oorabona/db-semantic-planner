@@ -2108,6 +2108,46 @@ describe('SQLite schema comparison', () => {
 		]);
 	});
 
+	it.for([
+		'departmentId IS NOT NULL',
+		'"departmentId" IS NOT NULL',
+		'departmentid is not null',
+	])(
+		'counts an index WHERE %s as the FK lookup and retains an old full one',
+		(where, test) => {
+			const database = open(test);
+			const model = schema(
+				{
+					departments: { id: { type: 'integer', primaryKey: true } },
+					employees: {
+						id: { type: 'integer', primaryKey: true },
+						departmentId: ref('departments', { nullable: true }),
+					},
+				},
+				{
+					employees: {
+						indexes: [{ name: 'present', columns: ['departmentId'], where }],
+					},
+				},
+			).model;
+			expect(
+				generateDDL(model).filter((sql) => sql.startsWith('CREATE INDEX')),
+			).toStrictEqual([
+				`CREATE INDEX "main"."present" ON "employees" ("departmentId") WHERE ${where};`,
+			]);
+			provision(database, model);
+			expect(
+				changes(compareSchemata(model, introspect(database))),
+			).toStrictEqual([]);
+			database.exec(
+				'CREATE INDEX "idx_employees_departmentId" ON employees("departmentId")',
+			);
+			expect(
+				changes(compareSchemata(model, introspect(database))),
+			).toStrictEqual([]);
+		},
+	);
+
 	it('keeps logical compound UNIQUE names distinct from SQLite autoindex identities', (test) => {
 		const database = open(test);
 		database.exec(

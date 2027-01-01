@@ -1041,7 +1041,7 @@ const columnFields = {
 	nullable: 'preserve',
 	default: 'preserve',
 	originalDbType: 'preserve',
-	originalDbTypeKind: 'omit',
+	originalDbTypeKind: 'preserve',
 	originalCompositeColumnSchema: 'omit',
 	originalPgCatalogTypeName: 'omit',
 	originalDbTypeSchema: 'preserve',
@@ -1133,14 +1133,20 @@ function physicalizeColumn(
 	map: (value: string) => string,
 ): ColumnIR {
 	const sequence = sequenceOfDefault(column.default);
-	return Object.freeze({
+	const copied: ColumnIR = {
 		...cloneRecord(column),
 		name,
 		...(sequence !== undefined && {
 			default: Object.freeze({ sequence: map(sequence) }),
 		}),
 		...(uniqueConstraintName === undefined ? {} : { uniqueConstraintName }),
-	});
+	};
+	// Not enumerable, as on the source: foreign-key index allocation reads it.
+	if (column.originalDbTypeKind !== undefined)
+		Object.defineProperty(copied, 'originalDbTypeKind', {
+			value: column.originalDbTypeKind,
+		});
+	return Object.freeze(copied);
 }
 
 function physicalizeIndex(

@@ -1,4 +1,5 @@
-import type { TableIR } from '@dbsp/types';
+import type { IndexIR, TableIR } from '@dbsp/types';
+import { isReservedKeyword } from '../validate.js';
 
 /**
  * Whether a declared key can serve lookups through a single-column foreign key.
@@ -20,12 +21,53 @@ export function hasDeclaredFkIndexCoverage(
 		return true;
 	}
 
-	return table.indexes.some(
-		(index) =>
-			index.columns[0] === fkColumn &&
-			index.where === undefined &&
-			(index.expressions === undefined || index.expressions.length === 0) &&
-			(index.method === undefined || index.method === 'btree'),
+	return table.indexes.some((index) => servesFkLookup(table, index, fkColumn));
+}
+
+/**
+ * Whether one index serves every equality lookup through a single-column
+ * foreign key, including the lookups of a delete in the referenced table.
+ *
+ * A partial index does when its predicate keeps each row whose key is present,
+ * because an equality never selects a NULL key. For a composite type, a row
+ * with one NULL field is not `IS NOT NULL` but can still match an equality, so
+ * PostgreSQL does not use the partial index.
+ */
+export function servesFkLookup(
+	table: TableIR,
+	index: IndexIR,
+	fkColumn: string,
+): boolean {
+	return (
+		index.columns[0] === fkColumn &&
+		(index.expressions === undefined || index.expressions.length === 0) &&
+		(index.method === undefined || index.method === 'btree') &&
+		(index.where === undefined ||
+			(isPresencePredicate(index.where, fkColumn) &&
+				!table.columns.some(
+					(column) =>
+						column.name === fkColumn &&
+						column.originalDbTypeKind === 'composite',
+				)))
+	);
+}
+
+/**
+ * Whether a predicate is exactly `<column> IS NOT NULL`, with at most the
+ * parentheses PostgreSQL reports around it. Any other text, even an equivalent
+ * one, is not recognized: this compares spellings and does not read SQL.
+ */
+function isPresencePredicate(where: string, column: string): boolean {
+	const text =
+		where.startsWith('(') && where.endsWith(')') ? where.slice(1, -1) : where;
+	const suffix = ' IS NOT NULL';
+	if (text.slice(-suffix.length).toUpperCase() !== suffix) return false;
+	const operand = text.slice(0, -suffix.length);
+	return (
+		operand === `"${column.replaceAll('"', '""')}"` ||
+		(operand === column &&
+			/^[a-z_][a-z0-9_]*$/.test(column) &&
+			!isReservedKeyword(column))
 	);
 }
 
