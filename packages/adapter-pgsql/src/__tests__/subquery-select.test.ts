@@ -2769,10 +2769,9 @@ describe('conditions holding or inside a query-local body resolve through core (
 		).toEqual({ error: 'outerRef() requires an enclosing query range.' });
 	});
 
-	it('AC10 cte-named-like-table and alias-trigger-priority', () => {
+	it('AC10 alias-trigger-priority', () => {
 		const db = schema({
 			users: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
-			recent: { id: { type: 'integer', primaryKey: true } },
 		});
 		const o = createOrm({
 			schema: db,
@@ -3277,11 +3276,12 @@ describe('a body on a query-local source is planned like a body on a table (#104
 		o.withCte('recent').fromUnnest({ id: [1, 2] }, { id: 'int4' });
 	const nullableUnnest = (name: string, column: string) =>
 		`WITH ${name} AS (SELECT t.${column} AS ${column} FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS ${column} WHERE CASE WHEN NOT ((CAST($1 AS int4[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest ${name}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t)`;
-	const nullablePosts = () =>
+	const nullablePicks = () =>
 		o
-			.withCte('posts')
+			.withCte('picks')
 			.fromUnnest({ authorId: [1, null] }, { authorId: 'int4' });
-	const leaf = () => inSubquery('id', subquery('posts').select('authorId'));
+	const leaf = (from = 'picks') =>
+		inSubquery('id', subquery(from).select('authorId'));
 	const localBody = (q: Record<string, unknown>) =>
 		new SubqueryExpression({
 			type: 'select',
@@ -3317,30 +3317,31 @@ describe('a body on a query-local source is planned like a body on a table (#104
 			'AC6 in-rewrite: local root (D1)',
 			() =>
 				o
-					.withCte('users')
+					.withCte('people')
 					.fromUnnest({ id: [1, null] }, { id: 'int4' })
 					.query(
-						o
-							.select('posts')
-							.columns([
-								subquery('users').where(not(leaf())).count().asExpr('n'),
-							]),
+						o.select('posts').columns([
+							subquery('people')
+								.where(not(leaf('posts')))
+								.count()
+								.asExpr('n'),
+						]),
 					)
 					.dump(),
 			{
-				sql: `${nullableUnnest('users', 'id')} SELECT (SELECT count(*) FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))) AS n FROM posts`,
+				sql: `${nullableUnnest('people', 'id')} SELECT (SELECT count(*) FROM people WHERE NOT (people.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))) AS n FROM posts`,
 				params: [[1, null]],
 			},
 		],
 		[
 			'AC6 in-rewrite: local IN body below a local body (F4)',
 			() =>
-				nullablePosts()
+				nullablePicks()
 					.query(
 						o.select('users').columns([
 							new SubqueryExpression({
 								type: 'select',
-								from: 'posts',
+								from: 'picks',
 								select: {
 									type: 'expressions',
 									columns: [
@@ -3365,51 +3366,51 @@ describe('a body on a query-local source is planned like a body on a table (#104
 					)
 					.dump(),
 			{
-				sql: `${nullableUnnest('posts', '"authorId"')} SELECT (SELECT (SELECT count(*) FROM users AS users_1 WHERE NOT (users_1.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))) AS k FROM posts LIMIT 1) AS v FROM users`,
+				sql: `${nullableUnnest('picks', '"authorId"')} SELECT (SELECT (SELECT count(*) FROM users AS users_1 WHERE NOT (users_1.id = ANY (SELECT picks_subq_0."authorId" FROM picks AS picks_subq_0))) AS k FROM picks LIMIT 1) AS v FROM users`,
 				params: [[1, null]],
 			},
 		],
 		[
 			'AC6 in-rewrite: root query (S1)',
 			() =>
-				nullablePosts()
+				nullablePicks()
 					.query(o.select('users').where(not(leaf())))
 					.dump(),
 			{
-				sql: `${nullableUnnest('posts', '"authorId"')} SELECT users.* FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))`,
+				sql: `${nullableUnnest('picks', '"authorId"')} SELECT users.* FROM users WHERE NOT (users.id = ANY (SELECT picks_subq_0."authorId" FROM picks AS picks_subq_0))`,
 				params: [[1, null]],
 			},
 		],
 		[
 			'AC6 in-rewrite: NQL root (S4)',
 			() =>
-				o.nql`users | select id as authorId | bind posts
-users | where not (id in (posts | select authorId)) | select id`.dump() as {
+				o.nql`users | select id as authorId | bind picks
+users | where not (id in (picks | select authorId)) | select id`.dump() as {
 					sql: string;
 					params: readonly unknown[];
 				},
 			{
-				sql: 'WITH posts AS (SELECT users.id AS "authorId" FROM users) SELECT users.id FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))',
+				sql: 'WITH picks AS (SELECT users.id AS "authorId" FROM users) SELECT users.id FROM users WHERE NOT (users.id = ANY (SELECT picks_subq_0."authorId" FROM picks AS picks_subq_0))',
 				params: [],
 			},
 		],
 		[
 			'AC6 in-rewrite-flag: not:true leaf (Q1)',
 			() =>
-				nullablePosts()
+				nullablePicks()
 					.query(
 						o.select('users').where({ ...leaf(), not: true } as WhereIntent),
 					)
 					.dump(),
 			{
-				sql: `${nullableUnnest('posts', '"authorId"')} SELECT users.* FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))`,
+				sql: `${nullableUnnest('picks', '"authorId"')} SELECT users.* FROM users WHERE NOT (users.id = ANY (SELECT picks_subq_0."authorId" FROM picks AS picks_subq_0))`,
 				params: [[1, null]],
 			},
 		],
 		[
 			'AC6 in-rewrite-flag: not(not:true leaf) (Q2)',
 			() =>
-				nullablePosts()
+				nullablePicks()
 					.query(
 						o
 							.select('users')
@@ -3417,7 +3418,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: `${nullableUnnest('posts', '"authorId"')} SELECT users.* FROM users WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId")))`,
+				sql: `${nullableUnnest('picks', '"authorId"')} SELECT users.* FROM users WHERE NOT (NOT (users.id = ANY (SELECT picks_subq_0."authorId" FROM picks AS picks_subq_0)))`,
 				params: [[1, null]],
 			},
 		],
@@ -3880,39 +3881,6 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 			{
 				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT count(*) FROM recent) AS n FROM t1.posts',
 				params: [[1]],
-			},
-		],
-		[
-			'AC7 shadow CTE (S1)',
-			() =>
-				of
-					.withCte('posts')
-					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.query(
-						of
-							.select('users')
-							.columns([
-								'id',
-								subquery('posts').where(gt('id', 0)).count().asExpr('n'),
-							]),
-					)
-					.dump(),
-			{
-				sql: 'WITH posts AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT count(*) FROM posts WHERE posts.id > $2) AS n FROM users',
-				params: [[1], 0],
-			},
-		],
-		[
-			'AC7 shadow binding (S2)',
-			() =>
-				of.nql`users | select id | bind posts
-users | select id, (posts | select count(*)) as n`.dump() as {
-					sql: string;
-					params: readonly unknown[];
-				},
-			{
-				sql: 'WITH posts AS (SELECT users.id FROM users) SELECT users.id, (SELECT count(*) FROM posts) AS n FROM users',
-				params: [],
 			},
 		],
 		[

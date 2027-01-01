@@ -3514,23 +3514,6 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 			['recursive-per-row'],
 		],
 		[
-			'A13: a visible CTE of the table name is walked',
-			() =>
-				o
-					.withSchema('hr')
-					.withCte('employees')
-					.fromUnnest(
-						{ id: [1, 2], manager_id: [null, 1] },
-						{ id: 'int4', manager_id: 'int4' },
-					)
-					.query((from: Any) =>
-						from.select('employees').columns(['id']).where(below(2)),
-					),
-			"WITH employees AS (SELECT t.id AS id, t.manager_id AS manager_id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS manager_id WHERE CASE WHEN NOT ((CAST($2 AS int4[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest employees: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t) SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS DISTINCT FROM NULL AND employees_exists_0.id = $3 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS DISTINCT FROM NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees.id AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)",
-			[[1, 2], [null, 1], 2],
-			[],
-		],
-		[
 			'A15: a condition that reads the starting row',
 			() => all(exists('allReports', { where: eq('name', outerRef('name')) })),
 			'SELECT employees.* FROM employees WHERE EXISTS (WITH RECURSIVE employees_exists_0_walk(link, key, hit) AS (SELECT employees.id, employees.id, false UNION SELECT employees_exists_0.id, employees_exists_0.id, employees_exists_0.name = employees.name FROM employees_exists_0_walk JOIN employees AS employees_exists_0 ON employees_exists_0.manager_id = employees_exists_0_walk.link WHERE employees_exists_0.id IS DISTINCT FROM NULL) SELECT 1 FROM employees_exists_0_walk WHERE employees_exists_0_walk.hit AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)',
@@ -3900,31 +3883,6 @@ describe('a condition on a recursive role reads every level (#1706)', () => {
 				),
 			'DELETE FROM employees WHERE EXISTS (SELECT 1 FROM employees AS employees_sq WHERE employees_sq.id = $1 AND EXISTS (SELECT 1 FROM (WITH RECURSIVE employees_exists_0_walk(key, link) AS (SELECT employees_exists_0.id, employees_exists_0.manager_id FROM employees AS employees_exists_0 WHERE employees_exists_0.id IS DISTINCT FROM NULL AND employees_exists_0.id = $2 UNION SELECT employees_exists_0_walk.key, employees_exists_0_step.manager_id FROM employees_exists_0_walk JOIN employees AS employees_exists_0_step ON employees_exists_0_step.id = employees_exists_0_walk.link WHERE employees_exists_0_step.id IS DISTINCT FROM NULL) SELECT employees_exists_0_walk.* FROM employees_exists_0_walk) AS employees_exists_0_walk WHERE employees_exists_0_walk.link = employees_sq.id AND employees_exists_0_walk.key IS DISTINCT FROM employees_sq.id))',
 			[1, 3],
-			[],
-		],
-		[
-			'A13: a visible CTE of the table name is walked, per row',
-			() =>
-				o
-					.withCte('employees')
-					.fromUnnest(
-						{ id: [1, 2], manager_id: [null, 1], name: ['a', 'b'] },
-						{ id: 'int4', manager_id: 'int4', name: 'text' },
-					)
-					.query((from: Any) =>
-						from
-							.select('employees')
-							.columns(['id'])
-							.where(
-								exists('allReports', { where: eq('name', outerRef('name')) }),
-							),
-					),
-			"WITH employees AS (SELECT t.id AS id, t.manager_id AS manager_id, t.name AS name FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS manager_id, pg_catalog.unnest(CAST($3 AS text[])) AS name WHERE CASE WHEN NOT ((CAST($2 AS int4[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest employees: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t) SELECT employees.id FROM employees WHERE EXISTS (WITH RECURSIVE employees_exists_0_walk(link, key, hit) AS ((SELECT employees_exists_0.id, employees_exists_0.id, false FROM employees AS employees_exists_0 WHERE false UNION ALL SELECT employees.id, employees.id, false) UNION SELECT employees_exists_0.id, employees_exists_0.id, employees_exists_0.name = employees.name FROM employees_exists_0_walk JOIN employees AS employees_exists_0 ON employees_exists_0.manager_id = employees_exists_0_walk.link WHERE employees_exists_0.id IS DISTINCT FROM NULL) SELECT 1 FROM employees_exists_0_walk WHERE employees_exists_0_walk.hit AND employees_exists_0_walk.key IS DISTINCT FROM employees.id)",
-			[
-				[1, 2],
-				[null, 1],
-				['a', 'b'],
-			],
 			[],
 		],
 		[
@@ -4402,58 +4360,6 @@ x | where id in (employees | where some(allReports, id = 3) | select id) | selec
 				.dump()
 				.plan.decisions.map((d: Any) => [d.id, d.choice]),
 		).toEqual([['filterstrategy-001', 'exists']]);
-	});
-
-	it.each([
-		['the key, pairs', ['manager_id', 'name'], eq('name', 'x'), 'id'],
-		[
-			'the key, per row',
-			['manager_id', 'name'],
-			eq('name', outerRef('name')),
-			'id',
-		],
-		['the link', ['id', 'name'], eq('name', 'x'), 'manager_id'],
-		['the link, without a condition', ['id'], undefined, 'manager_id'],
-	] as [string, string[], Any, string][])(
-		'A13: going up, a CTE that lacks a column is refused by the name of the role: %s',
-		(_name, columns, where, missing) => {
-			const types = { id: 'int4', manager_id: 'int4', name: 'text' } as Any;
-			expect(() =>
-				o
-					.withCte('employees')
-					.fromUnnest(
-						Object.fromEntries(columns.map((name) => [name, [null]])),
-						Object.fromEntries(columns.map((name) => [name, types[name]])),
-					)
-					.query((from: Any) =>
-						from
-							.select('employees')
-							.columns([columns[0]])
-							.where(exists('chain', where && { where })),
-					)
-					.dump(),
-			).toThrow(
-				new Error(
-					`Relation 'chain' target 'employees' resolves to the CTE 'employees', which does not project '${missing}' (join key). Available: ${columns.join(', ')}`,
-				),
-			);
-		},
-	);
-
-	it('A13: a CTE that lacks the link column is refused going down', () => {
-		expect(() =>
-			o
-				.withCte('employees')
-				.fromUnnest({ id: [1, 2] }, { id: 'int4' })
-				.query((from: Any) =>
-					from.select('employees').columns(['id']).where(below(2)),
-				)
-				.dump(),
-		).toThrow(
-			new Error(
-				"Relation 'allReports' target 'employees' resolves to the CTE 'employees', which does not project 'manager_id' (join key). Available: id",
-			),
-		);
 	});
 
 	it('names generated for a long table stay distinct in 63 bytes', () => {

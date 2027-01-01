@@ -57,6 +57,7 @@ import {
 	wSum,
 } from '@dbsp/core';
 import type { QueryIntent } from '@dbsp/types';
+import { issueValue, NQL_QUERY_NAMES } from '@dbsp/types/internal';
 import { getLoadablePath } from 'sqlite-vec';
 import { expect, test, vi } from 'vitest';
 import {
@@ -4471,7 +4472,6 @@ test('validates composed rank names, output shapes and owners before preparing S
 	const adapter = createSqliteAdapter(database);
 	const definition = schema({
 		nodes: { id: 'integer', parent: 'integer' },
-		walk: { id: 'integer' },
 	});
 	const orm = createOrm({ schema: definition, adapter });
 	const foreign = createOrm({
@@ -4707,7 +4707,6 @@ test('refuses unsupported authored recursive arms before preparing SQL', async (
 	const adapter = createSqliteAdapter(database);
 	const definition = schema({
 		nodes: { id: 'integer', parent: 'integer', label: 'text' },
-		walk: { id: 'integer' },
 	});
 	const orm = createOrm({ schema: definition, adapter });
 	const from = () => orm.select('nodes');
@@ -4762,13 +4761,6 @@ test('refuses unsupported authored recursive arms before preparing SQL', async (
 			'Read the recursive binding on the preserved side of a LEFT JOIN',
 		],
 		[
-			orm.recursive('walk', {
-				base,
-				step: step.columns([subquery('walk').select('id').asExpr('id')]),
-			}),
-			'Read the recursive binding only at the top level of the step',
-		],
-		[
 			orm.recursive('walk', { base: base.forUpdate(), step }),
 			'Locking in a named read',
 		],
@@ -4806,6 +4798,12 @@ test('refuses unsupported authored recursive arms before preparing SQL', async (
 	const prepare = vi.spyOn(database, 'prepare');
 	for (const [walk, message] of cases)
 		await expect(walk.all()).rejects.toThrow(message);
+	expect(() =>
+		orm.recursive('walk', {
+			base,
+			step: step.columns([subquery('walk').select('id').asExpr('id')]),
+		}),
+	).toThrow('Unknown table: walk');
 	expect(prepare).not.toHaveBeenCalled();
 });
 
@@ -5891,19 +5889,19 @@ test('carries exact SQLite binding values and distinguishes empty captures from 
 		records | where code not in (absent) | select id | order by id
 	`.all(),
 	).toStrictEqual([{ id: 1 }, { id: 2 }]);
-	const namesake = orm.nql`
+	const bound = orm.nql`
 		update records set code = null where id = 1 | select code | bind nullable
-		records | where code not in (nullable | select code) | select id | order by id | bind records
+		records | where code not in (nullable | select code) | select id | order by id | bind remaining
 	`;
-	const namesakeDump = namesake.dump();
-	expect(namesakeDump.sequence?.map(({ bindName }) => bindName)).toStrictEqual([
+	const boundDump = bound.dump();
+	expect(boundDump.sequence?.map(({ bindName }) => bindName)).toStrictEqual([
 		'nullable',
-		'records',
+		'remaining',
 	]);
-	expect(namesakeDump).toMatchObject({
+	expect(boundDump).toMatchObject({
 		plan: { execution: { rootRange: { source: 'declared' } } },
 	});
-	expect(await namesake.all()).toStrictEqual([]);
+	expect(await bound.all()).toStrictEqual([]);
 });
 
 test('preserves NQL read hooks, default filters and first-result semantics', async (test) => {
@@ -6028,7 +6026,7 @@ test('preserves fixed before-query hooks and refuses binding-only shapes before 
 	expect(before).toHaveBeenCalledExactlyOnceWith(undefined, undefined);
 });
 
-test('keeps physical default filters when a read binding has the table name', async (test) => {
+test('keeps physical default filters in the statement of a read binding', async (test) => {
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
 	database.exec(`CREATE TABLE departments (id INTEGER);
@@ -6050,15 +6048,15 @@ test('keeps physical default filters when a read binding has the table name', as
 		),
 		adapter: createSqliteAdapter(database),
 	});
-	const shadowed = orm.nql`staff | select id | bind staff
-		staff | select id | order by id`;
-	expect(shadowed.dump()).toMatchObject({
-		sql: 'WITH "staff" AS (SELECT "staff"."id" FROM "main"."staff" WHERE "staff"."active" = $1) SELECT "staff"."id" FROM "staff" ORDER BY "staff"."id" ASC NULLS LAST',
+	const active = orm.nql`staff | select id | bind active_staff
+		active_staff | select id | order by id`;
+	expect(active.dump()).toMatchObject({
+		sql: 'WITH "active_staff" AS (SELECT "staff"."id" FROM "main"."staff" WHERE "staff"."active" = $1) SELECT "active_staff"."id" FROM "active_staff" ORDER BY "active_staff"."id" ASC NULLS LAST',
 		params: [1n],
 	});
-	expect(await shadowed.all()).toStrictEqual([{ id: 10 }]);
+	expect(await active.all()).toStrictEqual([{ id: 10 }]);
 	const related = orm.nql`departments | select id | bind picked
-		departments | where id in (picked | select id) and some(people, id > 0) | select id | bind staff`;
+		departments | where id in (picked | select id) and some(people, id > 0) | select id | bind kept`;
 	expect(await related.all()).toStrictEqual([{ id: 1 }]);
 });
 
@@ -9587,4 +9585,181 @@ test('refuses implicit decimal relation key comparisons before preparing SQLite'
 		orm.select('entries').where(exists('quote')).all(),
 	).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('refuses a query that has the name of a table (#2316, #1469)', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT);
+		CREATE TABLE employees (id INTEGER PRIMARY KEY, "departmentId" INTEGER);
+		INSERT INTO departments VALUES (1, 'Sales'), (2, 'HR');
+		INSERT INTO employees VALUES (7, 1);`);
+	const id = { type: 'integer', primaryKey: true } as const;
+	const { model } = schema({
+		departments: { id, name: 'text' },
+		employees: {
+			id,
+			departmentId: ref('departments', { as: 'department', inverse: 'staff' }),
+		},
+	});
+	const adapter = createSqliteAdapter(database);
+	const orm = createOrm({ model, adapter });
+	const refusal =
+		/A query cannot be named 'departments': it is the name of table 'departments' of the schema\. Give the query another name\.$/;
+	const bound = (name: string) =>
+		`departments | where id = 2 | select id, name | bind ${name}
+employees | select id, departmentId | bind staff_rows
+staff_rows | select id, department.name`;
+	const defined = (name: string) =>
+		`with ${name} as (departments | where id = 2 | select id, name) departments | where some(staff, id = 7) | select name`;
+	await expect(orm.nql`${nqlRaw(bound('departments'))}`.all()).rejects.toThrow(
+		refusal,
+	);
+	await expect(
+		orm.nql`${nqlRaw(defined('departments'))}`.all(),
+	).rejects.toThrow(refusal);
+	// The comparison is exact: the other case reads the right row.
+	for (const name of ['otherDepartments', 'Departments'])
+		expect(await orm.nql`${nqlRaw(bound(name))}`.all()).toStrictEqual([
+			{ id: 7, 'department.name': 'Sales' },
+		]);
+	expect(
+		await orm.nql`${nqlRaw(defined('otherDepartments'))}`.all(),
+	).toStrictEqual([{ name: 'Sales' }]);
+
+	const read = (from: string) =>
+		({
+			type: 'select',
+			from,
+			select: { type: 'fields', fields: ['id'] },
+		}) as const;
+	// Compiled without a model: only the adapter knows the tables.
+	const query = read('employees');
+	const cteQuery = (name: string) =>
+		({
+			kind: 'cteQuery',
+			ctes: [{ kind: 'simpleCte', name, query }],
+			query: read(name),
+		}) as const;
+	const write = {
+		type: 'update',
+		table: 'employees',
+		set: { departmentId: 2 },
+		returning: ['id'],
+	} as const;
+	for (const bundle of [
+		(name: string) => ({ query, bindings: new Map([[name, query]]) }),
+		(name: string) => ({ cteQuery: cteQuery(name) }),
+		// A label that nothing reads leaves only the names of the program.
+		(name: string) => issueValue({ query }, NQL_QUERY_NAMES, [name]),
+	]) {
+		const taken = bundle('departments');
+		expect(() => adapter.compile(taken, { model })).toThrow(refusal);
+		expect(() => adapter.validateNqlBundle?.(taken, { model })).toThrow(
+			refusal,
+		);
+		expect(() => adapter.validateNqlBundle?.(taken)).not.toThrow();
+		expect(() => adapter.compile(bundle('picked'), { model })).not.toThrow();
+	}
+	expect(() =>
+		adapter.validateNqlBundle?.(
+			{ query, mutationBindings: new Map([['departments', write]]) },
+			{ model },
+		),
+	).toThrow(refusal);
+
+	// What NQL emits for a text when its model does not have the table.
+	const { model: lacking } = schema({
+		employees: { id, departmentId: 'integer' },
+	});
+	const program = (text: string) => {
+		const emitted = vi.spyOn(adapter, 'validateNqlBundle');
+		try {
+			createOrm({ model: lacking, adapter }).nql`${nqlRaw(text)}`.dump();
+			return emitted.mock.calls[0]![0];
+		} finally {
+			emitted.mockRestore();
+		}
+	};
+	const change =
+		'update employees set departmentId = 2 where id = 7 | select id | bind';
+	for (const text of [
+		(n: string) => `employees | select id | bind ${n}`,
+		(n: string) => `employees | select id | bind first | bind ${n}`,
+		(n: string) =>
+			`employees | select id | bind first | bind ${n}\nfirst | select id`,
+		(n: string) => `with ${n} as (employees | select id) ${n} | select id`,
+		(n: string) =>
+			`employees | select id | bind picked\nemployees | select id | bind ${n}`,
+		(n: string) => `${change} w\nemployees | select id | bind ${n}`,
+		(n: string) => `employees | select id | bind picked\n${change} ${n}`,
+	]) {
+		expect(() =>
+			adapter.validateNqlBundle?.(program(text('departments')), { model }),
+		).toThrow(refusal);
+		expect(() =>
+			adapter.validateNqlBundle?.(program(text('others')), { model }),
+		).not.toThrow();
+		if (!text('').includes('update')) {
+			expect(() =>
+				adapter.compile(program(text('departments')), { model }),
+			).toThrow(refusal);
+			expect(() =>
+				adapter.compile(program(text('others')), { model }),
+			).not.toThrow();
+		}
+	}
+	expect(() =>
+		adapter.validateNqlBundle?.(
+			{
+				mutation: write,
+				nqlProgramSequence: [
+					{
+						kind: 'mutation',
+						bindName: 'departments',
+						mutation: write,
+						final: true,
+					},
+				],
+			},
+			{ model },
+		),
+	).toThrow(refusal);
+	// Without a model, the checks of shape stay.
+	expect(() =>
+		adapter.validateNqlBundle?.({ query, returning: ['id'] }),
+	).toThrow('NQL outside a read-only query');
+
+	const ctes = [
+		{ kind: 'simpleCte', name: 'departments', query: read('employees') },
+	] as const;
+	const source = {
+		table: 'employees',
+		columns: ['id'],
+		select: read('departments'),
+		ctes,
+	};
+	for (const run of [
+		() =>
+			adapter.compileCteQuery?.(
+				{ kind: 'cteQuery', ctes, query: read('departments') },
+				{ model },
+			),
+		() =>
+			adapter.compileInsertSelect?.(
+				{ type: 'insert_select', ...source },
+				{ model },
+			),
+		() =>
+			adapter.compileUpsertSelect?.(
+				{
+					type: 'upsert_select',
+					...source,
+					onConflict: { columns: ['id'] },
+					action: { type: 'doNothing' },
+				},
+				{ model },
+			),
+	])
+		expect(run).toThrow(refusal);
 });

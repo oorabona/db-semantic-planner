@@ -8,7 +8,6 @@ import {
 	exprRef,
 	fn,
 	fullTextSearch,
-	inSubquery,
 	isNull,
 	literal,
 	plan as nativePlan,
@@ -20,7 +19,6 @@ import {
 	ref,
 	SubqueryExpression,
 	schema,
-	subquery,
 } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 /**
@@ -1276,58 +1274,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		}
 	});
 
-	it('uses the CTE output names and types in include predicates', () => {
-		const db = schema({
-			users: {
-				id: { type: 'integer', primaryKey: true },
-				scoreValue: 'integer',
-				status: { type: 'text', dbType: 'profile_state' },
-				managerId: ref('users', {
-					nullable: true,
-					roles: { parent: 'manager', children: 'reports' },
-				}),
-			},
-			posts: {
-				id: { type: 'integer', primaryKey: true },
-				authorId: ref('users', { as: 'author' }),
-			},
-		});
-		const orm = createOrm({
-			schema: db,
-			adapter: createPgCompileOnlyAdapter({
-				model: db.model,
-				dbCasing: 'snake_case',
-			}),
-		});
-		const { sql, params } = orm
-			.withCte('users')
-			.fromUnnest(
-				{
-					id: [5],
-					scoreValue: [8],
-					score_value: [9],
-					status: ['active'],
-				},
-				{ id: 'int4', scoreValue: 'int4', score_value: 'int4', status: 'text' },
-			)
-			.query(
-				orm.select('posts').include('author', {
-					join: 'left',
-					where: and(
-						op('=', exprRef('author.scoreValue'), param(8)),
-						eq('author.status', 'active'),
-					),
-				}),
-			)
-			.dump();
-
-		expect({ sql, params }).toEqual({
-			sql: 'WITH users AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue", t.score_value AS score_value, t.status AS status FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue", pg_catalog.unnest(CAST($3 AS int4[])) AS score_value, pg_catalog.unnest(CAST($4 AS text[])) AS status) AS t) SELECT posts.*, author.id AS "author.id", author."scoreValue" AS "author.scoreValue", author.score_value AS "author.score_value", author.status AS "author.status", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts.author_id = author.id WHERE author."scoreValue" = $5 AND author.status = $6',
-			params: [[5], [8], [9], ['active'], 8, 'active'],
-		});
-	});
-
-	describe('over a query-local source with the name of a table (#1439)', () => {
+	describe('over a query-local source (#1439)', () => {
 		const db = schema({
 			users: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
 			posts: {
@@ -1346,42 +1293,6 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				where,
 			}) as const;
 		const presence = 'posts.id, author.id AS __dbsp_presence_author FROM posts';
-
-		const ranked = (where: WhereIntent) =>
-			orm
-				.withCte('users')
-				.fromUnnest({ id: [1], rank: [7] }, { id: 'int4', rank: 'int4' })
-				.query(
-					orm.select('posts').columns(['id']).include('author', author(where)),
-				)
-				.dump();
-		const rankedSql = (filter: string) =>
-			`WITH users AS (SELECT t.id AS id, t.rank AS rank FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS rank) AS t) SELECT ${presence} LEFT JOIN users AS author ON posts."authorId" = author.id WHERE ${filter}`;
-
-		it.each([
-			['its column', eq('rank', 7), 'author.rank = $3', [7]],
-			['its qualified column', eq('author.rank', 7), 'author.rank = $3', [7]],
-			[
-				'its column in an IN body',
-				inSubquery('id', subquery('users').select('rank')),
-				'author.id = ANY (SELECT users_subq_1.rank FROM users AS users_subq_1)',
-				[],
-			],
-		] as const)('reads %s', (_name, where, filter, parameters) => {
-			expect(ranked(where)).toMatchObject({
-				sql: rankedSql(filter),
-				params: [[1], [7], ...parameters],
-			});
-		});
-
-		it('refuses a column that only the table has', () => {
-			expect(() => ranked(eq('score', 7))).toThrow(
-				new Error("CTE 'users' does not project column 'score'."),
-			);
-			expect(() =>
-				ranked(inSubquery('id', subquery('users').select('score'))),
-			).toThrow(new Error("CTE 'users' does not project column 'score'."));
-		});
 
 		it('refuses in plan() a column that the declared table lacks', () => {
 			expect(() =>

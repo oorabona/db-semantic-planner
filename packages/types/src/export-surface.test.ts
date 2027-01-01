@@ -127,6 +127,8 @@ const relationNameExports = [
 ];
 // The refusal of a column name its source does not have (#1729).
 const unknownColumnExports = ['unknownColumnMessage'];
+// The refusal of a named query that has the name of a table (#2012).
+const tableNameTakenExports = ['tableNameTakenMessage'];
 // The tables a nested condition can name, for the readers of an intent (#1874).
 const predicateScopeExports = [
 	'namedRow',
@@ -163,6 +165,7 @@ const internalRuntimeBrands = [
 	'NQL_COMPILED_READ_PLAN',
 	'NQL_EXPRESSION_IDENTITY',
 	'NQL_PROGRAM_STATEMENTS',
+	'NQL_QUERY_NAMES',
 	'NQL_PROGRAM_STEP',
 	'OUTER_REF_BRAND',
 	'PARAM_EXPRESSION_IDENTITY',
@@ -210,6 +213,7 @@ const internalNames = [
 	'TableCatalogIR',
 	'ColumnSource',
 	...unknownColumnExports,
+	...tableNameTakenExports,
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
 	...namingRuntime,
@@ -235,6 +239,7 @@ const movedRuntime = before.root.runtime.filter((name) =>
 );
 const internalRuntime = [
 	...unknownColumnExports,
+	...tableNameTakenExports,
 	'convertDeclaredNumericReadValue',
 	...cursorReadExports,
 	...namingRuntime,

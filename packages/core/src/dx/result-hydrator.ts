@@ -196,7 +196,18 @@ export class ResultHydrator<TResult = unknown> {
 		if (startIds.length === 0) return;
 
 		// Build RecursiveIntent
-		const cteName = `_recursive_${relation}_${direction}`;
+		let cteName = `_recursive_${relation}_${direction}`;
+		// The database can hold a table name in another casing, and it cuts a name
+		// at 63 bytes. A short name replaces one that a table may then have.
+		const plain = (name: string) => name.replaceAll('_', '').toLowerCase();
+		const tables = new Set([...this.model.tables.keys()].map(plain));
+		for (
+			let n = 1;
+			tables.has(plain(cteName)) ||
+			new TextEncoder().encode(cteName).length >= 63;
+			n++
+		)
+			cteName = `_recursive_${n}`;
 		const recursiveIntent = this.buildRecursiveIntent(
 			cteName,
 			relationMeta,

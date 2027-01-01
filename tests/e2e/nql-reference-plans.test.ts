@@ -1850,27 +1850,12 @@ describe('SQLite NQL reference guide reads', () => {
 			expect(() => query.dump(), position).toThrow(finalRead);
 			await expect(query.all(), position).rejects.toThrow(finalRead);
 		}
-		const names = [
-			`departments | select id | bind DEPARTMENTS
-				${staff}
-				${scalar}`,
-			`departments | select id | bind DEPARTMENTS
-				insert into archive set id = 8, label = 'Unused' | select id | bind inserted
-				${staff}
-				${scalar}`,
-			`divisions | select id | bind DIVISIONS
-				${staff}
-				staff | select id, department.*, department.division.*`,
-			`${staff}
-				${scalar} | bind departments`,
-		];
-		for (const source of names) {
-			const query = orm.nql`${nqlRaw(source)}`;
-			expect(() => query.dump()).toThrow('Give the binding another name.');
-			await expect(query.all()).rejects.toThrow(
-				'Give the binding another name.',
-			);
-		}
+		const taken = orm.nql`${nqlRaw(`${staff}
+				${scalar} | bind departments`)}`;
+		const message =
+			"A query cannot be named 'departments': it is the name of table 'departments' of the schema. Give the query another name.";
+		expect(() => taken.dump()).toThrow(message);
+		await expect(taken.all()).rejects.toThrow(message);
 		const collection = orm.nql`
 			departments | select id | bind teams
 			teams | select id, employees.*
@@ -1881,13 +1866,24 @@ describe('SQLite NQL reference guide reads', () => {
 		expect(prepare).not.toHaveBeenCalled();
 		expect(transaction).not.toHaveBeenCalled();
 
+		// A name that differs from the table's by its case is free: the relation
+		// reads the table.
+		expect(
+			await orm.nql`
+				divisions | where id = 9 | select id | bind DIVISIONS
+				departments | where id = 9 | select id | bind DEPARTMENTS
+				employees | select id, departmentId | bind staff
+				staff | where id = 1 | select id, department.*, department.division.*
+			`.all(),
+		).toStrictEqual([{ id: 1, department }]);
+
 		const grouped = orm.nql`
-			departments | where id = 2 | select id, name | bind departments
+			departments | where id = 2 | select id, name | bind picked
 			employees | group by id | where "department.name" > 0
 				| select id, count(*) as "department.name" | order by id
 		`;
 		expect(grouped.dump()).toMatchObject({
-			sql: 'WITH "departments" AS (SELECT "departments"."id", "departments"."name" FROM "main"."departments" WHERE "departments"."id" = $1) SELECT "employees"."id", "count"(*) AS "department.name" FROM "main"."employees" GROUP BY "employees"."id" HAVING "count"(*) > $2 ORDER BY "employees"."id" ASC NULLS LAST',
+			sql: 'WITH "picked" AS (SELECT "departments"."id", "departments"."name" FROM "main"."departments" WHERE "departments"."id" = $1) SELECT "employees"."id", "count"(*) AS "department.name" FROM "main"."employees" GROUP BY "employees"."id" HAVING "count"(*) > $2 ORDER BY "employees"."id" ASC NULLS LAST',
 			params: [2n, 0n],
 		});
 		expect(await grouped.all()).toStrictEqual([
@@ -1915,7 +1911,7 @@ describe('SQLite NQL reference guide reads', () => {
 		expect(await orm.select('archive').all()).toStrictEqual([]);
 	});
 
-	it('keeps the physical terminal page when an unused bind names its source (#2301)', async (test) => {
+	it('keeps the physical terminal page of a last read that has a label (#2301)', async (test) => {
 		const definition = schema({ employees: { id: 'integer' } });
 		const database = openSqliteDatabase();
 		test.onTestFinished(() => database.close());
@@ -1925,7 +1921,7 @@ describe('SQLite NQL reference guide reads', () => {
 		const adapter = createSqliteAdapter(database);
 		const orm = createOrm({ schema: definition, adapter });
 		const source = `employees | select id | bind picked
-			employees | where id in (picked | select id) | select id | order by id | limit 2 | offset 1 | bind employees`;
+			employees | where id in (picked | select id) | select id | order by id | limit 2 | offset 1 | bind page`;
 		const query = orm.nql`${nqlRaw(source)}`;
 		const sql =
 			'WITH "picked" AS (SELECT "employees"."id" FROM "main"."employees") SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" IN (SELECT "picked_subq_0"."id" FROM "picked" AS "picked_subq_0") ORDER BY "employees"."id" ASC NULLS LAST LIMIT 2 OFFSET 1';
@@ -2622,7 +2618,6 @@ it('copies NQL bindings into writes with target defaults on both engines', async
 	const definition = schema({
 		documents: fields,
 		records: { ...fields, retries: { type: 'integer', default: 7 } },
-		shadow: { id: 'integer', renamed: 'text' },
 	});
 	const client = await (await getTestPool()).connect();
 	test.onTestFinished(() => client.release(true));
@@ -2630,8 +2625,6 @@ it('copies NQL bindings into writes with target defaults on both engines', async
 	test.onTestFinished(() => database.close());
 	const setup = `CREATE TEMP TABLE documents(id INT PRIMARY KEY, label TEXT NOT NULL);
 		CREATE TEMP TABLE records(id INT PRIMARY KEY, label TEXT NOT NULL, retries INT NOT NULL DEFAULT 7);
-		CREATE TEMP TABLE shadow(id INT, renamed TEXT);
-		INSERT INTO shadow VALUES (9, 'wrong physical source');
 		INSERT INTO records VALUES (1, 'existing', 3);`;
 	await client.query(setup);
 	database.exec(setup.replaceAll('TEMP ', ''));
@@ -2644,8 +2637,8 @@ it('copies NQL bindings into writes with target defaults on both engines', async
 		const orm = createOrm({ schema: definition, adapter });
 		expect(
 			await orm.nql`
-			records | select id, label as renamed | bind shadow
-			shadow | select id, renamed as label | bind projected
+			records | select id, label as renamed | bind renamed_rows
+			renamed_rows | select id, renamed as label | bind projected
 			projected | select * | bind copied
 			insert into documents from copied | select id, label
 		`.all(),

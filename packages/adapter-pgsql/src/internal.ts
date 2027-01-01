@@ -109,6 +109,7 @@ export {
 	compiledStatementAst,
 	finalizeEnvelope,
 } from './projection-envelope.js';
+export { assertQueryNamesFree, nqlQueryNames } from './query-names.js';
 export { resultProjectionFor } from './result-projection.js';
 export { rowSecurityOf } from './row-security.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';

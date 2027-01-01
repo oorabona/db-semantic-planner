@@ -1660,36 +1660,6 @@ ${final}`;
 		},
 	);
 
-	it('keeps an unused bind that also reads as a table (#1976)', () => {
-		const orm = createOrm({
-			schema: createMutationPipelineTestSchema(),
-			adapter: createPgCompileOnlyAdapter(),
-		});
-		const write =
-			orm.nql<unknown>`update users set name = ${'Ada'} where id = ${2} | select id | bind archivedUsers
-archivedUsers | where id = ${17} | select id | bind picked
-insert into users set name = ${'Eve'} | select id`.dump();
-		expect([write.sql, write.params]).toEqual([
-			'WITH picked AS (SELECT "archivedUsers".id FROM "archivedUsers" WHERE "archivedUsers".id = $1) INSERT INTO users (name) VALUES ($2) RETURNING users.id AS id',
-			[17, 'Eve'],
-		]);
-
-		const dump =
-			orm.nql<unknown>`update users set name = ${'Ada'} where id = ${2} | select id | bind archivedUsers
-archivedUsers | where id = ${17} | select id | bind picked
-users | select id`.dump() as Dump;
-
-		expect([dump.sql, dump.params]).toEqual([
-			'WITH picked AS (SELECT "archivedUsers".id FROM "archivedUsers" WHERE "archivedUsers".id = $1) SELECT users.id FROM users',
-			[17],
-		]);
-		expect(dump.sequence?.at(-1)).toEqual({
-			kind: 'query',
-			sql: dump.sql,
-			params: dump.params,
-		});
-	});
-
 	it.each([
 		[
 			'with q as (users | select id) q | select id',
@@ -1699,31 +1669,28 @@ users | select id`.dump() as Dump;
 			'users | select id | union (users | select id)',
 			'SELECT users.id FROM users UNION SELECT users.id FROM users',
 		],
-	])(
-		'leaves out an unused bind that no table can answer before %s (#2174)',
-		(final, sql) => {
-			const text = `update users set name = 'Ada' where id = 2 | select id as made | bind archivedUsers
-archivedUsers | select made | bind picked
+	])('leaves out an unused bind before %s (#2174)', (final, sql) => {
+		const text = `update users set name = 'Ada' where id = 2 | select id as made | bind renamed
+renamed | select made | bind picked
 update users set name = 'Eve' where id = 5 | select id | bind added
 ${final}`;
-			const dump = createOrm({
-				schema: createMutationPipelineTestSchema(),
-				adapter: createPgCompileOnlyAdapter(),
-			})
-				.nql<unknown>(
-					Object.assign([text], { raw: [text] }) as TemplateStringsArray,
-				)
-				.dump() as Dump;
+		const dump = createOrm({
+			schema: createMutationPipelineTestSchema(),
+			adapter: createPgCompileOnlyAdapter(),
+		})
+			.nql<unknown>(
+				Object.assign([text], { raw: [text] }) as TemplateStringsArray,
+			)
+			.dump() as Dump;
 
-			expect([dump.sql, dump.params]).toEqual([sql, []]);
-			expect(dump.sequence?.map((step) => step.sql)).toEqual([
-				'UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS made',
-				'WITH "archivedUsers"(made) AS (SELECT NULL::integer AS made WHERE false) SELECT "archivedUsers".made FROM "archivedUsers"',
-				'UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS id',
-				sql,
-			]);
-		},
-	);
+		expect([dump.sql, dump.params]).toEqual([sql, []]);
+		expect(dump.sequence?.map((step) => step.sql)).toEqual([
+			'UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS made',
+			'WITH renamed(made) AS (SELECT NULL::integer AS made WHERE false) SELECT renamed.made FROM renamed',
+			'UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS id',
+			sql,
+		]);
+	});
 
 	it('reads a write whose columns the compiler does not know by its bare name (#2174)', () => {
 		const db = createMutationPipelineTestSchema();

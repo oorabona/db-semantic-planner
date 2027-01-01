@@ -751,7 +751,7 @@ describe('included rows by entry point', () => {
 		]);
 	});
 
-	it('reads the aggregates of an included named query', async () => {
+	it('reads the aggregates of a grouped table', async () => {
 		const orm = ormOn(await getTestPool());
 		const totals = {
 			id: 2,
@@ -763,28 +763,6 @@ describe('included rows by entry point', () => {
 		expect(
 			await orm.nql`sales | where shopId = 1 | group by shopId | select max(id) as id, shopId, sum(amount) as total, max(at) as latest, count(*) as n`.all(),
 		).toEqual([totals]);
-		expect(
-			await orm.nql`sales | group by shopId | select max(id) as id, shopId, sum(amount) as total, max(at) as latest, count(*) as n | bind sales
-shops | where id = 1 | select id, sales.*`.all(),
-		).toEqual([{ id: 1, sales: [totals] }]);
-	});
-
-	it('leaves an undeclared column of an open named query as its JSON value', async () => {
-		const orm = ormOn(await getTestPool());
-		expect(
-			await orm.nql`sales | where id = 1 | bind sales
-shops | where id = 1 | select id, sales.*`.all(),
-		).toEqual([{ id: 1, sales: [{ ...sales[0], extra: '2026-05-06' }] }]);
-		expect(
-			await orm.nql`sales | where id = 1 | select *, at as moved | bind sales
-shops | where id = 1 | select id, sales.moved, sales.at`.all(),
-		).toEqual([{ id: 1, sales: [{ moved: sales[0]?.at, at: sales[0]?.at }] }]);
-		expect(
-			await orm.nql`shops | bind shops
-sales | where id = 1 | select id, shop.*`.all(),
-		).toEqual([
-			{ id: 1, shop: { id: 1, opened: new Date(2026, 0, 2), ...ARRAY_VALUES } },
-		]);
 	});
 });
 
@@ -1052,36 +1030,12 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 			],
 		],
 		[
-			'a relation whose table is a with query',
-			'with sales as (l | select id, id as shopId, n as amount)\ns | select id, sales.amount as v',
-			[[[1, 2]], [[3, 4]]],
-		],
-		[
 			'a scalar subquery',
 			'shops | select id, (l | where id = 1 | select v) as v',
 			[rounded, rounded],
 		],
-		[
-			'a relation whose table is a binding',
-			'sales | select id, amount, shopId | bind sales\ns | select id, sales.amount as v',
-			[rounded, [2, 3]],
-		],
-		[
-			'a list of lists',
-			'l | select id, v as amount, id as shopId | bind sales\ns | select id, sales.amount as v',
-			[[rounded], [[2, 3]]],
-		],
 	])('has its JSON values through %s', async (_name, program, lists) => {
 		expect(valuesOf(await (await nql(program)).all())).toEqual(lists);
-	});
-
-	it('has its JSON values in a relation selected with flat', async () => {
-		const rows = await (
-			await nql(
-				'l | select id, v as opened | bind shops\nsales | where id = 1 | select id, shop.opened | flat',
-			)
-		).all();
-		expect(rows).toEqual([{ id: 1, 'shop.opened': rounded }]);
 	});
 
 	it('gives dates, not text', async () => {

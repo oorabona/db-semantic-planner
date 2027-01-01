@@ -104,7 +104,7 @@ When a joined table is itself called `file`, under another alias, steps 3 and 4 
 
 Otherwise, when several other includes join `file`, the name is refused and the message lists their paths: write the path of one,
 `uses.file.path`. A qualifier that names nothing is refused (`WHERE qualifier 'nope' is not visible in this query.`).
-A column of a CTE or a batch is checked against what that source returns, not against the table of the same name.
+A column of a CTE or a batch is checked against what that source returns.
 
 A typed path, `orm.tables.uses.file.path`, names the `file` joined from the table `uses`: on the line from the root to
 this include first, else the only one of the query, else the one that `.join()` joins. It never names the root, and is
@@ -413,7 +413,7 @@ shops | select id | bind s
 s | select id, sales.amount as amounts
 ```
 
-PostgreSQL sends this list as JSON. dbsp reads each value as a direct select of `sales.amount` returns it: a `bigint`, the exact text of a `decimal`, a `Date`. The `js` option of the column applies. This holds when the list is selected by its name, by `*`, under another name, through other bindings and `with` queries, and through a to-one relation of a binding, when the table of the relation is a binding that holds the list (`q | select id, shop.amounts`). It also holds in a `union all` whose branches all have a list of the same type at that position; when their `js` options differ, the values are read as if none had this option, as for plain columns.
+PostgreSQL sends this list as JSON. dbsp reads each value as a direct select of `sales.amount` returns it: a `bigint`, the exact text of a `decimal`, a `Date`. The `js` option of the column applies. This holds when the list is selected by its name, by `*`, under another name and through other bindings and `with` queries. It also holds in a `union all` whose branches all have a list of the same type at that position; when their `js` options differ, the values are read as if none had this option, as for plain columns.
 
 The list is a `json` value. PostgreSQL cannot compare such values, so it refuses `distinct`, `union`, `intersect` and `except` on a list that a binding holds. A select that builds the list can itself be `distinct`: the list is then `jsonb`, and PostgreSQL can compare it there and after a `bind`. `jsonb` writes numbers in its own form, so the `-0` of a `double precision` becomes `0`, and it refuses a native `json` document that holds `\u0000`.
 
@@ -421,9 +421,7 @@ In these cases dbsp does not know the column of the list, and the parser of the 
 
 - a list inside an expression, such as `coalesce()` or `case`;
 - a `union all`, or another set operation, where another branch has `null`, a list of another type or an ordinary column at that position;
-- a list read by a scalar subquery;
-- a list that is built from the rows of a binding or a `with` query named like the table of the relation, also when each value is itself a list;
-- a list that such a binding holds, read with `flat`.
+- a list read by a scalar subquery.
 
 The `js` option of the column does not change these values, and NQL has no such option on an output. Select the list itself, in its own output, to get its exact values.
 

@@ -21,6 +21,7 @@ function resolver(entries: {
 	return {
 		physicalModel: undefined as never,
 		table: () => entries.table,
+		logicalTable: () => undefined,
 		column: () => entries.column,
 		logicalColumn: () => undefined,
 		constraint: () => entries.constraint,

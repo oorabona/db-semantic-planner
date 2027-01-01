@@ -41,3 +41,12 @@ export function unknownColumnMessage(
 			return `Batch '${name}' has no column '${missing}'.`;
 	}
 }
+
+/**
+ * The one refusal of a named query that has the name of a table: the name that
+ * the schema declares, or another one, which the table has in the database.
+ */
+export function tableNameTakenMessage(name: string, table: string): string {
+	const where = name === table ? 'of the schema' : 'in the database';
+	return `A query cannot be named '${escapeDiagnosticText(name)}': it is the name of table '${escapeDiagnosticText(table)}' ${where}. Give the query another name.`;
+}

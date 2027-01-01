@@ -28,7 +28,7 @@ import type {
 	SimpleCteIntent,
 	UnnestCteIntent,
 } from '@dbsp/types';
-import { issueValue } from '@dbsp/types/internal';
+import { issueValue, tableNameTakenMessage } from '@dbsp/types/internal';
 import { executeCompiledQuery } from '../adapter.js';
 import { isBoundPayload } from '../intent-payload.js';
 import { requireAdapter as requireAdapterUtil } from './builder-utils.js';
@@ -72,9 +72,8 @@ export type IsSingleLiteral<Name extends string> =
 
 /**
  * The rows `db.select` reads in a callback: the model's tables, a CTE of the
- * chain as `unknown` (a CTE takes precedence over a table of its name), and
- * once the chain declares a non-literal name, `unknown` for every name, since
- * any table could be shadowed.
+ * chain as `unknown`, and once the chain declares a non-literal name, `unknown`
+ * for every name, since any name could be that CTE.
  */
 export type CteScopeRows<
 	DB,
@@ -356,6 +355,8 @@ export class CteBuilder<
 		mutate?: CteMutationFactory,
 		private readonly materialized?: boolean,
 	) {
+		if (model?.getTable(name) !== undefined)
+			refuse(tableNameTakenMessage(name, name));
 		this.cteName = name;
 		this.context = { adapter, schemaName, model, select, mutate };
 		this.previous = previous;
@@ -428,10 +429,6 @@ export class CteBuilder<
 			refuse(`CTE '${this.cteName}' already has a source`);
 		if (this.indexColumnName !== undefined)
 			refuse('withIndex() applies only to a CTE from fromUnnest()');
-		if (this.context.model?.getTable(this.cteName) !== undefined)
-			refuse(
-				`CTE '${this.cteName}' has the name of a declared table; name a query body CTE differently`,
-			);
 		const builder =
 			typeof body === 'function'
 				? this.checkedBuilder((body as any)(this.scope()), BODY_KIND_REASON)

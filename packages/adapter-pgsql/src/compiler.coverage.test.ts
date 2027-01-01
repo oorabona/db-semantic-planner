@@ -504,31 +504,6 @@ p | select id, author.company.country.name`.dump();
 			});
 		});
 
-		it('validates each projected multi-hop endpoint at its own target', () => {
-			const { sql, params } =
-				hopOrm.nql`users | select id, companyId | bind users
-companies | select id, countryId | bind companies
-countries | select id, name | bind countries
-posts | select id, authorId | bind p
-p | select id, author.company.country.name`.dump();
-			expect({ sql, params }).toEqual({
-				sql: 'WITH users AS (SELECT users.id, users."companyId" FROM users), companies AS (SELECT companies.id, companies."countryId" FROM companies), countries AS (SELECT countries.id, countries.name FROM countries), p AS (SELECT posts.id, posts."authorId" FROM posts) SELECT p.id, (SELECT rc_0_h2.name FROM users AS rc_0 JOIN companies AS rc_0_h1 ON rc_0_h1.id = rc_0."companyId" JOIN countries AS rc_0_h2 ON rc_0_h2.id = rc_0_h1."countryId" WHERE rc_0.id = p."authorId") AS "author.company.country.name" FROM p',
-				params: [],
-			});
-
-			expect(() =>
-				hopOrm.nql`users | select id, companyId | bind users
-companies | select id | bind companies
-countries | select id, name | bind countries
-posts | select id, authorId | bind p
-p | select id, author.company.country.name`.dump(),
-			).toThrow(
-				new Error(
-					"Relation 'author.company.country' target 'companies' resolves to the CTE 'companies', which does not project 'countryId' (join key). Available: id",
-				),
-			);
-		});
-
 		it('throws before SQL construction when hasMany aggregation is unsupported by the dialect', () => {
 			const orm = createCompileOrm(bindingDb, {}, (adapter) =>
 				withDialect(adapter, { supportsJsonAgg: false }),

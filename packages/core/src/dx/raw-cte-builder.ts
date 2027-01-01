@@ -29,7 +29,7 @@ import type {
 	SortDirection,
 	WhereIntent,
 } from '@dbsp/types';
-import { issueValue } from '@dbsp/types/internal';
+import { issueValue, tableNameTakenMessage } from '@dbsp/types/internal';
 import { executeCompiledQuery } from '../adapter.js';
 import {
 	issuingReadContext,
@@ -370,6 +370,11 @@ export function createRawCteBuilder<TResult = unknown>(
 	model?: ModelIR,
 	defaultFilters?: DefaultFilters,
 ): RawCteQueryBuilder<TResult> {
+	if (model?.getTable(cteName) !== undefined)
+		throw new InvalidOperationError(
+			'recursive',
+			tableNameTakenMessage(cteName, cteName),
+		);
 	const baseIntent = (
 		options.base as unknown as QueryBuilderImpl<unknown>
 	).buildRelationalReadIntent('raw CTE');

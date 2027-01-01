@@ -17,6 +17,8 @@ import {
 export interface DeclaredNameResolver {
 	readonly physicalModel?: PgPhysicalModel;
 	table(name: string): string | undefined;
+	/** The declared table that has this name in the database. */
+	logicalTable(physicalName: string): string | undefined;
 	column(table: string, name: string): string | undefined;
 	/** Restores the declared logical column key for one emitted physical column. */
 	logicalColumn(table: string, physicalName: string): string | undefined;
@@ -131,6 +133,7 @@ export function createDeclaredNameResolver(
 		string,
 		{ readonly name: string; readonly table: string } | undefined
 	>();
+	const logicalTables = new Map<string, string>();
 	const logicalColumns = new Map<string, string>();
 	for (const entry of inventory.entries) {
 		if (entry.logical.kind !== 'index') continue;
@@ -150,6 +153,8 @@ export function createDeclaredNameResolver(
 		);
 	}
 	for (const entry of inventory.entries) {
+		if (entry.logical.kind === 'table')
+			logicalTables.set(entry.physical, entry.logical.name);
 		if (entry.logical.kind !== 'column') continue;
 		logicalColumns.set(
 			`${entry.logical.table}\u0000${entry.physical}`,
@@ -190,6 +195,7 @@ export function createDeclaredNameResolver(
 	const resolver = Object.freeze({
 		physicalModel,
 		table: (name: string) => get({ kind: 'table', schema, name }),
+		logicalTable: (physicalName: string) => logicalTables.get(physicalName),
 		column: (table: string, name: string) =>
 			get({ kind: 'column', schema, table, name }),
 		logicalColumn: (table: string, physicalName: string) =>

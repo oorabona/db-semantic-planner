@@ -21,16 +21,8 @@ import {
 	sqlRangeVar,
 	sqlResTarget,
 } from '../../ast-helpers.js';
-import {
-	assertDeclaredTableNameable,
-	rangeBinding,
-	withRanges,
-} from '../../binding-registry.js';
-import {
-	contextScope,
-	requireRelationTargetColumns,
-	resolveRelationTarget,
-} from '../../relation-target-projection.js';
+import { rangeBinding, withRanges } from '../../binding-registry.js';
+import { contextScope } from '../../relation-target-projection.js';
 import { queryLocal, resolveDeclaredIdentifier } from '../../sql-identifier.js';
 import type {
 	CompilerContext,
@@ -41,12 +33,7 @@ import type {
 } from '../types.js';
 import { expressionQualifiedColumnRef } from '../types.js';
 import { buildKeyCorrelation } from '../where/exists.js';
-import {
-	compileIncludeDefaultFilter,
-	includeRequestsWildcard,
-	resolveIncludeOrder,
-	wildcardAliasColumns,
-} from './shared.js';
+import { compileIncludeDefaultFilter, resolveIncludeOrder } from './shared.js';
 
 /**
  * Build column targets for the LATERAL subquery
@@ -55,15 +42,10 @@ function buildLateralTargets(
 	columns: readonly string[] | undefined,
 	alias: string,
 	ctx: CompilerContext,
-	localTarget = false,
 ): Node[] {
 	if (columns && columns.length > 0 && !columns.includes('*')) {
 		return columns.map((col) =>
-			sqlResTarget(
-				localTarget
-					? sqlColumnRef(queryLocal(col), queryLocal(alias))
-					: expressionQualifiedColumnRef(col, alias, ctx),
-			),
+			sqlResTarget(expressionQualifiedColumnRef(col, alias, ctx)),
 		);
 	}
 
@@ -86,24 +68,11 @@ function buildLateralSubquery(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): SelectStmt {
-	const localTarget = resolveRelationTarget(
-		queryLocal(targetTable),
-		ctx,
-	).cteName;
-	const tableName =
-		localTarget ??
-		resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
-			kind: 'table',
-			table: targetTable,
-		});
-	if (localTarget === undefined)
-		assertDeclaredTableNameable(
-			targetTable,
-			tableName,
-			ctx.scope,
-			ctx.bindingNames,
-			ctx.schema !== undefined,
-		);
+	const tableName = resolveDeclaredIdentifier(
+		ctx.declaredNames,
+		ctx.dbCasing ?? 'preserve',
+		{ kind: 'table', table: targetTable },
+	);
 	// Build the correlation condition
 	// LATERAL can reference outer columns directly
 	let whereClause = buildKeyCorrelation(
@@ -122,19 +91,7 @@ function buildLateralSubquery(
 	if (defaultFilter) whereClause = andExpr(whereClause, defaultFilter);
 
 	// Build target list
-	const targetList = buildLateralTargets(
-		localTarget === undefined
-			? columns
-			: columns?.map(
-					(column) =>
-						decision.payloadShape?.columns.find(
-							(output) => output.logicalName === column,
-						)?.physicalName ?? column,
-				),
-		innerAlias,
-		ctx,
-		localTarget !== undefined,
-	);
+	const targetList = buildLateralTargets(columns, innerAlias, ctx);
 	const presence = decision.payloadShape?.presence;
 	if (presence)
 		targetList.push(
@@ -160,9 +117,7 @@ function buildLateralSubquery(
 			sqlRangeVar(
 				tableName,
 				queryLocal(innerAlias),
-				localTarget !== undefined || ctx.schema === undefined
-					? undefined
-					: queryLocal(ctx.schema),
+				ctx.schema === undefined ? undefined : queryLocal(ctx.schema),
 			),
 		],
 		whereClause,
@@ -233,36 +188,17 @@ function compileLateralCascade(
 	if (!targetTable) {
 		throw new Error('LATERAL include requires targetTable');
 	}
-	const target = resolveRelationTarget(queryLocal(targetTable), ctx);
-	const columns =
-		target.openOutputs && includeRequestsWildcard(decision)
-			? ['*']
-			: decision.payloadShape
-				? [
-						...new Set([
-							...decision.payloadShape.columns.map((c) => c.logicalName),
-							...(decision.children ?? []).flatMap((child) =>
-								toColumnList(child.sourceColumn),
-							),
-						]),
-					]
-				: decision.columns;
+	const columns = decision.payloadShape
+		? [
+				...new Set([
+					...decision.payloadShape.columns.map((c) => c.logicalName),
+					...(decision.children ?? []).flatMap((child) =>
+						toColumnList(child.sourceColumn),
+					),
+				]),
+			]
+		: decision.columns;
 	const limit = typeof decision.limit === 'number' ? decision.limit : undefined;
-
-	requireRelationTargetColumns(
-		target,
-		toColumnList(targetColumn).map(queryLocal),
-		'join key',
-		decision.relation,
-	);
-	if (columns) {
-		requireRelationTargetColumns(
-			target,
-			columns.filter((column) => column !== '*').map(queryLocal),
-			'selected column',
-			decision.relation,
-		);
-	}
 
 	// Generate unique aliases
 	const existingAliases = state.aliases.size;
@@ -315,34 +251,20 @@ function compileLateralCascade(
 	const joins: Node[] = [join];
 
 	// Build outer SELECT targets referencing the lateral alias
-	const openWildcard = target.openOutputs && includeRequestsWildcard(decision);
-	const targets: Node[] = openWildcard
-		? [
-				sqlResTarget(sqlColumnRefStar(queryLocal(lateralAlias))),
-				...wildcardAliasColumns(decision).map((column) =>
-					sqlResTarget(
-						sqlColumnRef(
-							queryLocal(column.physicalName),
-							queryLocal(lateralAlias),
-						),
-						queryLocal(column.outputLabel),
+	const targets: Node[] = decision.payloadShape
+		? decision.payloadShape.columns.map((column) =>
+				sqlResTarget(
+					sqlColumnRef(
+						queryLocal(column.physicalName),
+						queryLocal(lateralAlias),
 					),
+					queryLocal(column.outputLabel),
 				),
-			]
-		: decision.payloadShape
-			? decision.payloadShape.columns.map((column) =>
-					sqlResTarget(
-						sqlColumnRef(
-							queryLocal(column.physicalName),
-							queryLocal(lateralAlias),
-						),
-						queryLocal(column.outputLabel),
-					),
-				)
-			: buildLateralTargets(columns, lateralAlias, scopedCtx);
+			)
+		: buildLateralTargets(columns, lateralAlias, scopedCtx);
 
 	const presence = decision.payloadShape?.presence;
-	if (presence && !openWildcard)
+	if (presence)
 		targets.push(
 			sqlResTarget(
 				sqlColumnRef(
