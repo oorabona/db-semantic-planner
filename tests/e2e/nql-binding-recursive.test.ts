@@ -419,6 +419,7 @@ describe('NQL binding over a table with several hierarchies', () => {
 				'id, manager_id',
 				'manager_id',
 				'id',
+				'*',
 			]) {
 				for (const column of ['.id', '.*', '[1].id']) {
 					await expect(

@@ -2534,6 +2534,42 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 				{ pseudoColumnKeywords: keywords, recursiveKeywords: keywords },
 			);
 
+		it('reads a relation that has the name of a refused word in a condition', () => {
+			const walk = {
+				name: 'walk',
+				type: 'belongsTo' as const,
+				source: 'staff',
+				target: 'teams',
+				foreignKey: 'leadId',
+			};
+			const model = staff();
+			const { errors, ast } = compile(
+				'staff | select id, leadId | bind s\ns | where some(walk, id = 1) | select id',
+				{
+					getTable: (name: string) =>
+						name === 'teams'
+							? { columns: [{ name: 'id' }] }
+							: model.getTable(name),
+					getRelationsFrom: (source: string) => [
+						...model.getRelationsFrom(source),
+						...(source === 'staff' ? [walk] : []),
+					],
+					getRelation: (name: string) =>
+						name === 'staff.walk' ? walk : model.getRelation(name),
+				},
+				undefined,
+				{ pseudoColumnKeywords: keywords, recursiveKeywords: keywords },
+			);
+			expect(errors).toEqual([]);
+			expect(
+				ast?.query?.where && getTrustedNqlRelationFilterFields(ast.query.where),
+			).toMatchObject({
+				relation: 'walk',
+				sourceColumn: ['leadId'],
+				targetTable: 'teams',
+			});
+		});
+
 		it('keeps the other relations of a table that refuses a word', () => {
 			const team = {
 				name: 'team',
@@ -2653,7 +2689,15 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 					/'walk' may mean several roles of table 'staff'\. Read a column of one of them by its name: 'manager_team', 'mentor_team'\.$/,
 				);
 			}
-			expect(read('id, code', 'below.id', model).errors).toEqual([]);
+			const select = read('id, code', 'below.id', model).ast?.query?.select;
+			expect(
+				select?.type === 'expressions' &&
+					getTrustedNqlRelationFilterFields(select.columns[0]),
+			).toMatchObject({
+				relation: 'below',
+				sourceColumn: ['code'],
+				recursive: { selfRefColumn: 'mentorId', targetKeyColumn: 'code' },
+			});
 		});
 
 		it('refuses a word that means both directions of one hierarchy', () => {
@@ -2676,8 +2720,8 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 			);
 		});
 
-		it.each(['hasOne', 'hasMany'] as const)(
-			'lets no %s relation answer for a word that is refused',
+		it.each(['hasOne', 'hasMany', 'belongsToMany'] as const)(
+			'selects no %s relation for a word that is refused',
 			(type) => {
 				const walk = {
 					name: 'walk',
@@ -2685,9 +2729,13 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 					source: 'staff',
 					target: 'teams',
 					foreignKey: 'staffId',
+					...(type === 'belongsToMany' && {
+						through: 'staffTeams',
+						otherKey: 'teamId',
+					}),
 				};
 				const model = staff();
-				const result = read('id', 'walk.*', {
+				const withTeams = {
 					getTable: (name: string) =>
 						name === 'teams'
 							? { columns: [{ name: 'id' }, { name: 'staffId' }] }
@@ -2698,10 +2746,12 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 					],
 					getRelation: (name: string) =>
 						name === 'staff.walk' ? walk : model.getRelation(name),
-				});
-				expect(result.errors[0]?.message).toMatch(
-					/'walk' may mean several roles of table 'staff'\. Read a column of one of them by its name: 'manager_descendants', 'mentor_ancestors'\.$/,
-				);
+				};
+				for (const column of ['walk.id', 'walk.*']) {
+					expect(read('id', column, withTeams).errors[0]?.message).toMatch(
+						/'walk' may mean several roles of table 'staff'\. Read a column of one of them by its name: 'manager_descendants', 'mentor_ancestors'\.$/,
+					);
+				}
 			},
 		);
 	});
