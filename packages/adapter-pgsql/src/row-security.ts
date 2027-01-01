@@ -108,11 +108,14 @@ function checkedCopy<T extends object>(
 ): T {
 	if (!isObject(value)) throw new Error(`${subject} must be an object`);
 	const copy: Record<string, unknown> = {};
-	for (const [key, item] of Object.entries(value)) {
+	for (const key of Object.keys(value))
 		if (!Object.hasOwn(checks, key))
 			throw new Error(`${subject} has an unknown key ${JSON.stringify(key)}`);
+	// By its name, each known key is read from an object of a class too.
+	for (const [key, check] of Object.entries<Check>(checks)) {
+		const item = (value as Record<string, unknown>)[key];
 		if (item === undefined) continue;
-		const problem = checks[key as keyof T & string](item);
+		const problem = check(item);
 		if (problem !== undefined) throw new Error(`${subject}: ${key} ${problem}`);
 		copy[key] = Array.isArray(item) ? Object.freeze([...item]) : item;
 	}

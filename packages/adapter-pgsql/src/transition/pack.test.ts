@@ -95,7 +95,7 @@ describe('createPgTransitionPack', () => {
 			},
 		);
 
-		it('refuses a model with an old field', async () => {
+		it('refuses a model with an old field, declared or read', async () => {
 			const table = source.model.getTable('employees')!;
 			const tables = new Map([
 				['employees', { ...table, policies: [] } as typeof table],
@@ -109,9 +109,13 @@ describe('createPgTransitionPack', () => {
 				getRelationsTo: () => [],
 				isAmbiguous: () => ({ ambiguous: false, options: [] }),
 			};
-			await expect(run(old, model())).rejects.toThrow(
-				'Table "employees" has the field policies, which dbsp no longer reads. Declare its row-level security with withRowSecurity() of @dbsp/adapter-pgsql',
-			);
+			for (const [declared, live] of [
+				[old, model()],
+				[source.model, old],
+			] as const)
+				await expect(run(declared, live)).rejects.toThrow(
+					'Table "employees" has the field policies, which dbsp no longer reads. Declare its row-level security with withRowSecurity() of @dbsp/adapter-pgsql',
+				);
 		});
 	});
 });

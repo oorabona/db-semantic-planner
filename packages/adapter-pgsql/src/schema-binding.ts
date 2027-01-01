@@ -9,7 +9,7 @@ import type {
 	ColumnDefaultFacts,
 } from '@dbsp/types/internal';
 import { columnDbTypesDiffer } from './db-type.js';
-import { rowSecurityOf } from './row-security.js';
+import { checkedRowSecurity } from './row-security.js';
 import { escapeDiagnosticText } from './validate.js';
 
 /** The default that is the next value of a declared sequence. */
@@ -144,19 +144,20 @@ export function assertModelTarget(model: ModelIR, schema: string): void {
 			.filter((use) => isInModel(model, use))
 			.map((use) => ({ source: model.boundTo?.schema, use })),
 		...[...model.tables.values()].flatMap((table) =>
-			(rowSecurityOf(table)?.policies ?? []).flatMap(({ name, boundTo }) =>
-				boundTo === undefined
-					? []
-					: [
-							{
-								source: boundTo.schema,
-								use: {
-									table: table.name,
-									policy: name,
-									objects: boundTo.objects,
+			(checkedRowSecurity(table)?.policies ?? []).flatMap(
+				({ name, boundTo }) =>
+					boundTo === undefined
+						? []
+						: [
+								{
+									source: boundTo.schema,
+									use: {
+										table: table.name,
+										policy: name,
+										objects: boundTo.objects,
+									},
 								},
-							},
-						],
+							],
 			),
 		),
 	].filter(({ source }) => source !== schema);

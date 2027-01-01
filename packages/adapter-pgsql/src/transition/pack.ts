@@ -174,6 +174,7 @@ export function createPgTransitionPack(options: PgTransitionPackOptions = {}) {
 		// The comparison that `dbsp verify` uses, so that a plan never disagrees with it.
 		differsBeyondTableIR(declared: TableIR, live: TableIR | undefined) {
 			checkedRowSecurity(declared);
+			if (live !== undefined) checkedRowSecurity(live);
 			return rowSecurityChanges(declared, live).length > 0;
 		},
 		rules: [

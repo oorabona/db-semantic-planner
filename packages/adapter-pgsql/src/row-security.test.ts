@@ -236,6 +236,19 @@ describe('withRowSecurity', () => {
 		});
 	});
 
+	it('keeps the SQL of a policy that an object of a class gives', () => {
+		class Closed {
+			readonly name = 'closed';
+			get using() {
+				return 'false';
+			}
+		}
+		expect(ddlOf({ policies: [new Closed()] })).toEqual([
+			'ALTER TABLE "app"."employees" ENABLE ROW LEVEL SECURITY;',
+			'CREATE POLICY "closed" ON "app"."employees" AS PERMISSIVE FOR ALL USING (false);',
+		]);
+	});
+
 	it('gives one table by both ways of a model that is an object with its functions', () => {
 		const given = source();
 		const { tables } = given.model;
@@ -464,6 +477,11 @@ describe('a model that a program wrote', () => {
 			'an unknown key',
 			{ policies: [{ name: 'p', check: 'true' }] },
 			'Policy "p" of table "employees" has an unknown key "check"',
+		],
+		[
+			'policies that are not an array',
+			{ policies: 'none' },
+			'The row-level security of table "employees": policies must be an array',
 		],
 	])(
 		'has the same refusals for its own entry: %s',
