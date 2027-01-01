@@ -1022,8 +1022,10 @@ describe('table transfer', () => {
 		function expectOwnTransaction(sent: readonly string[]) {
 			const copy = sent.findIndex((statement) => /\bcopy\b/i.test(statement));
 			const before = sent.slice(0, copy).join('\n');
-			expect(before).toMatch(/^\s*(BEGIN|START TRANSACTION)\b/i);
-			expect(before).toMatch(/extra_float_digits/i);
+			// On a given client, dbsp first asks for a savepoint, which needs a BEGIN.
+			expect(before).toMatch(
+				/^(BEGIN|START TRANSACTION)\b[\s\S]*extra_float_digits/im,
+			);
 			expect(before).not.toMatch(/\b(COMMIT|ROLLBACK|END)\b/i);
 			expect(sent.slice(copy + 1).join('\n')).toMatch(
 				/^\s*(COMMIT|ROLLBACK|END)\b/i,
