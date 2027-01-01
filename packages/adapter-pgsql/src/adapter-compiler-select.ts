@@ -23,7 +23,6 @@ import type {
 	ResolvedJoin,
 	SelectExecution,
 } from '@dbsp/types';
-import { resolveOutputReadHandling } from '@dbsp/types';
 import {
 	type CursorRead,
 	cursorReadRequested,
@@ -36,7 +35,6 @@ import type { Node } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import { andExpr, sqlRangeVar } from './ast-helpers.js';
 import {
-	assertDeclaredTableNameable,
 	type RelationBinding,
 	rangeBinding,
 	relationBinding,
@@ -77,6 +75,7 @@ import {
 	isCatalogJsonTypeName,
 	serialiseJsonArray,
 } from './json-array-cells.js';
+import { columnListRead, type ListRead } from './list-values.js';
 import { type AssignmentInputs, createTypeCastParamRef } from './param-ref.js';
 import {
 	finalizeEnvelope,
@@ -86,11 +85,6 @@ import {
 } from './projection-envelope.js';
 import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
-import {
-	assertProjectedJsonContainerCanBeAggregated,
-	requireRelationTargetColumn,
-	resolveRelationTarget,
-} from './relation-target-projection.js';
 import {
 	compileResolvedCondition,
 	withIssuedReadDeps,
@@ -546,14 +540,6 @@ function compileJoinIntents(
 					deps.dbCasing ?? 'preserve',
 					{ kind: 'table', table: resolved.range.table },
 				);
-			if (!joinedIsLocal)
-				assertDeclaredTableNameable(
-					resolved.range.table,
-					joinedName,
-					deps.scope,
-					deps.bindingNames,
-					schemaName !== undefined,
-				);
 			const joinedRangeVar = sqlRangeVar(
 				joinedName,
 				queryLocal(tableAlias),
@@ -644,7 +630,7 @@ function injectAndValidateRelationColumns(
 	enrichedUnifiedDecisions: PlanDecision[],
 	relationColumnsMap: Map<string, RelationColumnEntry[]>,
 	model: import('@dbsp/types').ModelIR | undefined,
-	deps: AdapterCompilerDeps,
+	_deps: AdapterCompilerDeps,
 ): void {
 	if (relationColumnsMap.size === 0) return;
 
@@ -685,18 +671,6 @@ function injectAndValidateRelationColumns(
 				(d.columns as string[])[0] === '*'
 			)
 		) {
-			const local = resolveRelationTarget(queryLocal(d.targetTable), deps);
-			if (local.cteName !== undefined) {
-				for (const column of d.columns)
-					if (column !== '*')
-						requireRelationTargetColumn(
-							local,
-							queryLocal(column),
-							'selected column',
-							d.relationName,
-						);
-				continue;
-			}
 			const targetTable = model.getTable(d.targetTable as string);
 			if (targetTable) {
 				const validColumnNames = new Set(
@@ -793,7 +767,7 @@ function jsonAggProjectedColumns(
 	decision: PlanDecision,
 	targetTable: string,
 	model: ModelIR | undefined,
-	deps?: AdapterCompilerDeps,
+	_deps?: AdapterCompilerDeps,
 ): readonly string[] | undefined {
 	if (decision.emptyProjection === true) return [];
 	const requested = decision.columns;
@@ -802,11 +776,6 @@ function jsonAggProjectedColumns(
 		requested.length > 0 &&
 		!(requested.length === 1 && requested[0] === '*');
 	if (hasExplicitProjection) return requested;
-	const projected = deps
-		? resolveRelationTarget(queryLocal(targetTable), deps).outputs
-		: undefined;
-	if (projected !== undefined) return [...projected.keys()];
-
 	const table = model?.getTable(targetTable);
 	return table ? table.columns.map((column) => column.name) : requested;
 }
@@ -822,23 +791,6 @@ function buildJsonAggOutputDescriptor(
 	const shape = jsonAggContainerShape(decision.relationType);
 	const columns = jsonAggProjectedColumns(decision, targetTable, model, deps);
 	if (!columns || columns.length === 0) return undefined;
-	const projected = deps
-		? resolveRelationTarget(queryLocal(targetTable), deps).outputs
-		: undefined;
-	if (projected !== undefined) {
-		for (const columnName of columns) {
-			const descriptor = projected.get(columnName);
-			if (!descriptor) continue;
-			assertProjectedJsonContainerCanBeAggregated(
-				resolveRelationTarget(queryLocal(targetTable), deps!),
-				descriptor,
-			);
-			if (resolveOutputReadHandling({ ...descriptor, shape }).kind !== 'none') {
-				return { ...descriptor, outputKey: `${relation}_json`, shape };
-			}
-		}
-		return undefined;
-	}
 	const table = model?.getTable(targetTable);
 	if (!table) return undefined;
 
@@ -894,24 +846,13 @@ function buildTrustedRelationColumnOutputDescriptor(
 	decision: PlanDecision,
 	model: ModelIR | undefined,
 	deps: AdapterCompilerDeps,
-): OutputDescriptor | undefined {
+): (OutputDescriptor & { readonly list?: ListRead }) | undefined {
 	if (decision.type !== 'selectRelationColumn') return undefined;
 	const trusted = getTrustedNqlRelationFilterFields(decision);
 	if (trusted?.selectedColumn === undefined) return undefined;
 	const shape = trustedRelationColumnShape(trusted.cardinality);
 	if (shape === undefined) return undefined;
 	const sourceTable = trusted.hops.at(-1)?.target ?? trusted.targetTable;
-	const local = resolveRelationTarget(queryLocal(sourceTable), deps);
-	const projected =
-		local.outputs?.get(trusted.selectedColumn) ??
-		local.outputsByLogicalKey?.get(trusted.selectedColumn);
-	if (projected !== undefined && trusted.cardinality === 'one') {
-		return {
-			...projected,
-			outputKey: decision.alias ?? projected.outputKey,
-			logicalKey: decision.alias ?? projected.logicalKey,
-		};
-	}
 	const table = model?.getTable(sourceTable);
 	const column = table?.columns.find(
 		(candidate) =>
@@ -920,13 +861,28 @@ function buildTrustedRelationColumnOutputDescriptor(
 				trusted.selectedColumn,
 	);
 	if (table === undefined || column === undefined) return undefined;
+	const source = modelColumnReadSource(table.name, column);
+	const { js, readFamily } = source;
+	const list =
+		shape.kind === 'array'
+			? columnListRead(
+					column,
+					js && {
+						table: source.table,
+						column: source.column,
+						js,
+						...(readFamily && { readFamily }),
+					},
+				)
+			: undefined;
 	return {
 		outputKey:
 			decision.alias ??
 			declaredColumnName(deps.declaredNames, table.name, column.name),
 		logicalKey: decision.alias ?? column.name,
-		source: modelColumnReadSource(table.name, column),
+		source,
 		shape,
+		...(list && { list }),
 	};
 }
 
@@ -993,24 +949,6 @@ function buildPhysicalRelationColumnOutputDescriptor(
 		rootTable,
 		model,
 	);
-	if (targetTable) {
-		const target = resolveRelationTarget(queryLocal(targetTable), deps);
-		const descriptor =
-			target.outputs?.get(decision.column) ??
-			target.outputsByLogicalKey?.get(decision.column);
-		if (descriptor) {
-			return {
-				...descriptor,
-				outputKey: decision.alias ?? descriptor.outputKey,
-				logicalKey:
-					decision.alias ??
-					(descriptor.source.kind === 'modelColumn'
-						? descriptor.source.column
-						: decision.column),
-				shape: descriptor.shape,
-			};
-		}
-	}
 	const table = targetTable ? model?.getTable(targetTable) : undefined;
 	const column = table?.columns.find(
 		(candidate) =>

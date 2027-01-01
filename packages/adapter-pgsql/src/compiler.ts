@@ -78,7 +78,6 @@ import {
 	rangeBinding,
 	rangeFor,
 	rootBinding,
-	shadowedTableMessage,
 	sourceBindingFor,
 	sourceClassifier,
 	withRanges,
@@ -124,7 +123,6 @@ import {
 	completeKeylessJoinProjection,
 	completeKeylessJoinProjections,
 } from './handlers/include/join.js';
-import { wildcardAliasColumns } from './handlers/include/shared.js';
 import {
 	ensureExpressionHandlersRegistered,
 	ensureIncludeHandlersRegistered,
@@ -154,6 +152,7 @@ import {
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
 import { emitsJsonDocument } from './json-array-cells.js';
+import type { ListRead } from './list-values.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { inheritedOutput } from './projection-envelope.js';
@@ -164,7 +163,6 @@ import {
 	castNativeArrayType,
 	queryScopeForBindingProjections,
 	type RelationTargetProjectionRegistry,
-	type ResolvedRelationTarget,
 	requireRelationTargetColumns,
 	resolveRelationTarget,
 } from './relation-target-projection.js';
@@ -520,6 +518,7 @@ export type CompiledTargetRecord = {
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
 		readonly jsonDocument?: true;
+		readonly list?: ListRead;
 	};
 	readonly unnamed?: true;
 	readonly transportName?: string;
@@ -593,20 +592,6 @@ function payloadColumnByLabel(
 		if (found !== undefined) return found;
 	}
 	return undefined;
-}
-
-function nestedIncludeSlots(
-	children: readonly IncludePayloadShape[],
-): readonly import('./result-projection.js').NestedIncludeSlot[] {
-	return children.map((child) => ({
-		publicKey: child.publicKey,
-		columns: child.columns.map((column) => ({
-			outputLabel: column.outputLabel,
-			publicKey: column.publicKey,
-		})),
-		...(child.presence && { presenceName: child.presence.outputLabel }),
-		children: nestedIncludeSlots(child.children),
-	}));
 }
 
 function columnAddress(node: Node | undefined): readonly string[] {
@@ -1469,38 +1454,16 @@ export class PlanCompiler {
 	}
 
 	/** Classify a FROM target before it reaches the typed AST façade. */
-	private tableIdentifier(
-		table: string,
-		/**
-		 * A join target emitted schema-qualified can be named past a CTE of
-		 * its name. A root or scalar FROM keeps the refusal: its columns are
-		 * addressed through the qualifier the CTE holds (#1173).
-		 */
-		qualifiedJoinTarget = false,
-	): SqlIdentifier {
+	private tableIdentifier(table: string): SqlIdentifier {
 		const scoped = sourceBindingFor(this.scope, queryLocal(table));
 		if (scoped !== undefined) return scoped.qualifier;
 		if (hasBindingName(this.bindingNames, queryLocal(table))) {
 			return queryLocal(table);
 		}
-		const identifier = resolveDeclaredIdentifier(
-			this.declaredNames,
-			this.dbCasing,
-			{ kind: 'table', table },
-		);
-		const emittedName = identifierText(identifier);
-		// The source of a write binds its physical root beside a CTE of its name.
-		const bound = rangeFor(this.scope, emittedName);
-		if (bound?.kind === 'declared-table' && bound.logicalTable === table)
-			return bound.qualifier;
-		if (
-			!qualifiedJoinTarget &&
-			(this.scope?.sources.has(emittedName) ||
-				this.bindingNames?.has(emittedName))
-		) {
-			throw new Error(shadowedTableMessage(table, emittedName));
-		}
-		return identifier;
+		return resolveDeclaredIdentifier(this.declaredNames, this.dbCasing, {
+			kind: 'table',
+			table,
+		});
 	}
 
 	/** The root alone may be a VALUES range, which its own name addresses. */
@@ -1538,21 +1501,10 @@ export class PlanCompiler {
 	): {
 		relatedAlias: string;
 		relatedTable: Node;
-		relatedTarget: ResolvedRelationTarget;
 		/** The ranges of the body, extended by each further join. */
 		bodyRanges: RelationBinding[];
 	} {
 		const relatedAlias = this.allocateBindingRelationAlias(plan);
-		const target = resolveRelationTarget(
-			queryLocal(fields.targetTable),
-			this.createHandlerContext(plan),
-		);
-		requireRelationTargetColumns(
-			target,
-			fields.targetColumn.map(queryLocal),
-			'correlation key',
-			this.bindingRelationName(fields),
-		);
 		const bodyRanges = [this.bodyRange(relatedAlias, fields.targetTable)];
 		const relatedTable = sqlRangeVar(
 			this.tableIdentifier(fields.targetTable),
@@ -1562,7 +1514,6 @@ export class PlanCompiler {
 		return {
 			relatedAlias,
 			relatedTable,
-			relatedTarget: target,
 			bodyRanges,
 		};
 	}
@@ -1708,7 +1659,7 @@ export class PlanCompiler {
 			);
 		}
 		if (fields.cardinality === 'one') {
-			const { relatedAlias, relatedTable, relatedTarget, bodyRanges } =
+			const { relatedAlias, relatedTable, bodyRanges } =
 				this.buildCorrelatedRelationRefs(fields, plan);
 			if (
 				fields.hops.length === 0 &&
@@ -1721,26 +1672,9 @@ export class PlanCompiler {
 			if (fields.hops.length > 0) {
 				let fromNode = relatedTable;
 				let previousAlias = relatedAlias;
-				let previousTarget = relatedTarget;
 				for (let i = 0; i < fields.hops.length; i++) {
 					const hop = fields.hops[i]!;
 					const hopAlias = `${relatedAlias}_h${i + 1}`;
-					requireRelationTargetColumns(
-						previousTarget,
-						hop.fkColumn.map(queryLocal),
-						'join key',
-						this.bindingRelationName(fields),
-					);
-					const hopTarget = resolveRelationTarget(
-						queryLocal(hop.target),
-						this.bodyContext(plan, bodyRanges),
-					);
-					requireRelationTargetColumns(
-						hopTarget,
-						hop.joinColumn.map(queryLocal),
-						'join key',
-						this.bindingRelationName(fields),
-					);
 					bodyRanges.push(this.bodyRange(hopAlias, hop.target));
 					const hopTable = sqlRangeVar(
 						this.tableIdentifier(hop.target),
@@ -1759,14 +1693,7 @@ export class PlanCompiler {
 						),
 					);
 					previousAlias = hopAlias;
-					previousTarget = hopTarget;
 				}
-				requireRelationTargetColumns(
-					previousTarget,
-					[queryLocal(fields.selectedColumn!)],
-					'selected column',
-					this.bindingRelationName(fields),
-				);
 				return {
 					SubLink: {
 						subLinkType: 'EXPR_SUBLINK',
@@ -1792,12 +1719,6 @@ export class PlanCompiler {
 					},
 				};
 			}
-			requireRelationTargetColumns(
-				relatedTarget,
-				[queryLocal(fields.selectedColumn!)],
-				'selected column',
-				this.bindingRelationName(fields),
-			);
 			return {
 				SubLink: {
 					subLinkType: 'EXPR_SUBLINK',
@@ -1847,14 +1768,8 @@ export class PlanCompiler {
 					'JSON aggregation for NQL binding relation columns is not supported by this adapter',
 				);
 			}
-			const { relatedAlias, relatedTable, relatedTarget, bodyRanges } =
+			const { relatedAlias, relatedTable, bodyRanges } =
 				this.buildCorrelatedRelationRefs(fields, plan);
-			requireRelationTargetColumns(
-				relatedTarget,
-				[queryLocal(fields.selectedColumn!)],
-				'selected column',
-				this.bindingRelationName(fields),
-			);
 			const junctionAlias = hasCompleteManyToManyProof
 				? this.allocateBindingRelationAlias(plan)
 				: undefined;
@@ -1872,19 +1787,6 @@ export class PlanCompiler {
 					: (this.schemaForRangeVar(plan, fields.through!) ??
 						this.schemaForRangeVar(plan, identifierText(junctionTable)));
 			if (hasCompleteManyToManyProof) {
-				const throughTarget = resolveRelationTarget(
-					queryLocal(fields.through!),
-					this.bodyContext(plan, bodyRanges),
-				);
-				requireRelationTargetColumns(
-					throughTarget,
-					[
-						queryLocal(fields.throughTargetColumn!),
-						queryLocal(fields.throughSourceColumn!),
-					],
-					'junction key',
-					this.bindingRelationName(fields),
-				);
 				bodyRanges.push(this.bodyRange(junctionAlias!, fields.through!));
 			}
 			const handlerContext = this.bodyContext(plan, bodyRanges);
@@ -2371,6 +2273,7 @@ export class PlanCompiler {
 				readonly numericCandidates?: readonly CompiledColumnMetadata[];
 				readonly everyCandidateIsString?: true;
 				readonly requestedRead?: RequestedRead;
+				readonly list?: ListRead;
 		  })
 		| undefined {
 		const outputKey = alias ?? emittedColumn;
@@ -2401,6 +2304,7 @@ export class PlanCompiler {
 				...requestedReadOf(inherited),
 				...(inherited.arrayFamily && { arrayFamily: true }),
 				...(inherited.jsonDocument && { jsonDocument: true }),
+				...(inherited.list && { list: inherited.list }),
 			};
 		}
 		if (binding.logicalTable === undefined) return undefined;
@@ -2978,87 +2882,7 @@ export class PlanCompiler {
 			for (const target of includeResult.targets) {
 				if (decision.choice === 'json_agg') this.relatedListTargets.add(target);
 				targetList.push(target);
-				const fields = (
-					target as {
-						ResTarget?: { val?: { ColumnRef?: { fields?: Node[] } } };
-					}
-				).ResTarget?.val?.ColumnRef?.fields;
 				const shape = decision.payloadShape;
-				if (
-					shape !== undefined &&
-					fields?.at(-1) &&
-					'A_Star' in fields.at(-1)!
-				) {
-					const sourceTarget = resolveRelationTarget(
-						queryLocal(shape.table),
-						this.createHandlerContext(plan),
-					);
-					const aliasColumns = wildcardAliasColumns(decision);
-					const aliased = new Set(aliasColumns);
-					const seenPhysical = new Set<string>();
-					const starColumns = shape.columns.filter((column) => {
-						if (aliased.has(column)) return false;
-						if (seenPhysical.has(column.physicalName)) return false;
-						seenPhysical.add(column.physicalName);
-						return true;
-					});
-					this.targetRecordByNode.set(target, {
-						star: {
-							targets: [
-								{
-									publicPrefix: `${shape.path}.`,
-									sourceWidthKey: shape.table,
-									...(sourceTarget.openPhysicalRow && {
-										physicalTable: shape.table,
-									}),
-									...(shape.outputMode === 'nested' && {
-										nestedPublicKey: shape.publicKey,
-										...(shape.children.length > 0 && {
-											nestedChildren: nestedIncludeSlots(shape.children),
-										}),
-										...(aliasColumns.length > 0 && {
-											namedOutputKeys: aliasColumns.map(
-												(column) => column.outputLabel,
-											),
-										}),
-										...(shape.presence && {
-											presenceName: shape.presence.outputLabel,
-										}),
-									}),
-									range: [
-										...starColumns.map((column) => ({
-											name: column.physicalName,
-											key: `${shape.path}.${column.publicKey}`,
-											...requestedReadOf(
-												sourceTarget.outputs?.get(column.physicalName),
-											),
-											...(column.readHandling && {
-												conversion: {
-													table: column.readHandling.table,
-													column: column.readHandling.column,
-													js: column.readHandling.js,
-													...(column.readHandling.readFamily !== undefined && {
-														readFamily: column.readHandling.readFamily,
-													}),
-												},
-											}),
-										})),
-										...(shape.presence
-											? [
-													{
-														name: shape.presence.outputLabel,
-														key: shape.presence.outputLabel,
-													},
-												]
-											: []),
-									],
-								},
-							],
-						},
-						starOpen: true,
-					});
-					continue;
-				}
 				const name = (target as { ResTarget?: { name?: string } }).ResTarget
 					?.name;
 				if (name !== undefined) {
@@ -3066,20 +2890,8 @@ export class PlanCompiler {
 					const owned = shape && payloadColumnByLabel(shape, name);
 					const column = owned?.column;
 					const handling = column?.readHandling;
-					const sourceTarget =
-						owned === undefined
-							? undefined
-							: resolveRelationTarget(
-									queryLocal(owned.table),
-									this.createHandlerContext(plan),
-								);
-					const inherited =
-						column === undefined
-							? undefined
-							: (sourceTarget?.outputs?.get(column.physicalName) ??
-								sourceTarget?.outputsByLogicalKey?.get(column.logicalName));
 					const physical =
-						sourceTarget?.cteName === undefined && column !== undefined
+						column !== undefined
 							? this.model
 									?.getTable(owned!.table)
 									?.columns.find(
@@ -3088,56 +2900,32 @@ export class PlanCompiler {
 							: undefined;
 					this.targetRecordByNode.set(
 						target,
-						inherited !== undefined
+						physical !== undefined
 							? {
 									descriptor: {
 										outputKey: name,
-										source: inherited.source,
-										shape: inherited.shape,
-										...(inherited.producerColumn && {
-											producerColumn: inherited.producerColumn,
-										}),
-										...(inherited.jsonDocument && {
-											jsonDocument: true as const,
-										}),
-										...(inherited.agreedConversion && {
-											agreedConversion: inherited.agreedConversion,
-										}),
-										...(inherited.numericCandidates && {
-											numericCandidates: inherited.numericCandidates,
-										}),
-										...(inherited.everyCandidateIsString && {
-											everyCandidateIsString: true as const,
-										}),
-										...requestedReadOf(inherited),
+										source: modelColumnReadSource(owned!.table, physical),
+										shape: { kind: 'scalar', cardinality: 'one' },
+										producerColumn: physical,
 									},
 								}
-							: physical !== undefined
-								? {
+							: handling === undefined
+								? { transportName: name }
+								: {
 										descriptor: {
 											outputKey: name,
-											source: modelColumnReadSource(owned!.table, physical),
-											shape: { kind: 'scalar', cardinality: 'one' },
-											producerColumn: physical,
-										},
-									}
-								: handling === undefined
-									? { transportName: name }
-									: {
-											descriptor: {
-												outputKey: name,
-												source: {
-													kind: 'modelColumn',
-													table: handling.table,
-													column: handling.column,
-													js: handling.js,
-													...(handling.readFamily !== undefined && {
-														readFamily: handling.readFamily,
-													}),
-												},
-												shape: { kind: 'scalar', cardinality: 'one' },
+											source: {
+												kind: 'modelColumn',
+												table: handling.table,
+												column: handling.column,
+												js: handling.js,
+												...(handling.readFamily !== undefined && {
+													readFamily: handling.readFamily,
+												}),
 											},
+											shape: { kind: 'scalar', cardinality: 'one' },
 										},
+									},
 					);
 				}
 			}
@@ -3264,7 +3052,6 @@ export class PlanCompiler {
 							: this.rootTableIdentifier(plan.rootTable),
 						plan.rootAlias ? queryLocal(plan.rootAlias) : undefined,
 						this.schemaIdentifier(this.schemaForRangeVar(plan, plan.rootTable)),
-						!this.isNqlBindingRoot(plan),
 					),
 		];
 	}
@@ -4337,10 +4124,7 @@ export class PlanCompiler {
 			decision.targetTable ?? '',
 		);
 		const targetTable = sqlRangeVar(
-			this.tableIdentifier(
-				decision.targetTable ?? '',
-				targetSchema !== undefined,
-			),
+			this.tableIdentifier(decision.targetTable ?? ''),
 			decision.alias === undefined ? undefined : queryLocal(decision.alias),
 			this.schemaIdentifier(targetSchema),
 		);

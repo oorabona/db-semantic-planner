@@ -12,14 +12,6 @@ export function assertUnsupportedNqlDefaultFilters(
 	path: string,
 ): void {
 	if (!filters || !Object.keys(filters).length) return;
-	const bundle = intent as {
-		bindings?: ReadonlyMap<string, unknown>;
-		cteQuery?: { ctes: readonly { name: string }[] };
-	};
-	const locals = new Set([
-		...(bundle.bindings?.keys() ?? []),
-		...(bundle.cteQuery?.ctes.map((cte) => cte.name) ?? []),
-	]);
 	const refuse = (table: string, location: string): void => {
 		if (getDefaultFilter(filters, table))
 			throw new Error(
@@ -71,8 +63,6 @@ export function assertUnsupportedNqlDefaultFilters(
 			for (const segment of segments) {
 				const relation = model.getRelation(`${source}.${segment}`);
 				if (!relation) break;
-				if (locals.has(relation.target))
-					refuse(relation.target, `${location}.relation`);
 				if (relation.through) refuse(relation.through, `${location}.junction`);
 				source = relation.target;
 			}

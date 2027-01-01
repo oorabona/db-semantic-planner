@@ -10,6 +10,7 @@ import type {
 	ColumnSource,
 	CompiledColumnMetadata,
 } from '@dbsp/types/internal';
+import type { ListRead } from './list-values.js';
 import type { RequestedRead } from './result-projection.js';
 import {
 	identifierText,
@@ -41,6 +42,8 @@ export type RelationBindingOutput = OutputDescriptor & {
 	readonly numericCandidates?: readonly CompiledColumnMetadata[];
 	readonly everyCandidateIsString?: true;
 	readonly requestedRead?: RequestedRead;
+	/** The output is a JSON list of one column's values. */
+	readonly list?: ListRead;
 };
 
 export type RelationBinding = {
@@ -76,11 +79,6 @@ export type QueryScope = {
 	 * cannot replace it.
 	 */
 	readonly sources: ReadonlyMap<string, RelationBinding>;
-	/**
-	 * Names that capture an unqualified table here without being a source a
-	 * FROM may read: a recursive CTE's own name inside its anchor.
-	 */
-	readonly captures?: ReadonlySet<string>;
 };
 
 /**
@@ -183,7 +181,6 @@ export function queryScope(
 			...(parent?.sources ?? []),
 			...[...indexed].filter(([, binding]) => binding.kind === 'cte-bind'),
 		]),
-		...(parent?.captures && { captures: parent.captures }),
 	};
 }
 
@@ -200,7 +197,6 @@ export function withRanges(
 		bindings: new Map([...(parent?.bindings ?? []), ...added]),
 		ranges: new Map([...(parent?.ranges ?? []), ...added]),
 		sources: parent?.sources ?? new Map(),
-		...(parent?.captures && { captures: parent.captures }),
 	};
 }
 
@@ -258,32 +254,6 @@ export function rangeFor(
 	alias: string,
 ): RelationBinding | undefined {
 	return scope?.ranges.get(alias);
-}
-
-/**
- * Refuse a declared table that no SQL can name here: its unqualified
- * emitted name is the name of a visible query-local source, which would
- * capture the read. With a schema known the table is emitted qualified.
- */
-export function assertDeclaredTableNameable(
-	table: string,
-	emitted: SqlIdentifier,
-	scope: QueryScope | undefined,
-	bindingNames: BindingNameRegistry | undefined,
-	schemaKnown: boolean,
-): void {
-	if (schemaKnown) return;
-	const name = identifierText(emitted);
-	if (
-		scope?.sources.has(name) ||
-		scope?.captures?.has(name) ||
-		bindingNames?.has(name)
-	)
-		throw new Error(shadowedTableMessage(table, name));
-}
-
-export function shadowedTableMessage(table: string, emitted: string): string {
-	return `Declared table '${table}' emits as '${emitted}', which is shadowed by bind or CTE '${emitted}' in scope.`;
 }
 
 export function hasBindingName(

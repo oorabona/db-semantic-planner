@@ -54,8 +54,6 @@ import { binaryExpr, integerNode, sqlColumnRef } from './ast-helpers.js';
 import {
 	emittedBindName,
 	hasBindingName,
-	queryScope,
-	shadowedTableMessage,
 	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
@@ -92,16 +90,13 @@ import {
 	preserveOneToOne,
 	projectNamedFields,
 } from './projection-envelope.js';
+import { assertQueryNamesFree } from './query-names.js';
 import {
 	buildRecursiveCte,
 	type RecursiveCteConfig,
 } from './recursive/index.js';
 import { queryScopeForBindingProjections } from './relation-target-projection.js';
-import {
-	identifierText,
-	queryLocal,
-	resolveDeclaredIdentifier,
-} from './sql-identifier.js';
+import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
 import {
 	commonTableExpression,
 	requireStatementAst,
@@ -375,6 +370,7 @@ export function compileRecursive<T = unknown>(
 	const intent = report.intent;
 	// A report built without planRecursive reaches here too.
 	assertRecursiveEmitNotSet(intent);
+	assertQueryNamesFree([intent.cteName], deps.declaredNames);
 	const traversal = intent.traversal;
 
 	const trackPath = intent.track?.path !== undefined;
@@ -765,6 +761,10 @@ export function compileCteDefinitions(
 	},
 	prepareProducer?: (query: QueryIntent, name: string) => QueryIntent,
 ) {
+	assertQueryNamesFree(
+		intent.ctes.map(({ name }) => name),
+		deps.declaredNames,
+	);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const state = createCompilerState();
 
@@ -1203,34 +1203,6 @@ function buildUnnestCte(
  *
  * The CTE's parameters are numbered from $1; compileCteQuery() shifts them.
  */
-/**
- * In the non-recursive term, an unqualified FROM spelled like the CTE is a
- * self-reference PostgreSQL rejects. The base's table stays the declared
- * table: it is emitted qualified when a schema is known, refused otherwise.
- */
-function assertBaseDoesNotReadItsOwnName(
-	cteName: string,
-	base: QueryIntent,
-	deps: AdapterCompilerDeps,
-	options: CompileOptions | undefined,
-): void {
-	if (base.batchValuesSource || (options?.schemaName ?? deps.schemaName))
-		return;
-	if (
-		deps.model.getTable(base.from) === undefined ||
-		sourceClassifier(deps.bindingNames, deps.scope)(base.from) === 'local'
-	)
-		return;
-	const emitted = identifierText(
-		resolveDeclaredIdentifier(deps.declaredNames, deps.dbCasing ?? 'preserve', {
-			kind: 'table',
-			table: base.from,
-		}),
-	);
-	if (emitted === cteName)
-		throw new Error(shadowedTableMessage(base.from, emitted));
-}
-
 function buildRawCte(
 	cte: RawCteIntent,
 	anchorDeps: AdapterCompilerDeps,
@@ -1246,22 +1218,11 @@ function buildRawCte(
 } {
 	// Compile base (anchor) query
 	const baseQuery = cte.base as QueryIntent;
-	assertBaseDoesNotReadItsOwnName(cte.name, baseQuery, anchorDeps, options);
-	// Inside the anchor the CTE's own name is not readable, yet PostgreSQL
-	// resolves an unqualified table of that name to it: the scope records the
-	// name so every declared scan of the anchor is checked against it.
-	const anchorScope = anchorDeps.scope ?? queryScope();
 	const authoredRead = anchorDeps.authoredRecursiveRead;
 	const baseCompiled = compileQueryEnvelope(
 		baseQuery,
 		options,
-		{
-			...anchorDeps,
-			scope: {
-				...anchorScope,
-				captures: new Set([...(anchorScope.captures ?? []), cte.name]),
-			},
-		},
+		anchorDeps,
 		registry,
 		authoredRead && ((report) => authoredRead.checkArm(cte, 'anchor', report)),
 	);

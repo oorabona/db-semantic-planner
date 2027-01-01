@@ -9024,13 +9024,13 @@ it('matches typed named sources in reads, inserts and upserts', async (test) => 
 		const earlier = orm
 			.withCte('prior')
 			.as(orm.select('employees').columns(['id']).where(gt('id', 1)))
-			.withCte('employees')
+			.withCte('later')
 			.fromUnnest({ id: [9] }, { id: 'int4' })
 			.query((db) => db.select('prior').orderBy('id'));
 		expect(earlier.dump().sql).toBe(
 			sqlite
-				? `WITH "prior" AS (SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1), "employees" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "temp"."json_each"($2) AS "__dbsp_batch_rows") SELECT "prior"."id" FROM "prior" ORDER BY "prior"."id" ASC NULLS LAST`
-				: 'WITH prior AS (SELECT employees.id FROM pg_temp.employees WHERE employees.id > $1), employees AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS t) SELECT prior.* FROM prior ORDER BY prior.id ASC',
+				? `WITH "prior" AS (SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1), "later" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "temp"."json_each"($2) AS "__dbsp_batch_rows") SELECT "prior"."id" FROM "prior" ORDER BY "prior"."id" ASC NULLS LAST`
+				: 'WITH prior AS (SELECT employees.id FROM pg_temp.employees WHERE employees.id > $1), later AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS t) SELECT prior.* FROM prior ORDER BY prior.id ASC',
 		);
 		expect(earlier.dump().params).toStrictEqual(
 			sqlite ? [1n, '[["9"]]'] : [1, [9]],

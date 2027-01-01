@@ -157,14 +157,13 @@ describe('ReplEngine', () => {
 		'requires bang confirmation for a composed NQL write in %s mode',
 		async (mode) => {
 			const definition = {
-				copied: { id: { type: 'integer', primaryKey: true } },
 				source_rows: { id: { type: 'integer', primaryKey: true } },
 				target_rows: { id: { type: 'integer', primaryKey: true } },
 			} as const;
 			const loaded = {
 				definition,
 				model: schema(definition).model,
-				tableNames: ['copied', 'source_rows', 'target_rows'],
+				tableNames: ['source_rows', 'target_rows'],
 			};
 			const executeRaw = vi.fn<DbConnection['executeRaw']>().mockResolvedValue({
 				rows: [{ id: 1 }],
@@ -331,26 +330,18 @@ describe('ReplEngine', () => {
 					]);
 					executeRaw.mockClear();
 
-					await writeFile(
-						assertFile,
-						'--- match: copied | select id\ndb.success: true\n',
-					);
-					const [bindingLine, finalRead] = write.split('\n') as [
-						string,
-						string,
-					];
+					await writeFile(assertFile, `--- match: ${read}\ndb.success: true\n`);
+					const bindingLine = write.split('\n')[0];
 					const withContinuation = await executeBatch({
 						...batchOptions,
-						queries: [`${bindingLine} \\`, finalRead, finalRead],
+						queries: [`${bindingLine} \\`, read, read],
 					});
 					expect(withContinuation.assertionSummary).toMatchObject({
 						passed: 1,
 						failed: 0,
 						results: [{ queryIndex: 1 }],
 					});
-					expect(executeRaw.mock.calls).toStrictEqual([
-						['SELECT copied.id FROM copied', []],
-					]);
+					expect(executeRaw.mock.calls).toStrictEqual([[readSql, []]]);
 				} finally {
 					await rm(directory, { recursive: true, force: true });
 				}

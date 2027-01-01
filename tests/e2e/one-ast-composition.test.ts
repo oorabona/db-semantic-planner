@@ -2831,7 +2831,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							id,
 							token: { type: 'uuid', dbType: 'pg_catalog.uuid' },
 						},
-						s: text,
 					});
 					const issuer = createOrm({
 						schema: schema({
@@ -2919,15 +2918,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					} as const;
 					const definition = schema({
 						visible_rows: cols,
-						later: cols,
-						early: cols,
-						merged: cols,
 					});
 					const issuer = createOrm({
 						schema: definition,
 						adapter: compileOnly(),
 					});
-					const reproject = issuer.select('later').columns(['id', 'tags']);
+					const reproject = issuer
+						.select('later' as never)
+						.columns(['id', 'tags']);
 					const early = reproject.asExpr('read');
 					const earlierPredicate = reproject
 						.where(eq('tags', param(['blue', null])))
@@ -2944,7 +2942,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						throw new Error('Expected the issued reads.');
 					const parsed = compileNql(
 						`${layout === 'positional relay' ? 'merged' : 'early'} | select id, coalesce(tags, :fallback) as v | order by id`,
-						definition.model,
+						schema({ early: cols, merged: cols }).model,
 						undefined,
 						{ params: { fallback: ['fallback', null] } },
 					);
@@ -3126,7 +3124,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					const definition = schema({
 						review_left: { id, tags: { type: 'text', dbType: leftType } },
 						review_right: { id, tags: { type: 'text', dbType: rightType } },
-						merged: { id, tags: { type: 'text', dbType: 'text[]' } },
 					});
 					const issuer = createOrm({
 						schema: definition,
@@ -3147,7 +3144,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						throw new Error('Expected the issued arms.');
 					const parsed = compileNql(
 						'merged | select id, coalesce(tags, :fallback) as v | order by id',
-						definition.model,
+						schema({
+							merged: { id, tags: { type: 'text', dbType: 'text[]' } },
+						}).model,
 						undefined,
 						{ params: { fallback: ['fallback', null] } },
 					);
@@ -3208,15 +3207,15 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					} as const;
 					const definition = schema({
 						named_seed: cols,
-						later: cols,
-						early: cols,
 					});
 					const issuer = createOrm({
 						schema: definition,
 						adapter: compileOnly(),
 					});
 					const candidate = (forward: boolean, predicate = false) => {
-						const select = issuer.select('later').columns(['id', 'valueKey']);
+						const select = issuer
+							.select('later' as never)
+							.columns(['id', 'valueKey']);
 						const early = (
 							predicate
 								? select
@@ -3314,21 +3313,19 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			},
 		);
 
-		it('reads a later final CTE instead of its physical homonym (#1466)', async () => {
+		it('reads a later final CTE before its definition (#1466)', async () => {
 			await withBorrowed(async (client, adapter) => {
 				await client.query(`
 					CREATE TABLE ${SCHEMA}.forward_seed (id int4);
-					CREATE TABLE ${SCHEMA}.later (id int4);
 					INSERT INTO ${SCHEMA}.forward_seed VALUES (1);
-					INSERT INTO ${SCHEMA}.later VALUES (2);
 				`);
-				const definition = schema({ forward_seed: { id }, later: { id } });
+				const definition = schema({ forward_seed: { id } });
 				const issuer = createOrm({
 					schema: definition,
 					adapter: compileOnly(),
 				}).withSchema(SCHEMA);
 				const first = issuer
-					.select('later')
+					.select('later' as never)
 					.columns(['id'])
 					.asExpr('read').intent;
 				const second = issuer
@@ -3342,41 +3339,29 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					from,
 					select: { type: 'fields', fields: ['id'] },
 				});
-				const compile = (recursive: boolean) =>
-					adapter.compileCteQuery(
-						{
-							kind: 'cteQuery',
-							ctes: [
-								{ kind: 'simpleCte', name: 'early', query: first.query },
-								{ kind: 'simpleCte', name: 'later', query: second.query },
-								...(recursive
-									? [
-											{
-												kind: 'rawCte' as const,
-												name: 'walk',
-												base: read('forward_seed'),
-												step: read('walk'),
-												unionAll: false,
-											},
-										]
-									: []),
-							],
-							query: read('early'),
-						},
-						{ model: definition.model, schemaName: SCHEMA },
-					);
-				const ordered = compile(false);
-				expect(ordered.sql).toBe(
-					'WITH early AS (SELECT later.id FROM one_ast_composition_e2e.later), later AS (SELECT id AS id FROM one_ast_composition_e2e.forward_seed) SELECT early.id FROM early',
+				const compiled = adapter.compileCteQuery(
+					{
+						kind: 'cteQuery',
+						ctes: [
+							{ kind: 'simpleCte', name: 'early', query: first.query },
+							{ kind: 'simpleCte', name: 'later', query: second.query },
+							{
+								kind: 'rawCte',
+								name: 'walk',
+								base: read('forward_seed'),
+								step: read('walk'),
+								unionAll: false,
+							},
+						],
+						query: read('early'),
+					},
+					{ model: definition.model, schemaName: SCHEMA },
 				);
-				expect(ordered.parameters).toStrictEqual([]);
-				expect(await adapter.execute(ordered)).toStrictEqual([{ id: 2 }]);
-				const recursive = compile(true);
-				expect(recursive.sql).toBe(
+				expect(compiled.sql).toBe(
 					'WITH RECURSIVE early AS (SELECT later.id FROM later), later AS (SELECT id AS id FROM one_ast_composition_e2e.forward_seed), walk AS (SELECT forward_seed.id FROM one_ast_composition_e2e.forward_seed UNION SELECT walk.id FROM walk) SELECT early.id FROM early',
 				);
-				expect(recursive.parameters).toStrictEqual([]);
-				expect(await adapter.execute(recursive)).toStrictEqual([{ id: 1 }]);
+				expect(compiled.parameters).toStrictEqual([]);
+				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
 			});
 		});
 
@@ -3384,18 +3369,16 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			await withBorrowed(async (client, adapter) => {
 				await client.query(`
 					CREATE TABLE ${SCHEMA}.seed (id int4, value_key int4);
-					CREATE TABLE ${SCHEMA}.later (id int4, value_key int4);
 					INSERT INTO ${SCHEMA}.seed VALUES (1, 11);
-					INSERT INTO ${SCHEMA}.later VALUES (2, 22);
 				`);
 				const cols = { id, valueKey: id };
-				const definition = schema({ seed: cols, later: cols });
+				const definition = schema({ seed: cols });
 				const issuer = createOrm({
 					schema: definition,
 					adapter: compileOnly(),
 				}).withSchema(SCHEMA);
 				const scalar = issuer
-					.select('later')
+					.select('later' as never)
 					.columns(['valueKey'])
 					.limit(1)
 					.asExpr('copy');
@@ -3468,15 +3451,11 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				await withBorrowed(async (client, adapter) => {
 					await client.query(`
 					CREATE TABLE ${SCHEMA}.seed (id int4, value_key int4);
-					CREATE TABLE ${SCHEMA}.later (id int4, value_key int4);
 					INSERT INTO ${SCHEMA}.seed VALUES (1, 11);
-					INSERT INTO ${SCHEMA}.later VALUES (2, 22);
 				`);
 					const fields = { id, valueKey: id, rowIndex: id };
 					const definition = schema({
 						seed: fields,
-						later: fields,
-						walk: fields,
 					});
 					const issuer = createOrm({
 						schema: definition,
@@ -3499,7 +3478,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						layout === 'unnest producer'
 							? ['valueKey', 'rowIndex']
 							: ['valueKey'];
-					const reader = issued(issuer.select('later').columns(keys));
+					const reader = issued(issuer.select('later' as never).columns(keys));
 					const seed = issuer.select('seed');
 					const aliased = issued(
 						seed.columns([exprRef('valueKey').as('valueKey')]),
@@ -3544,7 +3523,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 										? reader
 										: issued(seed.columns([exprRef('id').as('valueKey')])),
 									step: anchor
-										? issued(issuer.select('walk').columns(keys))
+										? issued(issuer.select('walk' as never).columns(keys))
 										: reader,
 								},
 								simple('later', aliased),
@@ -3664,12 +3643,10 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					const definition = schema({
 						audit: { id },
 						seed: { id },
-						written: { valueKey: id },
-						seen: { valueKey: id },
 					});
 					const orm = createOrm({ schema: definition, adapter: compileOnly() });
 					const reader = orm
-						.select('written')
+						.select('written' as never)
 						.columns(['valueKey'])
 						.asExpr('read').intent;
 					if (reader.kind !== 'subquery')
@@ -3764,7 +3741,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						array_seed: cols,
 						array_fallback: cols,
 						array_audit: cols,
-						later: cols,
 					});
 					const issuer = createOrm({
 						schema: definition,
@@ -3918,21 +3894,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					const physical = [{ id: 8, title: 'physical' }];
 					const modes = [
 						{
-							binding: 'eligibleItems',
-							early: true,
-							recursive: false,
-							rows: local,
-							params: [],
-						},
-						{
-							binding: 'eligibleItems',
-							early: false,
-							recursive: true,
-							rows: local,
-							params: [],
-						},
-						{
-							binding: 'eligibleItems',
+							binding: 'picked',
 							early: false,
 							recursive: false,
 							rows: physical,
@@ -4001,24 +3963,16 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							params: [],
 						},
 						{
-							binding: 'eligible_items',
+							binding: 'eligibleItems',
 							early: true,
-							recursive: true,
-							refused: true,
+							recursive: false,
+							refused: 'of the schema',
 						},
 						{
 							binding: 'eligible_items',
 							early: false,
 							recursive: true,
-							refused: true,
-						},
-						{
-							binding: 'eligible_items',
-							early: false,
-							recursive: true,
-							schemaName: 'pg_temp',
-							rows: physical,
-							params: [8],
+							refused: 'in the database',
 						},
 						{
 							binding: undefined,
@@ -4036,7 +3990,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						rows,
 						params,
 						optOut,
-						schemaName,
 						refused,
 						issuerOnly,
 						incompatible,
@@ -4049,7 +4002,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							await client.query(
 								"INSERT INTO scope_audit VALUES (1, 'old'), (8, 'old')",
 							);
-						const scopeName = incompatible ? 'pg_temp' : schemaName;
+						const scopeName = incompatible ? 'pg_temp' : undefined;
 						const issuer = createOrm({
 							schema: schema(
 								{ eligibleItems: { id, title: 'text' } },
@@ -4164,13 +4117,12 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						const compile = () =>
 							adapter.compile<{ id: number }>(program, {
 								model: (issuerOnly ? consumerWithoutTitle : consumer).model,
-								...(schemaName !== undefined && { schemaName }),
 							});
 						if (refused) {
 							expect
 								.soft(compile)
 								.toThrow(
-									"Declared table 'eligibleItems' emits as 'eligible_items', which is shadowed by bind or CTE 'eligible_items' in scope.",
+									`A query cannot be named '${binding}': it is the name of table 'eligibleItems' ${refused}. Give the query another name.`,
 								);
 							continue;
 						}
@@ -4496,7 +4448,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 		const definition = schema({
 			boundedNodes: {
 				id,
-				parentId: ref('walk', { as: 'parent' }),
+				parentId: 'integer',
 				depth: 'integer',
 			},
 			boundedEdges: {
@@ -4506,7 +4458,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			},
 			boundedMarkers: { id, depth: 'integer' },
 			boundedLongNodes: { id, parentId: 'integer', [depth]: 'integer' },
-			walk: { id, depth: 'integer' },
 		});
 		const rows = [{ id: 1 }, { id: 2 }, { id: 3 }];
 		const depthOrm = async () =>
@@ -4523,8 +4474,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				INSERT INTO bounded_markers VALUES(1,-1);
 				CREATE TABLE bounded_edges(id INT PRIMARY KEY, parent_id INT, marker_id INT);
 				INSERT INTO bounded_edges VALUES(1,0,1),(2,1,1),(3,2,1),(4,3,1);
-				CREATE TABLE walk(id INT PRIMARY KEY, depth INT);
-				INSERT INTO walk VALUES(0,0);
 				CREATE TABLE bounded_long_nodes(id INT PRIMARY KEY, parent_id INT, "${depth}" INT);
 				INSERT INTO bounded_long_nodes VALUES(1,0,-1),(2,1,-1),(3,2,-1),(4,3,-1);`,
 			);
@@ -4595,37 +4544,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				.orderBy('id');
 			expect.soft(query.dump()).toMatchObject({
 				sql: 'WITH RECURSIVE walk AS (SELECT bounded_edges.id, 0 AS depth, "markerRow".id AS "markerRow.id", "markerRow".depth AS "markerRow.depth", "markerRow".id AS "__dbsp_presence_markerRow" FROM one_ast_composition_e2e.bounded_edges LEFT JOIN one_ast_composition_e2e.bounded_markers AS "markerRow" ON bounded_edges.marker_id = "markerRow".id WHERE bounded_edges.id = $1 UNION ALL SELECT bounded_edges.id, r.depth + 1 AS depth, "markerRow".id AS "markerRow.id", "markerRow".depth AS "markerRow.depth", "markerRow".id AS "__dbsp_presence_markerRow" FROM one_ast_composition_e2e.bounded_edges JOIN walk AS r ON bounded_edges.parent_id = r.id LEFT JOIN one_ast_composition_e2e.bounded_markers AS "markerRow" ON bounded_edges.marker_id = "markerRow".id WHERE r.depth < $2) SELECT walk.id FROM walk ORDER BY walk.id ASC',
-				params: [1, 2],
-			});
-			expect(await query.all()).toStrictEqual(rows);
-		});
-
-		it('uses the alias of a recursive binding reached through a joined include', async () => {
-			const orm = await depthOrm();
-			const include = {
-				join: 'inner',
-				select: { type: 'fields', fields: ['id', 'depth'] },
-			} as const;
-			const query = orm
-				.recursive('walk', {
-					base: orm
-						.select('boundedNodes')
-						.columns(['id', literal(0).as('depth')])
-						.include('parent', include)
-						.where(eq('id', 1)),
-					step: orm
-						.select('boundedNodes')
-						.columns([
-							'id',
-							op('+', exprRef('parent.depth'), literal(1)).as('depth'),
-						])
-						.include('parent', include),
-					maxDepth: 2,
-				})
-				.columns(['id'])
-				.orderBy('id');
-			expect.soft(query.dump()).toMatchObject({
-				sql: 'WITH RECURSIVE walk AS (SELECT bounded_nodes.id, 0 AS depth, parent.id AS "parent.id", parent.depth AS "parent.depth", parent.id AS __dbsp_presence_parent FROM one_ast_composition_e2e.bounded_nodes JOIN one_ast_composition_e2e.walk AS parent ON bounded_nodes.parent_id = parent.id WHERE bounded_nodes.id = $1 UNION ALL SELECT bounded_nodes.id, parent.depth + 1 AS depth, parent.id AS "parent.id", parent.depth AS "parent.depth", parent.id AS __dbsp_presence_parent_1 FROM one_ast_composition_e2e.bounded_nodes JOIN walk AS parent ON bounded_nodes.parent_id = parent.id WHERE parent.depth < $2) SELECT walk.id FROM walk ORDER BY walk.id ASC',
 				params: [1, 2],
 			});
 			expect(await query.all()).toStrictEqual(rows);
@@ -4707,7 +4625,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 		expect(rows).toEqual([{ id: 2, parent: { id: 1 } }]);
 	});
 
-	it('a step that joins its own CTE filters the table it scans, not the CTE named like a filtered table', async () => {
+	it('a step that joins its own CTE filters the table it scans, not the CTE', async () => {
 		const adapter = await getTestAdapter();
 		const hidden = { type: 'timestamp', nullable: true } as const;
 		const filtered = schema(
@@ -4717,10 +4635,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					parentId: { type: 'integer', nullable: true },
 					hidden,
 				},
-				chain: { id: { type: 'integer', primaryKey: true }, hidden },
 			},
 			undefined,
-			{ defaultFilters: { nodes: isNull('hidden'), chain: isNull('hidden') } },
+			{ defaultFilters: { nodes: isNull('hidden') } },
 		);
 		const orm = createOrm({ schema: filtered, adapter }).withSchema(SCHEMA);
 		const walk = (o: typeof orm) =>

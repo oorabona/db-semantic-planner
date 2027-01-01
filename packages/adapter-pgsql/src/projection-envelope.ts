@@ -38,6 +38,7 @@ import {
 	isCatalogJsonTypeName,
 	jsonArrayDisposition,
 } from './json-array-cells.js';
+import { commonListRead, type ListRead } from './list-values.js';
 import {
 	annotateArrayInputSql,
 	arrayInputSites,
@@ -118,6 +119,8 @@ export type OutputProjection = OutputDescriptor & {
 	readonly arrayFamily?: true;
 	/** The output holds one JSON document, whatever expression computes it. */
 	readonly jsonDocument?: true;
+	/** The output is a JSON list of one column's values. */
+	readonly list?: ListRead;
 };
 export type { OutputDescriptor, OutputValueShape } from '@dbsp/types';
 export type { OutputSource } from '@dbsp/types/internal';
@@ -145,6 +148,7 @@ export type FromAstProjectionOptions = {
 			readonly requestedRead?: RequestedRead;
 			readonly nativeArrayType?: string;
 			readonly jsonDocument?: true;
+			readonly list?: ListRead;
 		};
 		readonly unnamed?: true;
 		readonly transportName?: string;
@@ -342,6 +346,7 @@ export function resultSlotForOutput(output: OutputProjection): ResultSlot {
 			numericCandidates: output.numericCandidates,
 		}),
 		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
+		...(output.list && { list: output.list }),
 		...(output.requestedRead !== undefined && {
 			requestedRead: output.requestedRead,
 		}),
@@ -404,6 +409,7 @@ function withOutputKey(
 			output.agreedConversion,
 		),
 		...(output.jsonDocument && { jsonDocument: true }),
+		...(output.list && { list: output.list }),
 		...(output.numericCandidates !== undefined && {
 			numericCandidates: output.numericCandidates,
 		}),
@@ -568,44 +574,6 @@ function projectedHydrationPlan(
 	if (options.hydrationPlan !== undefined) return options.hydrationPlan;
 	if (options.preserveHydrationPlan === false) return undefined;
 	return source.hydrationPlan;
-}
-
-function planAfterAdapterHydration(
-	plan: PlanReport | undefined,
-	targets: readonly ResultTarget[] | undefined,
-): PlanReport | undefined {
-	if (plan === undefined || targets === undefined) return plan;
-	const paths = new Set(
-		targets.flatMap((target) =>
-			'range' in target &&
-			target.nestedPublicKey !== undefined &&
-			target.publicPrefix !== undefined
-				? [target.publicPrefix.slice(0, -1)]
-				: [],
-		),
-	);
-	if (paths.size === 0) return plan;
-	const sanitize = (
-		shape: NonNullable<PlanReport['includePayloads']>[number],
-	) => {
-		if (!paths.has(shape.path)) return shape;
-		const { presence: _presence, ...rest } = shape;
-		return { ...rest, columns: [], children: [] };
-	};
-	return {
-		...plan,
-		...(plan.includePayloads && {
-			includePayloads: plan.includePayloads.map(sanitize),
-		}),
-		...(plan.includePayloadsByNodeId && {
-			includePayloadsByNodeId: Object.fromEntries(
-				Object.entries(plan.includePayloadsByNodeId).map(([id, shape]) => [
-					id,
-					sanitize(shape),
-				]),
-			),
-		}),
-	};
 }
 
 /** Private columns behind the public ones: every slot, then every sort column. */
@@ -774,10 +742,7 @@ export function fromAstProjection<T = unknown>(
 					}),
 		...(options.hydrationPlan !== undefined
 			? {
-					hydrationPlan: planAfterAdapterHydration(
-						options.hydrationPlan,
-						completeRecordedTargets ?? resultTargets,
-					)!,
+					hydrationPlan: options.hydrationPlan,
 				}
 			: {}),
 	});
@@ -814,6 +779,7 @@ function outputDescriptorWithEmittedKey(
 		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
 		readonly jsonDocument?: true;
+		readonly list?: ListRead;
 	},
 	emittedKey?: string,
 	logicalKey?: string,
@@ -835,6 +801,7 @@ function outputDescriptorWithEmittedKey(
 			nativeArrayType: output.nativeArrayType,
 		}),
 		...(output.jsonDocument && { jsonDocument: true }),
+		...(output.list && { list: output.list }),
 		...(output.numericCandidates !== undefined && {
 			numericCandidates: output.numericCandidates,
 		}),
@@ -934,23 +901,23 @@ function withRequestedRead(
 
 export function supplementOutputDescriptors<T = unknown>(
 	source: ProjectionEnvelope<T>,
-	descriptors: readonly OutputDescriptor[],
+	descriptors: readonly (OutputDescriptor & { readonly list?: ListRead })[],
 ): ProjectionEnvelope<T> {
 	if (descriptors.length === 0) return source;
 	const additions = new Map<string, OutputProjection>();
 	for (const output of descriptors) {
 		// This enriches an existing emitted output's provenance; it does not add a
 		// second target-list item and therefore cannot create a returned-label collision.
-		additions.set(
-			output.outputKey,
-			descriptor(
+		additions.set(output.outputKey, {
+			...descriptor(
 				output.outputKey,
 				output.source,
 				output.shape,
 				(output as OutputDescriptor & { logicalKey?: string }).logicalKey ??
 					output.outputKey,
 			),
-		);
+			...(output.list && { list: output.list }),
+		});
 	}
 	const resultProjection = source.resultProjection;
 	const targets =
@@ -1012,7 +979,8 @@ export function supplementOutputDescriptors<T = unknown>(
 					const addition = additions.get(target.name);
 					return addition === undefined
 						? target
-						: resolveOutputReadHandling(addition).kind === 'nestedTransform'
+						: addition.list === undefined &&
+								resolveOutputReadHandling(addition).kind === 'nestedTransform'
 							? target
 							: resultSlotForOutput(
 									withRequestedRead(addition, target.requestedRead),
@@ -1368,6 +1336,15 @@ function provenCatalogUuid(output: OutputProjection): boolean {
 }
 
 function mergedOutput(
+	left: OutputProjection,
+	others: readonly OutputProjection[],
+): OutputProjection {
+	const { list: _list, ...merged } = mergedRead(left, others);
+	const list = commonListRead([left, ...others].map((output) => output.list));
+	return list === undefined ? merged : { ...merged, list };
+}
+
+function mergedRead(
 	left: OutputProjection,
 	others: readonly OutputProjection[],
 ): OutputProjection {

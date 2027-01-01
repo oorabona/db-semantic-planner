@@ -703,7 +703,6 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 	it("keeps today's check over a query-local source", () => {
 		const local = schema({
 			categories: { id: { type: 'integer', primaryKey: true }, name: 'text' },
-			walk: { id: { type: 'integer', primaryKey: true }, array: 'text' },
 		});
 		const l = createOrm({
 			schema: local,
@@ -713,7 +712,7 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 			l
 				.recursive('walk', {
 					base: l.select('categories'),
-					step: l.select('walk'),
+					step: l.select('walk' as never),
 					unionAll: false,
 				})
 				.columns(['*', array(literal(2))])
@@ -908,40 +907,6 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 		);
 		expect(sql(['id', literal(1), literal(1)])).toBe(
 			'SELECT posts.id, 1 FROM posts',
-		);
-	});
-});
-
-describe('characterisation: include payloads over a CTE named like their target (#1237)', () => {
-	const db = schema({
-		authors: {
-			id: { type: 'integer', primaryKey: true },
-			name: 'text',
-			lower: { type: 'bigint', js: 'bigint' },
-		},
-		articles: {
-			id: { type: 'integer', primaryKey: true },
-			title: 'text',
-			authorId: ref('authors', { as: 'author' }),
-		},
-	});
-	const orm = createOrm({
-		schema: db,
-		adapter: createPgCompileOnlyAdapter(),
-	});
-	it("refuses a body's unaliased expression in a star payload", () => {
-		expect(() =>
-			orm.nql`with authors as (authors | select id, lower(name))
-articles | select title, author.*`.dump(),
-		).toThrow(/cannot enumerate an unnamed expression/);
-	});
-
-	it("refuses a body's unaliased expression by its guessed name", () => {
-		expect(() =>
-			orm.nql`with authors as (authors | select id, lower(name))
-articles | select title, author.lower`.dump(),
-		).toThrow(
-			"Relation 'author' target 'authors' resolves to the CTE 'authors', which does not project 'lower' (selected column). Available: id",
 		);
 	});
 });

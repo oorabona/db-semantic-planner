@@ -281,6 +281,13 @@ import {
 	verifyReturnedArray,
 } from './json-array-cells.js';
 import {
+	JsonParserFailure,
+	jsonText,
+	type ListRead,
+	readList,
+	UnreadJson,
+} from './list-values.js';
+import {
 	decodeMatchInput,
 	matchInputResultFor,
 	requireMatchInputArrayTerminal,
@@ -294,10 +301,6 @@ import {
 	captureArrayInputSites,
 	hasSuspectArrayInput,
 } from './native-array-input.js';
-import {
-	normalizeOpenLocalFlatPayloads,
-	normalizeOpenLocalJsonPayloads,
-} from './open-local-json-payload.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
 import {
@@ -334,6 +337,7 @@ import {
 	bindResultProjection,
 	encodeResultProjection,
 	fixedResultSlots,
+	hasLists,
 	materializeResultRow,
 	type ResultProjection,
 	type ResultSlot,
@@ -583,14 +587,86 @@ function textParserOf(client: object): TextParserOf {
 /** Why the included values of a result could not be read. */
 const failedIncludedReads = new WeakMap<object, { readonly error: unknown }>();
 
-/** Runs while the statement holds its client; the failure is raised after it. */
+/** The outputs of a result whose values travel as JSON. */
+type JsonValues = {
+	readonly includes: readonly IncludePayloadShape[];
+	/** The lists of a result, by position. */
+	readonly lists?: (
+		fields: readonly FieldDef[],
+	) => ReadonlyMap<number, { readonly key: string; readonly list: ListRead }>;
+};
+
+function jsonValuesOf(
+	query: CompiledQuery,
+	projection: ResultProjection | undefined,
+	publicWidth: (fields: readonly FieldDef[]) => number = ({ length }) => length,
+): JsonValues | undefined {
+	const includes = includedValueShapes(query.hydrationPlan?.includePayloads);
+	if (!hasLists(projection)) return includes && { includes };
+	return {
+		includes: includes ?? [],
+		lists(fields) {
+			let slots: readonly BoundResultSlot[];
+			try {
+				slots = bindResultProjection(
+					projection,
+					fields.slice(0, publicWidth(fields)),
+				);
+			} catch {
+				// The caller binds the same projection and reports why it cannot.
+				return new Map();
+			}
+			return new Map(
+				slots.flatMap(({ key, list }, position) =>
+					list === undefined ? [] : [[position, { key, list }] as const],
+				),
+			);
+		},
+	};
+}
+
+/** Read the lists of the rows, and parse every other JSON output kept as text. */
+function readResultLists(
+	result: QueryResult,
+	lists: ReadonlyMap<number, { readonly key: string; readonly list: ListRead }>,
+	parserOf: TextParserOf,
+): void {
+	const rows = result.rows as unknown[][];
+	// A failure of the client's own parser fails the statement, so it comes
+	// before the failure of a list, which leaves the statement executed.
+	for (const row of rows)
+		for (const [position, cell] of row.entries())
+			if (cell instanceof UnreadJson && !lists.has(position))
+				row[position] = cell.parse();
+	for (const row of rows)
+		for (const [position, { key, list }] of lists) {
+			const cell = row[position];
+			if (cell === null || cell === undefined) continue;
+			const json =
+				cell instanceof UnreadJson
+					? cell.text
+					: typeof cell === 'string' || Buffer.isBuffer(cell)
+						? jsonText(cell)
+						: JSON.stringify(cell);
+			row[position] = readList(json, list, key, parserOf);
+		}
+}
+
+/** Runs while the statement holds its client; its own failure is raised after it. */
 function readResultIncludes(
 	result: QueryResult,
-	includes: readonly IncludePayloadShape[],
+	{ includes, lists }: JsonValues,
 	parserOf: TextParserOf,
 	deferredParsers?: DeferredFieldParser[],
 ): void {
 	try {
+		if (lists !== undefined) {
+			const read = lists(result.fields);
+			readResultLists(result, read, parserOf);
+			if (deferredParsers !== undefined)
+				for (const position of read.keys())
+					deferredParsers[position] = asReceived;
+		}
 		const positions = readIncludedValues(
 			result.rows as unknown[][],
 			result.fields,
@@ -606,6 +682,8 @@ function readResultIncludes(
 		if (deferredParsers !== undefined)
 			for (const position of positions) deferredParsers[position] = asReceived;
 	} catch (error) {
+		// The client's own parser fails the statement, as inside the driver.
+		if (error instanceof JsonParserFailure) throw error.thrown;
 		failedIncludedReads.set(result, { error });
 	}
 }
@@ -644,6 +722,7 @@ function materializeExecutedResultRow(
 	}
 }
 
+import { assertQueryNamesFree, nqlQueryNames } from './query-names.js';
 import { pgSchemaTranslationAnswers } from './schema-translation.js';
 import {
 	compileSetOperationEnvelope as compileSetOperationEnvelopeImpl,
@@ -685,7 +764,7 @@ import {
 type StreamRowMapper<T> = {
 	readonly positional?: true;
 	readonly arrayInput?: readonly ArrayInputSite[];
-	readonly includes?: readonly IncludePayloadShape[] | undefined;
+	readonly includes?: JsonValues | undefined;
 	readonly read: (result: QueryResult) => T[];
 };
 
@@ -960,7 +1039,7 @@ type StatementExecutionOptions = {
 	readonly arrayInput?: ArrayInputCheck;
 	readonly nqlArrayCapture?: NqlArrayCapture;
 	/** Includes whose values are read with the parsers of the executing client. */
-	readonly includes?: readonly IncludePayloadShape[] | undefined;
+	readonly includes?: JsonValues | undefined;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -2537,7 +2616,6 @@ type NqlWriteSourceContext = {
 	record(
 		mutation: InsertFromIntent | UpsertFromIntent,
 		source: WriteFromSource,
-		declaredBody?: boolean,
 	): void;
 	readonly builtBindings: ReadonlySet<string>;
 	readonly writableBindings: ReadonlySet<string>;
@@ -5239,61 +5317,24 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						!writeSources?.builtBindings.has(mutation.source))) &&
 				!mutation.columns?.length;
 			const declared = requireDeclaredNames(deps);
-			const emittedTable = inferColumns
-				? declared.table(mutation.table)
-				: identifierText(declaredTable(declared, mutation.table));
-			if (emittedTable !== undefined && bindingNames?.has(emittedTable)) {
-				throw new Error(
-					`Declared table '${mutation.table}' emits as '${emittedTable}', which is shadowed by bind or CTE '${emittedTable}' in scope.`,
-				);
-			}
-			let declaredBody = false;
+			if (!inferColumns) declaredTable(declared, mutation.table);
 			if (source.kind === 'query') {
 				const root = source.query.from;
-				const emittedRoot = declared.table(root);
 				const policy = getRelationalReadPolicy(source.query);
-				const issued = policy !== undefined;
-				let names = issued
-					? (writeSources?.recursiveNames ?? bindingNames)
-					: bindingNames;
-				const selectedRoot =
-					root === mutation.source && !writeSources?.builtBindings.has(root);
+				const names =
+					policy === undefined
+						? bindingNames
+						: (writeSources?.recursiveNames ?? bindingNames);
 				if (
-					selectedRoot &&
+					root === mutation.source &&
+					!writeSources?.builtBindings.has(root) &&
 					names?.has(root) &&
 					policy?.model.getTable(root) !== undefined
-				) {
-					const [, ...bodyReferences] = legacyReadSources(
-						source.query,
-						policy.model,
+				)
+					throw new InvalidOperationError(
+						mutation.type,
+						`The supplied read of '${root}' cannot be distinguished from its recursive namesake. Give the CTE a distinct name.`,
 					);
-					if (emittedRoot === undefined || bodyReferences.includes(root))
-						throw new InvalidOperationError(
-							mutation.type,
-							`The supplied read of '${root}' cannot be distinguished from its recursive namesake. Give the CTE a distinct name.`,
-						);
-				}
-				declaredBody =
-					emittedRoot !== undefined &&
-					!writeSources?.builtBindings.has(root) &&
-					(!issued || selectedRoot || !names?.has(root));
-				if (
-					names &&
-					declaredBody &&
-					(selectedRoot || !issued) &&
-					(names.has(root) ||
-						(deps.schemaName === undefined &&
-							emittedRoot !== undefined &&
-							names.has(emittedRoot)))
-				) {
-					names = new Set(
-						[...names].filter(
-							(name) =>
-								name !== root &&
-								(deps.schemaName !== undefined || name !== emittedRoot),
-						),
-					);
-				}
 				if (names !== bindingNames) {
 					source = {
 						...source,
@@ -5308,7 +5349,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					};
 				}
 			}
-			writeSources?.record(mutation, source, declaredBody);
+			writeSources?.record(mutation, source);
 		}
 		const mutationDeps =
 			writeSources === undefined
@@ -5464,6 +5505,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		resolvedLocalProjections?: ReadonlyMap<string, ProjectionEnvelope>,
 	): CompiledQuery<T> {
+		this.assertNqlQueryNames(bundle, options, model);
 		// Binding CTEs and the final statement form one tree (ADR 0012): each
 		// binding body compiled from $1 is shifted after the bindings before it.
 		const ctes: Node[] = [];
@@ -5482,13 +5524,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...(bundle.runtimeBindings?.keys() ?? []),
 			...(bundle.mutationBindings?.keys() ?? []),
 		]);
-		const retainReadScope = (
-			read: QueryIntent,
-			position: number,
-			viaNamesake = false,
-		): void => {
+		const retainReadScope = (read: QueryIntent, position: number): void => {
 			for (const name of legacyReadSources(read, model))
-				retainBinding(name, position, viaNamesake);
+				retainBinding(name, position);
 			const select = read.select;
 			const aggregates =
 				select?.type === 'aggregate'
@@ -5514,22 +5552,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			}
 		};
 		const legacyVisited = new Set<string>();
-		const namesakeDependencies = new Set<string>();
-		const retainBinding = (
-			name: string,
-			before: number,
-			viaNamesake = false,
-		): void => {
+		const retainBinding = (name: string, before: number): void => {
 			const position = bindingPositions.get(name);
 			if (position === undefined || position >= before) return;
 			referencedBeforeLeaf.add(name);
 			if (capturedBindings.has(name)) return;
-			if (viaNamesake) namesakeDependencies.add(name);
 			if (legacyVisited.has(name)) return;
 			legacyVisited.add(name);
 			const read = bundle.bindings?.get(name);
-			if (read !== undefined)
-				retainReadScope(read, position, viaNamesake || finalNames.has(name));
+			if (read !== undefined) retainReadScope(read, position);
 		};
 		for (const [position, name] of orderedBindings.entries()) {
 			const mutation = bundle.runtimeBindings?.has(name)
@@ -5568,27 +5599,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const shadowedBindings = new Set(
 			localCteNames.filter((name) => referencedBeforeLeaf.has(name)),
 		);
-		if (bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte')) {
-			for (const name of namesakeDependencies) {
-				const read = bundle.bindings?.get(name);
-				if (
-					read === undefined ||
-					shadowedBindings.has(name) ||
-					!finalNames.has(read.from) ||
-					getRelationalReadPolicy(read) !== undefined
-				)
-					continue;
-				const position = bindingPositions.get(name)!;
-				if (
-					(bindingPositions.get(read.from) ?? position) >= position &&
-					model.getTable(read.from) !== undefined
-				)
-					throw new InvalidOperationError(
-						'NQL write source',
-						`The read binding '${name}' uses the physical table '${read.from}' with a recursive CTE namesake. Give the CTE a distinct name.`,
-					);
-			}
-		}
 		const bindingNamesInOrder = removeShadowedNqlBindingNames(
 			orderedBindings,
 			localCteNames.filter((name) => !shadowedBindings.has(name)),
@@ -5618,9 +5628,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		};
 		const selectedSources = new Set<string>();
 		const fallbackSources = new Map<number, string>();
-		const declaredWrites = new Set<number>();
-		const declaredSourceBodies = new Set<number>();
-		const writePositions = new Set<number>();
 		let hasForwardWrite = false;
 		const builtBindings = new Set<string>();
 		const writableBindings = new Set<string>();
@@ -5629,13 +5636,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			builtBindings,
 			writableBindings,
 			previewedBindings: previewed,
-			record(mutation, source, declaredBody) {
-				writePositions.add(ctes.length);
+			record(mutation, source) {
 				if (source.kind === 'query') {
 					fallbackSources.set(ctes.length, mutation.source);
-					if (declaredBody) declaredSourceBodies.add(ctes.length);
 				} else if (source.kind === 'declared') {
-					declaredWrites.add(ctes.length);
 					if (isNqlPolicyWrite(mutation, deps))
 						writes.set(ctes.length, { mutation, offset: parameters.length });
 				} else if (source.forward) {
@@ -5833,15 +5837,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const bindingBundle: CompiledNqlQuery = bundle.mutationBindings?.has(name)
 				? { mutation: bundle.mutationBindings.get(name)! }
 				: { query: queryIntent };
-			const issuedRead =
-				bindingBundle.query !== undefined &&
-				getRelationalReadPolicy(queryIntent) !== undefined;
 			const compiled = this.compileNqlBundleLeafEnvelope(
 				bindingBundle,
 				options,
 				model,
-				(issuedRead ? writeSources.recursiveNames : undefined) ??
-					new Set(bindingProjections.keys()),
+				writeSources.recursiveNames ?? new Set(bindingProjections.keys()),
 				bindingProjections,
 				writeSources,
 			);
@@ -5872,38 +5872,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			});
 			builtBindings.add(name);
 			if (mutation !== undefined) writableBindings.add(name);
-		}
-
-		for (const cte of bundle.cteQuery?.ctes ?? []) {
-			if (
-				rawCteNames.size > 0 ||
-				cte.kind !== 'simpleCte' ||
-				cte.query.from !== cte.name ||
-				!shadowedBindings.has(cte.name) ||
-				cte.query.select?.type !== 'fields'
-			)
-				continue;
-			const projection = bindingProjections.get(cte.name)?.projection;
-			if (projection?.kind !== 'known') continue;
-			const outputs = new Map(
-				[...projection.outputs.values()].map(({ logicalKey, outputKey }) => [
-					logicalKey,
-					outputKey,
-				]),
-			);
-			for (const field of cte.query.select.fields) {
-				const declaredLabel = deps.declaredNames?.column(cte.name, field);
-				const previousLabel = outputs.get(field);
-				if (
-					declaredLabel !== undefined &&
-					previousLabel !== undefined &&
-					declaredLabel !== previousLabel
-				)
-					throw new InvalidOperationError(
-						'NQL write source',
-						`The CTE '${cte.name}' reads column '${field}' with different physical and binding labels. Give the CTE a distinct name.`,
-					);
-			}
 		}
 
 		const leafBundle: CompiledNqlQuery = {
@@ -5991,7 +5959,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		if (
 			selectedSources.size === 0 &&
 			fallbackSources.size === 0 &&
-			declaredWrites.size === 0 &&
 			shadowedBindings.size === 0
 		)
 			return filtered;
@@ -6004,8 +5971,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingNamesInOrder,
 			selectedSources,
 			fallbackSources,
-			{ writes: declaredWrites, fallbackBodies: declaredSourceBodies },
-			writePositions,
 			shadowedBindings,
 		);
 		if (ast === filteredAst) return filtered;
@@ -6128,6 +6093,25 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			compileSelect<T>(plan, options, deps),
 			'select plan',
 		);
+	}
+
+	/** Refuse a program before its first statement runs. */
+	validateNqlBundle(bundle: CompiledNqlQuery, options?: CompileOptions): void {
+		const model = options?.model ?? this.model;
+		if (model !== undefined) this.assertNqlQueryNames(bundle, options, model);
+	}
+
+	private assertNqlQueryNames(
+		bundle: CompiledNqlQuery,
+		options: CompileOptions | undefined,
+		model: ModelIR,
+	): void {
+		const names = nqlQueryNames(bundle);
+		if (names.size > 0)
+			assertQueryNamesFree(
+				names,
+				this.buildCompileDeps(options, model).declaredNames,
+			);
 	}
 
 	/**
@@ -6756,8 +6740,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				textResults: true,
 				...(arrayInput !== undefined && { arrayInput }),
 				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
-				includes: includedValueShapes(
-					guardedQuery.hydrationPlan?.includePayloads,
+				// The rows of a consumed binding go back to PostgreSQL as JSON.
+				includes: jsonValuesOf(
+					guardedQuery,
+					producer === undefined ? projection : undefined,
+					({ length }) =>
+						cursorSlots === undefined
+							? length
+							: length - privateCursorWidth(cursorSlots),
 				),
 				// dbsp reads the private positions of these results itself, and
 				// keeps the text of the rows that a later statement reads.
@@ -6917,8 +6907,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						return data;
 					});
 		}
-		normalizeOpenLocalJsonPayloads(rows, guardedQuery.hydrationPlan);
-		normalizeOpenLocalFlatPayloads(rows, slots);
 		return {
 			rows,
 			rowCount,
@@ -6982,9 +6970,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			{
 				positional: true,
 				...(arrayInput !== undefined && { arrayInput }),
-				includes: includedValueShapes(
-					guardedQuery.hydrationPlan?.includePayloads,
-				),
+				includes: jsonValuesOf(guardedQuery, projection),
 				read: (result: QueryResult<unknown[]>) => {
 					const { fields, rows } = result;
 					assertIncludesRead(result);
@@ -6992,8 +6978,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					const values = rows.map(
 						(row) => materializeExecutedResultRow(row, slots) as T,
 					);
-					normalizeOpenLocalJsonPayloads(values, guardedQuery.hydrationPlan);
-					normalizeOpenLocalFlatPayloads(values, slots);
 					return values;
 				},
 			},
@@ -10312,7 +10296,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		nqlArrayCapture?: NqlArrayCapture,
 		deferParsers = false,
 		serverText = false,
-		includes?: readonly IncludePayloadShape[],
+		includes?: JsonValues,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -10389,6 +10373,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								deferredParsers.push(parse);
 								return asReceived;
 							}
+							// A distinct list is jsonb.
+							if (
+								includes?.lists !== undefined &&
+								(oid === 114 || oid === 3802)
+							)
+								return (value: string | Buffer) =>
+									new UnreadJson(value, () => parse(value));
 							if (format === 'binary') return parse;
 							return parser;
 						},
@@ -10437,7 +10428,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									lastQueryResult(result as MaybeMultipleQueryResults<T>),
 									arrayRows,
 								);
-							completeQuery(complete(result as MaybeMultipleQueryResults<T>));
+							try {
+								completeQuery(complete(result as MaybeMultipleQueryResults<T>));
+							} catch (failure) {
+								reject(failure);
+							}
 						});
 						const observedArrays =
 							nqlArrayCapture === undefined

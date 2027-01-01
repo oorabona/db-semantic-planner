@@ -229,6 +229,56 @@ describe('ResultHydrator', () => {
 			).rejects.toThrow(RelationNotFoundError);
 		});
 
+		// With 11 bytes before the relation and 10 after, 42 make 63: PostgreSQL
+		// may have cut the name of a table to the same 63 bytes.
+		it.each([
+			['_recursive_1', 'parent', '_recursive_parent_ancestors'],
+			['_recursive_1', 'parent', '_recursiveParentAncestors'],
+			['_recursive_2', 'parent', '_recursiveParentAncestors', '_recursive1'],
+			[`_recursive_${'r'.repeat(41)}_ancestors`, 'r'.repeat(41)],
+			['_recursive_1', 'r'.repeat(42)],
+			['_recursive_1', 'é'.repeat(21)],
+		])(
+			'names its query %s for relation %s',
+			async (expected, relation, ...taken) => {
+				const model = createMockModel({
+					[`categories.${relation}`]: {
+						name: relation,
+						source: 'categories',
+						target: 'categories',
+						foreignKey: 'parent_id',
+						type: 'belongsTo',
+						cardinality: 'one',
+						optionality: 'optional',
+					},
+				});
+				const tables = new Map([
+					...model.tables,
+					...taken.map(
+						(name) =>
+							[name, { name, columns: new Map(), primaryKey: [] }] as const,
+					),
+				]);
+				const adapter = createMockAdapter();
+				await new ResultHydrator(
+					{ ...model, tables } as any,
+					'categories',
+				).processRecursiveIncludes(
+					[{ id: 1, name: 'Root' }],
+					[
+						{
+							relation,
+							options: { recursive: true, direction: 'ancestors' },
+						},
+					],
+					adapter as any,
+				);
+				expect(adapter.compileRecursive.mock.calls[0]?.[0].intent.cteName).toBe(
+					expected,
+				);
+			},
+		);
+
 		it('provides available relations in RelationNotFoundError', async () => {
 			const model = createMockModel(
 				{

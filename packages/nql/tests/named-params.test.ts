@@ -161,6 +161,24 @@ describe('FEAT-134 named parameters — compiler resolution', () => {
 		expect(bad.errors[0]?.message).toMatch(/string/i);
 	});
 
+	it.each(['json_extract', 'json_extract_text', 'json_path', 'json_path_text'])(
+		'keeps the value of a %s() key param in a select',
+		(fn) => {
+			const result = compileOk(`users | select ${fn}(profile, :key) as v`, {
+				key: '{a,b}',
+			});
+			expect(result.query!.select).toMatchObject({
+				columns: [{ path: [{ kind: 'param', value: '{a,b}' }] }],
+			});
+			const bad = compileFail(`users | select ${fn}(profile, :key) as v`, {
+				key: 42,
+			});
+			expect(bad.errors[0]?.message).toBe(
+				`${fn}() path argument named parameter :key must resolve to a string`,
+			);
+		},
+	);
+
 	it('resolves JSON key params through shared string-key coercion', () => {
 		const exists = compileOk('users | where json_exists(profile, :key)', {
 			key: 'timezone',

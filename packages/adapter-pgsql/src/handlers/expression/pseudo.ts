@@ -22,11 +22,6 @@ import {
 	sqlColumnRefStar,
 	sqlResTarget,
 } from '../../ast-helpers.js';
-import { sourceBindingFor } from '../../binding-registry.js';
-import {
-	requireRelationTargetColumns,
-	resolveRelationTarget,
-} from '../../relation-target-projection.js';
 import {
 	queryLocal,
 	resolveDeclaredIdentifier,
@@ -43,23 +38,6 @@ import { emittedRange, expressionColumnIdentifier } from '../types.js';
 // ============================================================================
 // Helper: Build Recursive CTE
 // ============================================================================
-
-/**
- * The schema of the table that a traversal walks. A binding that has the name
- * of the table in the model leaves it out only when the physical name, which
- * is the one written, is the name of a visible binding too.
- */
-function traversalSchema(
-	table: string,
-	dbTable: SqlIdentifier,
-	ctx: ExpressionCompilerContext,
-): SqlIdentifier | undefined {
-	return ctx.schema === undefined ||
-		(sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined &&
-			sourceBindingFor(ctx.scope, dbTable) !== undefined)
-		? undefined
-		: queryLocal(ctx.schema);
-}
 
 /**
  * A qualifier is either a query-local range variable/CTE or a declared table.
@@ -139,11 +117,6 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		selectColumn,
 		ctx,
 	} = config;
-	requireRelationTargetColumns(
-		resolveRelationTarget(queryLocal(table), ctx),
-		[pkColumn, fkColumn, selectColumn].map(queryLocal),
-		'traversal column',
-	);
 	const dbTable = resolveDeclaredIdentifier(
 		ctx.declaredNames,
 		ctx.dbCasing ?? 'preserve',
@@ -170,7 +143,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		outerAlias,
 		outerSeedColumn ?? (isAncestors ? fkColumn : pkColumn),
 	);
-	const schemaName = traversalSchema(table, dbTable, ctx);
+	const schemaName = ctx.schema;
 
 	// Inner alias for CTE iterations
 	let innerAlias = '__n';
@@ -642,11 +615,6 @@ export const singleHopPseudoHandler: ExpressionHandler = {
 		);
 		const fkColumn = decision.fkColumn ?? 'parent_id';
 		const traversal = decision.traversal ?? 'parent';
-		requireRelationTargetColumns(
-			resolveRelationTarget(queryLocal(table), ctx),
-			[pkColumn, fkColumn, targetColumn].map(queryLocal),
-			'traversal column',
-		);
 		const dbTable = resolveDeclaredIdentifier(
 			ctx.declaredNames,
 			ctx.dbCasing ?? 'preserve',
@@ -657,7 +625,7 @@ export const singleHopPseudoHandler: ExpressionHandler = {
 			ctx.dbCasing ?? 'preserve',
 			{ kind: 'column', table, column: pkColumn },
 		);
-		const schemaName = traversalSchema(table, dbTable, ctx);
+		const schemaName = ctx.schema;
 		const dbCol = resolveDeclaredIdentifier(
 			ctx.declaredNames,
 			ctx.dbCasing ?? 'preserve',
@@ -808,7 +776,7 @@ export const chainedPseudoHandler: ExpressionHandler = {
 			ctx.dbCasing ?? 'preserve',
 			{ kind: 'column', table, column: fkColumn },
 		);
-		const schemaName = traversalSchema(table, dbTable, ctx);
+		const schemaName = ctx.schema;
 
 		// Build from innermost to outermost
 		// Start with the final column selection
@@ -817,11 +785,6 @@ export const chainedPseudoHandler: ExpressionHandler = {
 			lastTraversal.targetColumn,
 			'targetColumn',
 			'chained pseudo',
-		);
-		requireRelationTargetColumns(
-			resolveRelationTarget(queryLocal(table), ctx),
-			[pkColumn, fkColumn, targetColumn].map(queryLocal),
-			'traversal column',
 		);
 		const targetCol = resolveDeclaredIdentifier(
 			ctx.declaredNames,

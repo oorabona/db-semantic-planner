@@ -407,7 +407,7 @@ export function columnArrayTransport(
 			? catalog(normalizeIdentifierForComparison(qualified.name))
 			: { arrayBase: base };
 	}
-	if (INTERVAL_BASE_RE.test(base)) return catalog('interval');
+	if (isIntervalTypeName(base)) return catalog('interval');
 	const keyword = base.toLowerCase();
 	if (
 		!column.originalDbType?.trim() ||
@@ -450,6 +450,11 @@ const catalogElementNames = new Map([
 	['real', 'float4'],
 	['char', 'bpchar'],
 ]);
+
+/** Whether a type name is `interval`, with or without its fields. */
+export function isIntervalTypeName(base: string): boolean {
+	return INTERVAL_BASE_RE.test(base);
+}
 
 export function catalogTypeFromDeclaration(declaration: string): string {
 	const { base } = canonicalDbTypeParts(declaration, 'cast');

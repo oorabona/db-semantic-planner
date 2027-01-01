@@ -233,7 +233,6 @@ export function resolveSelectWhere(
 	initialAliasCount = 0,
 	additionalOuterRanges: readonly ResolvedRange[] = [],
 	classifySource?: (name: string) => ResolvedRange['source'],
-	localWriteRoot?: ResolvedRange['id'],
 ): ResolvedCondition | undefined {
 	return resolveConditionContext(
 		where,
@@ -244,12 +243,7 @@ export function resolveSelectWhere(
 		model,
 		initialAliasCount,
 		additionalOuterRanges,
-		classifySource !== undefined || localWriteRoot !== undefined
-			? {
-					...(classifySource !== undefined && { classifySource }),
-					...(localWriteRoot !== undefined && { localWriteRoot }),
-				}
-			: undefined,
+		classifySource !== undefined ? { classifySource } : undefined,
 	);
 }
 
@@ -591,7 +585,6 @@ export interface OriginFrame {
 	/** A relation frame's range per declared segment (the last one is `target`). */
 	readonly hops?: readonly ResolvedRange[];
 	readonly token?: object;
-	readonly localWriteRoot?: ResolvedRange;
 }
 
 /**
@@ -652,8 +645,6 @@ export function resolveConditionContext(
 		readonly entryDepth?: number;
 		/** Whether a FROM name is a visible query-local source (an NQL binding or a CTE). */
 		readonly classifySource?: (name: string) => ResolvedRange['source'];
-		/** A write's local source can use only relations established by its projection. */
-		readonly localWriteRoot?: ResolvedRange['id'];
 		/** The caller already reserved every range of the root scope, names and tables. */
 		readonly rootScopeReserved?: boolean;
 		/**
@@ -704,7 +695,6 @@ export function resolveConditionContext(
 		root: mode?.originRoot ?? root,
 		ranges: mode?.originRoot ? [mode.originRoot, ...rootScope] : rootScope,
 		model,
-		...(mode?.localWriteRoot === root.id && { localWriteRoot: root }),
 	};
 	let frame: OriginFrame = entryFrame;
 	if (mode?.inCallArgument)
@@ -1164,15 +1154,6 @@ export function resolveConditionContext(
 		const path = resolveDeclaredRelationPath(model, source.table, names);
 		if (!path.ok)
 			throw new Error(`Unresolved condition relation '${segments.join('.')}'`);
-		for (
-			let origin: OriginFrame | undefined = frame;
-			origin;
-			origin = origin.parent
-		)
-			if (origin.localWriteRoot === source)
-				throw new Error(
-					`${kind}('${segments.join('.')}'): local write source '${source.table}' does not provide this relation.`,
-				);
 		return path;
 	};
 	/**

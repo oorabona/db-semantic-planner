@@ -1686,6 +1686,7 @@ declared name, `pk_<table>`. The name now counts only when dbsp creates the obje
 |---|---|---|---|
 | A column of `ascendant` or `descendant` in the `select` after a `bind`, where several hierarchies of the table share the word; with `schema()`, all of them do ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | read the first hierarchy of the schema whose column the binding selects | refused; the message lists the roles to write, for example `manager_descendants.id` in place of `descendant.id`. The key in the row changes with it, unless the column has an alias. A word that means one role still works, and so does a role that has the word for its own name | `ascendant` and `descendant`, also with a depth such as `descendant[1]`, in NQL that reads a `bind` |
 | On such a table, a relation to another table that is itself named `ascendant` or `descendant`, read in the `select` after a `bind` by a column or by `*` ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | could read the other table | refused; give the relation another name in the schema, for example `as: 'team'`, and read `team.*` | relations declared with one of these two names |
+| A word without quotes, or in double quotes, as the pattern of `like`, the key of `?` and `json_exists()`, or a key of `json_extract()`, `json_extract_text()`, `json_path()` and `json_path_text()` ([#1844](https://github.com/oorabona/db-semantic-planner/issues/1844)) | read as that text, without an error: `name like nickname` compared with the text `nickname`, not with the column | refused; the message gives the text to write, for example `name like 'nickname'` or `data ? 'email'`. Named parameters and interpolated values still work. A key in braces needs one of them: `json_path(data, "{a,b}")` read the key `{a,b}`, and `json_path(data, '{a,b}')` reads the path `a`, `b`. To compare two columns, write `name = nickname`: the pattern of `like` cannot be a column | `like` and `?` in NQL followed by a word without single quotes, and the keys of these functions |
 
 ### The next major release: columns the role cannot read
 
@@ -1708,6 +1709,25 @@ ledger. The `changes` of the refusal name the columns and the keys. A refused ad
 and run the check again until no refusal is left. Without `SELECT` on the whole table, write a default that is an
 expression as the refusal shows it (`abs(1)`, not `ABS(1)`).
 
+### `@dbsp/adapter-pgsql` 15.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A column of a to-many relation or of a hierarchy selected after a `bind` in NQL, which is a list ([#2145](https://github.com/oorabona/db-semantic-planner/pull/2145)) | the values of the JSON that PostgreSQL sends: `9007199254740992` for the `bigint` 9007199254740993, `0.1` for the `decimal` 0.10, a string for a date or a `bytea`, the string `'NaN'` | the values that a direct select of the column returns: `9007199254740993n`, `'0.10'`, a `Date`, a `Buffer`, `NaN` | NQL programs with `bind` and a selected `relation.column`; `JSON.stringify()` of their rows, which refuses a `bigint`; the type given to `orm.nql<T>`, which the compiler cannot check |
+| The same list of a `bigint` column declared `js: 'number'`, when a value does not fit in a number | rounded, without an error | refused, as a direct select of the column does | columns declared `js: 'number'` in such a list |
+
+[Lists after a `bind`](./includes.md#lists-after-a-bind) says which lists keep their JSON values.
+
+### `@dbsp/adapter-pgsql` 14.2.2
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A model read from one schema and created in another, with a row-level security policy that calls a function or reads another table of the first schema, also one shared on purpose | the policy was created with its link to the first schema | refused with `PgSchemaBindingError`, as for a CHECK constraint; the message names the policy and the object, and [the guide](./schema.md#names-in-an-introspected-schema) says what to do | `introspect()` or `getSchemaFromDb()`, then another `schema` |
+| The same, when the first schema is in the `search_path` of the connection that reads the model | the policy could be created with the name of that object without its schema, which the `search_path` of the creation then decided | refused in the same way | `search_path` in the role, the database or the connection string |
+| The same, with a policy that queries its own table | the policy was created with the table of the first schema | refused in the same way | a policy with a subquery on its own table |
+| The same, with a policy that compares an enum column, or a `varchar` column whose collation is in the first schema | PostgreSQL refused the enum comparison; the other policy was created | refused in the same way | enum columns, and columns with a `COLLATE` of their own schema |
+| The type `SchemaUse` | four kinds of item | a fifth one, `{ policy }` | code that reads `boundTo.uses` |
+
 ### `@dbsp/adapter-pgsql` 14.1.1
 
 | Change | Before | Now | Find it |
@@ -1727,6 +1747,35 @@ expression as the refusal shows it (`abs(1)`, not `ABS(1)`).
 | The same program, when a later statement reads a bind that is read before the write with an array column, `order by` and a row lock such as `for update` together, also with the default settings | ran | refused with `cannot preserve the result order of a row-locking producer`, and rolled back; bind only the key and read the array from the table afterwards, as in [this example](./cli-usage.md#an-array-in-an-ordered-and-locked-bind) | programs with `for update` and `order by` in a bind |
 
 ## The next major release
+
+### A query with the name of a table is refused
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A `bind` or a `with` in NQL, `orm.withCte()` or `orm.recursive()` that has the name of a table of the schema ([#2012](https://github.com/oorabona/db-semantic-planner/issues/2012), [#1013](https://github.com/oorabona/db-semantic-planner/issues/1013)) | the named query hid the table: a relation that reaches the table, or a later read or write, could use the rows of the query without an error | refused: `A query cannot be named 'employees': it is the name of table 'employees' of the schema. Give the query another name.` | the names after `bind`, `with`, `withCte(` and `recursive(` that are also tables of `schema()` |
+
+Give the query another name and use that name where you want its rows. If the query had the name of the table on purpose,
+to keep only some rows of a related table, write the condition in the relation:
+
+```text
+-- Before
+employees | where active = true | bind employees
+departments | where some(staff, salary > 100) | select id
+
+-- Now
+departments | where some(staff, active = true and salary > 100) | select id
+```
+
+The name that the table has in the database is refused too. Under `dbCasing: 'snake_case'`, a table `staffMembers` refuses
+both `staffMembers` and `staff_members`, and the message for the second names the table: `A query cannot be named
+'staff_members': it is the name of table 'staffMembers' in the database. Give the query another name.` Under `preserve`,
+`staff_members` stays free.
+
+On a typed ORM, `orm.select()` accepts only the tables of the schema. Where the step of a `recursive()` read the CTE by
+the name of a table, write its new name with a cast, `orm.select('chain' as never)`, or join it by name.
+
+A relation that starts from a named query still works: `employees | where active = true | bind active_staff`, then
+`active_staff | select id, department.name`.
 
 ### `exportCsv` and `importCsv` are reserved relation names
 

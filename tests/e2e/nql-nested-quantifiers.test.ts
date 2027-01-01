@@ -410,26 +410,6 @@ const CASES: readonly Case[] = [
 			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
 	},
 	{
-		label:
-			'U-B2 update under a binding of the table name correlates on the table (#2045)',
-		nql: "posts | select id, writer_id as editor_id | bind posts\nupdate posts set title = 'z' where some(author, id = 2) | select id",
-		sql: 'WITH posts AS (SELECT posts.id, posts.writer_id AS editor_id FROM nql_nested_quantifiers_e2e.posts) UPDATE nql_nested_quantifiers_e2e.posts SET title = $1 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE posts.writer_id = users_exists_0.id AND users_exists_0.id = $2) RETURNING posts.id AS id',
-		params: ['z', 2],
-		rows: [{ id: 10 }],
-		after:
-			'posts[10:z,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
-	},
-	{
-		label:
-			'D-B2 delete under a binding of the table name correlates on the table (#2045)',
-		nql: 'posts | select id, writer_id as editor_id | bind posts\ndelete from posts where none(author, id = 2) | select id',
-		sql: 'WITH posts AS (SELECT posts.id, posts.writer_id AS editor_id FROM nql_nested_quantifiers_e2e.posts) DELETE FROM nql_nested_quantifiers_e2e.posts WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE posts.writer_id = users_exists_0.id AND users_exists_0.id = $1)) RETURNING posts.id AS id',
-		params: [2],
-		rows: [{ id: 11 }],
-		after:
-			'posts[10:a] departments[100:d1,101:d2] members[300,301] logs[10,11]',
-	},
-	{
 		label: 'U-T1 update, nested',
 		nql: "update departments set name = 'z' where some(teams, some(members, name = 'x')) | select id",
 		sql: 'UPDATE nql_nested_quantifiers_e2e.departments SET name = $1 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND members_exists_1.name = $2)) RETURNING departments.id AS id',
@@ -1251,36 +1231,23 @@ describe('nested NQL relation quantifiers (#1828)', () => {
 		},
 	);
 
-	it.each(['posts', 'b'])(
-		'reads the relation of a binding by the key that it renames (#2136): %s',
-		async (name) => {
-			const orm = createOrm({
-				schema: definition,
-				adapter: createPgAdapter(await getTestPool()),
-			}).withSchema(SCHEMA);
-			const read = (first: string, second: string) =>
-				orm.nql`${nqlRaw(`${first} | bind ${name}\n${name} | ${second} | order by id`)}`.all();
-			// `writer_id` of the binding holds the editor, user 3 for both posts.
-			expect(
-				await read(
-					'posts | select id, writer_id as own, editor_id as writer_id',
-					'select id, author.*',
-				),
-			).toEqual([
-				{ id: 10, author: { id: 2, name: 'u2', writer_id: 1 } },
-				{ id: 11, author: { id: 3, name: 'u3', writer_id: null } },
-			]);
-			expect(
-				await read(
-					'posts | select id, writer_id as own',
-					'select id, author.*',
-				),
-			).toEqual([
-				{ id: 10, author: { id: 2, name: 'u2', writer_id: 1 } },
-				{ id: 11, author: { id: 3, name: 'u3', writer_id: null } },
-			]);
-		},
-	);
+	it('reads the relation of a binding by the key that it renames (#2136)', async () => {
+		const orm = createOrm({
+			schema: definition,
+			adapter: createPgAdapter(await getTestPool()),
+		}).withSchema(SCHEMA);
+		const read = (first: string) =>
+			orm.nql`${nqlRaw(`${first} | bind b\nb | select id, author.* | order by id`)}`.all();
+		const authors = [
+			{ id: 10, author: { id: 2, name: 'u2', writer_id: 1 } },
+			{ id: 11, author: { id: 3, name: 'u3', writer_id: null } },
+		];
+		// `writer_id` of the binding holds the editor, user 3 for both posts.
+		expect(
+			await read('posts | select id, writer_id as own, editor_id as writer_id'),
+		).toEqual(authors);
+		expect(await read('posts | select id, writer_id as own')).toEqual(authors);
+	});
 
 	it('reads the relation of a binding after a with (#2140)', async () => {
 		const orm = createOrm({

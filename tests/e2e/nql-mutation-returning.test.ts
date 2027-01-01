@@ -216,26 +216,26 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 			);
 	});
 
-	it('writes the table when a binding has its name (#2045)', async () => {
+	it('writes the table beside a binding that narrows it (#2045)', async () => {
 		const { db } = await watchedOrm();
 		// A subquery of the condition reads the binding, as PostgreSQL reads the
 		// CTE: only bob has a level above 5, and both rows have one above 0.
-		const updated = db.nql`employees | where level > 5 | select id | bind employees
-update employees set name = 'z' where level > 0 and id in (employees) | select id, name`;
+		const updated = db.nql`employees | where level > 5 | select id | bind high
+update employees set name = 'z' where level > 0 and id in (high) | select id, name`;
 		expect(await updated.all()).toEqual([{ id: 2, name: 'z' }]);
 		expect(await rows()).toEqual([SEED[0], { ...SEED[1], name: 'z' }]);
-		const deleted = db.nql`employees | where level > 5 | select id | bind employees
+		const deleted = db.nql`employees | where level > 5 | select id | bind high
 delete from employees where name = 'ann' | select id`;
 		expect(deleted.dump().sql).toBe(
-			'WITH employees AS (SELECT employees.id FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) DELETE FROM nql_mutation_returning_e2e.employees WHERE employees.name = $2 RETURNING employees.id AS id',
+			'WITH high AS (SELECT employees.id FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) DELETE FROM nql_mutation_returning_e2e.employees WHERE employees.name = $2 RETURNING employees.id AS id',
 		);
 		expect(await deleted.all()).toEqual([{ id: 1 }]);
 		expect(await rows()).toEqual([{ ...SEED[1], name: 'z' }]);
 	});
 
-	it('inserts, upserts and filters the table when a binding has its name (#2045)', async () => {
+	it('inserts, upserts and filters the table beside a binding that narrows it (#2045)', async () => {
 		const { db } = await watchedOrm();
-		const bound = 'employees | where level > 5 | select id | bind employees\n';
+		const bound = 'employees | where level > 5 | select id | bind high\n';
 		const run = (text: string) =>
 			db.nql<{ id: number; name: string }>([
 				bound + text,
@@ -244,7 +244,7 @@ delete from employees where name = 'ann' | select id`;
 			"insert into employees set id = 3, name = 'cy', level = 1 | select id, name",
 		);
 		expect(inserted.dump().sql).toBe(
-			'WITH employees AS (SELECT employees.id FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) INSERT INTO nql_mutation_returning_e2e.employees (id, name, level) VALUES ($2, $3, $4) RETURNING employees.id AS id, employees.name AS name',
+			'WITH high AS (SELECT employees.id FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) INSERT INTO nql_mutation_returning_e2e.employees (id, name, level) VALUES ($2, $3, $4) RETURNING employees.id AS id, employees.name AS name',
 		);
 		expect(await inserted.all()).toEqual([{ id: 3, name: 'cy' }]);
 		const upserted = run(
@@ -253,10 +253,10 @@ delete from employees where name = 'ann' | select id`;
 		expect(await upserted.all()).toEqual([{ id: 1, name: 'z' }]);
 		// After the subquery, which reads the binding, level is the table's.
 		const updated = run(
-			"update employees set name = 'y' where id in (employees | select id) and level > 6 | select id, name",
+			"update employees set name = 'y' where id in (high | select id) and level > 6 | select id, name",
 		);
 		expect(updated.dump().sql).toBe(
-			'WITH employees AS (SELECT employees.id FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) UPDATE nql_mutation_returning_e2e.employees SET name = $2 WHERE employees.id = ANY (SELECT employees_subq_0.id FROM employees AS employees_subq_0) AND employees.level > $3 RETURNING employees.id AS id, employees.name AS name',
+			'WITH high AS (SELECT employees.id FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) UPDATE nql_mutation_returning_e2e.employees SET name = $2 WHERE employees.id = ANY (SELECT high_subq_0.id FROM high AS high_subq_0) AND employees.level > $3 RETURNING employees.id AS id, employees.name AS name',
 		);
 		expect(await updated.all()).toEqual([{ id: 2, name: 'y' }]);
 		expect(await rows()).toEqual([
@@ -268,13 +268,13 @@ delete from employees where name = 'ann' | select id`;
 		// the update and the returned columns are the table's.
 		const renamed = (text: string) =>
 			db.nql<{ id: number }>([
-				`employees | where level > 5 | select id as projected_id, name | bind employees\n${text}`,
+				`employees | where level > 5 | select id as projected_id, name | bind high\n${text}`,
 			] as unknown as TemplateStringsArray);
 		const guarded = renamed(
 			"upsert into employees on id set id = 1, name = 'x', level = 5 where level > 9 | select id",
 		);
 		expect(guarded.dump().sql).toBe(
-			'WITH employees AS (SELECT employees.id AS projected_id, employees.name FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) INSERT INTO nql_mutation_returning_e2e.employees (id, name, level) VALUES ($2, $3, $4) ON CONFLICT (id) DO UPDATE SET id = $5, name = $6, level = $7 WHERE employees.level > $8 RETURNING employees.id AS id',
+			'WITH high AS (SELECT employees.id AS projected_id, employees.name FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) INSERT INTO nql_mutation_returning_e2e.employees (id, name, level) VALUES ($2, $3, $4) ON CONFLICT (id) DO UPDATE SET id = $5, name = $6, level = $7 WHERE employees.level > $8 RETURNING employees.id AS id',
 		);
 		expect(guarded.dump().params).toEqual([5, 1, 'x', 5, 1, 'x', 5, 9]);
 		expect(await guarded.all()).toEqual([]);

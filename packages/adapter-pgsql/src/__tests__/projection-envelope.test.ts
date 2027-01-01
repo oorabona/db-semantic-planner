@@ -72,40 +72,6 @@ function selectAst(targetList: readonly unknown[]): Node {
 }
 
 describe('projection envelope', () => {
-	it('uses equal local source widths but refuses an unproven split (#1505)', () => {
-		const fields = [
-			{ name: 'id', tableID: 0 },
-			{ name: 'extra', tableID: 0 },
-			{ name: 'id', tableID: 0 },
-			{ name: 'extra', tableID: 0 },
-		] as FieldDef[];
-		const range = (prefix: string, sourceWidthKey: string) => ({
-			range: [{ name: 'id', key: `${prefix}id` }],
-			publicPrefix: prefix,
-			sourceWidthKey,
-		});
-		const equal = bindResultProjection(
-			{
-				targets: [range('author.', 'authors'), range('editor.', 'authors')],
-			},
-			fields,
-		);
-		expect(materializeResultRow([1, 'a', 2, 'b'], equal)).toEqual({
-			'author.id': 1,
-			'author.extra': 'a',
-			'editor.id': 2,
-			'editor.extra': 'b',
-		});
-		expect(() =>
-			bindResultProjection(
-				{
-					targets: [range('author.', 'authors'), range('editor.', 'editors')],
-				},
-				fields,
-			),
-		).toThrow(/position of "id" is ambiguous/);
-	});
-
 	it('requires the possible open-range associations to agree on the conversion', () => {
 		const fields = [
 			{ name: 'left_extra', tableID: 0, columnID: 0, dataTypeID: 23 },

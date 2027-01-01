@@ -410,9 +410,9 @@ Call `subtree.dump()` on the category traversal above to inspect its `sql`, `par
   recursive query it sits in. Build the query from `orm.withoutDefaultFilters()` to read unfiltered. The CTE itself is
   never filtered: a name reads the CTE when a CTE of that name is in scope (see
   [Joins](./joins.md#names-under-a-cte-or-binding)).
-- **A CTE named like its base table needs a schema.** `recursive('nodes', { base: orm.select('nodes'), … })` is
-  refused without one, because an unqualified `FROM nodes` in the base would read the CTE itself. With
-  `orm.withSchema(…)` the base reads `<schema>.nodes`.
+- **The CTE cannot have the name of a table of the schema.** `recursive('nodes', …)` is refused when the schema declares
+  a table `nodes`, whatever the CTE reads, with or without `orm.withSchema(…)`. The name that the table has in the
+  database under `dbCasing` is refused too. Give the CTE another name.
 
 - **The step must read the CTE.** It can use the CTE in `FROM` or join it from another source, as in the call edge example above.
 - **`maxDepth` requires the base and step to project a depth column.** Start at an initial depth in the base and increment it in the step. The ORM adds `<depthColumn> < $N`. When the step reads the recursive binding in its FROM clause or a JOIN at the same query level, the predicate uses that range's alias. Otherwise the depth column is unqualified.

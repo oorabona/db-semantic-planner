@@ -11,6 +11,7 @@ import {
 import type { FieldDef } from 'pg';
 import { truncateIdentifier } from './column-metadata.js';
 import { decodedJsonKind } from './json-array-cells.js';
+import { commonListRead, isListRead, type ListRead } from './list-values.js';
 import { type ArrayInputSite, isArrayInputSite } from './native-array-input.js';
 
 /**
@@ -37,6 +38,8 @@ export type ResultSlot = {
 	readonly everyCandidateIsString?: true;
 	/** Replaces `conversion` for this output. */
 	readonly requestedRead?: RequestedRead;
+	/** The output is a JSON list: how each value is read. */
+	readonly list?: ListRead;
 };
 
 /** A star with declarations within its range and a server-determined width. */
@@ -44,25 +47,6 @@ export type ResultRange = {
 	readonly range: readonly (ResultSlot & { readonly name: string })[];
 	/** Physical source identity; only RowDescription establishes its actual width. */
 	readonly physicalTable?: string;
-	/** Public path for server-owned columns of an open local range. */
-	readonly publicPrefix?: string;
-	/** Two occurrences of one local source return the same number of fields. */
-	readonly sourceWidthKey?: string;
-	/** Nested local include assembled from all server positions in this range. */
-	readonly nestedPublicKey?: string;
-	readonly presenceName?: string;
-	readonly nestedChildren?: readonly NestedIncludeSlot[];
-	readonly namedOutputKeys?: readonly string[];
-};
-
-export type NestedIncludeSlot = {
-	readonly publicKey: string;
-	readonly columns: readonly {
-		readonly outputLabel: string;
-		readonly publicKey: string;
-	}[];
-	readonly presenceName?: string;
-	readonly children: readonly NestedIncludeSlot[];
 };
 
 export type ResultTarget = ResultSlot | ResultRange;
@@ -102,7 +86,13 @@ export function fixedResultSlots(
 		!right.every((branch) => branch?.length === left.length)
 	)
 		return undefined;
-	return left.map((target, index) => {
+	const listed = left.map((target, index) =>
+		withCommonList(
+			target,
+			right.map((branch) => branch![index]!),
+		),
+	);
+	return listed.map((target, index) => {
 		if (target.requestedRead?.option === 'written')
 			return projection.inherited ? inheritedSlot(target) : target;
 		if (
@@ -268,6 +258,17 @@ export function assertSetOperationOptions(
 	}
 }
 
+/** Whether a statement returns a list whose values are read one by one. */
+export function hasLists(projection: ResultProjection | undefined): boolean {
+	if (projection === undefined) return false;
+	if ('branches' in projection) return projection.branches.some(hasLists);
+	return projection.targets.some((target) =>
+		('range' in target ? target.range : [target]).some(
+			({ list }) => list !== undefined,
+		),
+	);
+}
+
 function statementDigest(sql: string): string {
 	return createHash('sha256').update(sql).digest('hex');
 }
@@ -330,6 +331,8 @@ function isSlot(value: unknown): value is ResultSlot {
 	return (
 		isReadConversion(value.conversion) &&
 		isRequestedRead(value.requestedRead) &&
+		(value.list === undefined ||
+			(isListRead(value.list) && isReadConversion(value.list.conversion))) &&
 		(value.numericCandidates === undefined ||
 			(Array.isArray(value.numericCandidates) &&
 				value.numericCandidates.every((candidate) =>
@@ -337,24 +340,6 @@ function isSlot(value: unknown): value is ResultSlot {
 				))) &&
 		(value.everyCandidateIsString === undefined ||
 			value.everyCandidateIsString === true)
-	);
-}
-
-function isNestedIncludeSlot(value: unknown): value is NestedIncludeSlot {
-	return (
-		isRecord(value) &&
-		typeof value.publicKey === 'string' &&
-		(value.presenceName === undefined ||
-			typeof value.presenceName === 'string') &&
-		Array.isArray(value.columns) &&
-		value.columns.every(
-			(column: unknown) =>
-				isRecord(column) &&
-				typeof column.outputLabel === 'string' &&
-				typeof column.publicKey === 'string',
-		) &&
-		Array.isArray(value.children) &&
-		value.children.every(isNestedIncludeSlot)
 	);
 }
 
@@ -367,22 +352,6 @@ function isProjection(value: unknown): value is ResultProjection {
 				isRecord(target) && Array.isArray(target.range)
 					? (target.physicalTable === undefined ||
 							typeof target.physicalTable === 'string') &&
-						(target.publicPrefix === undefined ||
-							typeof target.publicPrefix === 'string') &&
-						(target.sourceWidthKey === undefined ||
-							typeof target.sourceWidthKey === 'string') &&
-						(target.nestedPublicKey === undefined ||
-							typeof target.nestedPublicKey === 'string') &&
-						(target.presenceName === undefined ||
-							typeof target.presenceName === 'string') &&
-						(target.nestedChildren === undefined ||
-							(Array.isArray(target.nestedChildren) &&
-								target.nestedChildren.every(isNestedIncludeSlot))) &&
-						(target.namedOutputKeys === undefined ||
-							(Array.isArray(target.namedOutputKeys) &&
-								target.namedOutputKeys.every(
-									(key: unknown) => typeof key === 'string',
-								))) &&
 						target.range.every(
 							(slot: unknown) => isSlot(slot) && typeof slot.name === 'string',
 						)
@@ -465,20 +434,24 @@ export type BoundResultSlot = {
 	readonly key: string;
 	readonly conversion: ReadConversion | undefined;
 	readonly requestedRead?: RequestedRead;
+	readonly list?: ListRead;
 	/** Candidate number policies retained through nested positional merges. */
 	readonly numberFamilies?: readonly ('bigint' | 'decimal')[];
-	readonly nestedRange?: {
-		readonly publicPrefix: string;
-		readonly nestedPublicKey: string;
-		readonly presenceName?: string;
-		readonly nestedChildren?: readonly NestedIncludeSlot[];
-		readonly namedOutputKeys?: readonly string[];
-	};
 };
 
 type BoundSlot = BoundResultSlot;
 
 function describeSlot(
+	slot: ResultSlot | undefined,
+	field: FieldDef,
+): BoundSlot {
+	const described = describeRead(slot, field);
+	return slot?.list === undefined
+		? described
+		: { ...described, list: slot.list };
+}
+
+function describeRead(
 	slot: ResultSlot | undefined,
 	field: FieldDef,
 ): BoundSlot {
@@ -511,32 +484,13 @@ function describeSlot(
 }
 
 function describeRangeSlot(
-	range: ResultRange,
 	declared: ReadonlyMap<string, ResultSlot>,
 	field: FieldDef,
 ): BoundSlot {
 	const slot = declared.get(field.name);
-	const described =
-		slot === undefined
-			? {
-					key: `${range.publicPrefix ?? ''}${field.name}`,
-					conversion: undefined,
-				}
-			: describeSlot(slot, field);
-	return range.publicPrefix !== undefined && range.nestedPublicKey !== undefined
-		? {
-				...described,
-				nestedRange: {
-					publicPrefix: range.publicPrefix,
-					nestedPublicKey: range.nestedPublicKey,
-					...(range.presenceName && { presenceName: range.presenceName }),
-					...(range.nestedChildren && { nestedChildren: range.nestedChildren }),
-					...(range.namedOutputKeys && {
-						namedOutputKeys: range.namedOutputKeys,
-					}),
-				},
-			}
-		: described;
+	return slot === undefined
+		? { key: field.name, conversion: undefined }
+		: describeSlot(slot, field);
 }
 
 function sameBoundRead(left: BoundSlot, right: BoundSlot): boolean {
@@ -549,18 +503,22 @@ function sameBoundRead(left: BoundSlot, right: BoundSlot): boolean {
 }
 
 function addAlternative(alternatives: BoundSlot[], slot: BoundSlot): void {
-	if (
-		!alternatives.some(
-			(previous) =>
-				previous.key === slot.key &&
-				sameBoundRead(previous, slot) &&
-				previous.nestedRange?.publicPrefix === slot.nestedRange?.publicPrefix &&
-				previous.nestedRange?.nestedPublicKey ===
-					slot.nestedRange?.nestedPublicKey,
-		)
-	) {
-		alternatives.push(slot);
-	}
+	const index = alternatives.findIndex(
+		(previous) => previous.key === slot.key && sameBoundRead(previous, slot),
+	);
+	if (index === -1) alternatives.push(slot);
+	else alternatives[index] = withCommonList(alternatives[index]!, [slot]);
+}
+
+/** `slot`, whose list is read only as every other slot of its position is. */
+function withCommonList<T extends { readonly list?: ListRead }>(
+	slot: T,
+	others: readonly { readonly list?: ListRead }[],
+): T {
+	if (slot.list === undefined) return slot;
+	const { list: _list, ...rest } = slot;
+	const list = commonListRead([slot, ...others].map((item) => item.list));
+	return (list === undefined ? rest : { ...rest, list }) as T;
 }
 
 function layoutError(reason: string): Error {
@@ -615,58 +573,9 @@ function associateTargets(
 				const declared = new Map(target.range.map((slot) => [slot.name, slot]));
 				const run = runs[targetIndex]!;
 				for (let index = run.start; index < run.end; index++)
-					bound[index]!.push(
-						describeRangeSlot(target, declared, fields[index]!),
-					);
+					bound[index]!.push(describeRangeSlot(declared, fields[index]!));
 			}
 			return bound;
-		}
-	}
-	if (suppliesNames && ranges > 1 && flexibleWidth % ranges === 0) {
-		const starTargets = targets.filter(
-			(target): target is ResultRange => 'range' in target,
-		);
-		const sourceWidthKey = starTargets[0]?.sourceWidthKey;
-		if (
-			sourceWidthKey !== undefined &&
-			starTargets.every((target) => target.sourceWidthKey === sourceWidthKey)
-		) {
-			const width = flexibleWidth / ranges;
-			const bound: BoundSlot[][] = [];
-			let offset = 0;
-			let firstRangeNames: readonly string[] | undefined;
-			let matches = true;
-			for (const target of targets) {
-				if (!('range' in target)) {
-					const field = fields[offset++];
-					if (
-						field === undefined ||
-						(target.name !== undefined &&
-							truncateIdentifier(target.name, 63) !== field.name)
-					) {
-						matches = false;
-						break;
-					}
-					bound.push([describeSlot(target, field)]);
-					continue;
-				}
-				const run = fields.slice(offset, offset + width);
-				const names = run.map((field) => field.name);
-				if (
-					run.length !== width ||
-					(firstRangeNames !== undefined &&
-						names.some((name, index) => name !== firstRangeNames?.[index]))
-				) {
-					matches = false;
-					break;
-				}
-				firstRangeNames ??= names;
-				const declared = new Map(target.range.map((slot) => [slot.name, slot]));
-				for (const field of run)
-					bound.push([describeRangeSlot(target, declared, field)]);
-				offset += width;
-			}
-			if (matches && offset === fields.length) return bound;
 		}
 	}
 	if (ranges === 0) {
@@ -765,10 +674,7 @@ function associateTargets(
 				if (!canStart || !canEnd[index + 1]) continue;
 				const field = fields[index]!;
 				if (suppliesNames) {
-					addAlternative(
-						possible[index]!,
-						describeRangeSlot(target, declared, field),
-					);
+					addAlternative(possible[index]!, describeRangeSlot(declared, field));
 				} else {
 					// The description of a set operation supplies the left names only.
 					addAlternative(possible[index]!, describeSlot(undefined, field));
@@ -820,7 +726,7 @@ function associateProjection(
 	const right = others.map((branch) =>
 		associateProjection(branch, fields, false, decided),
 	);
-	const merged = left.map((choices, index) => {
+	const reads = left.map((choices, index) => {
 		if (decided[index]) return choices;
 		const branches = [choices, ...right.map((branch) => branch[index] ?? [])];
 		if (
@@ -926,6 +832,14 @@ function associateProjection(
 		}
 		return merged;
 	});
+	const merged = reads.map((choices, index) =>
+		choices.map((choice) =>
+			withCommonList(
+				choice,
+				right.flatMap((branch) => branch[index] ?? []),
+			),
+		),
+	);
 	return projection.inherited
 		? merged.map((choices) =>
 				choices.map((choice) =>

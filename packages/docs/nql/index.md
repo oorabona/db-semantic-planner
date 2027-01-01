@@ -132,7 +132,6 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | A flat include with a per-parent limit | Supports direct relations to targets with declared non-null primary keys, including direct hops along a nested path. A parent without a selected child has null child fields. A query with `WITH` needs a separate read for this include. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding in the final plain read | Select the relation key before `bind`. Select a related scalar field, a nested to-one `relation.*`, or a recursive text field such as `allReports.name`. For a target with a default filter, use a nested to-one include and project the field in the application. |
-| A program's binding or `WITH` name that matches a table used by a bound relation in the final plain read, ignoring ASCII letter case | Refused. Give the binding another name. |
 | A relation read through a binding in a `WITH`, a set operation, a read captured for a later statement, or a write source or predicate | Refused. Read the relation in the final statement, or in a separate call. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. An INSERT uses live defaults for omitted fields. Use the same fields in every UPSERT row. A final `select` returns the declared columns. |
 | Computed UPDATE assignments | Supports addition, subtraction and multiplication with exact decimals and checked int32 operands, and typed text `lower`, `upper` and `coalesce`. A decimal operation can take a declared `smallint` column directly or an int32 result from `coalesce`. Use the admitted typed scalar predicates in `CASE` conditions. Each assignment reads the old row. An unused conditional branch can raise an error on one engine only. |
@@ -301,7 +300,7 @@ A word is a column, a text is between single quotes. Double quotes around a word
 
 A list reads a named query only when it holds nothing else. The query must name its one column in a `select`. In a quantifier with an alias, such as `some(staff as s, …)`, the word is always a column: write `s.id in (vip | select id)` there.
 
-Some positions take only a text: the pattern of `like`, the key of `?` and the keys of `json_exists()`, `json_extract()` and `json_path()`. They read a word without quotes, or in double quotes, as that text and not as a column. Write single quotes there too: `name like 'bonus'`.
+Some positions take only a text: the pattern of `like`, the key of `?` and `json_exists()`, and the keys of `json_extract()`, `json_extract_text()`, `json_path()` and `json_path_text()`. A name is refused there: write `data ? 'email'`, not `data ? email`.
 
 `insert` and `upsert` refuse a column as a value: the new row has none to read. A bound of `between`, the value of `@>`, `<@`, `json_contains()` and `json_contained_by()`, and the default of `lag()` and `lead()` are sent as data, so a column is refused there too. Write `salary >= bonus and salary <= 9` instead of `salary between bonus and 9`.
 
@@ -1940,11 +1939,11 @@ insert into destination_data from copy_source
 
 Use the same binding form to select a subset of columns and let PostgreSQL supply omitted target values.
 
-For a declared source within the bind limit, NQL bundle compilation conjoins the table's default filter with the supplied condition. The filter's parameters come first, and `LIMIT` applies to the rows selected by the combined predicate. An earlier binding is selected by its logical name. If a distinct binding or CTE uses the declared table's SQL name, the write still uses the declared table, and structured references can still read the binding. Use a binding with an explicit projection to copy intentionally from the CTE. Reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy.
+For a declared source within the bind limit, NQL bundle compilation conjoins the table's default filter with the supplied condition. The filter's parameters come first, and `LIMIT` applies to the rows selected by the combined predicate. An earlier binding is selected by its logical name. Use a binding with an explicit projection to copy from a named query. Reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy.
 
 When calling the adapter directly, pass the complete NQL bundle for a write that depends on a binding. A mutation extracted from its bundle can use a standalone source query, provided the rest of the mutation can also be compiled without the original bindings. A missing required binding, including one used only in the condition, is refused before SQL runs.
 
-When composing a direct bundle with a final `WITH`, give each CTE a name that no binding and no table of the model has. The CTEs of a recursive final `WITH` are visible to every earlier binding and write, so one that has the name of a table hides that table when no schema qualifies it. The write can then store, update or delete the wrong rows without an error. Compilation refuses only some of these collisions. When a recursive write reads a later binding whose full output is still unknown, alias every projected expression or provide an explicit column list.
+When composing a direct bundle with a final `WITH`, give each CTE a name that no binding has. When a recursive write reads a later binding whose full output is still unknown, alias every projected expression or provide an explicit column list.
 
 If the source filter takes an otherwise admissible statement over PostgreSQL's 65,535 bind parameters, compilation refuses it. A statement that already exceeds that limit can retain its original SQL and parameters in `.dump()` for compatibility.
 
@@ -2279,25 +2278,13 @@ WITH active_users AS (SELECT users.id, users.username FROM iam_example.users WHE
 
 *(1 row — the final query reads from the `active_users` binding)*
 
-On PostgreSQL, a named query that has the name of a table can replace that table in later reads, as `WITH` does in SQL. This includes a named source or a relation that reaches the table in a condition, a join or a projection. The table that a write changes is always the declared table. For example, a named query can narrow the source of a relation:
+A named query cannot have the name of a table of the schema: `bind` and `with` refuse it, and the error asks for another name. The name that the table has in the database is refused too: `staffMembers` and, under `dbCasing: 'snake_case'`, `staff_members`. A relation that reaches a table therefore always reads that table. To keep only some rows of a related table, write the condition in the relation:
 
 ```text
-employees | where active = true | bind employees
-departments | where some(staff, salary > 100) | select id
+departments | where some(staff, active = true and salary > 100) | select id
 ```
 
-`staff` reads the active employees only.
-
-On PostgreSQL, giving one table's name to another table's rows can make a relational write predicate read the wrong source:
-
-```text
-logs | select id | bind departments
-delete from employees where some(department, id = 3) | select id
-```
-
-`department` looks for the key of the employee among the ids of `logs`: when a log has the id 3, the employees of department 3 are deleted, whether that department exists or not. Choose a name that no table has, such as `recent_logs`.
-
-On SQLite, a relation read through a binding belongs in the final plain read. Give any binding or `WITH` query in that program a different name from the relation's declared table. The comparison ignores ASCII letter case.
+On SQLite, a relation read through a binding belongs in the final plain read.
 
 **Related subquery usage** — parenthesized queries can also feed `IN`:
 

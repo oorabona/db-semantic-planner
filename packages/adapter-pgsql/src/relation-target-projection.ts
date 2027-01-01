@@ -1,5 +1,5 @@
 /** Resolves columns through the relation bindings visible in a query scope. */
-import type { ModelIR, OutputDescriptor } from '@dbsp/types';
+import type { ModelIR } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import {
 	type BindingNameRegistry,
@@ -15,7 +15,6 @@ import {
 	inheritedOutput,
 	type ProjectionEnvelope,
 } from './projection-envelope.js';
-import type { RequestedRead } from './result-projection.js';
 import {
 	identifierText,
 	queryLocal,
@@ -194,19 +193,6 @@ export function queryScopeForBindingProjections(
 	);
 }
 
-/** Projection keys have already crossed the query-local identifier boundary. */
-export function requestedColumnReference(
-	requestedName: SqlIdentifier,
-): ResolvedColumnReference {
-	return { requestedName, emittedName: requestedName };
-}
-
-export function emittedColumnReference(
-	emittedName: SqlIdentifier,
-): ResolvedColumnReference {
-	return { requestedName: emittedName, emittedName };
-}
-
 /** The sole resolver for relation-target column authority. */
 export function resolveRelationTarget(
 	target: SqlIdentifier,
@@ -300,41 +286,6 @@ export function requireRelationTargetColumns(
 			purposeOrContext,
 			purposeOrRelation,
 			relationName,
-		);
-	}
-}
-
-/** Compatibility form for callers which already resolved an emitted reference. */
-export function requireEmittedRelationTargetColumn(
-	target: ResolvedRelationTarget,
-	column: ResolvedColumnReference,
-	purpose: string,
-	relationName?: string,
-): RelationBindingOutput | undefined {
-	return requireRelationTargetColumn(
-		target,
-		column.emittedName,
-		purpose,
-		relationName,
-	);
-}
-
-export function assertProjectedJsonContainerCanBeAggregated(
-	target: ResolvedRelationTarget,
-	descriptor: OutputDescriptor & { readonly requestedRead?: RequestedRead },
-): void {
-	if (descriptor.requestedRead?.option !== undefined)
-		throw new Error(
-			`Output '${descriptor.outputKey}' of '${identifierText(target.target)}' has a js option, which cannot apply to a value an include returns inside JSON. Remove the option, or read the output as a plain column.`,
-		);
-	if (
-		target.cteName !== undefined &&
-		descriptor.source.kind === 'modelColumn' &&
-		descriptor.source.js !== undefined &&
-		(descriptor.shape.kind === 'array' || descriptor.shape.kind === 'object')
-	) {
-		throw new Error(
-			`Nested JSON conversion cannot be carried through a projected CTE: target '${identifierText(target.target)}', output '${descriptor.outputKey}'.`,
 		);
 	}
 }

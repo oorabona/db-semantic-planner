@@ -6,7 +6,7 @@ import type {
 	QueryIntent,
 	ResolvedIncludeNode,
 } from '@dbsp/types';
-import { resolveOutputReadHandling, toColumnList } from '@dbsp/types';
+import { toColumnList } from '@dbsp/types';
 import {
 	belongsToManyTraversalRefusal,
 	dropsJoinIncludeData,
@@ -21,12 +21,7 @@ import {
 	resolveJsonAggColumnReadHandling,
 } from './json-agg-read-handling.js';
 import type { PlanDecision } from './plan-decision.js';
-import { resultSlotForOutput } from './projection-envelope.js';
-import {
-	assertProjectedJsonContainerCanBeAggregated,
-	requireRelationTargetColumn,
-	resolveRelationTarget,
-} from './relation-target-projection.js';
+import { resolveRelationTarget } from './relation-target-projection.js';
 import {
 	identifierText,
 	queryLocal,
@@ -266,7 +261,6 @@ export function resolveIncludePayloadShapes(
 			return existing;
 		}
 		const tableName = d.targetTable ?? d.relationName ?? d.relation ?? '';
-		const target = resolveRelationTarget(queryLocal(tableName), deps);
 		const table = model?.getTable(tableName);
 		const strategy = d.choice;
 		if (
@@ -307,34 +301,13 @@ export function resolveIncludePayloadShapes(
 			);
 		stripJoinColumnsForAggregation(d, intent, flatPaths.has(path));
 		let requested = d.columns;
-		const wildcard =
-			!d.emptyProjection &&
-			(requested === undefined ||
-				requested.length === 0 ||
-				requested.includes('*'));
-		if (strategy === 'json_agg' && wildcard && target.hasUnnamed)
-			throw new Error(
-				`Include payload '${path}' cannot enumerate an unnamed expression. Select a closed, explicitly aliased list.`,
-			);
-		if (
-			strategy === 'json_agg' &&
-			wildcard &&
-			target.openOutputs &&
-			!target.openPhysicalRow
-		)
-			throw new Error(
-				`Include payload '${path}' cannot enumerate a mixed or multi-range open star. Select a closed, explicitly aliased list.`,
-			);
 		if (d.emptyProjection) requested = [];
 		else if (
 			!requested ||
 			(requested.length === 0 && strategy !== 'join') ||
 			requested.includes('*')
 		) {
-			requested =
-				target.outputs !== undefined
-					? [...target.outputs.keys()]
-					: table?.columns.map((c) => c.name);
+			requested = table?.columns.map((c) => c.name);
 			if (!requested)
 				throw new Error(
 					`Include payload '${path}' cannot enumerate wildcard keys for opaque target '${tableName}'.`,
@@ -356,85 +329,39 @@ export function resolveIncludePayloadShapes(
 		);
 		for (const entry of entries) {
 			const logicalName = entry.col;
-			const descriptor = requireRelationTargetColumn(
-				target,
-				queryLocal(logicalName),
-				'selected column',
-				path,
-			);
 			const declared = table?.columns.find((c) => c.name === logicalName);
-			if (
-				!model &&
-				(!descriptor ||
-					descriptor.source.kind === 'unresolved' ||
-					descriptor.source.kind === 'ambiguous')
-			)
+			if (!model)
 				throw new Error(
 					`Include payload '${path}' cannot establish read conversions for column '${logicalName}' without a compile model.`,
 				);
-			const physicalName = descriptor
-				? identifierText(descriptor.outputKey)
-				: target.cteName !== undefined && target.openOutputs
-					? logicalName
-					: identifierText(
-							resolveDeclaredIdentifier(
-								deps.declaredNames,
-								deps.dbCasing ?? 'preserve',
-								{ kind: 'column', table: tableName, column: logicalName },
-							),
-						);
-			const publicName =
-				descriptor?.logicalKey ??
-				(descriptor?.source.kind === 'modelColumn'
-					? descriptor.source.column
-					: logicalName);
+			const physicalName = identifierText(
+				resolveDeclaredIdentifier(
+					deps.declaredNames,
+					deps.dbCasing ?? 'preserve',
+					{ kind: 'column', table: tableName, column: logicalName },
+				),
+			);
 			const flatColumn = strategy !== 'json_agg' && flatPaths.has(path);
 			const publicKey = flatPaths.has(path)
-				? (entry.alias ?? publicName)
+				? (entry.alias ?? logicalName)
 				: (chosenRelationColumnAlias(entry.alias, entry.defaultLabel) ??
-					publicName);
+					logicalName);
 			if (!claimPayloadKey(owners, path, publicKey, `column:${logicalName}`))
 				continue;
 			const containerShape = jsonAggContainerShape(d.relationType);
-			if (descriptor && strategy === 'json_agg')
-				assertProjectedJsonContainerCanBeAggregated(target, descriptor);
-			const handling = descriptor
-				? resolveOutputReadHandling({ ...descriptor, shape: containerShape })
-				: declared
-					? resolveJsonAggColumnReadHandling(
-							tableName,
-							declared,
-							containerShape,
-						)
-					: undefined;
-			// A js option has already decided the value that hydration moves.
+			const handling =
+				declared &&
+				resolveJsonAggColumnReadHandling(tableName, declared, containerShape);
 			const readHandling =
-				handling?.kind === 'nestedTransform' &&
-				descriptor?.requestedRead?.option === undefined
+				handling?.kind === 'nestedTransform'
 					? { ...handling, outputKey: publicKey }
 					: undefined;
 			// Inside JSON, the declaration decides how the value travels.
-			const producer = descriptor
-				? descriptor.source.kind === 'modelColumn' &&
-					descriptor.shape.kind === 'scalar'
-					? (descriptor.producerColumn ??
-						model
-							?.getTable(descriptor.source.table)
-							?.columns.find(
-								({ name }) =>
-									name === (descriptor.source as { column: string }).column,
-							))
-					: undefined
-				: declared;
 			const typedCell =
 				(strategy === 'json_agg' || strategy === 'cte') &&
 				readHandling === undefined &&
-				(descriptor?.requestedRead !== undefined ||
-					producer === undefined ||
-					!keepsValueInJson(producer))
-					? descriptor
-						? resultSlotForOutput(descriptor)
-						: {}
+				(declared === undefined || !keepsValueInJson(declared))
+					? {}
 					: undefined;
 			columns.push({
 				logicalName,
@@ -480,26 +407,14 @@ export function resolveIncludePayloadShapes(
 			!flatPaths.has(path) &&
 			(d.emptyProjection || columns.length > 0 || children.length > 0)
 		) {
-			// The rows of a CTE owe nothing to the table's primary key. The column
-			// that joins them is not null in a row that is there.
-			const key = toColumnList(
-				target.cteName === undefined ? table?.primaryKey : d.targetColumn,
-			)[0];
+			const key = toColumnList(table?.primaryKey)[0];
 			const physicalName = key
 				? identifierText(
-						requireRelationTargetColumn(
-							target,
-							queryLocal(key),
-							target.cteName === undefined ? 'presence key' : 'join key',
-							path,
-						)?.outputKey ??
-							(target.cteName === undefined
-								? resolveDeclaredIdentifier(
-										deps.declaredNames,
-										deps.dbCasing ?? 'preserve',
-										{ kind: 'column', table: tableName, column: key },
-									)
-								: queryLocal(key)),
+						resolveDeclaredIdentifier(
+							deps.declaredNames,
+							deps.dbCasing ?? 'preserve',
+							{ kind: 'column', table: tableName, column: key },
+						),
 					)
 				: undefined;
 			presence = { outputLabel: '', ...(physicalName && { physicalName }) };
@@ -598,25 +513,20 @@ export function resolveIncludePayloadShapes(
 	const presenceLabels = new Set([...usedLabels].map(fold));
 	for (const shape of resolved.values()) {
 		if (!shape.presence) continue;
-		const target = resolveRelationTarget(queryLocal(shape.table), deps);
 		const targetLabels = new Set(
-			target.outputs
-				? [...target.outputs.values()].map((column) =>
-						fold(identifierText(column.outputKey)),
-					)
-				: (model
-						?.getTable(shape.table)
-						?.columns.map((column) =>
-							fold(
-								identifierText(
-									resolveDeclaredIdentifier(
-										deps.declaredNames,
-										deps.dbCasing ?? 'preserve',
-										{ kind: 'column', table: shape.table, column: column.name },
-									),
-								),
+			model
+				?.getTable(shape.table)
+				?.columns.map((column) =>
+					fold(
+						identifierText(
+							resolveDeclaredIdentifier(
+								deps.declaredNames,
+								deps.dbCasing ?? 'preserve',
+								{ kind: 'column', table: shape.table, column: column.name },
 							),
-						) ?? []),
+						),
+					),
+				) ?? [],
 		);
 		const prefix = `__dbsp_presence_${shape.path}`;
 		let label = truncateIdentifier(prefix, 63);

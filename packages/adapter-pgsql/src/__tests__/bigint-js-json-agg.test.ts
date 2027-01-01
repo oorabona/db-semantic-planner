@@ -1,11 +1,5 @@
-import {
-	createOrm,
-	type PlanReport,
-	ResultHydrator,
-	ref,
-	schema,
-} from '@dbsp/core';
-import type { ColumnIR, OutputDescriptor } from '@dbsp/types';
+import { createOrm, type PlanReport, ref, schema } from '@dbsp/core';
+import type { ColumnIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { compileCteQuery } from '../adapter-compiler-recursive.js';
 import { createDeclaredNameResolver } from '../declared-name-resolver.js';
@@ -16,12 +10,6 @@ import {
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { createPgPhysicalModel } from '../physical-model/index.js';
 import { fromOutputDescriptors } from '../projection-envelope.js';
-import {
-	assertProjectedJsonContainerCanBeAggregated,
-	type ResolvedRelationTarget,
-} from '../relation-target-projection.js';
-import { queryLocal } from '../sql-identifier.js';
-import { unreadIncludes } from './helpers/unread-includes.js';
 
 const includeSchema = schema({
 	parents: {
@@ -88,32 +76,6 @@ describe('bigint js json_agg SQL projection', () => {
 		expect(column?.publicKey).toBe(longColumn);
 		expect(column?.physicalName).toBe(
 			longColumn.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`).slice(0, 63),
-		);
-	});
-
-	it('refuses to carry a convertible JSON container through a projected CTE', () => {
-		const target: ResolvedRelationTarget = {
-			target: queryLocal('readings'),
-			cteName: queryLocal('prior_readings'),
-		};
-		const descriptor: OutputDescriptor = {
-			outputKey: 'readings_json',
-			source: {
-				kind: 'modelColumn',
-				table: 'readings',
-				column: 'observedAt',
-				readFamily: 'bigint',
-				js: 'bigint',
-			},
-			shape: { kind: 'array', cardinality: 'many', aggregate: 'json_agg' },
-		};
-
-		expect(() =>
-			assertProjectedJsonContainerCanBeAggregated(target, descriptor),
-		).toThrow(
-			new Error(
-				"Nested JSON conversion cannot be carried through a projected CTE: target 'readings', output 'readings_json'.",
-			),
 		);
 	});
 
@@ -227,109 +189,6 @@ describe('bigint js json_agg SQL projection', () => {
 				outputKey: undefined,
 			},
 		]);
-	});
-
-	it('hydrates a renamed bigint CTE projection with the adapter-produced key map', () => {
-		const adapter = createPgCompileOnlyAdapter({
-			model: includeSchema.model,
-		});
-		const compiled = adapter.compileCteQuery(
-			{
-				kind: 'cteQuery',
-				ctes: [
-					{
-						kind: 'simpleCte',
-						name: 'readings',
-						query: {
-							type: 'select',
-							from: 'readings',
-							select: {
-								type: 'expressions',
-								columns: [
-									{ kind: 'columnAlias', column: 'id', alias: 'id' },
-									{
-										kind: 'columnAlias',
-										column: 'parentId',
-										alias: 'parentId',
-									},
-									{
-										kind: 'columnAlias',
-										column: 'observedAt',
-										alias: 'readingValue',
-									},
-								],
-							},
-						},
-					},
-				],
-				query: {
-					type: 'select',
-					from: 'parents',
-					select: { type: 'fields', fields: ['id'] },
-					include: [
-						{
-							relation: 'readings',
-							select: { type: 'fields', fields: ['readingValue'] },
-						},
-					],
-				},
-			},
-			{ model: includeSchema.model },
-		);
-		const hydrationPlan = (compiled as { hydrationPlan?: PlanReport })
-			.hydrationPlan;
-
-		expect(
-			Object.fromEntries(
-				(hydrationPlan?.includePayloads?.[0]?.columns ?? []).map((column) => [
-					column.publicKey,
-					column.publicKey,
-				]),
-			),
-		).toEqual({
-			readingValue: 'readingValue',
-		});
-		expect(
-			hydrationPlan?.includePayloads?.[0]?.columns.flatMap((column) =>
-				column.readHandling ? [column.readHandling] : [],
-			),
-		).toEqual([
-			{
-				kind: 'nestedTransform',
-				table: 'readings',
-				column: 'observedAt',
-				readFamily: 'bigint',
-				js: 'bigint',
-				outputKey: 'readingValue',
-			},
-		]);
-
-		const rows: Record<string, unknown>[] = [
-			{
-				readings_json: JSON.stringify([
-					{
-						readingValue: '9007199254740993',
-					},
-				]),
-			},
-		];
-		new ResultHydrator(includeSchema.model, 'parents').hydrateJsonAggIncludes(
-			rows,
-			unreadIncludes({ hydrationPlan }).hydrationPlan as PlanReport,
-		);
-
-		expect(rows).toEqual([
-			{
-				readings: [
-					{
-						readingValue: 9007199254740993n,
-					},
-				],
-			},
-		]);
-		expect(
-			(rows[0]?.readings as Record<string, unknown>[] | undefined)?.[0],
-		).not.toHaveProperty('observedAt');
 	});
 
 	it('does not inherit nested transforms when a CTE wraps a json_agg source', () => {

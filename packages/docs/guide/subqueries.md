@@ -249,19 +249,17 @@ orm
 - **A body** is a query builder from `orm.select()` or `orm.from(<table>)` on a model table, or a callback
   `(db) => builder`. In the callback, `db.select(name)` accepts the model's tables and the CTEs declared before this
   one; a CTE read is typed `unknown`, and `query<T>((db) => …)` gives the final result its type. A plain builder
-  must be rooted on a model table (a name that is not one is refused): read a CTE through the callback. A plain
-  builder on a table that an earlier unnest CTE of the same name shadows reads that CTE. A CTE may also take an unnest source,
-  `.fromUnnest({ col: [...] }, { col: 'int4' })`, and the two kinds mix in one chain.
+  must be rooted on a model table (a name that is not one is refused): read a CTE through the callback. A CTE
+  may also take an unnest source, `.fromUnnest({ col: [...] }, { col: 'int4' })`, and the two kinds mix in one chain.
   Declare a PostgreSQL element type for each column, even when its array is empty.
   `withIndex()` numbers the source rows from zero.
 - **Reading a CTE.** A body reads the CTEs declared before it, by name: in `db.select`, in a join with an `on`
   condition (`.join('raw', { as: 'r', on: … })`) and in a scalar subquery (`subquery('raw').count()`). A body does
-  not see its own name or a later CTE's name: such a name reads the declared table of that name, and is refused when
-  there is none. A relation join or include whose target table shares a visible CTE's name reads that CTE, as
-  [Joins](./joins#names-under-a-cte-or-binding) states for every CTE, with the refusals listed there.
+  not see its own name or a later CTE's name: such a name is refused. A relation join or include
+  always reads the table that the relation reaches.
 - **Default filters.** Each body keeps the filter policy of the builder it comes from: `orm.select(...)` carries its
   ORM's default filters, `orm.withoutDefaultFilters().select(...)` carries none. A read of a CTE takes no table's
-  default filter, even when the CTE is named like a table; the tables a body reads keep theirs.
+  default filter; the tables a body reads keep theirs.
 - **Schema.** In PostgreSQL, each issued body must share the chain's effective schema scope and adapter naming
   convention. Use `withSchema()` on both the chain and the builder when you need explicit qualification. A SELECT
   builder passed to `.as()` or `.query()`, directly or through a callback, must use the chain's `schema()` model.
@@ -272,12 +270,12 @@ orm
 - **Refused** with an `InvalidOperationError`: a duplicate CTE name; a second source on one CTE (a second
   `.fromUnnest()` replaces the first, as before); a CTE with no source; a body that is a subquery builder, a set
   operation, another chain, `orm.recursive()`, `orm.nql`, a mutation or a `batchValues` source; `withIndex()` on a
-  query body; a query body CTE named like a declared table (an unnest CTE of that name is accepted).
+  query body; a CTE that has the name of a table of the schema.
 - **Closing with an insert or upsert.** In the `query()` callback, `db.insert(table)` and `db.upsert(table)` read a
   CTE of the chain with `.from(name, { columns })`; `.where()`, the conflict methods and `.returning()` work as with
   a batch source ([Mutations](./mutations#insert-or-upsert-from-a-batch)). The statement is
   `INSERT INTO table (columns) WITH … SELECT … FROM name …`: the WITH belongs to the source SELECT, so the conflict
-  clause and RETURNING never see a CTE name, and a table name there reads the table even when a CTE has that name.
+  clause and RETURNING never see a CTE name.
   The callback must return that builder: a builder from `orm.insert()`, or a scope builder with `.values()` or a
   batch source, is refused.
 
