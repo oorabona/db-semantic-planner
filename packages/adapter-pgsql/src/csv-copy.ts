@@ -112,9 +112,9 @@ export function copyOut(client: PoolClient, sql: string): CopyOut {
 	// The bytes end before PostgreSQL confirms the command, or refuses it.
 	const confirmed = Promise.race([
 		refused,
-		new Promise<number>((resolve) => {
+		new Promise<number>((confirm) => {
 			Object.assign(stream, {
-				handleReadyForQuery: () => resolve(stream.rowCount),
+				handleReadyForQuery: () => confirm(stream.rowCount),
 			});
 		}),
 	]);
@@ -176,16 +176,16 @@ export function copyIn(client: PoolClient, sql: string): CopyIn {
 		write: (bytes) =>
 			Promise.race([
 				refused,
-				new Promise<void>((resolve, reject) => {
-					stream.write(bytes, (error) => (error ? reject(error) : resolve()));
+				new Promise<void>((written, reject) => {
+					stream.write(bytes, (error) => (error ? reject(error) : written()));
 				}),
 			]),
 		finish: () =>
 			Promise.race([
 				refused,
-				new Promise<number>((resolve, reject) => {
+				new Promise<number>((confirm, reject) => {
 					stream.end((error?: Error | null) =>
-						error ? reject(error) : resolve(stream.rowCount),
+						error ? reject(error) : confirm(stream.rowCount),
 					);
 				}),
 			]),

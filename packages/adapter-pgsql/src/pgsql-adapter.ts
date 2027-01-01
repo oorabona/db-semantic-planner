@@ -886,6 +886,9 @@ const openTransfers = new WeakMap<PoolClient, OpenTransfer>();
 /** Cursors of `stream()` and `streamRaw()` that a caller has begun to read. */
 const openCursors = new WeakMap<PoolClient, number>();
 
+/** Callbacks of `withPinnedConnection()` that run on a borrowed client. */
+const pinnedCallbacks = new WeakMap<PoolClient, number>();
+
 // Raw aliases can outlive the adapter scope that exposed them. Keep this taint
 // on the physical connection so a later pool checkout cannot replay on a
 // session another caller may have changed.
@@ -4738,8 +4741,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	private readonly adapterManagedPinnedConnection: boolean;
 	private readonly rollbackOnlyScope: boolean;
 	private readonly scopeToken: DbspScopeToken | undefined;
-	/** Whether a `withPinnedConnection()` on a borrowed client gave this adapter. */
-	private pinnedCallback = false;
 	private readonly scopeState: DbspScopeState | undefined;
 	private readonly schemaName: string | undefined;
 	private readonly _dbCasing: DbCasing;
@@ -7912,9 +7913,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				(async () => {
 					let scopeFailure: DbspScopeFailure | undefined;
 					try {
-						const result = await fn(
-							this.adapterForPinnedCallback() as unknown as Adapter<DB>,
-						);
+						pinnedCallbacks.set(client, (pinnedCallbacks.get(client) ?? 0) + 1);
+						const result = await fn(this as unknown as Adapter<DB>);
 						const transfer = openTransfers.get(client);
 						if (transfer !== undefined) {
 							const notAwaited = new Error(TRANSFER_NOT_AWAITED_MESSAGE);
@@ -7929,6 +7929,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						scopeFailure = { error };
 						throw error;
 					} finally {
+						pinnedCallbacks.set(client, (pinnedCallbacks.get(client) ?? 1) - 1);
 						childObserver?.release(scopeFailure);
 					}
 				})(),
@@ -9822,12 +9823,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 		// Create new adapter preserving all configuration, only overriding schemaName
 		const options = this.cloneOptions({ schemaName });
-		const scoped = createPgsqlAdapterFromConstructionOptions<DB>(
+		return createPgsqlAdapterFromConstructionOptions<DB>(
 			this.client ?? this.pool ?? undefined,
 			options,
 		);
-		scoped.pinnedCallback = this.pinnedCallback;
-		return scoped;
 	}
 
 	// =========================================================================
@@ -11380,26 +11379,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 	/** Without a transaction, a `COPY` can be confirmed while it is being stopped. */
 	private assertTransferPlace(operation: TransferOperation): void {
+		const { client } = this;
 		if (
-			(this.adapterManagedPinnedConnection || this.pinnedCallback) &&
-			this.client !== undefined &&
-			poolClientTransactionOpen(this.client) !== true
+			client !== undefined &&
+			(this.adapterManagedPinnedConnection ||
+				(pinnedCallbacks.get(client) ?? 0) > 0) &&
+			poolClientTransactionOpen(client) !== true
 		)
 			throw new InvalidOperationError(
 				operation,
 				`${operation}() does not run on a pinned connection without a transaction. Call it in transaction(), which can be opened from the pinned connection.`,
 			);
-	}
-
-	/** The adapter of a pinned callback on a client that the caller gave. */
-	private adapterForPinnedCallback(): PgAdapter<DB> {
-		if (this.scopeToken !== undefined || this.client === undefined) return this;
-		const pinned = createPgsqlAdapterFromConstructionOptions<DB>(
-			this.client,
-			this.cloneOptions({}),
-		);
-		pinned.pinnedCallback = true;
-		return pinned;
 	}
 
 	/**
