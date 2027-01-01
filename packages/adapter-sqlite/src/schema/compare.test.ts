@@ -2143,9 +2143,16 @@ describe('SQLite schema comparison', () => {
 		});
 
 		database.exec('DROP INDEX "idx_employees_departmentId"');
-		expect(changes(compareSchemata(model, introspect(database)))).toStrictEqual(
-			['create_index employees'],
-		);
+		expect(
+			compareSchemata(model, introspect(database)).changes.map(
+				({ kind, meta }) => [kind, meta?.index],
+			),
+		).toStrictEqual([
+			[
+				'create_index',
+				{ name: 'idx_employees_departmentId', columns: ['departmentId'] },
+			],
+		]);
 		const full = new ModelIRImpl(
 			new Map(model.tables).set('employees', {
 				...model.tables.get('employees')!,

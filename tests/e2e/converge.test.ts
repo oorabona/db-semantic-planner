@@ -9981,7 +9981,7 @@ describe('PostgreSQL schema migration', () => {
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
-				'converge refuses fresh foreign keys without a declared foreign key index: fk_auto_index_refusal_child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or WHERE <column> IS NOT NULL) whose first column is that column',
+				'converge refuses fresh foreign keys without a declared foreign key index: fk_auto_index_refusal_child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column',
 			),
 		});
 		for (const tableName of [
@@ -10043,7 +10043,7 @@ describe('PostgreSQL schema migration', () => {
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
-				`converge refuses fresh foreign keys without a declared foreign key index: ${unindexedChild}.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or WHERE <column> IS NOT NULL) whose first column is that column`,
+				`converge refuses fresh foreign keys without a declared foreign key index: ${unindexedChild}.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column`,
 			),
 		});
 		await expect(
@@ -18163,7 +18163,7 @@ describe('PostgreSQL schema migration', () => {
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
-					'converge refuses fresh foreign keys without a declared foreign key index: child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or WHERE <column> IS NOT NULL) whose first column is that column',
+					'converge refuses fresh foreign keys without a declared foreign key index: child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or, for a key of a built-in type, WHERE <column> IS NOT NULL) whose first column is that column',
 			});
 			await expect(foreignKeys(target)).resolves.toEqual([]);
 		});

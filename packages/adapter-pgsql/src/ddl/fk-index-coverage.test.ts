@@ -144,6 +144,7 @@ describe('a partial index on the present rows', () => {
 		['null', '"null" IS NOT NULL', true],
 		['null', 'null IS NOT NULL', false],
 		['parent$id', 'parent$id IS NOT NULL', true],
+		['k', '\u212a IS NOT NULL', false],
 		['timestamp', 'timestamp IS NOT NULL', true],
 		['department_id', 'Department_id IS NOT NULL', true],
 		['say"so', '"say""so" IS NOT NULL', true],
@@ -161,6 +162,7 @@ describe('a partial index on the present rows', () => {
 	it.each([
 		['varchar(20)', undefined, true],
 		['uuid', undefined, true],
+		['pg_catalog.uuid', undefined, true],
 		['app.pair', undefined, false],
 		['pair_domain', undefined, false],
 		['box', 'app', false],

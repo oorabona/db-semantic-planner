@@ -60,7 +60,7 @@ function hasBuiltInType(table: TableIR, name: string): boolean {
 		return false;
 	return originalDbType === undefined
 		? (column.type as string) !== 'unknown'
-		: isPgBuiltInTypeName(originalDbType);
+		: isPgBuiltInTypeName(originalDbType.replace(/^pg_catalog\./, ''));
 }
 
 /** The words that PostgreSQL reads as a constant, not as a column. */
@@ -80,7 +80,7 @@ function isPresencePredicate(where: string, column: string): boolean {
 	if (operand === `"${column.replaceAll('"', '""')}"`) return true;
 	// PostgreSQL folds an unquoted name to lower case.
 	return (
-		/^[a-z_][a-z0-9_$]*$/.test(column) &&
+		/^[a-z_][a-z0-9_$]*$/i.test(operand) &&
 		!CONSTANT_WORDS.has(column) &&
 		operand.toLowerCase() === column
 	);

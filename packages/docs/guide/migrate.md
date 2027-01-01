@@ -222,7 +222,7 @@ uses must already exist, each extension in its declared schema. An enum's declar
   one, those of a delete in the referenced table included. Another predicate, even an equivalent one,
   keeps the automatic index, and so does a partial index on a key whose type is not a PostgreSQL
   built-in type, such as a domain, an enum or a composite type. A table that already has the automatic
-  index keeps it.
+  index keeps it while automatic foreign-key indexes stay enabled.
   A foreign key that involves a table that already exists follows
   [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables).
 - A new column on a managed table is nullable without a default, or NOT NULL with a boolean,

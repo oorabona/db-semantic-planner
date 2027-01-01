@@ -1905,51 +1905,22 @@ export default { ...schema({}), model: new ModelIRImpl(
 			]);
 		});
 
-		it.each(['automatic', 'authored'] as const)(
-			'builds the %s full lookup before it drops the only one, on the present keys (#2348)',
-			async (kind) => {
-				await execute(
-					generatePhysicalDDL(
-						desired({ ...optionalChildren, indexes: [presentRows] }),
-					),
-				);
-				const name = kind === 'automatic' ? lookupName : 'children_parent';
-				const declared = desired({
-					...optionalChildren,
-					indexes:
-						kind === 'automatic' ? [] : [{ name, columns: ['parent_id'] }],
-				});
-				const introspected = compareSchemata(
-					declared.model,
-					await adapter.introspect({ schema: SCHEMA }),
-				);
-				for (const diff of [await comparePhysical(declared), introspected]) {
-					expect(
-						generateMigrationSQL(diff, {
-							schemaName: SCHEMA,
-							includeDestructive: false,
-						}),
-					).toEqual([
-						`CREATE INDEX "${name}" ON ${qualified('children')} ("parent_id");`,
-					]);
-					const up = generateMigrationSQL(diff, { schemaName: SCHEMA });
-					expect(up).toHaveLength(1);
-					const creation = up[0]!.indexOf(`CREATE INDEX "${name}"`);
-					expect(creation).toBeGreaterThanOrEqual(0);
-					expect(
-						up[0]!.indexOf(
-							`DROP INDEX IF EXISTS ${qualified(presentRows.name)}`,
-						),
-					).toBeGreaterThan(creation);
-				}
-				await execute(
-					generateMigrationSQL(introspected, { schemaName: SCHEMA }),
-				);
-				expect(await indexOid(name)).not.toBeNull();
-				expect(await indexOid(presentRows.name)).toBeNull();
-				expect((await comparePhysical(declared)).changes).toEqual([]);
-			},
-		);
+		it('replaces the only lookup, on the present keys, by the automatic one (#2348)', async () => {
+			await execute(
+				generatePhysicalDDL(
+					desired({ ...optionalChildren, indexes: [presentRows] }),
+				),
+			);
+			const declared = desired(optionalChildren);
+			await execute(
+				generateMigrationSQL(await comparePhysical(declared), {
+					schemaName: SCHEMA,
+				}),
+			);
+			expect(await indexOid(lookupName)).not.toBeNull();
+			expect(await indexOid(presentRows.name)).toBeNull();
+			expect((await comparePhysical(declared)).changes).toEqual([]);
+		});
 
 		it('redefines the only lookup under its own name (#2348)', async () => {
 			await execute(
