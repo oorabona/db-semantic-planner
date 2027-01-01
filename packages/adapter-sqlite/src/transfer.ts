@@ -120,6 +120,10 @@ export async function importSqliteCsv(
 	const { port } = connection;
 	const { format } = target;
 	const interruption = new Interruption();
+	/** The same stop, for the worker to read between two rows of a block. */
+	const cancellation = new Int32Array(
+		new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+	);
 	// The source is code of the caller, not of the transaction of the import.
 	const inCallerContext = AsyncLocalStorage.snapshot();
 	let closeSource: (() => void) | undefined;
@@ -129,6 +133,7 @@ export async function importSqliteCsv(
 			check: () => interruption.check(),
 			stop(reason) {
 				onStop();
+				Atomics.store(cancellation, 0, 1);
 				interruption.fail(reason);
 			},
 			async prepare() {
@@ -153,7 +158,12 @@ export async function importSqliteCsv(
 			},
 			async insert({ next, header }) {
 				try {
-					await port.call('openCsvImport', target, header?.columns);
+					await port.call(
+						'openCsvImport',
+						target,
+						header?.columns,
+						cancellation,
+					);
 					let bytes: Uint8Array | undefined = header?.rest ?? (await next());
 					while (bytes !== undefined) {
 						for (

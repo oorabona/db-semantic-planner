@@ -250,8 +250,14 @@ export class SqliteNative {
 	openCsvImport(
 		target: SqliteCsvTarget,
 		names: readonly string[] | undefined,
+		cancellation: Int32Array,
 	): void {
-		this.csvImport = sqliteCsvImport(this.database, target, names);
+		this.csvImport = sqliteCsvImport(
+			this.database,
+			target,
+			names,
+			cancellation,
+		);
 	}
 
 	writeCsvImport(bytes: Uint8Array): void {
@@ -263,7 +269,9 @@ export class SqliteNative {
 	}
 
 	closeCsvImport(): void {
+		const opened = this.csvImport;
 		this.csvImport = undefined;
+		opened?.close();
 	}
 
 	private openedCsvImport() {

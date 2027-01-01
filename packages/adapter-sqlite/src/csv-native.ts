@@ -3,7 +3,7 @@
  * of the file are written and read by core.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	csvField,
@@ -70,7 +70,7 @@ export function checkSqliteCsvTable(
 		);
 	};
 	const key = sqliteName(table);
-	const tables = pragma<TableRow>(database, 'table_list');
+	const tables = pragma<TableRow>(database, 'table_list', table);
 	if (!tables) throw new Error('SQLite did not expose the live table list.');
 	const live = tables.find(({ name }) => sqliteName(name) === key);
 	if (!live) return refuse('is not in the database.');
@@ -182,6 +182,10 @@ export function sqliteCsvWriter({ table, columns, format }: SqliteCsvTarget) {
 			for (const [index, { column, type }] of columns.entries()) {
 				const value = row[index];
 				verifySqliteStorage(table, column, type, value);
+				if (value === null && (column.autoIncrement || column.identity))
+					throw new TypeError(
+						`"${table}.${column.name}" holds a NULL, which an import refuses in a generated column.`,
+					);
 				let field: string;
 				try {
 					field = csvField(
@@ -214,7 +218,7 @@ export function sqliteCsvWriter({ table, columns, format }: SqliteCsvTarget) {
 }
 
 const floatText = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
-const bytesText = /^\\x(?:[\da-f]{2})*$/i;
+const bytesText = /^\\x(?:[\da-fA-F]{2})*$/;
 
 /** The value that the codec of an assignment takes for the text of a cell. */
 function cellValue({ column, type }: SqliteCsvColumn, text: string): unknown {
@@ -315,18 +319,25 @@ function hasDatatypeCode(error: unknown): boolean {
 	);
 }
 
+function closeStatement(statement: StatementSync): void {
+	if ('close' in statement && typeof statement.close === 'function')
+		statement.close();
+}
+
 function storageClasses(names: readonly string[]): string {
 	return names.map((name) => `typeof(${name})`).join(', ');
 }
 
 /**
  * Inserts the records of a file. `names` are the columns of the file, in the
- * order of its cells, when it has a header.
+ * order of its cells, when it has a header. Once `cancellation` is not 0, no more
+ * row is inserted: the caller that set it undoes the others.
  */
 export function sqliteCsvImport(
 	database: DatabaseSync,
 	target: SqliteCsvTarget,
 	names: readonly string[] | undefined,
+	cancellation: Int32Array,
 ) {
 	const { table, format } = target;
 	const real = checkSqliteCsvTable(database, 'importCsv', target);
@@ -341,15 +352,15 @@ export function sqliteCsvImport(
 	const quoted = columns.map(({ column }) => quoteIdentifier(column.name));
 	const sql = `INSERT INTO "main".${quoteIdentifier(table)} (${quoted.join(', ')}) VALUES (${quoted.map(() => '?').join(', ')})`;
 	const insert = database.prepare(sql);
-	const checkedInsert = database.prepare(
-		`${sql} RETURNING ${storageClasses(quoted)}`,
-	);
-	checkedInsert.setReturnArrays(true);
+	/** Needs to read the table, which the other rows do without. */
+	let checkedInsert: StatementSync | undefined;
 	let inserted = 0;
+	const stopped = new Error('The import was stopped.');
 	/** The column that a refusal is about, when it is known. */
 	let place: string | undefined;
 
 	function insertRecord(cells: readonly (string | null)[]): void {
+		if (Atomics.load(cancellation, 0) !== 0) throw stopped;
 		const values = columns.map((column, index) => {
 			place = column.column.name;
 			const cell = cells[index] ?? null;
@@ -367,6 +378,12 @@ export function sqliteCsvImport(
 		) {
 			inserted += Number(insert.run(...values).changes);
 			return;
+		}
+		if (!checkedInsert) {
+			checkedInsert = database.prepare(
+				`${sql} RETURNING ${storageClasses(quoted)}`,
+			);
+			checkedInsert.setReturnArrays(true);
 		}
 		const stored: unknown = checkedInsert.get(...values);
 		// A trigger has skipped the row.
@@ -390,6 +407,7 @@ export function sqliteCsvImport(
 		try {
 			step();
 		} catch (error) {
+			if (error === stopped) return;
 			const column = place === undefined ? '' : `, column ${place}`;
 			throw withPlace(
 				error,
@@ -405,6 +423,10 @@ export function sqliteCsvImport(
 		finish(): number {
 			atRecord(() => reader.end());
 			return inserted;
+		},
+		close(): void {
+			closeStatement(insert);
+			if (checkedInsert) closeStatement(checkedInsert);
 		},
 	};
 }

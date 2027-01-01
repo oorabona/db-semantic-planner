@@ -147,6 +147,7 @@ function transactionSettings(
 }
 
 const endedScopeMessage = 'This SQLite transaction has ended.';
+const closingMessage = 'This SQLite adapter is closing or closed.';
 const openStreamMessage =
 	'Finish or close the active SQLite stream before using this connection.';
 const openTransferMessage =
@@ -244,8 +245,7 @@ export class SqliteConnection {
 		this.assertReadStreamScope(scope);
 		if (!scope) {
 			this.checkRootWaiting();
-			if (this.closing)
-				throw new Error('This SQLite adapter is closing or closed.');
+			if (this.closing) throw new Error(closingMessage);
 		}
 		if (this.active === 'stream') throw new Error(openStreamMessage);
 		// A transaction that a transfer waits for goes on.
@@ -259,6 +259,7 @@ export class SqliteConnection {
 
 	/** Admit a transfer. What comes after it is refused until it ends. */
 	private admitTransfer(scope: SqliteScope | undefined): Queue {
+		if (this.closing) throw new Error(closingMessage);
 		const queue = this.admission(scope);
 		// A stream can wait for a statement, and hold the connection after it.
 		if ([...this.streams.values()].includes(scope))
@@ -292,7 +293,7 @@ export class SqliteConnection {
 		}
 		if (!this.closing) {
 			for (const stream of this.streams.keys())
-				stream.stop(new Error('This SQLite adapter is closing or closed.'));
+				stream.stop(new Error(closingMessage));
 			this.closing = this.port.close(this.queue.drain());
 		}
 		return this.closing;
@@ -473,6 +474,7 @@ export class SqliteConnection {
 					await this.checkImportPlace(scope);
 					transfer.check();
 					const prepared = await transfer.prepare();
+					transfer.check();
 					if (!scope) return await this.importAlone(transfer, prepared);
 					return await this.savepoint(
 						scope,
