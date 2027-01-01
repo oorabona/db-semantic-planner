@@ -16,7 +16,7 @@ export class FileFailure extends Error {}
 
 /** Why a transfer ended on its connection. The message is the first reason. */
 export class TransferFailure extends Error {
-	/** PostgreSQL refused the transfer, or its connection failed. */
+	/** The database refused the transfer, or its connection failed. */
 	readonly byDatabase: boolean;
 	/** Outside a transaction, the connection was lost before an answer. */
 	readonly unanswered: boolean;
@@ -30,6 +30,22 @@ export class TransferFailure extends Error {
 		this.byDatabase = byDatabase;
 		this.unanswered = unanswered;
 	}
+}
+
+/**
+ * The failure that ended the transfer. The adapter adds the one of the recovery
+ * that follows, and keeps an error of the source of an import apart.
+ */
+export function firstFailure(error: unknown): unknown {
+	let first = error;
+	while (first instanceof AggregateError) first = first.errors[0];
+	const { reason } = (first ?? {}) as { readonly reason?: unknown };
+	return reason instanceof FileFailure ? reason : first;
+}
+
+/** dbsp refused the operation. The adapter can have its own copy of core. */
+export function isInvalidOperation(error: unknown): boolean {
+	return error instanceof Error && error.name === 'InvalidOperationError';
 }
 
 /** The text of an error of the file system, without the path that it has. */
@@ -160,7 +176,7 @@ async function copyDump(
 
 /** How a dump ended, once its files were open. */
 export interface DumpEnd {
-	/** The number of rows, once PostgreSQL has confirmed the export. */
+	/** The number of rows, once the database has confirmed the export. */
 	readonly rowCount: number | undefined;
 	/** Why the target does not have the dump. */
 	readonly failure?: unknown;

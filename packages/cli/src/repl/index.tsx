@@ -143,14 +143,12 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 	useEffect(() => {
 		engine.init();
 		return () => {
-			if (sqlite) void engine.destroy().catch(() => undefined);
-			else {
-				// The interface is gone, and the user must know of this file.
-				engine.on((event) => {
-					if ('leftFile' in event) console.error(event.message);
-				});
-				engine.destroy();
-			}
+			// The interface is gone, and the user must know of this file.
+			engine.on((event) => {
+				if ('leftFile' in event) console.error(event.message);
+			});
+			const closed = engine.destroy();
+			if (sqlite) void closed.catch(() => undefined);
 		};
 	}, [engine, sqlite]);
 
@@ -267,6 +265,11 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 	const interrupt = () => {
 		if (sqlite && exitState.current !== 'open') {
 			onForcedExit();
+			exit();
+		} else if (sqlite && engine.transferring) {
+			// The end of the interface closes the session, which stops the transfer.
+			exitState.current = 'closing';
+			submitQueueRef.current.length = 0;
 			exit();
 		} else if (sqlite && isProcessingRef.current) {
 			exitState.current = 'waiting';

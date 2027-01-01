@@ -6,11 +6,7 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import {
-	type CsvOptions,
-	InvalidOperationError,
-	type ModelIR,
-} from '@dbsp/core';
+import type { CsvOptions, ModelIR } from '@dbsp/core';
 import {
 	InvalidIdentifierError,
 	validateIdentifier,
@@ -20,9 +16,11 @@ import {
 	validatePathInCwd,
 } from '../utils/path-containment.js';
 import type { LoadedSchema } from '../utils/schema-loader.js';
-import type { DbConnection } from './db-connection.js';
+import type { DbConnection, TransferConnection } from './db-connection.js';
+import type { EngineEvent } from './engine/engine-types.js';
 import type { NqlCompileOptions } from './nql-executor.js';
 import {
+	isInvalidOperation,
 	openSource,
 	readBytes,
 	TransferFailure,
@@ -37,6 +35,8 @@ export interface BatchState {
 	execEnabled: boolean;
 	schemaName: string | undefined;
 	dbConnection: DbConnection | undefined;
+	/** The transfers of a SQLite session, which has no `dbConnection`. */
+	sqliteTransfers?: TransferConnection | undefined;
 	/** CLI-MUT: Show EXPLAIN output with query results */
 	explainMode: boolean;
 	/** CLI-NQL: Show parse tree (AST) for queries */
@@ -56,10 +56,8 @@ export const SQLITE_UNAVAILABLE_DOT_COMMANDS: ReadonlySet<string> = new Set([
 	'.begin',
 	'.commit',
 	'.dialect',
-	'.dump',
 	'.explain',
 	'.import',
-	'.load',
 	'.output',
 	'.parse',
 	'.plan',
@@ -529,8 +527,15 @@ function readTransferOptions(
 	}
 }
 
+/** What `.dump` and `.load` read of a session. */
+type TransferState = Pick<
+	BatchState,
+	'dbConnection' | 'sqliteTransfers' | 'schemaName' | 'dbCasing'
+>;
+
 interface Transfer {
-	readonly connection: DbConnection;
+	readonly connection: TransferConnection;
+	readonly sqlite: boolean;
 	readonly options: CsvOptions;
 	readonly table: string;
 	/** The table with its schema, for the messages. */
@@ -545,8 +550,8 @@ interface Transfer {
 function readTransfer(
 	command: '.dump' | '.load',
 	arg: string,
-	schema: LoadedSchema,
-	state: BatchState,
+	{ model }: Pick<LoadedSchema, 'model'>,
+	state: TransferState,
 ): Transfer | DotCommandResult {
 	const read = readTransferOptions(arg);
 	if (typeof read === 'string')
@@ -556,21 +561,23 @@ function readTransfer(
 		return refusal(
 			`Usage: ${command} [options] <table> <file>\nOptions: ${TRANSFER_OPTIONS}`,
 		);
-	const connection = state.dbConnection;
+	const sqlite = state.sqliteTransfers !== undefined;
+	const connection = state.sqliteTransfers ?? state.dbConnection;
 	if (!connection)
 		return refusal(`${command} requires database connection (--db)`);
 	if (typeof connection.runTransfer !== 'function')
 		return refusal(
 			`${command} requires a database connection that has runTransfer()`,
 		);
-	const declared = schema.model.tables.get(table);
+	const declared = model.tables.get(table);
 	if (!declared) return refusal(`Table not found: ${table}`);
 	try {
 		return {
 			connection,
+			sqlite,
 			options: read.options,
 			table,
-			shownTable: `${state.schemaName ?? 'public'}.${table}`,
+			shownTable: `${sqlite ? 'main' : (state.schemaName ?? 'public')}.${table}`,
 			columns: declared.columns.map(({ name }) => name),
 			file,
 			// [SEC-M2] Path containment for file argument
@@ -603,21 +610,29 @@ function failedTransfer(
 	};
 }
 
-const handleLoad: DotCommandHandler = async (arg, schema, state) => {
+async function handleLoad(
+	arg: string,
+	schema: Pick<LoadedSchema, 'model'>,
+	state: TransferState,
+): Promise<DotCommandResult> {
 	const transfer = readTransfer('.load', arg, schema, state);
 	if ('output' in transfer) return transfer;
-	const { connection, options, table, file } = transfer;
+	const { connection, sqlite, options, table, file } = transfer;
 	let allRead = false;
 	try {
-		const rowCount = await connection.runTransfer(async ({ onTable }) => {
+		const rowCount = await connection.runTransfer(async (session) => {
+			await session.refuseOwnFile?.(transfer.path, file);
 			const source = await openSource(transfer.path, file);
 			async function* bytes() {
 				yield* readBytes(source, file);
 				allRead = true;
 			}
 			try {
-				return await onTable(schema.model, table, transfer.scope, (helpers) =>
-					helpers.importCsv(bytes(), options),
+				return await session.onTable(
+					schema.model,
+					table,
+					transfer.scope,
+					(helpers) => helpers.importCsv(bytes(), options),
 				);
 			} finally {
 				// A read of a source that stays silent holds it open.
@@ -635,12 +650,14 @@ const handleLoad: DotCommandHandler = async (arg, schema, state) => {
 			const { where } = (err.cause ?? {}) as { readonly where?: string };
 			if (where) notes.push(where);
 			if (where && options.header !== false)
-				notes.push('Any COPY line number above is counted after the header.');
+				notes.push(
+					`Any ${sqlite ? 'record' : 'COPY line'} number above is counted after the header.`,
+				);
 			if (err.unanswered && allRead)
 				notes.push(
-					'PostgreSQL did not confirm the load: its rows may be in the table. Look at the table before you load the file again.',
+					`${sqlite ? 'SQLite' : 'PostgreSQL'} did not confirm the load: its rows may be in the table. Look at the table before you load the file again.`,
 				);
-			if (err.cause instanceof InvalidOperationError)
+			if (!err.byDatabase && isInvalidOperation(err.cause))
 				notes.push(
 					`Columns of ${table}: ${transfer.columns.join(', ')}`,
 					`Options: ${TRANSFER_OPTIONS}`,
@@ -648,16 +665,21 @@ const handleLoad: DotCommandHandler = async (arg, schema, state) => {
 		}
 		return failedTransfer('.load', err, ...notes);
 	}
-};
+}
 
-const handleDump: DotCommandHandler = async (arg, schema, state) => {
+async function handleDump(
+	arg: string,
+	schema: Pick<LoadedSchema, 'model'>,
+	state: TransferState,
+): Promise<DotCommandResult> {
 	const transfer = readTransfer('.dump', arg, schema, state);
 	if ('output' in transfer) return transfer;
 	const { connection, options, table, file, columns } = transfer;
 	try {
 		const { rowCount, failure, left } = await connection.runTransfer(
-			({ onTable, assertOpen }) =>
-				writeDump(
+			async ({ onTable, assertOpen, refuseOwnFile }) => {
+				await refuseOwnFile?.(transfer.path, file);
+				return writeDump(
 					transfer.path,
 					file,
 					(write) =>
@@ -667,10 +689,11 @@ const handleDump: DotCommandHandler = async (arg, schema, state) => {
 							return rows.rowCount ?? 0;
 						}),
 					assertOpen,
-				),
+				);
+			},
 		);
 		const leftFile = left && { leftFile: left.path };
-		// PostgreSQL has confirmed the export, whatever becomes of the file.
+		// The database has confirmed the export, whatever becomes of the file.
 		const confirmed = rowCount !== undefined && { dbSuccess: true };
 		if (failure !== undefined)
 			return {
@@ -687,7 +710,7 @@ const handleDump: DotCommandHandler = async (arg, schema, state) => {
 	} catch (err) {
 		return failedTransfer('.dump', err);
 	}
-};
+}
 
 function handleExit(): DotCommandResult {
 	return { output: 'Exiting...' };
@@ -723,6 +746,40 @@ const DOT_COMMAND_HANDLERS: Map<string, DotCommandHandler> = new Map([
 // Dot Command Processor
 // ============================================================================
 
+function readDotCommand(input: string): { command: string; arg: string } {
+	const [name, rest] = splitFirstWord(input);
+	// [SEC-M2] Strip NUL bytes from arg before any use
+	return { command: name.toLowerCase(), arg: rest.replace(/\0/g, '') };
+}
+
+/** Run `.dump` or `.load`. Gives `undefined` for another command. */
+export async function processTransferCommand(
+	input: string,
+	model: ModelIR,
+	state: TransferState,
+): Promise<DotCommandResult | undefined> {
+	const { command, arg } = readDotCommand(input);
+	if (command === '.dump') return handleDump(arg, { model }, state);
+	if (command === '.load') return handleLoad(arg, { model }, state);
+	return undefined;
+}
+
+/** What a session tells of a dot command. */
+export function dotCommandEvent(result: DotCommandResult): EngineEvent {
+	// A handler that does not give `success` says a failure by an error or by
+	// the ❌ at the start of its output.
+	const isFailure =
+		result.success === undefined
+			? !!result.error || result.output.startsWith('❌')
+			: !result.success;
+	return {
+		type: isFailure ? 'error' : 'info',
+		message: result.output,
+		...(result.dbSuccess !== undefined && { dbSuccess: result.dbSuccess }),
+		...(result.leftFile !== undefined && { leftFile: result.leftFile }),
+	};
+}
+
 /**
  * Process a dot command (async to support .import)
  * Uses the loaded schema for dot-command metadata.
@@ -733,11 +790,7 @@ export async function processDotCommand(
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const [name, rest] = splitFirstWord(input);
-	const command = name.toLowerCase();
-	// [SEC-M2] Strip NUL bytes from arg before any use
-	const arg = rest.replace(/\0/g, '');
-
+	const { command, arg } = readDotCommand(input);
 	const handler = DOT_COMMAND_HANDLERS.get(command);
 	if (!handler) {
 		return { output: `❌ Unknown command: ${command}` };

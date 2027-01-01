@@ -1,6 +1,9 @@
+import { type BigIntStats, statSync } from 'node:fs';
 import { createRequire, findPackageJSON } from 'node:module';
+import { basename, dirname } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import type { TableDDL } from '@dbsp/core';
 import type { Adapter, ModelIR } from '@dbsp/types';
 import {
 	existingSqliteFile,
@@ -8,7 +11,12 @@ import {
 	SQLITE_ADAPTER_PACKAGE,
 } from '../utils/sqlite-database.js';
 import { isExitCommand } from './batch-internals.js';
-import type { ExecutionResult } from './db-connection.js';
+import type {
+	ExecutionResult,
+	TransferConnection,
+	TransferSession,
+} from './db-connection.js';
+import { dotCommandEvent, processTransferCommand } from './dot-commands.js';
 import type { EngineEvent } from './engine/engine-types.js';
 import { readNqlConfirmation } from './mode-escape.js';
 import { describeNqlStatement } from './nql-executor.js';
@@ -16,6 +24,12 @@ import {
 	presentSqliteValue,
 	sqliteErrorMessage,
 } from './sqlite-presentation.js';
+import {
+	FileFailure,
+	firstFailure,
+	isInvalidOperation,
+	TransferFailure,
+} from './transfer.js';
 import type { QueryResult } from './types.js';
 
 interface SqliteBatchAdapter {
@@ -25,7 +39,7 @@ interface SqliteBatchAdapter {
 		options: {
 			readonly onEmptyResultColumns: (columns: readonly string[]) => void;
 		},
-	): Adapter;
+	): SqliteNativeAdapter;
 	createSqliteAdapter(
 		path: string,
 		options: {
@@ -36,8 +50,7 @@ interface SqliteBatchAdapter {
 	createSqliteCompileOnlyAdapter(): Adapter;
 }
 
-interface SqliteSessionAdapter extends Adapter {
-	close(): Promise<void>;
+interface SqliteNativeAdapter extends Adapter {
 	executeRawStatement<T>(
 		sql: string,
 		parameters?: readonly unknown[],
@@ -46,6 +59,10 @@ interface SqliteSessionAdapter extends Adapter {
 		columns?: readonly string[];
 		columnValues?: unknown[][];
 	}>;
+}
+
+interface SqliteSessionAdapter extends SqliteNativeAdapter {
+	close(): Promise<void>;
 }
 
 type SqliteBatchCore = Pick<
@@ -80,6 +97,63 @@ function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+/** The files that SQLite can open beside a database, after its name. */
+const AUXILIARY_SUFFIXES = ['-wal', '-shm', '-journal'];
+
+/** The identity of a file, or of the one that a link leads to. */
+function identify(path: string): BigIntStats | undefined {
+	return statSync(path, { bigint: true, throwIfNoEntry: false });
+}
+
+function isSame(one: BigIntStats | undefined, other: BigIntStats | undefined) {
+	return one !== undefined && one.dev === other?.dev && one.ino === other.ino;
+}
+
+/**
+ * Refuse a path that is a file of an open database, or that would become one.
+ * Nothing is opened: closing such a file cancels the locks of SQLite.
+ */
+function refuseDatabaseFile(
+	path: string,
+	file: string,
+	databases: readonly string[],
+): void {
+	let target: BigIntStats | undefined;
+	let folder: BigIntStats | undefined;
+	try {
+		target = identify(path);
+		folder = identify(dirname(path));
+	} catch {
+		// The open that follows cannot reach this path either, and says why.
+		return;
+	}
+	for (const database of databases) {
+		const own = [database, ...AUXILIARY_SUFFIXES.map((end) => database + end)];
+		let identities: (BigIntStats | undefined)[];
+		let databaseFolder: BigIntStats | undefined;
+		try {
+			identities = own.map(identify);
+			databaseFolder = identify(dirname(database));
+			if (!identities[0]) throw new Error('the file is not there');
+		} catch (cause) {
+			throw new FileFailure(
+				`'${file}' cannot be compared with the open database '${database}': ${message(cause)}`,
+				{ cause },
+			);
+		}
+		const reserved =
+			target === undefined &&
+			isSame(folder, databaseFolder) &&
+			own.some(
+				(name) => basename(name).toLowerCase() === basename(path).toLowerCase(),
+			);
+		if (reserved || identities.some((identity) => isSame(identity, target)))
+			throw new FileFailure(
+				`'${file}' is a file of the open database '${database}'`,
+			);
+	}
+}
+
 export async function openSqliteSession(
 	path: string | undefined,
 	model: ModelIR,
@@ -94,9 +168,45 @@ export async function openSqliteSession(
 	const database =
 		file && mode === 'batch' ? driver.openSqliteDatabase(file.uri) : undefined;
 	let worker: SqliteSessionAdapter | undefined;
+	let closing = false;
+	const transfers = new Set<Promise<unknown>>();
 	async function close(): Promise<void> {
-		if (worker) await worker.close();
-		else database?.close();
+		closing = true;
+		try {
+			if (worker) await worker.close();
+			else database?.close();
+		} finally {
+			// A transfer goes on with its files once the connection is closed.
+			await Promise.allSettled(transfers);
+		}
+	}
+
+	/** Say what ended a transfer, from its first failure. */
+	function transferFailure(
+		error: unknown,
+		columnsRefused = false,
+	): TransferFailure {
+		const first = firstFailure(error);
+		const { where, errcode, outcomeUnknown } = (first ?? {}) as {
+			readonly where?: string;
+			readonly errcode?: number;
+			readonly outcomeUnknown?: boolean;
+		};
+		// A refusal of dbsp that has a place is about a record of the file.
+		const answered =
+			where !== undefined || errcode !== undefined || outcomeUnknown === true;
+		const stopped =
+			first instanceof FileFailure ||
+			(!answered && (isInvalidOperation(first) || columnsRefused));
+		const closedFirst = closing && !stopped && !answered;
+		return new TransferFailure(
+			closedFirst ? 'The connection is closed' : sqliteErrorMessage(first),
+			first,
+			{
+				byDatabase: !stopped && !closedFirst,
+				unanswered: outcomeUnknown === true,
+			},
+		);
 	}
 	try {
 		let affectedRows: number | undefined;
@@ -116,14 +226,71 @@ export async function openSqliteSession(
 			});
 			await worker.executeRawStatement('SELECT 1');
 		}
-		const adapter =
+		const connected =
 			worker ??
-			(database
-				? driver.createSqliteAdapter(database, { onEmptyResultColumns })
-				: driver.createSqliteCompileOnlyAdapter());
+			(database &&
+				driver.createSqliteAdapter(database, { onEmptyResultColumns }));
+		const adapter = connected ?? driver.createSqliteCompileOnlyAdapter();
 		const orm = createOrm({ model, adapter, hooks });
+
+		/** Whether the adapter refuses a declared type of this table. */
+		const refusesColumns = (table: string): boolean => {
+			try {
+				orm.select(table).dump();
+				return false;
+			} catch {
+				return true;
+			}
+		};
+		const transfersOf = (native: SqliteNativeAdapter): TransferConnection => {
+			const session: TransferSession = {
+				assertOpen() {
+					if (closing) throw new Error('The connection is closed');
+				},
+				async onTable(_model, table, _options, use) {
+					try {
+						return await use(orm.tables[table] as TableDDL);
+					} catch (error) {
+						throw transferFailure(error, refusesColumns(table));
+					}
+				},
+				async refuseOwnFile(path, file) {
+					const { rows } = await native
+						.executeRawStatement<{ file: string | null }>(
+							'PRAGMA database_list',
+						)
+						.catch((error) => {
+							throw transferFailure(error);
+						});
+					refuseDatabaseFile(
+						path,
+						file,
+						// A temporary database and one in memory have no file.
+						rows.flatMap((row) => row.file || []),
+					);
+				},
+			};
+			return {
+				async runTransfer(run) {
+					session.assertOpen();
+					const transfer = run(session);
+					transfers.add(transfer);
+					try {
+						return await transfer;
+					} finally {
+						transfers.delete(transfer);
+					}
+				},
+			};
+		};
+		const transferConnection = connected && transfersOf(connected);
 		return {
 			close,
+			/** Runs `.dump` and `.load`, when a database is open. */
+			transfers: transferConnection,
+			get transferring(): boolean {
+				return transfers.size > 0;
+			},
 			async executeRaw(
 				sql: string,
 				parameters: readonly unknown[] = [],
@@ -153,12 +320,18 @@ export async function openSqliteSession(
 			async submit(input: string, execute = true): Promise<EngineEvent[]> {
 				const statement = input.trimStart();
 				if (isExitCommand(statement)) return [{ type: 'exit' }];
+				const transferred = await processTransferCommand(statement, model, {
+					dbConnection: undefined,
+					sqliteTransfers: transferConnection,
+					schemaName: undefined,
+				});
+				if (transferred) return [dotCommandEvent(transferred)];
 				if (statement.startsWith('.') || statement.startsWith('!'))
 					return [
 						{
 							type: 'error',
 							message:
-								'SQLite batch mode accepts NQL and .exit or .quit. Confirm writes with a trailing !.',
+								'SQLite batch mode accepts NQL, .dump, .load, and .exit or .quit. Confirm writes with a trailing !.',
 						},
 					];
 				const { source, confirmed } = readNqlConfirmation(statement);

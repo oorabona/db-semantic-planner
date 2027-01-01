@@ -371,8 +371,8 @@ own `order by`. If you do not need the order or the lock, remove it from the bin
 
 ## `.dump` and `.load`: a table to a file and back
 
-In `dbsp repl` on PostgreSQL, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of such a
-file:
+In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of such a file. The
+sections below describe PostgreSQL. [On a SQLite file](#on-a-sqlite-file) says what differs there.
 
 ```text
 .dump [options] <table> <file>
@@ -482,6 +482,32 @@ Ctrl-C in the terminal closes the connection of a transfer at once. The open tra
 PostgreSQL frees the locks of the session when it notices the end of the connection, which can be after a lock that it
 waits for. A source that stays silent, such as a pipe that its producer keeps open, can hold the process until the
 producer closes it; so can a named pipe that no producer has opened yet. A process that is killed leaves its temporary file.
+
+### On a SQLite file
+
+With `--db sqlite:<path>`, both commands work in a batch and in the terminal, with the same options, the same file and the
+same rules for paths and temporary files. The differences:
+
+- **The table** is the one of `main`, and the messages name it so: `✅ Loaded 4 rows into main.notes_copy`. The
+  [values, tables and settings that a transfer refuses](./ddl-helpers.md#transfers-with-sqlite) are the ones of the SQLite
+  adapter.
+- **The files of the database.** Both commands refuse a path that leads to a file of a database that the session has open,
+  attached ones included: the database, its `-wal`, `-shm` and `-journal`, also through a link. They refuse a new file
+  with one of these names beside the database too, in upper or lower case.
+- **A refused record.** The message has the record and, when it is known, the column. Records are counted after the header:
+
+  ```text
+  ❌ .load failed: UNIQUE constraint failed: notes.id
+  importCsv notes, record 2
+  Any record number above is counted after the header.
+  ```
+
+- **`db.success`** is `false` when SQLite or a record stops the transfer, such as when another connection holds the writer. It
+  has no value when dbsp stopped it before (an option, the header, the kind of table), or a file.
+- **No transaction of the session.** SQLite has no `.begin` here: each `.load` inserts all the rows or none, and commits. To
+  check a file, load it into a copy of the database.
+- **Ctrl-C** in the terminal closes the session and stops the transfer. A `.load` leaves no row of the file, unless its
+  commit had begun: look at the table. When the message says that SQLite did not confirm the load, look at the table too.
 
 ## Published internal adapter export
 

@@ -1747,7 +1747,7 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				await submit('.help');
 				await waitForText('.tables');
 				await waitForText('.exit / .quit');
-				for (const absent of ['.dump', '.load', '--null-text'])
+				for (const absent of ['.import', '.strategy'])
 					expect(stripVTControlCharacters(shown())).not.toContain(absent);
 				await submit('employees | select wide');
 				await waitForText('SELECT "employees"."wide" FROM "main"."employees"');
@@ -2350,7 +2350,7 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		).toStrictEqual(
 			Array.from({ length: 4 }, () => [
 				'command',
-				'SQLite batch mode accepts NQL and .exit or .quit. Confirm writes with a trailing !.',
+				'SQLite batch mode accepts NQL, .dump, .load, and .exit or .quit. Confirm writes with a trailing !.',
 			]),
 		);
 		const ledger = execute(directory, ['inspect', '--db', `sqlite:${file}`]);
@@ -6648,4 +6648,457 @@ describe('.dump and .load', () => {
 		expect((await submit(`.dump days ${path('out.csv')}`)).success).toBe(true);
 		expect(await read('out.csv')).toBe('day\n2026-01-02\n');
 	});
+});
+
+describe('.dump and .load on SQLite', () => {
+	const DATABASE = 'main.db';
+	const texts = [null, '', 'a,b', 'it\'s "hi"', 'two\nlines', '\\.', 'NULL'];
+	/** One text for each row, which the key of the table does not show. */
+	const words = 'CREATE TABLE words (word TEXT)';
+
+	/** A folder, a schema file and a database. `code` replaces functions in the command. */
+	async function project(ddl: string, code?: string) {
+		const folder = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(folder);
+		const path = (name: string) => join(folder, name);
+		await writeFile(
+			path('dbsp.schema.ts'),
+			`import { schema } from '@dbsp/core';
+			const word = { type: 'text', nullable: true };
+			const id = { type: 'integer', primaryKey: true };
+			const body = word;
+			export default schema({
+				notes: { id, body }, notes_copy: { id, body },
+				words: { word }, words_copy: { word }, other: { place: 'inet' },
+			});`,
+		);
+		const adapter = join(repositoryRoot, 'packages', 'adapter-sqlite');
+		const installed = path('node_modules/@dbsp/adapter-sqlite');
+		await mkdir(path('node_modules/@dbsp'), { recursive: true });
+		if (code === undefined) await symlink(adapter, installed, 'junction');
+		else {
+			await mkdir(installed);
+			await writeFile(join(installed, 'package.json'), '{"main":"index.mjs"}');
+			const url = pathToFileURL(join(adapter, 'dist/index.js')).href;
+			await writeFile(
+				join(installed, 'index.mjs'),
+				`import fs from 'node:fs';
+				import { syncBuiltinESMExports } from 'node:module';
+				import workers from 'node:worker_threads';
+				export * from ${JSON.stringify(url)};
+				${code}
+				syncBuiltinESMExports();`,
+			);
+		}
+		function native<T>(use: (database: DatabaseSync) => T, name = DATABASE): T {
+			const database = new DatabaseSync(path(name));
+			try {
+				return use(database);
+			} finally {
+				database.close();
+			}
+		}
+		native((database) => database.exec(ddl));
+
+		return {
+			path,
+			native,
+			write: (name: string, content: string) => writeFile(path(name), content),
+			read: (name: string) => readFile(path(name), 'utf8'),
+			/** The stored values of a table, in the order of its rows. */
+			stored: (table: string) =>
+				native((database) => {
+					const rows = database.prepare(
+						`SELECT * FROM "${table}" ORDER BY rowid`,
+					);
+					rows.setReturnArrays(true);
+					return rows.all();
+				}),
+			/** Run lines in a batch, and give their results. */
+			command(lines: readonly string[], status = 0) {
+				writeFileSync(path('input.dbsp'), lines.join('\n'));
+				const child = execute(folder, [
+					'repl',
+					'--db',
+					`sqlite:${DATABASE}`,
+					'--input',
+					'input.dbsp',
+					'--format',
+					'json',
+				]);
+				expect(child.status, child.stderr + child.stdout).toBe(status);
+				return JSON.parse(child.stdout).queries as BatchResult[];
+			},
+			/** Use the terminal, connected to the database. */
+			async inTerminal(
+				use: (terminal: ReturnType<typeof openTerminal>) => Promise<void>,
+			) {
+				const terminal = openTerminal(folder, `sqlite:${DATABASE}`);
+				try {
+					await terminal.waitForText(`Connected to SQLite: ${DATABASE}`);
+					await use(terminal);
+				} finally {
+					await terminal.end();
+				}
+			},
+			/** The temporary files of the folder. */
+			temporary: async () =>
+				(await readdir(folder)).filter((file) => file.startsWith('.dbsp-')),
+		};
+	}
+
+	it.each([
+		[
+			'the defaults',
+			'',
+			'word\n\n""\n"a,b"\n"it\'s ""hi"""\n"two\nlines"\n"\\."\nNULL\n',
+		],
+		[
+			'the four options',
+			"--delimiter ; --quote ' --null-text NULL --no-header ",
+			"NULL\n\na,b\n'it''s \"hi\"'\n'two\nlines'\n'\\.'\n'NULL'\n",
+		],
+	])(
+		'dumps and loads a SQLite table, in a batch, with %s',
+		async (_case, options, expected) => {
+			// A batch has its own connection, in the main thread.
+			const { native, command, read, stored, temporary } = await project(
+				`${words}; CREATE TABLE words_copy (word TEXT)`,
+				"workers.Worker = class { constructor() { throw new Error('a worker in a batch'); } };",
+			);
+			native((database) => {
+				const insert = database.prepare('INSERT INTO words VALUES (?)');
+				for (const text of texts) insert.run(text);
+			});
+			const results = command([
+				`.dump ${options}words words.csv`,
+				`.load ${options}words_copy words.csv`,
+			]);
+			expect(results).toMatchObject([
+				{
+					status: 'executed',
+					success: true,
+					dbSuccess: true,
+					output: '✅ Dumped 7 rows, 1 columns from main.words to words.csv',
+				},
+				{
+					status: 'executed',
+					success: true,
+					dbSuccess: true,
+					output: '✅ Loaded 7 rows into main.words_copy',
+				},
+			]);
+			expect(await read('words.csv')).toBe(expected);
+			expect(stored('words_copy').flat()).toStrictEqual(texts);
+			expect(await temporary()).toEqual([]);
+		},
+	);
+
+	describe.skipIf(process.platform !== 'linux')(
+		'dumps and loads in the SQLite terminal',
+		() => {
+			it('with both commands in the help', async () => {
+				const { inTerminal, read, stored } = await project(`
+					CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+					CREATE TABLE notes_copy (id INTEGER PRIMARY KEY, body TEXT);
+					INSERT INTO notes VALUES (1, NULL), (2, ''), (3, 'a,b')`);
+				await inTerminal(async ({ submit, waitForText }) => {
+					await submit('.help');
+					for (const shown of [
+						'.dump [options] <table>',
+						'Write the rows of a table to a CSV file',
+						'--null-text <text>, --no-header)',
+						'.load [options] <table>',
+						'Insert the rows of a CSV file into a table',
+						'--null-text <text>, --no-header)',
+					])
+						await waitForText(shown);
+					await submit('.dump --delimiter ; notes notes.csv');
+					await waitForText(
+						'✅ Dumped 3 rows, 2 columns from main.notes to notes.csv',
+					);
+					await submit('.load --delimiter ; notes_copy notes.csv');
+					await waitForText('✅ Loaded 3 rows into main.notes_copy');
+				});
+				expect(await read('notes.csv')).toBe('id;body\n1;\n2;""\n3;a,b\n');
+				expect(stored('notes_copy')).toStrictEqual([
+					[1, null],
+					[2, ''],
+					[3, 'a,b'],
+				]);
+			}, 60_000);
+
+			it('and stops a .load at the first Ctrl-C', async () => {
+				// The trigger makes this load last more than 20 s.
+				const { inTerminal, write, path, stored } = await project(`
+					CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+					CREATE TRIGGER slow AFTER INSERT ON notes BEGIN
+						SELECT (WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+							SELECT sum(i) FROM n);
+					END`);
+				const body = 'x'.repeat(1_000);
+				await write(
+					'long.csv',
+					`id,body\n${Array.from({ length: 4_000 }, (_, id) => `${id},${body}\n`).join('')}`,
+				);
+				await inTerminal(async ({ terminal, submit, waitForText }) => {
+					// SQLite makes this file before the first change of a page.
+					const journal = path(`${DATABASE}-journal`);
+					expect(existsSync(journal)).toBe(false);
+					await submit('.load notes long.csv');
+					await vi.waitFor(() => expect(existsSync(journal)).toBe(true), {
+						timeout: 8_000,
+						interval: 20,
+					});
+					const pressed = performance.now();
+					terminal.stdin.write('\x03');
+					await vi.waitFor(() => expect(terminal.exitCode).toBe(0), {
+						timeout: 15_000,
+						interval: 20,
+					});
+					expect(performance.now() - pressed).toBeLessThan(10_000);
+					await waitForText('Terminal input mode restored');
+				});
+				expect(stored('notes')).toEqual([]);
+			}, 60_000);
+		},
+	);
+
+	describe('says which record SQLite refuses', () => {
+		const notes = 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)';
+
+		it('and the outcome on the database of each failure', async () => {
+			const { command, native, write, stored, temporary } = await project(`
+				${notes}; CREATE VIEW notes_copy AS SELECT 1 AS id, 'a' AS body;
+				CREATE TABLE words (word TEXT); INSERT INTO words VALUES (x'00');
+				CREATE TABLE other (place TEXT)`);
+			await write('value.csv', 'id,body\n1,a\nx,b\n');
+			await write('cells.csv', '1,a\n2,b,c\n');
+			await write('key.csv', 'id,body\n1,a\n1,b\n');
+			await write('header.csv', 'id,title\n1,a\n');
+			await write('notes.csv', 'id,body\n1,a\n');
+			await write('place.csv', 'place\n::1\n');
+			const counted = 'Any record number above is counted after the header.';
+			const options =
+				'Options: --delimiter <character>, --quote <character>, --null-text <text>, --no-header';
+			const cases: [line: string, error: string, dbSuccess?: false][] = [
+				[
+					'.load notes value.csv',
+					`❌ .load failed: id: expected a valid integer assignment using a safe integer, bigint or decimal integer text within range\nimportCsv notes, record 2, column id\n${counted}`,
+					false,
+				],
+				[
+					'.load --no-header notes cells.csv',
+					'❌ .load failed: Invalid importCsv: the file has a record of more than 2 cells.\nimportCsv notes, record 2',
+					false,
+				],
+				[
+					'.load notes key.csv',
+					`❌ .load failed: UNIQUE constraint failed: notes.id\nimportCsv notes, record 2\n${counted}`,
+					false,
+				],
+				[
+					'.dump words words.csv',
+					'❌ .dump failed: Invalid SQLite text storage for "words.word".',
+					false,
+				],
+				[
+					'.load notes missing.csv',
+					"❌ .load failed: ENOENT: no such file or directory, 'missing.csv'",
+				],
+				[
+					'.load notes header.csv',
+					`❌ .load failed: Invalid importCsv: the header of the file has the name "title", which the table does not declare.\nColumns of notes: id, body\n${options}`,
+				],
+				[
+					'.dump --quote xx notes notes-2.csv',
+					'❌ .dump failed: Invalid exportCsv: the option quote must be one ASCII character that is not NUL, a line end or a backslash.',
+				],
+				[
+					'.dump notes_copy notes-2.csv',
+					'❌ .dump failed: Invalid exportCsv: the table "notes_copy" is a view.',
+				],
+				[
+					'.load other place.csv',
+					'❌ .load failed: Unsupported SQLite type inet for column "place"',
+				],
+			];
+			const results = command(
+				cases.map(([line]) => line),
+				1,
+			);
+			for (const [index, [line, error, dbSuccess]] of cases.entries()) {
+				expect.soft(results[index]).toMatchObject({
+					query: line,
+					status: 'failed',
+					success: false,
+					error,
+				});
+				expect.soft(results[index]?.dbSuccess, line).toBe(dbSuccess);
+			}
+			expect(stored('notes')).toEqual([]);
+
+			// Another connection holds the writer.
+			native((database) => {
+				database.exec('BEGIN IMMEDIATE');
+				expect(command(['.load notes notes.csv'], 1)).toMatchObject([
+					{
+						status: 'failed',
+						dbSuccess: false,
+						error:
+							'❌ .load failed: Could not acquire the SQLite writer within lockTimeoutMs (0). Another connection holds it.',
+					},
+				]);
+			});
+			expect(stored('notes')).toEqual([]);
+			expect(await temporary()).toEqual([]);
+		}, 60_000);
+
+		it('not when the last copy of a .dump fails', async () => {
+			const { command, path, read, temporary } = await project(
+				`${notes}; INSERT INTO notes VALUES (1, 'a')`,
+				`const { open } = fs.promises;
+				fs.promises.open = async (path, flags, mode) => {
+					if (flags === 'wx') throw Object.assign(new Error('full'), { code: 'ENOSPC', errno: -28 });
+					return open(path, flags, mode);
+				};`,
+			);
+			const [failed] = command(['.dump notes notes.csv'], 1);
+			const [file = ''] = await temporary();
+			expect(failed).toMatchObject({
+				status: 'failed',
+				success: false,
+				dbSuccess: true,
+				error: `❌ .dump failed: ENOSPC: no space left on device, 'notes.csv'\nThe whole dump is in ${path(file)}`,
+			});
+			expect(await read(file)).toBe('id,body\n1,a\n');
+			expect(existsSync(path('notes.csv'))).toBe(false);
+		});
+
+		it.skipIf(process.platform !== 'linux')(
+			'or that a load is not confirmed',
+			async () => {
+				// The worker commits, and its answer is lost with it.
+				const { inTerminal, write, stored } = await project(
+					notes,
+					`const { postMessage } = workers.Worker.prototype;
+					workers.Worker.prototype.postMessage = function (message, ...rest) {
+						if (message.command === 'commit') {
+							this.removeAllListeners('message');
+							this.once('message', () => void this.terminate());
+						}
+						return postMessage.call(this, message, ...rest);
+					};`,
+				);
+				await write('notes.csv', 'id,body\n1,a\n');
+				await inTerminal(async ({ submit, waitForText }) => {
+					await submit('.load notes notes.csv');
+					await waitForText('❌ .load failed: SQLite worker failed:');
+					await waitForText(
+						'SQLite did not confirm the load: its rows may be in the table. Look at the table before you load the file again.',
+					);
+				});
+				expect(stored('notes')).toStrictEqual([[1, 'a']]);
+			},
+			60_000,
+		);
+	});
+
+	it.skipIf(process.platform !== 'linux')(
+		'keeps the files of the database',
+		async () => {
+			const ddl = `PRAGMA journal_mode = wal;
+				CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+				INSERT INTO notes VALUES (1, 'a')`;
+			// Each path that the command opens goes to a file.
+			const { path, native, read, inTerminal } = await project(
+				ddl,
+				`const log = 'opened.log';
+				fs.appendFileSync(log, '');
+				for (const [owner, names] of [
+					[fs, ['open', 'openSync', 'createReadStream', 'createWriteStream']],
+					[fs.promises, ['open', 'readFile', 'writeFile', 'copyFile']],
+				])
+					for (const name of names) {
+						const call = owner[name];
+						owner[name] = (path, ...rest) => {
+							if (path !== log) fs.appendFileSync(log, path + '\\n');
+							return call(path, ...rest);
+						};
+					}`,
+			);
+			native((database) => database.exec(ddl), 'second.db');
+			await mkdir(path('links'));
+			await symlink('..', path('links/folder'));
+			const names = [DATABASE, 'second.db'].flatMap((name) => [
+				name,
+				`links/hard-${name}`,
+				`links/${name}`,
+				`${name}-wal`,
+				`links/${name}-wal`,
+				`${name}-journal`,
+				`links/folder/${name}-journal`,
+			]);
+			await inTerminal(async ({ submit, waitForText }) => {
+				await submit('.exec on');
+				await waitForText('Execution mode: ON');
+				await submit("!ATTACH 'second.db' AS second");
+				await waitForText('Completed');
+				for (const owner of ['main', 'second']) {
+					await submit(
+						`!UPDATE ${owner}.notes SET body = '${owner}' RETURNING upper(body) AS done`,
+					);
+					await waitForText(owner.toUpperCase());
+				}
+				for (const name of [DATABASE, 'second.db']) {
+					await link(path(name), path(`links/hard-${name}`));
+					await symlink(`../${name}`, path(`links/${name}`));
+					await symlink(`../${name}-wal`, path(`links/${name}-wal`));
+				}
+				const files = [DATABASE, 'second.db'].flatMap((name) => [
+					name,
+					`${name}-wal`,
+				]);
+				const bytes = () =>
+					Promise.all(files.map((name) => readFile(path(name))));
+				const before = await bytes();
+				expect(before.map(({ length }) => length > 0)).toEqual(
+					files.map(() => true),
+				);
+				const listed = (await readdir(path('.'))).sort();
+				for (const command of ['.dump', '.load'])
+					for (const name of names) {
+						await submit(`${command} notes ${name}`);
+						await waitForText(
+							`❌ ${command} failed: '${name}' is a file of the open database`,
+						);
+					}
+				expect(await bytes()).toStrictEqual(before);
+				expect((await readdir(path('.'))).sort()).toEqual(listed);
+
+				await submit('.dump notes other.csv');
+				await waitForText(
+					'✅ Dumped 1 rows, 2 columns from main.notes to other.csv',
+				);
+				await submit('!CREATE TEMP TABLE scratch (id INTEGER)');
+				await submit("!ATTACH ':memory:' AS memory");
+				await submit(
+					"!SELECT group_concat(upper(name)) AS names FROM pragma_database_list WHERE file = ''",
+				);
+				await waitForText('TEMP,MEMORY');
+				await submit('.dump notes third.csv');
+				await waitForText(
+					'✅ Dumped 1 rows, 2 columns from main.notes to third.csv',
+				);
+			});
+			for (const name of ['other.csv', 'third.csv'])
+				expect(await read(name)).toBe('id,body\n1,main\n');
+			const opened = (await read('opened.log')).split('\n');
+			expect(opened).toContain(path('other.csv'));
+			expect(
+				opened.filter((file) => names.some((name) => file === path(name))),
+			).toEqual([]);
+		},
+		120_000,
+	);
 });

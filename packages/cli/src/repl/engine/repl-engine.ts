@@ -32,6 +32,7 @@ import {
 } from '../db-connection.js';
 import {
 	type BatchState,
+	dotCommandEvent,
 	processDotCommand,
 	SQLITE_UNAVAILABLE_DOT_COMMANDS,
 } from '../dot-commands.js';
@@ -342,6 +343,11 @@ export class ReplEngine {
 		}
 	}
 
+	/** Whether a `.dump` or a `.load` runs on the SQLite session. */
+	get transferring(): boolean {
+		return this.sqliteSession?.transferring ?? false;
+	}
+
 	/** Cancel submissions still waiting to open the SQLite session. */
 	stopAcceptingSqliteInput(): void {
 		this.sqliteAcceptingInput = false;
@@ -415,6 +421,7 @@ export class ReplEngine {
 			...(this.sqlite && { connected: this.state.connected }),
 			schemaName: this.state.schemaName as string | undefined,
 			dbConnection: this.dbConnection ?? undefined,
+			sqliteTransfers: this.sqliteSession?.transfers,
 			explainMode: this.state.explainMode,
 			parseMode: this.state.parseMode,
 			model: this.model,
@@ -427,19 +434,7 @@ export class ReplEngine {
 
 		const result = await processDotCommand(input, this.schema, batchState);
 		this.applyDotCommandStateChange(result.stateChange);
-
-		// A handler that does not give `success` says a failure by an error or by
-		// the ❌ at the start of its output.
-		const isFailure =
-			result.success === undefined
-				? !!result.error || result.output.startsWith('❌')
-				: !result.success;
-		this.emit({
-			type: isFailure ? 'error' : 'info',
-			message: result.output,
-			...(result.dbSuccess !== undefined && { dbSuccess: result.dbSuccess }),
-			...(result.leftFile !== undefined && { leftFile: result.leftFile }),
-		});
+		this.emit(dotCommandEvent(result));
 	}
 
 	// ========================================================================
