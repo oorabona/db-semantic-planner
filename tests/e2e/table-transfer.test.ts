@@ -451,7 +451,11 @@ const waitForSession = (app: string, condition: string) =>
 
 /** Wait until PostgreSQL has answered a COPY, and its answer is here. */
 async function waitForEndOfCopy(app: string): Promise<void> {
-	await waitForSession(app, "state LIKE 'idle%' AND query ILIKE 'COPY%'");
+	// After a refusal, a ROLLBACK can already have followed.
+	await waitForSession(
+		app,
+		"state LIKE 'idle%' AND query ~* '^(COPY|ROLLBACK)'",
+	);
 	await delay(100);
 }
 
