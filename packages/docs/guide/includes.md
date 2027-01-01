@@ -104,7 +104,7 @@ When a joined table is itself called `file`, under another alias, steps 3 and 4 
 
 Otherwise, when several other includes join `file`, the name is refused and the message lists their paths: write the path of one,
 `uses.file.path`. A qualifier that names nothing is refused (`WHERE qualifier 'nope' is not visible in this query.`).
-A column of a CTE or a batch is checked against what that source returns, not against the table of the same name.
+A column of a CTE or a batch is checked against what that source returns.
 
 A typed path, `orm.tables.uses.file.path`, names the `file` joined from the table `uses`: on the line from the root to
 this include first, else the only one of the query, else the one that `.join()` joins. It never names the root, and is

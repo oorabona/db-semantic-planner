@@ -6,7 +6,7 @@ import type {
 	RangeVar,
 	WithClause,
 } from '@pgsql/types';
-import { isDeclaredRangeVar, stringNode } from './ast-helpers.js';
+import { stringNode } from './ast-helpers.js';
 
 type AstFields = Record<string, unknown>;
 type StatementFields = {
@@ -43,17 +43,11 @@ export function disambiguateNqlWriteSources(
 	bindingNames: readonly string[],
 	selected: ReadonlySet<string>,
 	fallbacks: ReadonlyMap<number, string>,
-	declared: {
-		readonly writes: ReadonlySet<number>;
-		readonly fallbackBodies: ReadonlySet<number>;
-	},
-	writePositions: ReadonlySet<number>,
 	shadowedBindings: ReadonlySet<string>,
 ): Node {
 	const definitions = new Map<Node, string>();
 	const withClause = statementFields(ast)?.withClause;
 	const ctes = withClause?.ctes ?? [];
-	const fallbackDefinitions = new Map<number, Node>();
 	for (const [position, cte] of ctes.entries()) {
 		const name = bindingNames[position];
 		if (name !== undefined && selected.has(name)) definitions.set(cte, name);
@@ -68,75 +62,12 @@ export function disambiguateNqlWriteSources(
 		if (local === undefined || !('CommonTableExpr' in local))
 			throw new Error('Expected the compiled write source CTE.');
 		definitions.set(local, fallback);
-		fallbackDefinitions.set(position, local);
 	}
 	if (definitions.size !== selected.size + fallbacks.size)
 		throw new Error(
 			'Expected each selected write source to have a CTE definition.',
 		);
 	const additional = new Map<Node, string>();
-	const physicalRanges = new Set<RangeVar>();
-	const byName = new Map<string, { position: number; definition: Node }[]>();
-	for (const [position, definition] of ctes.entries()) {
-		const name =
-			'CommonTableExpr' in definition
-				? definition.CommonTableExpr.ctename
-				: undefined;
-		if (name === undefined) continue;
-		const entries = byName.get(name);
-		const entry = { position, definition };
-		if (entries) entries.push(entry);
-		else byName.set(name, [entry]);
-	}
-	const protectRange = (physical: RangeVar, position: number) => {
-		if (physical.schemaname || !physical.relname) return;
-		for (const entry of byName.get(physical.relname) ?? []) {
-			if (!withClause?.recursive && entry.position >= position) break;
-			additional.set(entry.definition, physical.relname);
-			physicalRanges.add(physical);
-		}
-	};
-	const protectDeclaredRanges = (node: unknown, position: number): void => {
-		if (node === null || typeof node !== 'object') return;
-		const range = (node as { RangeVar?: RangeVar }).RangeVar;
-		if (range !== undefined && isDeclaredRangeVar(range)) {
-			protectRange(range, position);
-			return;
-		}
-		for (const child of Object.values(node))
-			protectDeclaredRanges(child, position);
-	};
-	const protectPhysicalRoot = (select: Node | undefined, position: number) => {
-		let range =
-			select && 'SelectStmt' in select
-				? select.SelectStmt.fromClause?.[0]
-				: undefined;
-		while (range && 'JoinExpr' in range) range = range.JoinExpr.larg;
-		if (!range || !('RangeVar' in range)) return;
-		protectRange(range.RangeVar, position);
-	};
-	for (const position of writePositions) {
-		const binding = ctes[position];
-		const statement =
-			position === bindingNames.length
-				? ast
-				: binding && 'CommonTableExpr' in binding
-					? binding.CommonTableExpr.ctequery
-					: undefined;
-		const select =
-			statement && 'InsertStmt' in statement
-				? statement.InsertStmt.selectStmt
-				: undefined;
-		if (declared.writes.has(position)) protectPhysicalRoot(select, position);
-		protectDeclaredRanges(select, position);
-	}
-	for (const position of declared.fallbackBodies) {
-		const definition = fallbackDefinitions.get(position);
-		if (definition && 'CommonTableExpr' in definition) {
-			protectPhysicalRoot(definition.CommonTableExpr.ctequery, position);
-			protectDeclaredRanges(definition.CommonTableExpr.ctequery, position);
-		}
-	}
 	const earlierBindings = new Map<Node, string>();
 	for (const [position, name] of bindingNames.entries()) {
 		if (!shadowedBindings.has(name)) continue;
@@ -144,12 +75,9 @@ export function disambiguateNqlWriteSources(
 		if (cte === undefined) throw new Error('Expected the earlier NQL binding.');
 		earlierBindings.set(cte, name);
 		additional.set(cte, name);
-		if ('CommonTableExpr' in cte)
-			protectDeclaredRanges(cte.CommonTableExpr.ctequery, position);
 	}
 	return privatelyNameWriteSources(ast, definitions, {
 		additional,
-		physicalRanges,
 		earlierBindings,
 		bindingCount: bindingNames.length,
 	});
@@ -194,7 +122,6 @@ export function privatelyNameWriteSources(
 	definitions: ReadonlyMap<Node, string>,
 	disambiguation?: {
 		readonly additional: ReadonlyMap<Node, string>;
-		readonly physicalRanges: ReadonlySet<RangeVar>;
 		readonly earlierBindings: ReadonlyMap<Node, string>;
 		readonly bindingCount: number;
 	},
@@ -258,9 +185,7 @@ export function privatelyNameWriteSources(
 		range: RangeVar,
 		scope: Scope,
 	): PrivateSource | undefined {
-		return !range.schemaname &&
-			range.relname !== undefined &&
-			!disambiguation?.physicalRanges.has(range)
+		return !range.schemaname && range.relname !== undefined
 			? lookup(scope.ctes, range.relname)
 			: undefined;
 	}

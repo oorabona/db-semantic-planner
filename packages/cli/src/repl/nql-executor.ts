@@ -243,6 +243,7 @@ export async function compileNqlToSql(
 
 	// 1. Parse and compile NQL to IntentAST
 	const compiled = compileNqlToIntent(nql, model);
+	adapter.validateNqlBundle(compiled, { model });
 
 	const hasBindings = (compiled.bindings?.size ?? 0) > 0;
 	const writes =

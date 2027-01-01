@@ -246,30 +246,12 @@ describe('direct NQL insert-from bundle compilation', () => {
 		} as const;
 		const cases = [
 			{
-				source: 'seed',
-				bindings: { bindings: new Map([['seed', select('shorter', 'id')]]) },
-				sql: 'WITH seed AS (SELECT shorter.id FROM shorter) INSERT INTO sink (id) SELECT seed.id AS id FROM seed',
-				positionalSql:
-					'WITH seed AS (SELECT shorter.id FROM shorter) INSERT INTO sink SELECT * FROM seed',
-				params: [],
-			},
-			{
 				source: 'src',
 				bindings: { bindings: new Map([['src', select('shorter', 'id')]]) },
 				sql: 'WITH src AS (SELECT shorter.id FROM shorter) INSERT INTO sink (id) SELECT src.id AS id FROM src',
 				positionalSql:
 					'WITH src AS (SELECT shorter.id FROM shorter) INSERT INTO sink SELECT * FROM src',
 				params: [],
-			},
-			{
-				source: 'seed',
-				bindings: {
-					runtimeBindings: new Map([['seed', runtime]]),
-				} satisfies Partial<CompiledNqlQuery>,
-				sql: 'WITH seed(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink (id) SELECT seed.id AS id FROM seed',
-				positionalSql:
-					'WITH seed(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink SELECT * FROM seed',
-				params: [7],
 			},
 			{
 				source: 'src',
@@ -543,7 +525,8 @@ insert into sink from picked where key not in (${[uuid]})`.dump(),
 			from: 'posts',
 			select: { type: 'fields', fields: ['id', 'score'] },
 		};
-		const sourceBundle = { mutation: { ...insert, sourceQuery } };
+		const picked = { source: 'picked' } as const;
+		const sourceBundle = { mutation: { ...insert, ...picked, sourceQuery } };
 		for (const compileOptions of [{ model: definition.model }, options]) {
 			const compiled = adapter.compile(sourceBundle, compileOptions);
 			expect({ sql: compiled.sql, params: compiled.parameters }).toStrictEqual({
@@ -553,11 +536,11 @@ insert into sink from picked where key not in (${[uuid]})`.dump(),
 		}
 		const boundRead: QueryIntent = { ...sourceQuery, where: eq('id', 2) };
 		const sourcedInsert = adapter.compileInsertFrom(
-			{ ...insert, sourceQuery: boundRead },
+			{ ...insert, ...picked, sourceQuery: boundRead },
 			options,
 		);
 		const sourcedUpsert = adapter.compileUpsertFrom(
-			{ ...upsert, sourceQuery: boundRead },
+			{ ...upsert, ...picked, sourceQuery: boundRead },
 			options,
 		);
 		expect([sourcedInsert.sql, sourcedInsert.parameters]).toStrictEqual([
@@ -2085,134 +2068,15 @@ filtered_posts
 		);
 	});
 
-	it('uses a visible CTE that shadows a relation target with and without a schema', () => {
-		const nql =
-			"with authors as (authors | where name = 'Alice Johnson' | select id, name), enriched as (posts | select title, author.name | flat) enriched | select *";
-		const expectedWithoutSchema =
-			'with authors as (select authors.id, authors.name from authors where authors.name = $1), enriched as (select posts.title, author.name as "author.name" from posts join authors as author on posts."authorid" = author.id) select enriched.* from enriched';
-		const expectedWithSchema =
-			'with authors as (select authors.id, authors.name from tenant_42.authors where authors.name = $1), enriched as (select posts.title, author.name as "author.name" from tenant_42.posts join authors as author on posts."authorid" = author.id) select enriched.* from enriched';
-
-		expect(blogCteToSQL(nql)).toBe(expectedWithoutSchema);
-		expect(blogCteToSQL(nql, 'tenant_42')).toBe(expectedWithSchema);
-	});
-
-	it('uses a visible CTE in a schema-scoped JSON aggregation include', () => {
-		const sql = blogCteToSQL(
-			'with authors as (authors | select id, name) posts | select title, author.*',
-			'tenant_42',
-		);
-
-		expect(sql).toBe(
-			"with authors as (select authors.id, authors.name from tenant_42.authors) select posts.title, coalesce((select json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name) order by __t__.id asc nulls last) from authors as __t__ where __t__.id = posts.\"authorid\"), '[]'::json) as author_json from tenant_42.posts",
-		);
-	});
-
-	it('rejects relation reads whose visible CTE target omits required columns', () => {
-		const missingJoinKey =
-			'with authors as (authors | select name) posts | select title, author.name | flat';
-		const missingJsonOrderKey =
-			'with authors as (authors | select name) posts | select title, author.*';
-		const missingFilterJoinKey =
-			"with authors as (authors | select name) posts | where some(author).name = 'x' | select title";
-
-		for (const nql of [missingJoinKey, missingFilterJoinKey]) {
-			expect(() => blogCteToSQL(nql)).toThrow(
-				"Relation 'author' target 'authors' resolves to the CTE 'authors', which does not project 'id' (join key). Available: name",
-			);
-			expect(() => blogCteToSQL(nql, 'tenant_42')).toThrow(
-				"Relation 'author' target 'authors' resolves to the CTE 'authors', which does not project 'id' (join key). Available: name",
-			);
-		}
-		for (const nql of [missingJsonOrderKey]) {
-			expect(() => blogCteToSQL(nql)).toThrow(
-				"target 'authors' resolves to the CTE 'authors', which does not project 'id' (column reference). Available: name",
-			);
-			expect(() => blogCteToSQL(nql, 'tenant_42')).toThrow(
-				"target 'authors' resolves to the CTE 'authors', which does not project 'id' (column reference). Available: name",
-			);
-		}
-	});
-
-	it('rejects qualified ORDER BY reads outside a reduced relation CTE projection', () => {
-		expect(() =>
-			blogCteToSQL(
-				'with authors as (authors | select id) posts | select title, author.id | flat | order by author.name',
-			),
-		).toThrow("CTE 'authors' does not project column 'name'.");
-	});
-
 	it('rejects root CTE references outside the CTE projection', () => {
 		expect(() =>
-			blogCteToSQL(
-				'with authors as (authors | select name) authors | select id',
-			),
-		).toThrow("CTE 'authors' does not project column 'id'.");
+			blogCteToSQL('with named as (authors | select name) named | select id'),
+		).toThrow("CTE 'named' does not project column 'id'.");
 		expect(() =>
 			blogCteToSQL(
-				'with authors as (authors | select name) authors | where id = 1 | select id',
+				'with named as (authors | select name) named | where id = 1 | select id',
 			),
-		).toThrow("CTE 'authors' does not project column 'id'.");
-	});
-
-	it('expands a reduced visible CTE wildcard from its projection', () => {
-		expect(
-			blogCteToSQL(
-				'with authors as (authors | select id) posts | select title, author.*',
-			),
-		).toContain("json_agg(jsonb_build_object('id', __t__.id)");
-	});
-
-	it('rejects an ambiguous visible CTE relation-target column', () => {
-		expect(() =>
-			blogCteToSQL(
-				'with authors as (authors | select id, id, name) posts | select title, author.id | flat',
-			),
-		).not.toThrow();
-	});
-
-	it('uses emitted CTE projection keys for snake_case relation targets', () => {
-		const orm = createOrm({
-			model: blogSchema.model,
-			adapter: createPgCompileOnlyAdapter({
-				model: blogSchema.model,
-				dbCasing: 'snake_case',
-			}),
-		});
-
-		const wildcard =
-			orm.nql`with authors as (authors | select id, name as displayName)
-posts | select title, author.*`.dump();
-		expect(wildcard.sql).toContain('__t__."displayName"');
-		expect(normalizeSQL(wildcard.sql)).toBe(
-			"with authors as (select authors.id, authors.name as \"displayname\" from authors) select posts.title, coalesce((select json_agg(jsonb_build_object('id', __t__.id, 'displayname', __t__.\"displayname\") order by __t__.id asc nulls last) from authors as __t__ where __t__.id = posts.author_id), '[]'::json) as author_json from posts",
-		);
-
-		const namedRelationColumn =
-			orm.nql`with authors as (authors | select id, name as displayName)
-posts | select title, author.displayName | flat`.dump();
-		expect(namedRelationColumn.sql).toContain('"author.displayName"');
-
-		const logicalRelationKey =
-			orm.nql`with posts as (posts | select id, authorId)
-authors | select name, posts.authorId | flat`.dump();
-		expect(normalizeSQL(logicalRelationKey.sql)).toBe(
-			'with posts as (select posts.id, posts.author_id from posts) select authors.name, posts.author_id as "posts.authorid" from authors left join posts as posts on authors.id = posts.author_id',
-		);
-	});
-
-	it('compares visible CTE relation keys in database casing', () => {
-		const orm = createOrm({
-			model: blogSchema.model,
-			adapter: createPgCompileOnlyAdapter({
-				model: blogSchema.model,
-				dbCasing: 'snake_case',
-			}),
-		});
-		expect(() =>
-			orm.nql`with posts as (posts | select authorId, title)
-authors | select name, posts.title | flat`.dump(),
-		).not.toThrow();
+		).toThrow("CTE 'named' does not project column 'id'.");
 	});
 
 	it('keeps a non-visible relation target schema-qualified', () => {
@@ -2236,14 +2100,14 @@ authors | select name, posts.title | flat`.dump(),
 		);
 	});
 
-	it('keeps a CTE that shadows a model table as the outer source', () => {
+	it('reads a CTE as the outer source of an IN condition', () => {
 		const adapter = createPgCompileOnlyAdapter({ model: blogSchema.model });
 		const result = adapter.compileCteQuery({
 			kind: 'cteQuery',
 			ctes: [
 				{
 					kind: 'simpleCte',
-					name: 'authors',
+					name: 'picked',
 					query: {
 						type: 'select',
 						from: 'authors',
@@ -2253,7 +2117,7 @@ authors | select name, posts.title | flat`.dump(),
 			],
 			query: {
 				type: 'select',
-				from: 'authors',
+				from: 'picked',
 				select: { type: 'fields', fields: ['id'] },
 				where: {
 					kind: 'in',
@@ -2268,7 +2132,7 @@ authors | select name, posts.title | flat`.dump(),
 		});
 
 		expect(normalizeSQL(result.sql)).toBe(
-			'with authors as (select authors.id from authors) select authors.id from authors where authors.id = any (select posts_subq_0."authorid" from posts as posts_subq_0)',
+			'with picked as (select authors.id from authors) select picked.id from picked where picked.id = any (select posts_subq_0."authorid" from posts as posts_subq_0)',
 		);
 	});
 
@@ -5466,46 +5330,6 @@ describe('the row a name reads in an NQL quantifier (#1874)', () => {
 		);
 	});
 
-	it.each([
-		['teams', 't.teams.id'],
-		['marks', 't.marks.id'],
-		// The name of the table, which is no relation of the row it is read from.
-		['marks', 'teams.marks.id'],
-	])(
-		'reads a binding a path reaches before the write between them: %s, %s',
-		(relation, path) => {
-			// `flags` is a binding of the statement, reached from an outer row by a
-			// relation that can have the name of its own table.
-			const program = createOrm({
-				schema: schema({
-					departments: { id, name: 'text' },
-					teams: {
-						id,
-						department_id: ref('departments', {
-							as: 'department',
-							inverse: 'staffed',
-						}),
-					},
-					members: { id, team_id: 'integer' },
-					flags: {
-						id,
-						team_id: ref('teams', { as: 'flagged', inverse: relation }),
-					},
-					logs: { id },
-				}),
-				adapter: createPgCompileOnlyAdapter(),
-			}).nql([
-				`members | select id, team_id | bind flags
-update members set team_id = 201 where id = 300 | select id | bind changed
-departments | where some(staffed as t, some(department as d, ${path} = 300)) | select id | bind chosen
-insert into logs from chosen | select id`,
-			] as unknown as TemplateStringsArray);
-			expect(program.dump().sql).toBe(
-				'WITH flags(id, team_id) AS (SELECT NULL::integer AS id, NULL::integer AS team_id WHERE false), __dbsp_write_source_1 AS (SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND EXISTS (SELECT 1 FROM flags AS flags_exists_2 WHERE teams_exists_0.id = flags_exists_2.team_id AND flags_exists_2.id = $1)))) INSERT INTO logs (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING logs.id AS id',
-			);
-		},
-	);
-
 	it('starts a relation path from the row its first name reads', () => {
 		const paths = (left: string, right = 'name') =>
 			sqlOf(`some(staff as s, some(badges as b, ${left} = ${right}))`);
@@ -5891,17 +5715,6 @@ m | where some(department as m, ${where}) | select id`),
 		);
 
 		it.each([
-			'some(staff as s, s.department.name = :x)',
-			'some(staff, department.name = :x)',
-		])('follows a path from a binding that a relation reaches: %s', (where) => {
-			const query = `employees | select id, department_id | bind employees
-departments | where ${where.replace(':x', "'x'")} | select id`;
-			const sql = `WITH employees AS (SELECT employees.id, employees.department_id FROM employees) ${inStaff('EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name = $1)')}`;
-			expect(dump(query)).toBe(sql);
-			expect(dumpLate(query)).toBe(sql);
-		});
-
-		it.each([
 			[
 				's.name = s.department.name',
 				"'department.name' is a relation path, and a compared value is a column of one row. Put the path on the left side.",
@@ -6069,11 +5882,6 @@ describe('default filters given to a compiled NQL bundle', () => {
 			`${bound}dept.name as name | bind t\nupsert into skills on id from t`,
 			'departments',
 		],
-		[
-			'the binding that takes the name of the filtered table',
-			`${bound}dept.name as name | bind departments\ndepartments | select id, name`,
-			'departments',
-		],
 	])(
 		'refuses a column over a binding that would skip the filter: %s',
 		(_, nql, table) => {
@@ -6122,64 +5930,6 @@ describe('default filters given to a compiled NQL bundle', () => {
 		]);
 	});
 
-	const own =
-		'departments | select id, name | bind departments\nemployees | select id, name, dept_id, manager_id | bind employees\n';
-	it.each([
-		['a plain read', 'employees | select id, dept.name', 'departments'],
-		[
-			'a leaf of a union',
-			'skills | select id, name | union (employees | select id, dept.name as name)',
-			'departments',
-		],
-		[
-			'the body of a with clause',
-			'with t as (employees | select id, dept.name as dn) t | select id, dn',
-			'departments',
-		],
-		[
-			'the query after a with clause',
-			'with t as (skills | select id) employees | select id, dept.name',
-			'departments',
-		],
-		['the rows below', 'employees | select id, descendant.name', 'employees'],
-		['the rows above', 'employees | select id, ascendant.name', 'employees'],
-	])(
-		'refuses the column when a binding has the name of the filtered table: %s',
-		(_, nql, table) => {
-			expect(() =>
-				compiled(own + nql, { [table]: eq('name', 'open') }),
-			).toThrow(
-				new Error(
-					`Default filter for table '${table}' is not supported at expression.relationColumn.`,
-				),
-			);
-			expect(() => compiled(own + nql)).not.toThrow();
-		},
-	);
-
-	it('reads a binding that has the name of the filtered table without a second filter', () => {
-		expect(
-			compiled(`${own}employees | select id, name`, {
-				employees: filters.employees,
-			}),
-		).toEqual([
-			'WITH departments AS (SELECT departments.id, departments.name FROM departments), employees AS (SELECT employees.id, employees.name, employees.dept_id, employees.manager_id FROM employees WHERE employees.name = $1) SELECT employees.id, employees.name FROM employees',
-			['open'],
-		]);
-	});
-
-	it('compiles the column when only the source of the binding has a filter', () => {
-		expect(
-			compiled(`${own}employees | select id, dept.name`, {
-				employees: filters.employees,
-			}),
-		).toEqual([
-			'WITH departments AS (SELECT departments.id, departments.name FROM departments), employees AS (SELECT employees.id, employees.name, employees.dept_id, employees.manager_id FROM employees WHERE employees.name = $1) SELECT employees.id, (SELECT rc_0.name FROM departments AS rc_0 WHERE rc_0.id = employees.dept_id) AS "dept.name" FROM employees',
-			['open'],
-		]);
-	});
-
-	// The name of the binding is not the name that PostgreSQL gives to the table.
 	const cased = schema(
 		{
 			skills: { id: { type: 'integer', primaryKey: true }, name: 'text' },
@@ -6218,9 +5968,8 @@ describe('default filters given to a compiled NQL bundle', () => {
 		'refuses the column under snake_case names: %s',
 		(_, column, table, key) => {
 			const { ast } = compile(
-				`staffSkills | select member_id | bind staffSkills
-staffMembers | select id, name, boss_id | bind staffMembers
-staffMembers | select id, ${column}`,
+				`staffMembers | select id, name, boss_id | bind m
+m | select id, ${column}`,
 				cased.model,
 			);
 			const adapter = createPgCompileOnlyAdapter({

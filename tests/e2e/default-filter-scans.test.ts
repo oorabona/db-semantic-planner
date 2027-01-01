@@ -364,12 +364,12 @@ describe('default filters on physical read scans', () => {
 		}
 	});
 
-	it('filters a relation read whose target table names a binding the final statement does not emit (#1194)', async () => {
+	it('filters a relation read beside a write that the final statement does not read (#1194)', async () => {
 		const orm = await makeOrm();
-		// User 4 is already visible: the update changes nothing. Its result is bound as `users` and the
-		// final statement does not read it, so `author` reads the table.
+		// User 4 is already visible: the update changes nothing. The final
+		// statement does not read its result: `author` reads the table.
 		const program = (o: typeof orm) =>
-			o.nql`update users set deletedAt = null where id = 4 | select id | bind users
+			o.nql`update users set deletedAt = null where id = 4 | select id | bind written
 posts | select id, authorId | bind p
 p | select *, author.*`.all();
 		const authors = (rows: readonly unknown[]) =>
@@ -777,13 +777,6 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 		},
 		categories: { id: { type: 'integer', primaryKey: true } },
 		staging: { id: { type: 'integer', primaryKey: true } },
-		chain: { id: { type: 'integer', primaryKey: true } },
-		userProfiles: { id: { type: 'integer', primaryKey: true } },
-		// No table of this name exists: only a CTE provides its rows.
-		badges: {
-			id: { type: 'integer', primaryKey: true },
-			userId: ref('users', { as: 'holder', inverse: 'badge', unique: true }),
-		},
 	} as const;
 	const scoped = schema(scopedTables, undefined, {
 		defaultFilters: { users: isNull('deletedAt') },
@@ -804,15 +797,12 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
  CREATE TABLE posts (id integer PRIMARY KEY, author_id integer REFERENCES users(id), deleted_at timestamp);
  CREATE TABLE categories (id integer PRIMARY KEY);
  CREATE TABLE staging (id integer PRIMARY KEY);
- CREATE TABLE chain (id integer PRIMARY KEY);
- CREATE TABLE user_profiles (id integer PRIMARY KEY);
  INSERT INTO users (id, deleted_at) VALUES (1,NULL),(2,'2026-01-01');
  INSERT INTO groups VALUES (1,1),(2,2);
  INSERT INTO entries (id, group_id, user_id) VALUES (1,1,1),(2,2,2);
  INSERT INTO posts VALUES (10,1,NULL),(11,2,'2026-01-01');
  INSERT INTO categories VALUES (1);
- INSERT INTO staging VALUES (2);
- INSERT INTO user_profiles VALUES (1);`,
+ INSERT INTO staging VALUES (2);`,
 		);
 	});
 	afterAll(async () => {
@@ -920,11 +910,6 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 	const forms: readonly Form[] = [
 		{ name: 'W1 withCte over a new name', run: underCte('w'), ids: (id) => id },
 		{
-			name: 'W2 withCte named like a model table',
-			run: underCte('staging'),
-			ids: (id) => id,
-		},
-		{
 			name: 'R raw CTE outer query',
 			run: (o, shape) =>
 				o
@@ -945,11 +930,6 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 		{
 			name: 'P1 raw CTE step over a new name',
 			run: inStep('w'),
-			ids: (id) => id + 10,
-		},
-		{
-			name: 'P2 raw CTE step named like a model table',
-			run: inStep('chain'),
 			ids: (id) => id + 10,
 		},
 	];
@@ -1028,11 +1008,11 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 		});
 	});
 
-	describe('a CTE that shadows a filtered table is read as the CTE', () => {
+	describe('a CTE beside a filtered table is read as the CTE', () => {
 		// The CTE provides user 2, which the model filter on `users` excludes.
-		const shadow = (o: Orm, bodyOf: (o: Orm) => ReturnType<Orm['select']>) =>
+		const read = (o: Orm, bodyOf: (o: Orm) => ReturnType<Orm['select']>) =>
 			o
-				.withCte('users')
+				.withCte('kept')
 				.fromUnnest({ id: [2] }, { id: 'int4' })
 				.query(bodyOf(o))
 				.all();
@@ -1040,147 +1020,32 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 			const o = await scopedOrm();
 			const qualified = eq(
 				'id',
-				subquery('users').where(eq('users.id', 2)).max('id'),
+				subquery('kept').where(eq('kept.id', 2)).max('id'),
 			);
 			expect(
 				ids(
-					await shadow(o, (x) =>
-						x.select('users').columns(['id']).where(qualified),
+					await read(o, (x) =>
+						x
+							.select('kept' as never)
+							.columns(['id'])
+							.where(qualified),
 					),
 				),
 			).toEqual([2]);
 			expect(
 				ids(
 					await o
-						.recursive('users', {
+						.recursive('kept', {
 							base: o.select('staging').columns(['id']),
-							step: o.select('users').columns(['id']).where(lt('id', 0)),
+							step: o
+								.select('kept' as never)
+								.columns(['id'])
+								.where(lt('id', 0)),
 						})
 						.where(qualified)
 						.all(),
 				),
 			).toEqual([2]);
-		});
-		it('S2 a relation hop whose target the CTE shadows', async () => {
-			const o = await scopedOrm();
-			// Post 11's author is user 2: read from the CTE, it is found.
-			expect(
-				ids(
-					await shadow(o, (x) =>
-						x
-							.select('users')
-							.columns(['id'])
-							.where(
-								existsSubquery(
-									new SubqueryExpression({
-										type: 'select',
-										from: 'posts',
-										where: eq('author.id', 2),
-									}),
-								),
-							),
-					),
-				),
-			).toEqual([2]);
-			// The same hop in the outer query of a raw CTE named `users`, whose
-			// only row is staging's id 2.
-			expect(
-				ids(
-					await o
-						.recursive('users', {
-							base: o.select('staging').columns(['id']),
-							step: o.select('users').columns(['id']).where(lt('id', 0)),
-						})
-						.where(
-							existsSubquery(
-								new SubqueryExpression({
-									type: 'select',
-									from: 'posts',
-									where: eq('author.id', 2),
-								}),
-							),
-						)
-						.all(),
-				),
-			).toEqual([2]);
-		});
-		it('a lateral include whose target the CTE shadows', async () => {
-			const o = await scopedOrm();
-			// Group 2's owner is user 2: the CTE holds it, the filtered table
-			// does not. Group 1's owner is in the table alone.
-			expect(
-				await shadow(o, (x) =>
-					x
-						.select('groups')
-						.columns(['id'])
-						.include('owner')
-						.orderBy('id')
-						.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
-				),
-			).toEqual([
-				{ id: 1, owner: null },
-				{ id: 2, owner: { id: 2 } },
-			]);
-		});
-		it.each(['lateral', 'join'] as const)(
-			'a %s include keeps the rows of a CTE whose key is null or absent',
-			async (strategy) => {
-				const o = await scopedOrm(postsFiltered);
-				const body = o
-					.select('users')
-					.columns(['id'])
-					.include('badge')
-					.orderBy('id')
-					.withPlanOptions({ defaultIncludeStrategy: strategy });
-				expect(
-					await o
-						.withCte('badges')
-						.fromUnnest(
-							{ id: [null], userId: [1] },
-							{ id: 'int4', userId: 'int4' },
-						)
-						.query(body)
-						.all(),
-				).toEqual([
-					{ id: 1, badge: { id: null, userId: 1 } },
-					{ id: 2, badge: null },
-				]);
-				expect(
-					await o
-						.withCte('badges')
-						.fromUnnest({ userId: [1] }, { userId: 'int4' })
-						.query(body)
-						.all(),
-				).toEqual([
-					{ id: 1, badge: { userId: 1 } },
-					{ id: 2, badge: null },
-				]);
-			},
-		);
-		it('a join include keeps a CTE row whose only selected column is null', async () => {
-			const o = await scopedOrm(postsFiltered);
-			expect(
-				await o
-					.withCte('badges')
-					.fromUnnest(
-						{ id: [null], userId: [1] },
-						{ id: 'int4', userId: 'int4' },
-					)
-					.query(
-						o
-							.select('users')
-							.columns(['id'])
-							.include('badge', {
-								join: 'left',
-								select: { type: 'fields', fields: ['id'] },
-							})
-							.orderBy('id'),
-					)
-					.all(),
-			).toEqual([
-				{ id: 1, badge: { id: null } },
-				{ id: 2, badge: null },
-			]);
 		});
 		it('an ORM-issued body in an include filter reads the CTE (#1182)', async () => {
 			const o = await scopedOrm();
@@ -1188,7 +1053,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 			// does not. The include filter is a WHERE of the query, so entry 1,
 			// whose group's owner the CTE lacks, is absent.
 			const rows = await o
-				.withCte('users')
+				.withCte('kept')
 				.fromUnnest({ id: [2] }, { id: 'int4' })
 				.query(
 					o
@@ -1196,7 +1061,10 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 						.columns(['id'])
 						.include('group', {
 							join: 'left',
-							where: inSubquery('ownerId', o.select('users').columns(['id'])),
+							where: inSubquery(
+								'ownerId',
+								o.select('kept' as never).columns(['id']),
+							),
 						}),
 				)
 				.all();
@@ -1205,7 +1073,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 		it('returns the same CTE rows with a neutral query hook', async () => {
 			const read = (o: Orm) =>
 				o
-					.withCte('users')
+					.withCte('kept')
 					.fromUnnest({ id: [2] }, { id: 'int4' })
 					.query(
 						o
@@ -1242,22 +1110,6 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 				{ id: 2, group: { id: 2, ownerId: 2 } },
 			]);
 		});
-	});
-
-	it('reads the schema-qualified table past a CTE named like its physical name (#1184)', async () => {
-		const o = await scopedOrm();
-		// The CTE `user_profiles` holds id 7; the table holds id 1.
-		const rows = await o
-			.withCte('user_profiles')
-			.fromUnnest({ id: [7] }, { id: 'int4' })
-			.query(
-				o
-					.select('entries')
-					.columns(['id'])
-					.where(inSubquery('id', subquery('userProfiles').select('id'))),
-			)
-			.all();
-		expect(ids(rows)).toEqual([1]);
 	});
 });
 

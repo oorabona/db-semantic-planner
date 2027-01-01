@@ -3,6 +3,7 @@ import {
 	any,
 	createOrm,
 	eq,
+	exists,
 	gt,
 	InvalidOperationError,
 	inSubquery,
@@ -11,6 +12,7 @@ import {
 	manyToMany,
 	nqlRaw,
 	POSTGRESQL_CAPABILITIES,
+	planRecursive,
 	ref,
 	schema,
 	subquery,
@@ -19,11 +21,10 @@ import { compile } from '@dbsp/nql';
 import type {
 	ColumnJsReadType,
 	CompiledNqlQuery,
-	InsertFromIntent,
 	InsertIntent,
-	ModelIR,
 	OutputDescriptor,
 	QueryIntent,
+	RecursiveIntent,
 	UpdateIntent,
 	UpsertIntent,
 	WhereIntent,
@@ -89,17 +90,29 @@ describe('default filters on compiled NQL write sources', () => {
 				...fieldTypes,
 				key: { type: 'uuid', dbType: 'pg_catalog.uuid' },
 			},
-			walk: fieldTypes,
 			audit: fieldTypes,
 		}).model;
 		const read = (from: string, fields: string[]): QueryIntent => ({
 			type: 'select',
 			from,
-			select: { type: 'fields', fields },
+			select: {
+				type: 'expressions',
+				columns: fields.map((column) => ({
+					kind: 'columnAlias',
+					column,
+					alias: column,
+				})),
+			},
 		});
 		const uuid = '00000000-0000-0000-0000-000000000001';
 		const bundle = (withPredicate: boolean): CompiledNqlQuery => {
-			const observed = read('walk', ['id', 'key']);
+			// Issued by a builder, so that it can read the CTE defined after it.
+			const orm = createOrm({ model, adapter });
+			const observed = orm
+				.withCte('walk')
+				.as(orm.select('seed').columns(['id', 'key']))
+				.query((db) => db.select('walk').columns(['id', 'key']))
+				.buildIntent().query;
 			const ctes = Array.from({ length: 19 }, (_, index) => {
 				const input = read(index === 0 ? 'seed' : `hop_${index - 1}`, [
 					'id',
@@ -553,7 +566,7 @@ function aggregateOutput(outputKey: string): OutputDescriptor {
 }
 
 describe('NQL bind CTE identifier injection defense', () => {
-	it('refuses a declared table shadowed by a bind after physical naming', () => {
+	it('refuses a bind that has the physical name of a declared table', () => {
 		const bundle = compileNqlBundle(
 			'items | select id | bind archived_items\narchivedItems | select id',
 		);
@@ -563,11 +576,11 @@ describe('NQL bind CTE identifier injection defense', () => {
 
 		expect(sql).toBeUndefined();
 		expect((error as Error).message).toBe(
-			"Declared table 'archivedItems' emits as 'archived_items', which is shadowed by bind or CTE 'archived_items' in scope.",
+			"A query cannot be named 'archived_items': it is the name of table 'archivedItems' in the database. Give the query another name.",
 		);
 	});
 
-	it('refuses insert-from when its declared target is shadowed by a bind', () => {
+	it('refuses insert-from a bind that has the physical name of its target', () => {
 		const bundle = compileNqlBundle(
 			'items | select id, name | bind archived_items\ninsert into archivedItems from archived_items',
 		);
@@ -577,11 +590,11 @@ describe('NQL bind CTE identifier injection defense', () => {
 
 		expect(sql).toBeUndefined();
 		expect((error as Error).message).toBe(
-			"Declared table 'archivedItems' emits as 'archived_items', which is shadowed by bind or CTE 'archived_items' in scope.",
+			"A query cannot be named 'archived_items': it is the name of table 'archivedItems' in the database. Give the query another name.",
 		);
 	});
 
-	it('refuses upsert-from when its declared target is shadowed by a bind', () => {
+	it('refuses upsert-from a bind that has the physical name of its target', () => {
 		const bundle = compileNqlBundle(
 			'items | select id, name | bind archived_items\nupsert into archivedItems on id from archived_items',
 		);
@@ -591,7 +604,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 
 		expect(sql).toBeUndefined();
 		expect((error as Error).message).toBe(
-			"Declared table 'archivedItems' emits as 'archived_items', which is shadowed by bind or CTE 'archived_items' in scope.",
+			"A query cannot be named 'archived_items': it is the name of table 'archivedItems' in the database. Give the query another name.",
 		);
 	});
 
@@ -849,25 +862,25 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(sql).toContain('foo_bar AS (');
 	});
 
-	it('allows a read binding to shadow a physical table name', () => {
+	it('reads a binding in an IN body and in a scalar body', () => {
 		const bundle = compileNqlBundle(
-			'items | select id | bind items\narchivedItems | where id in (items) | select id',
+			'items | select id | bind kept\narchivedItems | where id in (kept) | select id',
 		);
 
 		const { error, sql } = tryCompileNqlBundle(bundle);
 
 		expect(error).toBeUndefined();
-		expect(sql).toContain('WITH items AS');
-		expect(sql).toContain('FROM items AS items_subq_0');
-		// A scalar body on the shadowing binding reads the binding, not the
-		// model table: its star is not counted against the table (#891 slice 5b, R7).
-		const shadowing = compileNqlBundle(
-			'items | select id | bind items\nposts | select (items | select *) as v',
+		expect(sql).toContain('WITH kept AS');
+		expect(sql).toContain('FROM kept AS kept_subq_0');
+		// A scalar body on a binding reads the binding, not the
+		// table it comes from: its star is not counted against the table (#891 slice 5b, R7).
+		const starred = compileNqlBundle(
+			'items | select id | bind kept\nposts | select (kept | select *) as v',
 		);
 		const adapter = createPgCompileOnlyAdapter();
 		expect(
 			[undefined, { posts: isNull('title') }].map((defaultFilters) => {
-				const compiled = adapter.compile(shadowing, {
+				const compiled = adapter.compile(starred, {
 					model: testSchema.model,
 					...(defaultFilters && { defaultFilters }),
 				});
@@ -875,102 +888,14 @@ describe('NQL bind CTE identifier injection defense', () => {
 			}),
 		).toEqual([
 			{
-				sql: 'WITH items AS (SELECT items.id FROM items) SELECT (SELECT items.* FROM items) AS v FROM posts',
+				sql: 'WITH kept AS (SELECT items.id FROM items) SELECT (SELECT kept.* FROM kept) AS v FROM posts',
 				params: [],
 			},
 			{
-				sql: 'WITH items AS (SELECT items.id FROM items) SELECT (SELECT items.* FROM items) AS v FROM posts WHERE posts.title IS NULL',
+				sql: 'WITH kept AS (SELECT items.id FROM items) SELECT (SELECT kept.* FROM kept) AS v FROM posts WHERE posts.title IS NULL',
 				params: [],
 			},
 		]);
-	});
-
-	it('allows a read binding to shadow a snake_case table name', () => {
-		const bundle = compileNqlBundle(
-			'items | select id | bind archived_items\nitems | where id in (archived_items) | select id',
-		);
-
-		const { error, sql } = tryCompileNqlBundle(bundle, {
-			dbCasing: 'snake_case',
-		});
-
-		expect(error).toBeUndefined();
-		expect(sql).toContain('WITH archived_items AS');
-		expect(sql).toContain('FROM archived_items AS archived_items_subq_0');
-	});
-
-	it('allows a camelCase read binding to shadow a declared logical table', () => {
-		const bundle = compileNqlBundle(
-			'items | select id | bind archivedItems\nitems | where id in (archivedItems) | select id',
-		);
-
-		const { error, sql } = tryCompileNqlBundle(bundle, {
-			dbCasing: 'snake_case',
-		});
-
-		expect(error).toBeUndefined();
-		expect(sql).toContain('WITH "archivedItems" AS');
-		expect(sql).toContain('FROM "archivedItems" AS "archivedItems_subq_0"');
-	});
-
-	it('uses a private insert source when the binding shares a table name', () => {
-		const bundle = compileNqlBundle(
-			'items | select id, name | bind items\ninsert into archivedItems from items',
-		);
-
-		const { error, sql, params } = tryCompileNqlBundle(bundle);
-
-		expect(error).toBeUndefined();
-		expect(sql).toBe(
-			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1',
-		);
-		expect(params).toStrictEqual([]);
-	});
-
-	it('uses a private insert source when the binding shares an emitted table name', () => {
-		const bundle = compileNqlBundle(
-			'items | select id, name | bind archived_items\ninsert into items from archived_items',
-		);
-
-		const { error, sql, params } = tryCompileNqlBundle(bundle, {
-			dbCasing: 'snake_case',
-		});
-
-		expect(error).toBeUndefined();
-		expect(sql).toBe(
-			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1',
-		);
-		expect(params).toStrictEqual([]);
-	});
-
-	it('uses a private upsert source when the binding shares a table name', () => {
-		const bundle = compileNqlBundle(
-			'items | select id, name | bind items\nupsert into archivedItems on id from items',
-		);
-
-		const { error, sql, params } = tryCompileNqlBundle(bundle);
-
-		expect(error).toBeUndefined();
-		expect(sql).toBe(
-			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
-		);
-		expect(params).toStrictEqual([]);
-	});
-
-	it('uses a private upsert source when the binding shares an emitted table name', () => {
-		const bundle = compileNqlBundle(
-			'items | select id, name | bind archived_items\nupsert into items on id from archived_items',
-		);
-
-		const { error, sql, params } = tryCompileNqlBundle(bundle, {
-			dbCasing: 'snake_case',
-		});
-
-		expect(error).toBeUndefined();
-		expect(sql).toBe(
-			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
-		);
-		expect(params).toStrictEqual([]);
 	});
 
 	it('keeps non-colliding insert/upsert sourceQuery bindings working', () => {
@@ -1032,6 +957,10 @@ describe('NQL bind CTE identifier injection defense', () => {
 			__DBSP_WRITE_SOURCE_1: fields,
 		});
 		const adapter = createPgCompileOnlyAdapter({ model: definition.model });
+		// A query cannot have the name of a table of its own model.
+		const unnamed = createPgCompileOnlyAdapter({
+			model: schema({ seed: fields, sink: fields }).model,
+		});
 		const read = (from: string): QueryIntent => ({
 			type: 'select',
 			from,
@@ -1088,7 +1017,12 @@ describe('NQL bind CTE identifier injection defense', () => {
 			},
 		]) {
 			expect
-				.soft(() => adapter.compile(bundle))
+				.soft(() =>
+					('mutation' in bundle && !('bindings' in bundle)
+						? adapter
+						: unnamed
+					).compile(bundle),
+				)
 				.toThrow(
 					"Internal name '__dbsp_write_source_1' for binding 'picked' collides",
 				);
@@ -1203,95 +1137,6 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(error).toBeUndefined();
 		expect(sql).toContain('WITH ids AS (');
 		expect(sql).toContain('FROM ids');
-	});
-
-	describe('a write whose condition reaches a binding from a named table (#1874)', () => {
-		const id = { type: 'integer', primaryKey: true } as const;
-		const { model } = schema({
-			departments: { id, name: 'text' },
-			teams: {
-				id,
-				department_id: ref('departments', {
-					as: 'department',
-					inverse: 'teams',
-				}),
-			},
-			members: {
-				id,
-				team_id: ref('teams', { as: 'team', inverse: 'members' }),
-			},
-			employees: {
-				id,
-				name: 'text',
-				department_id: ref('departments', {
-					as: 'department',
-					inverse: 'staff',
-				}),
-			},
-			archive: { id, name: 'text' },
-		});
-		const staff = (alias: string) =>
-			`EXISTS (SELECT 1 FROM __dbsp_write_source_1 AS ${alias} WHERE departments.id = ${alias}.department_id AND ${alias}.name = $1)`;
-
-		// A final CTE takes the name of the binding, so the write reads the binding
-		// under a private name, and only if its reference was found.
-		it.each([
-			[
-				'in a quantifier',
-				"some(teams as t, departments.staff.name = 'x')",
-				`EXISTS (SELECT 1 FROM teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND ${staff('employees_exists_1')})`,
-			],
-			[
-				'from a subquery',
-				"departments.id in (teams | where some(members as m, departments.staff.name = 'x') | select department_id)",
-				`departments.id = ANY (SELECT teams_subq_0.department_id FROM teams AS teams_subq_0 WHERE EXISTS (SELECT 1 FROM members AS members_exists_1 WHERE teams_subq_0.id = members_exists_1.team_id AND ${staff('employees_exists_2')}))`,
-			],
-		])('keeps the binding %s', (_, where, condition) => {
-			const program = (known: ModelIR | null) =>
-				compile(
-					`employees | select id, name, department_id | bind employees
-insert into archive from departments where ${where} | select id | bind written
-written | select id`,
-					known,
-				).ast!;
-			const { query, ...bundle } = program(model);
-			const cteQuery = {
-				kind: 'cteQuery' as const,
-				ctes: [
-					{
-						kind: 'simpleCte' as const,
-						name: 'employees',
-						query: {
-							type: 'select' as const,
-							from: 'teams',
-							select: { type: 'fields' as const, fields: ['id'] },
-						},
-					},
-				],
-				query: query!,
-			};
-			// A bundle written by hand says neither of these. Compiled without a model,
-			// its condition still has the name as it was written.
-			const byHand = (known: ModelIR | null) =>
-				new Map(
-					[...program(known).mutationBindings!].map(([name, mutation]) => {
-						const { sourceKind, requiredBindings, ...rest } =
-							mutation as InsertFromIntent;
-						return [name, rest] as const;
-					}),
-				);
-			const expected = `WITH __dbsp_write_source_1 AS (SELECT employees.id, employees.name, employees.department_id FROM employees), written AS (INSERT INTO archive (id, name) SELECT id AS id, name AS name FROM departments WHERE ${condition} RETURNING archive.id AS id), employees AS (SELECT teams.id FROM teams) SELECT written.id FROM written`;
-			const adapter = createPgCompileOnlyAdapter({ model });
-			expect(adapter.compile({ ...bundle, cteQuery }).sql).toBe(expected);
-			for (const known of [model, null])
-				expect(
-					adapter.compile({
-						...bundle,
-						mutationBindings: byHand(known),
-						cteQuery,
-					}).sql,
-				).toBe(expected);
-		});
 	});
 
 	it('materializes runtime bindings as typed CTEs without writable mutation CTEs', () => {
@@ -2768,13 +2613,13 @@ items | select id, (recent_items | select count() as total) as recent_count`;
 		);
 		expect(query.plan().execution).toBeDefined();
 	});
-	it.each(configs)('T4 shadowing binding body (%s)', (name, filters) => {
-		const query = ormOf(filters).nql`items | select id | bind items
-posts | select (items | select *) as v`;
+	it.each(configs)('T4 star of a binding body (%s)', (name, filters) => {
+		const query = ormOf(filters).nql`items | select id | bind kept
+posts | select (kept | select *) as v`;
 		expect(query.dump().sql).toBe(
 			name === 'plain'
-				? 'WITH items AS (SELECT items.id FROM items) SELECT (SELECT items.* FROM items) AS v FROM posts'
-				: 'WITH items AS (SELECT items.id FROM items WHERE items.name IS NULL) SELECT (SELECT items.* FROM items) AS v FROM posts WHERE posts.title IS NULL',
+				? 'WITH kept AS (SELECT items.id FROM items) SELECT (SELECT kept.* FROM kept) AS v FROM posts'
+				: 'WITH kept AS (SELECT items.id FROM items WHERE items.name IS NULL) SELECT (SELECT kept.* FROM kept) AS v FROM posts WHERE posts.title IS NULL',
 		);
 		expect(query.plan().execution).toBeDefined();
 	});
@@ -2922,39 +2767,10 @@ describe('characterisation: relation columns and bindings over local relations (
 			],
 		]);
 	});
-
-	it('uses a same-named binding producer for a relation read type (#1237)', () => {
-		const nql =
-			'users | select id, observedAt as amount | bind users\nposts | select id, authorId | bind b\nb | select author.amount as seen';
-		expect(compiled(nql).sql).toBe(
-			'WITH users AS (SELECT users.id, users."observedAt" AS amount FROM users), b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen FROM b',
-		);
-		expect(metadata(nql)).toEqual([
-			[
-				'seen',
-				{
-					table: 'users',
-					column: 'observedAt',
-					readFamily: 'bigint',
-					js: 'bigint',
-				},
-			],
-		]);
-	});
-
-	it('reads a relayed json_agg cell as a relation column without a scalar read type', () => {
-		const nql =
-			'users | select id | bind u\nu | select id, authored.amount as amount | bind users\nposts | select id, authorId | bind b\nb | select author.amount as seen';
-		expect(compiled(nql).sql).toBe(
-			`WITH u AS (SELECT users.id FROM users), users AS (SELECT u.id, (SELECT COALESCE(json_agg(rc_0.amount ORDER BY CAST(rc_0.amount AS text) NULLS LAST), '[]'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS amount FROM u), b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen FROM b`,
-		);
-		expect(metadata(nql)).toEqual([]);
-	});
 });
 
-describe('a relation of a binding that has the name of a table', () => {
+describe('a relation of a binding', () => {
 	const id = { type: 'integer', primaryKey: true } as const;
-	// Each of offices, wards and employees has its own relation `dept`.
 	const { model } = schema({
 		countries: { code: id, id: 'integer' },
 		departments: {
@@ -2962,7 +2778,6 @@ describe('a relation of a binding that has the name of a table', () => {
 			id: 'integer',
 			country_code: ref('countries', { references: ['code'], as: 'country' }),
 		},
-		campuses: { num: id },
 		employees: {
 			id,
 			dept_id: ref('departments', {
@@ -2980,12 +2795,6 @@ describe('a relation of a binding that has the name of a table', () => {
 				inverse: 'lease',
 			}),
 		},
-		offices: {
-			id,
-			dept_id: ref('campuses', { references: ['num'], as: 'dept' }),
-		},
-		wards: { id },
-		visits: { id, ward_id: ref('wards', { inverse: 'dept' }) },
 	});
 	const withoutKeys = <R extends object>(relation: R) => {
 		const {
@@ -3030,7 +2839,7 @@ describe('a relation of a binding that has the name of a table', () => {
 		['the relations name their keys', model],
 		['the relations name no referenced key', modelWithoutKeys],
 	])('%s', (_label, used) => {
-		it.each(['employees', 'offices', 'wards', 'b'])(
+		it.each(['b'])(
 			'joins the row above by the key that the binding renames: %s',
 			(name) => {
 				expect(
@@ -3046,7 +2855,7 @@ describe('a relation of a binding that has the name of a table', () => {
 			},
 		);
 
-		it.each(['employees', 'b'])(
+		it.each(['b'])(
 			'joins the second level by the key of its table: %s',
 			(name) => {
 				expect(
@@ -3063,9 +2872,7 @@ describe('a relation of a binding that has the name of a table', () => {
 		);
 
 		it.each([
-			['departments', 'staff', 'employees'],
 			['b', 'staff', 'employees'],
-			['departments', 'lease', 'leases'],
 			['b', 'lease', 'leases'],
 		])(
 			'joins the rows below by the key that the binding renames: %s, %s',
@@ -3105,7 +2912,7 @@ describe('a relation of a binding that has the name of a table', () => {
 		});
 	});
 
-	it.each(['employees', 'b'])(
+	it.each(['b'])(
 		'keeps the key that a relation names over the primary key: %s',
 		(name) => {
 			const { model: unique } = schema({
@@ -3128,7 +2935,7 @@ describe('a relation of a binding that has the name of a table', () => {
 		},
 	);
 
-	it.each(['employees', 'b'])(
+	it.each(['b'])(
 		'joins by the column of that exact name when another differs by its casing: %s',
 		(name) => {
 			const { model: twins } = schema({
@@ -3261,7 +3068,7 @@ describe('a relation of a binding that has the name of a table', () => {
 	});
 });
 
-describe('a relation of a table whose name a binding takes, with physical names', () => {
+describe('a relation of a binding, with physical names', () => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const db = schema(
 		{
@@ -3323,27 +3130,22 @@ describe('a relation of a table whose name a binding takes, with physical names'
 			sql(text, schemaName, 'snake_case', adapterSchema);
 
 		it('walks a hierarchy over the table', () => {
-			const bound =
-				'staffMembers | select id, fullName, bossId | bind staffMembers\n';
-			expect(
-				scoped(`${bound}staffMembers | select id, descendant.fullName`),
-			).toBe(
-				`WITH "staffMembers" AS (SELECT staff_members.id, staff_members.full_name, staff_members.boss_id FROM ${prefix}staff_members) SELECT "staffMembers".id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM ${prefix}staff_members AS __n WHERE __n.boss_id = "staffMembers".id UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN ${prefix}staff_members AS __n ON __n.boss_id = __rc_0.id WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.full_name ORDER BY __rc_0.__depth), '[]'::json) FROM __rc_0) AS "descendant.fullName" FROM "staffMembers"`,
+			const bound = 'staffMembers | select id, fullName, bossId | bind m\n';
+			expect(scoped(`${bound}m | select id, descendant.fullName`)).toBe(
+				`WITH m AS (SELECT staff_members.id, staff_members.full_name, staff_members.boss_id FROM ${prefix}staff_members) SELECT m.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM ${prefix}staff_members AS __n WHERE __n.boss_id = m.id UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN ${prefix}staff_members AS __n ON __n.boss_id = __rc_0.id WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.full_name ORDER BY __rc_0.__depth), '[]'::json) FROM __rc_0) AS "descendant.fullName" FROM m`,
 			);
-			expect(
-				scoped(`${bound}staffMembers | select id, ascendant.fullName`),
-			).toBe(
-				`WITH "staffMembers" AS (SELECT staff_members.id, staff_members.full_name, staff_members.boss_id FROM ${prefix}staff_members) SELECT "staffMembers".id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM ${prefix}staff_members AS __n WHERE __n.id = "staffMembers".boss_id UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN ${prefix}staff_members AS __n ON __n.id = __rc_0.boss_id WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.full_name ORDER BY __rc_0.__depth), '[]'::json) FROM __rc_0) AS "ascendant.fullName" FROM "staffMembers"`,
+			expect(scoped(`${bound}m | select id, ascendant.fullName`)).toBe(
+				`WITH m AS (SELECT staff_members.id, staff_members.full_name, staff_members.boss_id FROM ${prefix}staff_members) SELECT m.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM ${prefix}staff_members AS __n WHERE __n.id = m.boss_id UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN ${prefix}staff_members AS __n ON __n.id = __rc_0.boss_id WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.full_name ORDER BY __rc_0.__depth), '[]'::json) FROM __rc_0) AS "ascendant.fullName" FROM m`,
 			);
 		});
 
 		it('reads the junction table', () => {
 			expect(
 				scoped(
-					'staffSkills | select memberId, skillId | bind staffSkills\nstaffMembers | select id | bind m\nm | select id, skills.fullName',
+					'staffMembers | select id | bind m\nm | select id, skills.fullName',
 				),
 			).toBe(
-				`WITH "staffSkills" AS (SELECT staff_skills.member_id, staff_skills.skill_id FROM ${prefix}staff_skills), m AS (SELECT staff_members.id FROM ${prefix}staff_members) SELECT m.id, (SELECT COALESCE(json_agg(rc_0.full_name ORDER BY CAST(rc_0.full_name AS text) NULLS LAST), '[]'::json) FROM ${prefix}skill_kinds AS rc_0 JOIN ${prefix}staff_skills AS rc_1 ON rc_0.id = rc_1.skill_id WHERE rc_1.member_id = m.id) AS "skills.fullName" FROM m`,
+				`WITH m AS (SELECT staff_members.id FROM ${prefix}staff_members) SELECT m.id, (SELECT COALESCE(json_agg(rc_0.full_name ORDER BY CAST(rc_0.full_name AS text) NULLS LAST), '[]'::json) FROM ${prefix}skill_kinds AS rc_0 JOIN ${prefix}staff_skills AS rc_1 ON rc_0.id = rc_1.skill_id WHERE rc_1.member_id = m.id) AS "skills.fullName" FROM m`,
 			);
 		});
 	});
@@ -3361,235 +3163,84 @@ describe('a relation of a table whose name a binding takes, with physical names'
 		return `(WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM ${table} AS __n WHERE ${seed} UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN ${table} AS __n ON ${step} WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.${label} ORDER BY __rc_0.__depth), '[]'::json) FROM __rc_0)`;
 	};
 
-	it.each([
-		['descendant', false],
-		['ascendant', true],
-	])(
-		'reads the binding in %s when the name written is its name',
-		(word, up) => {
-			expect(
-				sql(
-					`staffMembers | select id, fullName, bossId | bind staffMembers\nstaffMembers | select id, ${word}.fullName`,
-					'tenant_a',
-					'preserve',
-				),
-			).toBe(
-				`WITH "staffMembers" AS (SELECT "staffMembers".id, "staffMembers"."fullName", "staffMembers"."bossId" FROM tenant_a."staffMembers") SELECT "staffMembers".id, ${hierarchy({ table: '"staffMembers"', outer: '"staffMembers"', boss: '"bossId"', label: '"fullName"', up })} AS "${word}.fullName" FROM "staffMembers"`,
-			);
-		},
-	);
-
-	it.each([
-		['descendant', false],
-		['ascendant', true],
-	])(
-		'reads the table in %s beside a binding of its physical name',
-		(word, up) => {
-			expect(
-				sql(
-					`staffMembers | select id, fullName, bossId | bind m\nskillKinds | select id | bind staff_members\nm | select id, ${word}.fullName`,
-					'tenant_a',
-				),
-			).toBe(
-				`WITH m AS (SELECT staff_members.id, staff_members.full_name, staff_members.boss_id FROM tenant_a.staff_members), staff_members AS (SELECT skill_kinds.id FROM tenant_a.skill_kinds) SELECT m.id, ${hierarchy({ table: 'tenant_a.staff_members', outer: 'm', boss: 'boss_id', label: 'full_name', up })} AS "${word}.fullName" FROM m`,
-			);
-		},
-	);
-
-	it('reads a junction from the binding when the name written is its name', () => {
-		expect(
-			sql(
-				'staffSkills | select memberId, skillId | bind staffSkills\nstaffMembers | select id | bind m\nm | select id, skills.fullName',
-				'tenant_a',
-				'preserve',
-			),
-		).toBe(
-			`WITH "staffSkills" AS (SELECT "staffSkills"."memberId", "staffSkills"."skillId" FROM tenant_a."staffSkills"), m AS (SELECT "staffMembers".id FROM tenant_a."staffMembers") SELECT m.id, (SELECT COALESCE(json_agg(rc_0."fullName" ORDER BY CAST(rc_0."fullName" AS text) NULLS LAST), '[]'::json) FROM tenant_a."skillKinds" AS rc_0 JOIN "staffSkills" AS rc_1 ON rc_0.id = rc_1."skillId" WHERE rc_1."memberId" = m.id) AS "skills.fullName" FROM m`,
-		);
-	});
-
-	it('reads the junction table beside a binding of its physical name', () => {
-		expect(
-			sql(
-				'staffMembers | select id | bind m\nskillKinds | select id | bind staff_skills\nm | select id, skills.fullName',
-				'tenant_a',
-			),
-		).toBe(
-			`WITH m AS (SELECT staff_members.id FROM tenant_a.staff_members), staff_skills AS (SELECT skill_kinds.id FROM tenant_a.skill_kinds) SELECT m.id, (SELECT COALESCE(json_agg(rc_0.full_name ORDER BY CAST(rc_0.full_name AS text) NULLS LAST), '[]'::json) FROM tenant_a.skill_kinds AS rc_0 JOIN tenant_a.staff_skills AS rc_1 ON rc_0.id = rc_1.skill_id WHERE rc_1.member_id = m.id) AS "skills.fullName" FROM m`,
-		);
-	});
-
-	describe.each([
-		['with a schema', 'tenant_a', 'tenant_a.'],
-		['without a schema', undefined, ''],
-	])('when both names are taken, %s', (_, schemaName, prefix) => {
-		// The two names, taken by bindings or by the queries of a WITH.
-		const taken = (
-			by: string,
-			[model, modelBody]: readonly [string, string],
-			[physical, physicalBody]: readonly [string, string],
-			read: string,
-		) =>
-			by === 'bind'
-				? `${modelBody} | bind ${model}\n${physicalBody} | bind ${physical}\n${read}`
-				: `with ${model} as (${modelBody}), ${physical} as (${physicalBody}) ${read}`;
-
-		it.each([
-			['descendant', false, 'bind'],
-			['descendant', false, 'with'],
-			['ascendant', true, 'bind'],
-			['ascendant', true, 'with'],
-		] as const)(
-			'reads the query of the physical name in %s (up: %s, by %s)',
-			(word, up, by) => {
-				expect(
-					sql(
-						`staffMembers | select id, bossId | bind m\n${taken(
-							by,
-							['staffMembers', 'staffMembers | select id, fullName, bossId'],
-							[
-								'staff_members',
-								'staffMembers | select id, fullName as full_name, bossId as boss_id',
-							],
-							`m | select id, ${word}.fullName`,
-						)}`,
-						schemaName,
-					),
-				).toBe(
-					`WITH m AS (SELECT staff_members.id, staff_members.boss_id FROM ${prefix}staff_members), "staffMembers" AS (SELECT staff_members.id, staff_members.full_name, staff_members.boss_id FROM ${prefix}staff_members), staff_members AS (SELECT "staffMembers".id, "staffMembers".full_name AS full_name, "staffMembers".boss_id AS boss_id FROM "staffMembers") SELECT m.id, ${hierarchy({ table: 'staff_members', outer: 'm', boss: 'boss_id', label: 'full_name', up })} AS "${word}.fullName" FROM m`,
-				);
-			},
-		);
-
-		it.each(['bind', 'with'])(
-			'reads the query of the physical name in a junction, by %s',
-			(by) => {
-				expect(
-					sql(
-						`staffMembers | select id | bind m\n${taken(
-							by,
-							['staffSkills', 'staffSkills | select memberId, skillId'],
-							[
-								'staff_skills',
-								'staffSkills | select memberId as member_id, skillId as skill_id',
-							],
-							'm | select id, skills.fullName',
-						)}`,
-						schemaName,
-					),
-				).toBe(
-					`WITH m AS (SELECT staff_members.id FROM ${prefix}staff_members), "staffSkills" AS (SELECT staff_skills.member_id, staff_skills.skill_id FROM ${prefix}staff_skills), staff_skills AS (SELECT "staffSkills".member_id AS member_id, "staffSkills".skill_id AS skill_id FROM "staffSkills") SELECT m.id, (SELECT COALESCE(json_agg(rc_0.full_name ORDER BY CAST(rc_0.full_name AS text) NULLS LAST), '[]'::json) FROM ${prefix}skill_kinds AS rc_0 JOIN staff_skills AS rc_1 ON rc_0.id = rc_1.skill_id WHERE rc_1.member_id = m.id) AS "skills.fullName" FROM m`,
-				);
-			},
-		);
-	});
-
 	it('gives every table its schema in each statement that compiles', () => {
-		const columns = {
-			workSites: 'id, fullName',
-			skillKinds: 'id, fullName',
-			staffMembers: 'id, fullName, siteId, bossId',
-			staffSkills: 'memberId, skillId',
-			newNotes: 'id, fullName',
-		};
-		const tables = Object.keys(columns) as (keyof typeof columns)[];
-		const bind = (table: keyof typeof columns, name: string) =>
-			`${table} | select ${columns[table]} | bind ${name}\n`;
-		// Each read, of the source or with `$` in its place, with the number of
-		// statements that compile when the bindings
-		// have the names of the model, the names of the database, and when
-		// these are the same names.
-		const reads: readonly (readonly [string, readonly number[]])[] = [
-			['select id, site.fullName', [24, 12, 24]],
-			['select id, site.*', [24, 16, 24]],
-			['select id, site.fullName | flat', [8, 8, 8]],
-			['select id, site.staff.*', [24, 16, 24]],
-			['select id, links.*', [24, 16, 24]],
-			['select id, team.*', [8, 8, 8]],
-			['select id, skills.fullName', [16, 4, 16]],
-			['select id, descendant.fullName', [16, 8, 16]],
-			['select id, ascendant.fullName', [16, 8, 16]],
-			["where site.fullName = 'x' | select id", [8, 8, 8]],
-			["where some(site, fullName = 'x') | select id", [24, 16, 24]],
-			['where every(links as l, l.skillId = 1) | select id', [8, 8, 8]],
-			['where siteId in (workSites | select id) | select id', [32, 16, 32]],
+		// Each read, of the source or with `$` in its place, with the sources that
+		// compile: the table, and a binding of it.
+		const reads: readonly (readonly [string, readonly string[]])[] = [
+			['select id, site.fullName', ['staffMembers', 'm']],
+			['select id, site.*', ['staffMembers', 'm']],
+			['select id, site.fullName | flat', ['staffMembers']],
+			['select id, site.staff.*', ['staffMembers', 'm']],
+			['select id, links.*', ['staffMembers', 'm']],
+			['select id, team.*', ['staffMembers']],
+			['select id, skills.fullName', ['m']],
+			['select id, descendant.fullName', ['m']],
+			['select id, ascendant.fullName', ['m']],
+			["where site.fullName = 'x' | select id", ['staffMembers']],
+			["where some(site, fullName = 'x') | select id", ['staffMembers', 'm']],
+			['where every(links as l, l.skillId = 1) | select id', ['staffMembers']],
+			[
+				'where siteId in (workSites | select id) | select id',
+				['staffMembers', 'm'],
+			],
 			[
 				'select id, fullName | union (workSites | select id, fullName)',
-				[32, 8, 32],
+				['staffMembers', 'm'],
 			],
 			[
 				'select id, descendant.fullName as fullName | bind z\ninsert into newNotes from z',
-				[32, 8, 16],
+				['m'],
 			],
 			[
 				'select id, skills.fullName as fullName | bind z\ninsert into newNotes from z',
-				[32, 4, 16],
+				['m'],
 			],
 			[
 				"select id | bind z\nupdate newNotes set fullName = 'x' where id in (z)",
-				[64, 32, 64],
+				['staffMembers', 'm'],
 			],
 			[
 				'select id | bind z\ndelete from newNotes where id in (z)',
-				[64, 32, 64],
+				['staffMembers', 'm'],
 			],
-			['with q as (skillKinds | select id) $ | select id, site.*', [24, 8, 24]],
+			[
+				'with q as (skillKinds | select id) $ | select id, site.*',
+				['staffMembers', 'm'],
+			],
 			[
 				'with q as (skillKinds | select id) $ | select id, skills.fullName',
-				[16, 4, 16],
+				['m'],
 			],
 			[
 				'with q as (skillKinds | select id) $ | select id, descendant.fullName',
-				[16, 4, 16],
+				['m'],
 			],
 		];
-		const compiled = reads.map(([read]): [string, number[]] => [
-			read,
-			[0, 0, 0],
-		]);
-		const unscoped: string[] = [];
-		const physical = (name: string) =>
-			name.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
-		for (const [kind, casing, nameOf] of [
-			[0, 'snake_case', String],
-			[1, 'snake_case', physical],
-			[2, 'preserve', String],
-		] as const) {
+		for (const dbCasing of ['snake_case', 'preserve'] as const) {
 			const orm = createOrm({
 				schema: db,
-				adapter: createPgCompileOnlyAdapter({
-					model: db.model,
-					dbCasing: casing,
-				}),
+				adapter: createPgCompileOnlyAdapter({ model: db.model, dbCasing }),
 			}).withSchema('tenant_a');
-			for (let mask = 0; mask < 2 ** tables.length; mask++) {
-				const bound = tables
-					.filter((_, index) => mask & (1 << index))
-					.map((table) => bind(table, nameOf(table)))
-					.join('');
-				for (const source of ['staffMembers', 'm'])
-					for (const [index, [read]] of reads.entries()) {
-						// Only the writes to newNotes can meet a binding of its name.
-						if (bound.includes('newNotes |') && !read.includes('newNotes'))
-							continue;
-						const text = `${bound}${source === 'm' ? bind('staffMembers', 'm') : ''}${read.includes('$') ? read.replace('$', source) : `${source} | ${read}`}`;
-						let statement: string;
-						try {
-							statement = orm.nql`${nqlRaw(text)}`.dump().sql;
-						} catch {
-							// A binding that takes a name can make a read unavailable.
-							continue;
-						}
-						const counts = compiled[index]?.[1] ?? [];
-						counts[kind] = (counts[kind] ?? 0) + 1;
-						const missing = tablesOutsideSchema(statement, 'tenant_a');
-						if (missing.length > 0) unscoped.push(`${missing} <= ${text}`);
+			const compiled = reads.map(([read]): [string, string[]] => [
+				read,
+				['staffMembers', 'm'].filter((source) => {
+					const text = `staffMembers | select id, fullName, siteId, bossId | bind m\n${read.includes('$') ? read.replace('$', source) : `${source} | ${read}`}`;
+					let statement: string;
+					try {
+						statement = orm.nql`${nqlRaw(text)}`.dump().sql;
+					} catch {
+						return false;
 					}
-			}
+					expect([text, tablesOutsideSchema(statement, 'tenant_a')]).toEqual([
+						text,
+						[],
+					]);
+					return true;
+				}),
+			]);
+			expect(compiled).toEqual(reads);
 		}
-		expect(unscoped).toEqual([]);
-		expect(compiled).toEqual(reads);
-	}, 30_000);
+	});
 });
 
 describe('every column of a relation read from a binding, wherever the read stands', () => {
@@ -3691,10 +3342,10 @@ describe('every column of a relation read from a binding, wherever the read stan
 				],
 				[
 					'the row above, by a key that the binding renames',
-					'staffMembers | select id, deptId as own, id as deptId | bind staffMembers\n',
-					'staffMembers | select id, dept.*',
-					'WITH "staffMembers" AS (SELECT staff_members.id, staff_members.dept_id AS own, staff_members.id AS "deptId" FROM tenant_a.staff_members)',
-					`"staffMembers".id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = "staffMembers".own), '[]'::json) AS dept_json FROM "staffMembers"`,
+					'staffMembers | select id, deptId as own, id as deptId | bind s\n',
+					's | select id, dept.*',
+					'WITH s AS (SELECT staff_members.id, staff_members.dept_id AS own, staff_members.id AS "deptId" FROM tenant_a.staff_members)',
+					`s.id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = s.own), '[]'::json) AS dept_json FROM s`,
 				],
 				[
 					'the row above, when two bindings give the same names to other columns',
@@ -3746,30 +3397,6 @@ describe('every column of a relation read from a binding, wherever the read stan
 					params: ['kept'],
 				});
 			});
-		});
-
-		it('reads the with that has the name of the table', () => {
-			expect(
-				dump(
-					`${staff}with departments as (notes | select id, fullName) b | select id, dept.*`,
-					by,
-					active,
-				),
-			).toEqual({
-				sql: `${staffSql}, departments AS (SELECT notes.id, notes.full_name FROM tenant_a.notes) SELECT b.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'fullName', __t__.full_name) ORDER BY __t__.id ASC NULLS LAST) FROM departments AS __t__ WHERE __t__.id = b.dept_id), '[]'::json) AS dept_json FROM b`,
-				params: [],
-			});
-		});
-
-		it('refuses a with that has the name of the table and not its key', () => {
-			expect(() =>
-				dump(
-					`${staff}with departments as (notes | select fullName) b | select id, dept.*`,
-					by,
-				),
-			).toThrow(
-				"Relation 'dept' target 'departments' resolves to the CTE 'departments', which does not project 'id' (column reference). Available: full_name",
-			);
 		});
 
 		it.each([
@@ -3912,5 +3539,377 @@ ${before}b | select id, dept.*`,
 				"NQL binding-final query 'b' cannot use relation include 'dept' (ref-#192): JSON aggregation for binding includes is not supported by this adapter.",
 			);
 		});
+	});
+});
+
+describe('a query cannot have the name of a table (#2012, #1013, #1469)', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const { model } = schema({
+		staffMembers: {
+			id,
+			fullName: 'text',
+			teamId: ref('teams', { as: 'team', inverse: 'staff' }),
+			bossId: ref('staffMembers', {
+				nullable: true,
+				roles: { parent: 'boss', children: 'reports' },
+			}),
+		},
+		staffLinks: { fromId: 'integer', toId: 'integer' },
+		teams: { id },
+		skills: { id },
+		other: { id },
+	});
+	const adapter = createPgCompileOnlyAdapter({
+		model,
+		dbCasing: 'snake_case',
+	});
+	const preserving = createPgCompileOnlyAdapter({ model });
+	const declared = (name: string) =>
+		`A query cannot be named '${name}': it is the name of table '${name}' of the schema. Give the query another name.`;
+	const stored =
+		"A query cannot be named 'staff_members': it is the name of table 'staffMembers' in the database. Give the query another name.";
+	const taken = [
+		['staffMembers', declared('staffMembers')],
+		['staff_members', stored],
+		['skills', declared('skills')],
+	] as const;
+	const schemas = [undefined, 'hr'] as const;
+	const message = (run: () => unknown) => {
+		try {
+			run();
+		} catch (error) {
+			return (error as Error).message;
+		}
+		return undefined;
+	};
+	const ast = (text: string): CompiledNqlQuery => {
+		const result = compile(text, null);
+		if (!result.success || !result.ast) throw new Error(`refused: ${text}`);
+		return result.ast;
+	};
+	const bind = (name: string) =>
+		`other | select id | bind ${name}\nteams | select id`;
+
+	it.each(taken)('refuses %s in the three APIs (A11)', (name, expected) => {
+		for (const schemaName of schemas) {
+			const root = createOrm({ model, adapter });
+			const orm = schemaName ? root.withSchema(schemaName) : root;
+			const other = orm.select('other').columns(['id']);
+			const runs = {
+				nql: () => orm.nql`${nqlRaw(bind(name))}`.dump(),
+				withCte: () =>
+					orm
+						.withCte(name)
+						.as(other)
+						.query((db) => db.select(name))
+						.dump(),
+				recursive: () =>
+					orm
+						.recursive(name, {
+							base: other,
+							step: orm.select(name as never),
+						})
+						.dump(),
+			};
+			for (const run of Object.values(runs))
+				expect(message(run)).toContain(expected);
+		}
+	});
+
+	it('leaves the other spelling free under preserve (A11)', () => {
+		const orm = createOrm({ model, adapter: preserving });
+		expect(
+			orm.nql`${nqlRaw('other | select id | bind staff_members\nstaff_members | select id')}`.dump()
+				.sql,
+		).toBe(
+			'WITH staff_members AS (SELECT other.id FROM other) SELECT staff_members.id FROM staff_members',
+		);
+		expect(
+			message(() => orm.nql`${nqlRaw(bind('staffMembers'))}`.dump()),
+		).toContain(declared('staffMembers'));
+	});
+
+	it.each([
+		[65, 'a'.repeat(65), 'a'.repeat(63)],
+		[69, `${'a'.repeat(62)}ésuffix`, 'a'.repeat(62)],
+	])(
+		'refuses the cut name of a table of %i characters (A11)',
+		(_length, long, cut) => {
+			const { model } = schema({ [long]: { id }, other: { id } });
+			const adapter = createPgCompileOnlyAdapter({ model });
+			expect(
+				message(() =>
+					adapter.compile(ast(`other | select id | bind ${cut}`), { model }),
+				),
+			).toBe(
+				`A query cannot be named '${cut}': it is the name of table '${long}' in the database. Give the query another name.`,
+			);
+		},
+	);
+
+	// Compiled without a model: only the adapter knows the tables.
+	it.each([
+		['one statement', (n: string) => `other | select id | bind ${n}`],
+		[
+			'a last statement',
+			(n: string) =>
+				`teams | select id | bind picked\nother | select id | bind ${n}`,
+		],
+		[
+			'a second bind',
+			(n: string) =>
+				`other | select id | bind first | bind ${n}\nfirst | select id`,
+		],
+		[
+			'with',
+			(n: string) => `with ${n} as (other | select id) ${n} | select id`,
+		],
+		[
+			'a bind in a with body',
+			(n: string) =>
+				`with named as (other | select id | bind ${n}) named | select id`,
+		],
+		[
+			'the label of a last write',
+			(n: string) =>
+				`teams | select id | bind picked\nupdate other set id = 1 where id = 2 | select id | bind ${n}`,
+		],
+		[
+			'a with after a write',
+			(n: string) =>
+				`update other set id = 1 where id = 2 | select id | bind w\nwith ${n} as (teams | select id) ${n} | select id`,
+		],
+	])('refuses a program compiled without a model: %s (A6, A10)', (_, text) => {
+		for (const [name, expected] of taken) {
+			const bundle = ast(text(name));
+			for (const schemaName of schemas) {
+				const options = { model, ...(schemaName && { schemaName }) };
+				expect(message(() => adapter.compile(bundle, options))).toBe(expected);
+				expect(message(() => adapter.validateNqlBundle(bundle, options))).toBe(
+					expected,
+				);
+			}
+		}
+		const free = ast(text('picked_rows'));
+		expect(message(() => adapter.validateNqlBundle(free))).toBeUndefined();
+	});
+
+	it('reads the tables of options.model, else of the adapter (A10)', () => {
+		const lacking = schema({ other: { id }, teams: { id } }).model;
+		const bundle = ast(bind('skills'));
+		const sql =
+			'WITH skills AS (SELECT other.id FROM other) SELECT teams.id FROM teams';
+		expect(message(() => adapter.compile(bundle))).toBe(declared('skills'));
+		expect(adapter.compile(bundle, { model: lacking }).sql).toBe(sql);
+		const unaware = createPgCompileOnlyAdapter({ model: lacking });
+		expect(unaware.compile(bundle).sql).toBe(sql);
+		expect(message(() => unaware.compile(bundle, { model }))).toBe(
+			declared('skills'),
+		);
+		expect(
+			createPgCompileOnlyAdapter().validateNqlBundle(bundle),
+		).toBeUndefined();
+	});
+
+	it('refuses a name held only by mutationBindings or runtimeBindings (A10)', () => {
+		const query: QueryIntent = { type: 'select', from: 'teams' };
+		const written: UpdateIntent = {
+			type: 'update',
+			table: 'other',
+			set: { id: 1 },
+			returning: ['id'],
+		};
+		for (const [name, expected] of taken) {
+			expect(
+				message(() =>
+					adapter.compile({
+						query,
+						mutationBindings: new Map([[name, written]]),
+					}),
+				),
+			).toBe(expected);
+			const rows = new Proxy([], {
+				get: () => {
+					throw new Error('The rows were read');
+				},
+			});
+			expect(
+				message(() =>
+					adapter.compile({
+						query,
+						runtimeBindings: new Map([[name, { columns: ['id'], rows }]]),
+					}),
+				),
+			).toBe(expected);
+		}
+	});
+
+	it('takes a text that looks like a name for a value', () => {
+		expect(
+			compile("staffMembers | where fullName = '| bind staffMembers'", model)
+				.success,
+		).toBe(true);
+	});
+
+	const read = (from: string): QueryIntent => ({
+		type: 'select',
+		from,
+		select: { type: 'fields', fields: ['id'] },
+	});
+
+	it('refuses a CTE intent given to the adapter (A9)', () => {
+		const walk = {
+			kind: 'rawCte',
+			name: 'walk',
+			base: read('other'),
+			step: read('later'),
+			unionAll: true,
+		} as const;
+		const later = schema({ later: { id }, other: { id } }).model;
+		for (const schemaName of schemas)
+			for (const from of ['later', 'other'])
+				expect(
+					message(() =>
+						preserving.compileCteQuery(
+							{
+								kind: 'cteQuery',
+								ctes: [
+									walk,
+									{ kind: 'simpleCte', name: 'later', query: read(from) },
+								],
+								query: read('walk'),
+							},
+							{ model: later, ...(schemaName && { schemaName }) },
+						),
+					),
+				).toBe(declared('later'));
+		for (const [name, expected] of taken) {
+			const write = {
+				table: 'other',
+				columns: ['id'],
+				select: read(name),
+				ctes: [{ kind: 'simpleCte', name, query: read('teams') }],
+			} as const;
+			expect(
+				message(() =>
+					adapter.compileInsertSelect({ type: 'insert_select', ...write }),
+				),
+			).toBe(expected);
+			expect(
+				message(() =>
+					adapter.compileUpsertSelect({
+						type: 'upsert_select',
+						onConflict: { columns: ['id'] },
+						action: { type: 'doNothing' },
+						...write,
+					}),
+				),
+			).toBe(expected);
+		}
+	});
+
+	it('refuses the source query of a direct write, and copies a table (A9)', () => {
+		const insert = (source: string, sourceQuery?: QueryIntent) =>
+			({
+				type: 'insert_from',
+				table: 'other',
+				source,
+				columns: ['id'],
+				...(sourceQuery && { sourceQuery }),
+			}) as const;
+		const upsert = (source: string, sourceQuery?: QueryIntent) =>
+			({
+				...insert(source, sourceQuery),
+				type: 'upsert_from',
+				conflictColumns: ['id'],
+			}) as const;
+		for (const [name, expected] of taken) {
+			const body = read('teams');
+			for (const run of [
+				() => adapter.compileInsertFrom(insert(name, body)),
+				() => adapter.compileUpsertFrom(upsert(name, body)),
+				() => adapter.compile({ mutation: insert(name, body) }),
+				() => adapter.compile({ mutation: upsert(name, body) }),
+			])
+				expect(message(run)).toBe(expected);
+		}
+		expect(adapter.compileInsertFrom(insert('staffMembers')).sql).toBe(
+			'INSERT INTO other (id) SELECT staff_members.id AS id FROM staff_members',
+		);
+		expect(adapter.compileInsertFrom(insert('picked', read('teams'))).sql).toBe(
+			'WITH __dbsp_write_source_1 AS (SELECT teams.id FROM teams) INSERT INTO other (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
+		);
+	});
+
+	it('refuses a recursive report by the tables of its model argument (A9)', () => {
+		const report = (
+			cteName: string,
+			traversal: RecursiveIntent['traversal'],
+			where?: WhereIntent,
+		) => {
+			const intent: RecursiveIntent = {
+				type: 'recursive',
+				cteName: 'walk',
+				start: {
+					from: 'staffMembers',
+					nodeIdExpr: { kind: 'column', name: 'id' },
+					...(where && { where }),
+				},
+				traversal,
+				maxDepth: 3,
+			};
+			const planned = planRecursive(intent, model);
+			return { ...planned, intent: { ...planned.intent, cteName } };
+		};
+		const adjacency = {
+			kind: 'adjacency',
+			nodeTable: 'staffMembers',
+			nodeId: 'id',
+			parentId: 'bossId',
+			direction: 'descendants',
+		} as const;
+		const edges = (direction: 'out' | 'both') =>
+			({
+				kind: 'edge-table',
+				nodeTable: 'staffMembers',
+				nodeId: 'id',
+				edgeTable: 'staffLinks',
+				edgeFrom: 'fromId',
+				edgeTo: 'toId',
+				direction,
+			}) as const;
+		const links =
+			"A query cannot be named 'staff_links': it is the name of table 'staffLinks' in the database. Give the query another name.";
+		for (const [name, traversal, expected, where] of [
+			['staffMembers', adjacency, declared('staffMembers')],
+			['staff_members', adjacency, stored],
+			['staff_links', edges('out'), links],
+			['staff_links', edges('both'), links],
+			['teams', adjacency, declared('teams'), exists('team')],
+			['skills', adjacency, declared('skills')],
+		] as const)
+			for (const schemaName of schemas)
+				expect(
+					message(() =>
+						adapter.compileRecursive(report(name, traversal, where), model, {
+							...(schemaName && { schemaName }),
+						}),
+					),
+				).toBe(expected);
+		const lacking = schema({ free: { id } }).model;
+		expect(
+			message(() =>
+				adapter.compileRecursive(report('skills', adjacency), model, {
+					model: lacking,
+				}),
+			),
+		).toBe(declared('skills'));
+		expect(
+			message(() =>
+				adapter.compileRecursive(report('free', adjacency), model, {
+					model: lacking,
+				}),
+			),
+		).toBeUndefined();
 	});
 });

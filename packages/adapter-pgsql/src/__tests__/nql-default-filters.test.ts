@@ -423,34 +423,6 @@ const cases = [
 		},
 	},
 	{
-		behavior:
-			'filters a relation read whose target table names a binding the final statement does not emit',
-		query:
-			"update users set name = 'x' where id = 1 | select id, name | bind users\nposts | select id, authorId | bind p\np | select *, author.*",
-		filtered: {
-			sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId" AND __t__."deletedAt" IS NULL), \'[]\'::json) AS author_json FROM p',
-			params: [],
-		},
-		unfiltered: {
-			sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p',
-			params: [],
-		},
-	},
-	{
-		behavior:
-			'reads a binding the final statement depends on as the relation target, unfiltered',
-		query:
-			"update users set name = 'x' where id = 1 | select id, name | bind users\nposts | select id, authorId | bind p\np | select *, author.* | where authorId in (users | select id)",
-		filtered: {
-			sql: 'WITH users(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.id, NULL)) AS oid), __t__.id) AS text), \'name\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.name, NULL)) AS oid), __t__.name) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p WHERE p."authorId" = ANY (SELECT users_subq_0.id FROM users AS users_subq_0)',
-			params: [],
-		},
-		unfiltered: {
-			sql: 'WITH users(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), p AS (SELECT posts.id, posts."authorId" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.id, NULL)) AS oid), __t__.id) AS text), \'name\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.name, NULL)) AS oid), __t__.name) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p WHERE p."authorId" = ANY (SELECT users_subq_0.id FROM users AS users_subq_0)',
-			params: [],
-		},
-	},
-	{
 		behavior: 'refuses filtered junction includes',
 		query: 'posts | select id, tags.name',
 		filtered: {
@@ -475,40 +447,14 @@ const cases = [
 		},
 	},
 	{
-		behavior: 'filters the physical body when a CTE shadows its source name',
-		query: 'with posts as (posts | select id) posts | select id',
+		behavior: 'filters relation reads beside a CTE',
+		query: 'with u as (users | select id, name) posts | select id, author.name',
 		filtered: {
-			sql: 'WITH posts AS (SELECT posts.id FROM posts WHERE posts."deletedAt" IS NULL) SELECT posts.id FROM posts',
+			sql: `WITH u AS (SELECT users.id, users.name FROM users WHERE users."deletedAt" IS NULL) SELECT posts.id, COALESCE((SELECT json_agg(jsonb_build_object('name', __t__.name) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts."authorId" AND __t__."deletedAt" IS NULL), '[]'::json) AS author_json FROM posts WHERE posts."deletedAt" IS NULL`,
 			params: [],
 		},
 		unfiltered: {
-			sql: 'WITH posts AS (SELECT posts.id FROM posts) SELECT posts.id FROM posts',
-			params: [],
-		},
-	},
-	{
-		behavior:
-			'filters the physical body when a binding shadows its source name',
-		query: 'posts | select id | bind posts\nposts | select id',
-		filtered: {
-			sql: 'WITH posts AS (SELECT posts.id FROM posts WHERE posts."deletedAt" IS NULL) SELECT posts.id FROM posts',
-			params: [],
-		},
-		unfiltered: {
-			sql: 'WITH posts AS (SELECT posts.id FROM posts) SELECT posts.id FROM posts',
-			params: [],
-		},
-	},
-	{
-		behavior: 'refuses filters on relation reads from a projected CTE',
-		query:
-			'with users as (users | select id, name) posts | select id, author.name',
-		filtered: {
-			error:
-				"Default filter for table 'users' is not supported at NQL.cteQuery.query.select.columns[1].relation.",
-		},
-		unfiltered: {
-			sql: "WITH users AS (SELECT users.id, users.name FROM users) SELECT posts.id, COALESCE((SELECT json_agg(jsonb_build_object('name', __t__.name) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.\"authorId\"), '[]'::json) AS author_json FROM posts",
+			sql: "WITH u AS (SELECT users.id, users.name FROM users) SELECT posts.id, COALESCE((SELECT json_agg(jsonb_build_object('name', __t__.name) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.\"authorId\"), '[]'::json) AS author_json FROM posts",
 			params: [],
 		},
 	},
@@ -625,34 +571,6 @@ p | select id, author.name`.dump();
 			{ sql: 'SELECT posts.* FROM posts', params: [] },
 		]);
 	});
-	it('plans the include filter of a relation whose target table names a binding the final statement does not emit', () => {
-		const program = nqlRaw(
-			"update users set name = 'x' where id = 1 | select id, name | bind users\nposts | select id, authorId | bind p\np | select *, author.*",
-		);
-		const filters = (orm: ReturnType<typeof make>) =>
-			orm.nql`${program}`
-				.plan()
-				.execution?.includes?.map((include) => include.defaultFilter);
-		expect(filters(make())).toEqual([
-			{
-				kind: 'null',
-				left: {
-					kind: 'column',
-					range: {
-						id: 'r1',
-						table: 'users',
-						alias: '__t__',
-						source: 'declared',
-					},
-					column: 'deletedAt',
-				},
-				operator: 'isNull',
-			},
-		]);
-		expect(
-			filters(make().withoutDefaultFilters() as ReturnType<typeof make>),
-		).toEqual([undefined]);
-	});
 	it('carries filters through execution of binding roots and include tails', async () => {
 		const executed: CompiledQuery[] = [];
 		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
@@ -698,13 +616,13 @@ c | select id, post.author.name`.dump().sql,
 	});
 });
 
-it('plans a materialized binding named posts and a physical posts subquery independently', () => {
+it('plans a materialized binding and a physical posts subquery independently', () => {
 	const orm = make({ posts: isNull('deletedAt') });
 	expect(
-		orm.nql`posts | select authorId | bind posts
- users | where id in (posts)`.dump(),
+		orm.nql`posts | select authorId | bind p
+ users | where id in (p)`.dump(),
 	).toMatchObject({
-		sql: 'WITH posts AS (SELECT posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId")',
+		sql: 'WITH p AS (SELECT posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT users.* FROM users WHERE users.id = ANY (SELECT p_subq_0."authorId" FROM p AS p_subq_0)',
 		params: [],
 	});
 	expect(

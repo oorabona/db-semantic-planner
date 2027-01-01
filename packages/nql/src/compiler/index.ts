@@ -61,7 +61,9 @@ import {
 	issueValue,
 	NQL_INTERNAL_COMPILER_OPTIONS,
 	NQL_PROGRAM_STATEMENTS,
+	NQL_QUERY_NAMES,
 	type NqlProgramStatements,
+	tableNameTakenMessage,
 } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
@@ -82,7 +84,6 @@ import { ColumnValidator } from './column-validator.js';
 import { compileWithQuery } from './compile-cte.js';
 import { compileExpression, MAX_ANY_ITEMS } from './compile-expression.js';
 import {
-	collectPredicateBindings,
 	compileMutationPipeline,
 	extractBindName,
 } from './compile-mutation.js';
@@ -187,6 +188,23 @@ function mutationReturningItemsMatchReturning(
 		returningItems.length === returning.length &&
 		returningItems.every((item, index) => item.output === returning[index])
 	);
+}
+
+/** Each name that a `bind` or a `with` writes, wherever the grammar accepts one. */
+function writtenQueryNames(program: NqlProgram): readonly string[] {
+	const names: string[] = [];
+	const pending: unknown[] = [program];
+	while (pending.length > 0) {
+		const node = pending.pop();
+		if (!isNqlAstRecord(node)) continue;
+		if (
+			(node.type === 'bind' || node.type === 'cteItem') &&
+			typeof node.name === 'string'
+		)
+			names.push(node.name);
+		for (const child of Object.values(node)) pending.push(child);
+	}
+	return names;
 }
 
 type NqlAstRecord = {
@@ -555,7 +573,12 @@ export class NqlCompiler {
 	compile(program: NqlProgram): CompileResult {
 		try {
 			this.ctx.params = captureParamsMap(this.initialParams, this.ctx);
-			return this.compileProgram(program);
+			const names = writtenQueryNames(program);
+			this.assertNoTableName(names);
+			const result = this.compileProgram(program);
+			return names.length > 0
+				? issueValue(result, NQL_QUERY_NAMES, names)
+				: result;
 		} finally {
 			this.ctx.params = {};
 			this.ctx.namedQueries = new Map();
@@ -565,6 +588,16 @@ export class NqlCompiler {
 			this.ctx.lastMutationReturningItems = undefined;
 			this.ctx.validator?.clearVirtualBindingTables();
 		}
+	}
+
+	/** Refuse a query that has the name of a table, which a relation could read. */
+	private assertNoTableName(names: readonly string[]): void {
+		const taken = names.find((name) => this.ctx.validator?.hasModelTable(name));
+		if (taken !== undefined)
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_DUPLICATE_BINDING,
+				tableNameTakenMessage(taken, taken),
+			);
 	}
 
 	private compileProgram(program: NqlProgram): CompileResult {
@@ -610,12 +643,6 @@ export class NqlCompiler {
 		const definedBindingNames = new Set<string>();
 		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
-		const hasWriteFrom = program.statements.some(
-			(stmt) =>
-				stmt.type === 'mutationPipeline' &&
-				(stmt.mutation.type === 'insert_from' ||
-					stmt.mutation.type === 'upsert_from'),
-		);
 		let lastMutationStatement = -1;
 		let lastResult: CompileResult = {};
 		let finalBindingDependencies: readonly string[] = [];
@@ -669,14 +696,6 @@ export class NqlCompiler {
 				definedBindingNames,
 				readBindingReferences,
 			);
-			if (hasWriteFrom && lastResult.query !== undefined && bindings.size > 0)
-				collectPredicateBindings(
-					lastResult.query.where,
-					lastResult.query.from,
-					this.ctx,
-					bindings,
-					readBindingReferences,
-				);
 			statementBindingDependencies = collectTransitiveReadBindingDependencies(
 				readBindingReferences,
 				bindingDependencies,

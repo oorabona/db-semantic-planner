@@ -25,7 +25,6 @@ import {
 import {
 	assertCompatibleValue,
 	coerceValue,
-	getRelationalReadPolicy,
 	hasReservedValueMark,
 	inspectMutationRows,
 	isValueExpression,
@@ -174,6 +173,7 @@ import {
 	type ProjectionEnvelope,
 	preserveOneToOne,
 } from './projection-envelope.js';
+import { assertQueryNamesFree } from './query-names.js';
 import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
@@ -311,38 +311,13 @@ function compileSourceQueryCte(
 	deps: AdapterCompilerDeps,
 ): SourceCteFragment {
 	// The CTE name is refused before anything is derived from the source.
+	assertQueryNamesFree([sourceName], deps.declaredNames);
 	validateIdentifier(emittedBindName(queryLocal(sourceName)), 'alias');
-	const issuedBody = getRelationalReadPolicy(sourceQuery) !== undefined;
-	let readDeps = withIssuedReadDeps(sourceQuery, deps);
+	const readDeps = withIssuedReadDeps(sourceQuery, deps);
 	const classifySource = sourceClassifier(
 		readDeps.bindingNames,
 		readDeps.scope,
 	);
-	if (
-		issuedBody &&
-		readDeps.schemaName !== undefined &&
-		classifySource(sourceQuery.from) === 'declared'
-	) {
-		const root = sourceQuery.from;
-		const qualifier = readDeps.declaredNames?.table(root);
-		const shadow =
-			qualifier === undefined
-				? undefined
-				: readDeps.scope?.sources.get(qualifier);
-		if (shadow !== undefined && qualifier !== undefined) {
-			// A qualified physical root can shadow a CTE qualifier while both
-			// remain available to FROM by their respective source names.
-			const binding = relationBinding({
-				qualifier: queryLocal(qualifier),
-				kind: 'declared-table',
-				logicalTable: root,
-			});
-			readDeps = {
-				...readDeps,
-				scope: withRanges(readDeps.scope, [binding]),
-			};
-		}
-	}
 	const issued = issuedReadPlan(sourceQuery, readDeps, undefined);
 	const sourcePlan =
 		'report' in issued
@@ -358,7 +333,7 @@ function compileSourceQueryCte(
 						}),
 					},
 					{
-						...(issuedBody && { classifySource }),
+						classifySource,
 						...includePlanningScope(readDeps),
 					},
 				);
@@ -1547,7 +1522,7 @@ export function compileInsertFrom(
 			RangeAllocator.generatedAlias(source),
 		);
 		// A bare identifier matching the range can denote its whole row. A
-		// recursive namesake can also receive a private name after assembly.
+		// source binding can also receive a private name after assembly.
 		if (
 			names.includes(RangeAllocator.generatedAlias(sourceBinding.qualifier)) ||
 			(deps.schemaName === undefined && names.some(isPrivateWriteSourceName))
@@ -1651,7 +1626,6 @@ export function resolvedMutationWhere(
 		0,
 		[],
 		classify,
-		localWriteSource ? root.id : undefined,
 	);
 	if (!resolved) {
 		throw new Error(

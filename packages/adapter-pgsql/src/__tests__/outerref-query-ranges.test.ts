@@ -522,12 +522,11 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		});
 	const batchCte =
 		'WITH batch AS (SELECT t.id AS id, t."camelValue" AS "camelValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "camelValue") AS t) ';
-	// The CTE and a declared table are both named `batch`; the CTE is joined as `j`.
+	// The CTE `batch` is joined as `j`.
 	const aliasedCte = () => {
 		const orm = snake({
 			users: { id, score: 'integer' },
 			posts: { id, score: 'integer' },
-			batch: { id, camelValue: 'integer' },
 		});
 		const read = orm
 			.withCte('batch')
@@ -542,7 +541,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		return { read, capture };
 	};
 
-	it('projects a CTE column through its alias beside a declared namesake (#1235)', () => {
+	it('projects a CTE column through its alias (#1235)', () => {
 		const { read } = aliasedCte();
 		const result = read
 			.query((db) =>
@@ -558,7 +557,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		expect(result.params).toEqual([[1], [20]]);
 	});
 
-	it('correlates EXISTS to a CTE column through its alias beside a declared namesake (#1235)', () => {
+	it('correlates EXISTS to a CTE column through its alias (#1235)', () => {
 		const { read } = aliasedCte();
 		const result = read
 			.query((db) =>
@@ -579,7 +578,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		expect(result.params).toEqual([[1], [20]]);
 	});
 
-	it('correlates a nested SELECT to a CTE column through its alias beside a declared namesake (#1527)', () => {
+	it('correlates a nested SELECT to a CTE column through its alias (#1527)', () => {
 		const { read, capture } = aliasedCte();
 		const result = read
 			.query((db) =>
@@ -870,11 +869,6 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},
-		articles: { id },
-		articleTopics: {
-			topicId: id,
-			articleId: ref('articles', { as: 'article', inverse: 'topics' }),
-		},
 		lists: { id, tags: { type: 'integer', dbType: 'integer[]' } },
 		pairs: {
 			id,
@@ -898,21 +892,6 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 	const batchSql = (ids: string, values: string, alias: string) =>
 		`(SELECT pg_catalog.unnest(CAST(${ids} AS integer[])) AS id, pg_catalog.unnest(CAST(${values} AS integer[])) AS "camelValue") AS ${alias}`;
 	const oneId = () => batchValues([[1]], ['id'], ['integer']);
-	const topics = (strategy: 'json_agg' | 'lateral') =>
-		snake(tables)
-			.withCte('articleTopics')
-			.fromUnnest(
-				{ topicId: [77], articleId: [4] },
-				{ topicId: 'int4', articleId: 'int4' },
-			)
-			.query((db) =>
-				db
-					.select('articles')
-					.include('topics')
-					.withPlanOptions({ defaultIncludeStrategy: strategy }),
-			);
-	const topicsSql =
-		'WITH "articleTopics" AS (SELECT t."topicId" AS "topicId", t."articleId" AS "articleId" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS "topicId", pg_catalog.unnest(CAST($2 AS int4[])) AS "articleId") AS t) ';
 	it.each([
 		[
 			'a table joined under the name of a CTE, in WHERE (#1328)',
@@ -1025,18 +1004,6 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 			'SELECT parent.node_rank AS rank FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS "parentId") AS "userNodes" JOIN user_nodes AS parent ON "userNodes"."parentId" = parent.id',
 			[[6], [5]],
 		],
-		[
-			'a json_agg include of a CTE (#1576)',
-			() => topics('json_agg'),
-			`${topicsSql}SELECT articles.*, COALESCE((SELECT json_agg(jsonb_build_object('topicId', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."topicId", NULL)) AS oid), __t__."topicId") AS text), 'articleId', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."articleId", NULL)) AS oid), __t__."articleId") AS text)) ORDER BY __t__."topicId" ASC NULLS LAST) FROM "articleTopics" AS __t__ WHERE __t__."articleId" = articles.id), '[]'::json) AS topics_json FROM articles`,
-			[[77], [4]],
-		],
-		[
-			'a lateral include of a CTE (#1576)',
-			() => topics('lateral'),
-			`${topicsSql}SELECT articles.*, "articleTopics_lat_0"."topicId" AS "topics.topicId", "articleTopics_lat_0"."articleId" AS "topics.articleId", "articleTopics_lat_0".__dbsp_presence_topics AS __dbsp_presence_topics FROM articles LEFT JOIN LATERAL (SELECT "articleTopics_inner_0"."topicId", "articleTopics_inner_0"."articleId", "articleTopics_inner_0"."articleId" AS __dbsp_presence_topics FROM "articleTopics" AS "articleTopics_inner_0" WHERE "articleTopics_inner_0"."articleId" = articles.id) AS "articleTopics_lat_0" ON true`,
-			[[77], [4]],
-		],
 	] as const)('spells the columns of %s', (_name, build, sql, params) => {
 		const result = build().dump();
 		expect(result.sql).toBe(sql);
@@ -1094,52 +1061,46 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 			.select('scores')
 			.columns(['score'])
 			.where(eq('score', outerRef('batch.camelValue')));
-	it.each(
-		(
-			[
-				[
-					'projected',
-					(db: ReturnType<typeof snake>) =>
-						db
-							.select('users')
-							.join(batchOf('batch'), {
-								on: eq('users.id', exprRef('batch.id')),
-							})
-							.columns(['id', batchBody().select('id').asExpr('s')]),
-					`SELECT users.id, (SELECT scores.id FROM scores WHERE scores.score = batch."camelValue") AS s FROM users JOIN ${batchSql('$3', '$4', 'batch')} ON users.id = batch.id`,
-				],
-				[
-					'compared in WHERE',
-					(db: ReturnType<typeof snake>) =>
-						db
-							.select('users')
-							.columns(['id'])
-							.join(batchOf('batch'), {
-								on: eq('users.id', exprRef('batch.id')),
-							})
-							.where(eq('score', nestedScore())),
-					`SELECT users.id FROM users JOIN ${batchSql('$3', '$4', 'batch')} ON users.id = batch.id WHERE users.score = (SELECT scores.score FROM scores WHERE scores.score = batch."camelValue")`,
-				],
-				[
-					'compared under a relation filter',
-					(db: ReturnType<typeof snake>) =>
-						db
-							.select('posts')
-							.columns(['id'])
-							.join(batchOf('batch'), {
-								on: eq('posts.id', exprRef('batch.id')),
-							})
-							.where(exists('author', { where: eq('score', nestedScore()) })),
-					`SELECT posts.id FROM posts JOIN ${batchSql('$3', '$4', 'batch')} ON posts.id = batch.id WHERE EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND users_exists_1.score = (SELECT scores.score FROM scores WHERE scores.score = batch."camelValue"))`,
-				],
-			] as const
-		).flatMap(([kind, read, sql]) =>
-			namesakes.map(([name, extra]) => [kind, name, read, extra, sql] as const),
-		),
-	)(
-		'reads a joined batch, not the CTE of its name, from a scalar body %s, with %s (#1417, #1503)',
-		(_kind, _name, read, extra, sql) => {
-			const result = snake({ ...tables, ...extra })
+	it.each([
+		[
+			'projected',
+			(db: ReturnType<typeof snake>) =>
+				db
+					.select('users')
+					.join(batchOf('batch'), {
+						on: eq('users.id', exprRef('batch.id')),
+					})
+					.columns(['id', batchBody().select('id').asExpr('s')]),
+			`SELECT users.id, (SELECT scores.id FROM scores WHERE scores.score = batch."camelValue") AS s FROM users JOIN ${batchSql('$3', '$4', 'batch')} ON users.id = batch.id`,
+		],
+		[
+			'compared in WHERE',
+			(db: ReturnType<typeof snake>) =>
+				db
+					.select('users')
+					.columns(['id'])
+					.join(batchOf('batch'), {
+						on: eq('users.id', exprRef('batch.id')),
+					})
+					.where(eq('score', nestedScore())),
+			`SELECT users.id FROM users JOIN ${batchSql('$3', '$4', 'batch')} ON users.id = batch.id WHERE users.score = (SELECT scores.score FROM scores WHERE scores.score = batch."camelValue")`,
+		],
+		[
+			'compared under a relation filter',
+			(db: ReturnType<typeof snake>) =>
+				db
+					.select('posts')
+					.columns(['id'])
+					.join(batchOf('batch'), {
+						on: eq('posts.id', exprRef('batch.id')),
+					})
+					.where(exists('author', { where: eq('score', nestedScore()) })),
+			`SELECT posts.id FROM posts JOIN ${batchSql('$3', '$4', 'batch')} ON posts.id = batch.id WHERE EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND users_exists_1.score = (SELECT scores.score FROM scores WHERE scores.score = batch."camelValue"))`,
+		],
+	] as const)(
+		'reads a joined batch, not the CTE of its name, from a scalar body %s (#1417, #1503)',
+		(_kind, read, sql) => {
+			const result = snake(tables)
 				.withCte('batch')
 				.fromUnnest(
 					{ id: [1], scoreValue: [5] },
@@ -1366,45 +1327,8 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 	const blog = () =>
 		snake({
 			users: { id, score: 'integer' },
-			posts: {
-				id,
-				userId: ref('users', { as: 'author', inverse: 'posts' }),
-			},
-			tags: { id, postId: ref('posts', { as: 'post' }) },
 		});
-	const missingKey =
-		"Relation 'posts' target 'posts' resolves to the CTE 'posts', which does not project 'userId' (join key). Available: id";
 	it.each([
-		[
-			'the join key of a lateral include',
-			() =>
-				blog()
-					.withCte('posts')
-					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.query((db) =>
-						db
-							.select('users')
-							.include('posts')
-							.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
-					),
-			missingKey,
-		] as const,
-		[
-			'a filter on an include of an EXISTS',
-			() =>
-				blog()
-					.withCte('users')
-					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.query((db) =>
-						db.select('tags').where(
-							exists('post', {
-								include: { author: { join: 'inner' } },
-								where: eq('author.score', 1),
-							}),
-						),
-					),
-			"CTE 'users' does not project column 'score'.",
-		],
 		[
 			'the result of a nested CASE',
 			() =>

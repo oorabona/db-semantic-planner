@@ -12,9 +12,9 @@ import type {
 	UpsertIntent,
 } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
-import { compile } from '../index.js';
+import { compile, parse } from '../index.js';
 import { MAX_ANY_ITEMS } from './compile-expression.js';
-import type { CompileResult } from './index.js';
+import { type CompileResult, NqlCompiler } from './index.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -548,5 +548,91 @@ describe('item 7 — multiple unbound statements throw', () => {
 		expect(r.ast?.query?.from).toBe('orders');
 		expect(r.ast?.bindings?.has('userIds')).toBe(true);
 		expect(r.ast?.mutationBindings).toBeUndefined();
+	});
+});
+
+describe('a query cannot have the name of a table (#2012)', () => {
+	const model = {
+		getTable: (name: string) =>
+			({
+				orders: { columns: [{ name: 'id' }, { name: 'total' }] },
+				users: { columns: [{ name: 'id' }] },
+				ledger: { columns: [] },
+				'two\nlines': { columns: [{ name: 'id' }] },
+			})[name],
+		getRelationsFrom: () => [],
+	};
+	const forms: [string, (name: string) => string][] = [
+		['a single statement', (n) => `users | select id | bind ${n}`],
+		[
+			'a first statement',
+			(n) => `users | select id | bind ${n}\nusers | select id`,
+		],
+		[
+			'a mutation',
+			(n) => `delete from users where id = 1 | select id | bind ${n}`,
+		],
+		[
+			'a second bind of one statement',
+			(n) => `users | select id | bind first | bind ${n}`,
+		],
+		[
+			'a bind after a with',
+			(n) => `with w as (users | select id) w | select id | bind ${n}`,
+		],
+		[
+			'a bind in a with body',
+			(n) => `with w as (users | select id | bind ${n}) w | select id`,
+		],
+		[
+			'a bind in a subquery',
+			(n) => `users | where id in (users | select id | bind ${n}) | select id`,
+		],
+		[
+			'a bind in the right operand of a union',
+			(n) => `users | select id | union (users | select id | bind ${n})`,
+		],
+		['a with', (n) => `with ${n} as (users | select id) ${n} | select id`],
+		[
+			'a second with',
+			(n) =>
+				`with w as (users | select id), ${n} as (w | select id) ${n} | select id`,
+		],
+	];
+
+	it.each(forms)('refuses %s', (_form, text) => {
+		for (const name of ['orders', 'ledger']) {
+			const { success, errors } = compile(text(name), model);
+			expect({ success, errors }).toMatchObject({
+				success: false,
+				errors: [
+					{
+						code: 'ERR-SEM-004',
+						message: `A query cannot be named '${name}': it is the name of table '${name}' of the schema. Give the query another name.`,
+					},
+				],
+			});
+		}
+		expect(compile(text('picked'), model).errors).toEqual([]);
+	});
+
+	it('compiles a free name after a refusal, with the same compiler', () => {
+		const compiler = new NqlCompiler(undefined, model);
+		const [, first] = forms[1]!;
+		expect(() => compiler.compile(parse(first('orders')).ast!)).toThrow(
+			"A query cannot be named 'orders'",
+		);
+		expect(compiler.compile(parse(first('picked')).ast!)).toEqual(
+			compile(first('picked'), model).ast,
+		);
+	});
+
+	it('shows a name with a line break on one line', () => {
+		expect(
+			compile('users | select id | bind "two\nlines"', model).errors[0]
+				?.message,
+		).toBe(
+			"A query cannot be named 'two\\nlines': it is the name of table 'two\\nlines' of the schema. Give the query another name.",
+		);
 	});
 });

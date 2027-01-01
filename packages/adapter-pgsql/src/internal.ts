@@ -108,6 +108,7 @@ export {
 	compiledStatementAst,
 	finalizeEnvelope,
 } from './projection-envelope.js';
+export { assertQueryNamesFree, nqlQueryNames } from './query-names.js';
 export { resultProjectionFor } from './result-projection.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
 export { queryLocal } from './sql-identifier.js';

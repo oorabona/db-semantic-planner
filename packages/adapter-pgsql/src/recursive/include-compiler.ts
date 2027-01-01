@@ -20,11 +20,7 @@ import {
 	stringConstNode,
 	typeCast,
 } from '../ast-helpers.js';
-import {
-	assertDeclaredTableNameable,
-	queryScope,
-	rangeBinding,
-} from '../binding-registry.js';
+import { queryScope, rangeBinding } from '../binding-registry.js';
 import { truncateIdentifier } from '../column-metadata.js';
 import type {
 	CompilerContext,
@@ -38,10 +34,6 @@ import {
 } from '../handlers/types.js';
 import { allocateScopeAlias } from '../handlers/where/exists.js';
 import { includedValueNode } from '../included-values.js';
-import {
-	requireRelationTargetColumns,
-	resolveRelationTarget,
-} from '../relation-target-projection.js';
 import {
 	queryLocal,
 	resolveDeclaredIdentifier,
@@ -64,20 +56,10 @@ export function compileRecursiveInclude(
 		throw new Error(
 			'Recursive include requires a single parentKey and foreignKey',
 		);
-	const target = resolveRelationTarget(queryLocal(table), ctx);
-	if (target.cteName !== undefined)
-		throw new Error('Recursive include of a binding target is not supported');
 	const tableName = resolveDeclaredIdentifier(
 		ctx.declaredNames,
 		ctx.dbCasing ?? 'preserve',
 		{ kind: 'table', table },
-	);
-	assertDeclaredTableNameable(
-		table,
-		tableName,
-		ctx.scope,
-		ctx.bindingNames,
-		ctx.schema !== undefined,
 	);
 	if (decision.columns?.length === 0)
 		throw new Error(
@@ -99,12 +81,6 @@ export function compileRecursiveInclude(
 			...toColumnList(ctx.model?.getTable(table)?.primaryKey),
 		]),
 	];
-	requireRelationTargetColumns(
-		target,
-		walkColumns.map(queryLocal),
-		'traversal column',
-		relation,
-	);
 	const declared = (column: string) =>
 		resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
 			kind: 'column',

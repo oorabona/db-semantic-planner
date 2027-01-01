@@ -1776,7 +1776,7 @@ it('reads in a scalar body the query whose FROM has the name, however deep and w
 	}
 });
 
-it('reads the rows of the batch or the CTE a FROM names, beside a table of that name (#1259, #1417, #1576, #1577)', async () => {
+it('reads the rows of the batch or the CTE a FROM names (#1259, #1417, #1576, #1577)', async () => {
 	const client = await (await getTestPool()).connect();
 	try {
 		await client.query(`
@@ -1865,7 +1865,7 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 		).resolves.toEqual([{ id: 6, parentId: 5 }]);
 
 		// The CTE and the table `batch` both give 60 for row 5; the joined batch gives
-		// 50. The second schema declares no table of that name.
+		// 50. This schema does not declare the table.
 		const alone = createOrm({
 			schema: schema({
 				staff: {
@@ -1886,45 +1886,43 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 			subquery('staff')
 				.select('id')
 				.where(eq('score', outerRef('batch.camelValue')));
-		for (const declared of [orm, alone]) {
-			const read = (row: number, build: (q: any) => any) =>
-				declared
-					.withCte('batch')
-					.fromUnnest(
-						{ id: [row], camelValue: [60] },
-						{ id: 'int4', camelValue: 'int4' },
-					)
-					.query((db) =>
-						build(
-							db
-								.select('staff')
-								.join(
-									batchValues(
-										[[row], [50]],
-										['id', 'camelValue'],
-										['int4', 'int4'],
-										{ alias: 'batch' },
-									),
-									{ on: eq('staff.id', exprRef('batch.id')) },
+		const read = (row: number, build: (q: any) => any) =>
+			alone
+				.withCte('batch')
+				.fromUnnest(
+					{ id: [row], camelValue: [60] },
+					{ id: 'int4', camelValue: 'int4' },
+				)
+				.query((db) =>
+					build(
+						db
+							.select('staff')
+							.join(
+								batchValues(
+									[[row], [50]],
+									['id', 'camelValue'],
+									['int4', 'int4'],
+									{ alias: 'batch' },
 								),
-						),
-					)
-					.all();
-			await expect(
-				read(5, (q) => q.columns(['id', scored().asExpr('scored')])),
-			).resolves.toEqual([{ id: 5, scored: 5 }]);
-			await expect(
-				read(5, (q) => q.columns(['id']).where(eq('staff.id', scored()))),
-			).resolves.toEqual([{ id: 5 }]);
-			// The parent of 6 is 5.
-			await expect(
-				read(6, (q) =>
-					q
-						.columns(['id'])
-						.where(exists('parent', { where: eq('id', scored()) })),
-				),
-			).resolves.toEqual([{ id: 6 }]);
-		}
+								{ on: eq('staff.id', exprRef('batch.id')) },
+							),
+					),
+				)
+				.all();
+		await expect(
+			read(5, (q) => q.columns(['id', scored().asExpr('scored')])),
+		).resolves.toEqual([{ id: 5, scored: 5 }]);
+		await expect(
+			read(5, (q) => q.columns(['id']).where(eq('staff.id', scored()))),
+		).resolves.toEqual([{ id: 5 }]);
+		// The parent of 6 is 5.
+		await expect(
+			read(6, (q) =>
+				q
+					.columns(['id'])
+					.where(exists('parent', { where: eq('id', scored()) })),
+			),
+		).resolves.toEqual([{ id: 6 }]);
 
 		// The where of an include reads a CTE written with SELECT *, then a batch.
 		await expect(
@@ -2059,29 +2057,6 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 				.all(),
 		).resolves.toEqual([{ id: 5, first: [1, null], last: [1, null] }]);
 
-		// `lateral` returns one row per child, `json_agg` one list per parent.
-		const topic = { topicId: 77, articleId: 4 };
-		for (const [strategy, topics] of [
-			['json_agg', [topic]],
-			['lateral', topic],
-		] as const)
-			await expect(
-				orm
-					.withCte('articleTopics')
-					.fromUnnest(
-						{ topicId: [77], articleId: [4] },
-						{ topicId: 'int4', articleId: 'int4' },
-					)
-					.query((db) =>
-						db
-							.select('articles')
-							.include('topics')
-							.withPlanOptions({ defaultIncludeStrategy: strategy }),
-					)
-					.all(),
-				strategy,
-			).resolves.toEqual([{ id: 4, topics }]);
-
 		// The default filter of `offices` follows the table, whatever its alias.
 		const open = (cte: string, table: string, as: string) =>
 			orm
@@ -2099,7 +2074,7 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 				)
 				.all();
 		await expect(open('walk', 'offices', 'walk')).resolves.toEqual([{ id: 5 }]);
-		await expect(open('offices', 'offices', 'o')).resolves.toEqual([
+		await expect(open('walk', 'walk', 'o')).resolves.toEqual([
 			{ id: 5 },
 			{ id: 6 },
 		]);
@@ -2584,45 +2559,6 @@ it('reads in a condition the row of the include that a path names (#1439, #1813)
 		).resolves.toEqual([1]);
 		// The string names the root, which has that name.
 		await expect(leads(eq('department.name', 'south'))).resolves.toEqual([2]);
-
-		// The rows of the CTE answer, not those of the table of its name.
-		await expect(
-			ids(
-				orm
-					.withCte('department')
-					.fromUnnest(
-						{ id: [1, 2], rank: [7, 9] },
-						{ id: 'int4', rank: 'int4' },
-					)
-					.query(
-						employees()
-							.columns(['id'])
-							.include('department', { ...none, where: eq('rank', 9) }),
-					),
-			),
-		).resolves.toEqual([1]);
-		// In an IN body too: only the department 1 has its id among the ranks.
-		await expect(
-			ids(
-				orm
-					.withCte('department')
-					.fromUnnest(
-						{ id: [1, 2], rank: [7, 1] },
-						{ id: 'int4', rank: 'int4' },
-					)
-					.query(
-						employees()
-							.columns(['id'])
-							.include('department', {
-								...none,
-								where: inSubquery(
-									'id',
-									subquery('department').select('rank' as never),
-								),
-							}),
-					),
-			),
-		).resolves.toEqual([2, 7]);
 	} finally {
 		client.release(true);
 	}

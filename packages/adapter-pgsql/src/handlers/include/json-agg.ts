@@ -8,7 +8,6 @@
  * Produces: COALESCE((SELECT json_agg(to_jsonb(__t__) [|| jsonb_build_object(...)] ORDER BY __t__.pk ASC NULLS LAST) FROM target AS __t__ WHERE ...), '[]'::json) AS relation
  */
 
-import { resolveOutputReadHandling, toColumnList } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import {
 	andExpr,
@@ -16,25 +15,13 @@ import {
 	sqlJsonAggSubquery,
 	typeCast,
 } from '../../ast-helpers.js';
-import {
-	assertDeclaredTableNameable,
-	rangeBinding,
-	withRanges,
-} from '../../binding-registry.js';
+import { rangeBinding, withRanges } from '../../binding-registry.js';
 import { includedValueNode } from '../../included-values.js';
 import {
 	jsonAggContainerShape,
 	resolveJsonAggColumnReadHandling,
 } from '../../json-agg-read-handling.js';
-import {
-	assertProjectedJsonContainerCanBeAggregated,
-	contextScope,
-	emittedColumnReference,
-	requireEmittedRelationTargetColumn,
-	requireRelationTargetColumn,
-	requireRelationTargetColumns,
-	resolveRelationTarget,
-} from '../../relation-target-projection.js';
+import { contextScope } from '../../relation-target-projection.js';
 import {
 	identifierText,
 	queryLocal,
@@ -70,57 +57,16 @@ function resolveJsonAggProjection(
 		requested !== undefined &&
 		(requested.length > 0 || decision.emptyProjection === true) &&
 		!(requested.length === 1 && requested[0] === '*');
-	const target = resolveRelationTarget(queryLocal(targetTable), ctx);
 	if (hasExplicitProjection) {
 		return requested.map((column) =>
 			column === '*'
 				? queryLocal(column)
-				: (requireRelationTargetColumn(
-						target,
-						queryLocal(column),
-						'selected column',
-						decision.relation,
-					)?.outputKey ??
-					resolveDeclaredIdentifier(
+				: resolveDeclaredIdentifier(
 						ctx.declaredNames,
 						ctx.dbCasing ?? 'preserve',
-						{
-							kind: 'column',
-							table: targetTable,
-							column,
-						},
-					)),
+						{ kind: 'column', table: targetTable, column },
+					),
 		);
-	}
-	if (target.outputs !== undefined) {
-		// Preserve the historical to_jsonb(alias) SQL for a full physical-table
-		// projection.  A reduced CTE must be explicit so PostgreSQL cannot expose
-		// columns the CTE did not produce.
-		const physical = ctx.model?.getTable(targetTable);
-		const physicalKeys = new Set(
-			physical?.columns.map((column) =>
-				resolveDeclaredIdentifier(
-					ctx.declaredNames,
-					ctx.dbCasing ?? 'preserve',
-					{
-						kind: 'column',
-						table: targetTable,
-						column: column.name,
-					},
-				),
-			),
-		);
-		const isFullPhysicalProjection =
-			physical !== undefined &&
-			target.outputs.size === physicalKeys.size &&
-			[...physicalKeys].every((column) => {
-				const descriptor = target.outputs?.get(column);
-				return (
-					descriptor !== undefined && descriptor.source.kind !== 'ambiguous'
-				);
-			});
-		if (!isFullPhysicalProjection)
-			return [...target.outputs.keys()].map(queryLocal);
 	}
 
 	const table = ctx.model?.getTable(targetTable);
@@ -153,34 +99,6 @@ function buildJsonAggColumnValueOverrides(
 		(columns.length === 1 && identifierText(columns[0]!) === '*')
 	)
 		return undefined;
-	const target = resolveRelationTarget(queryLocal(targetTable), ctx);
-	if (target.outputs !== undefined) {
-		const overrides = new Map<string, Node>();
-		for (const columnName of columns) {
-			if (identifierText(columnName) === '*') continue;
-			// `columns` comes from the target projection here, so its keys are
-			// already emitted SQL identifiers rather than logical input names.
-			const emittedColumn = emittedColumnReference(
-				queryLocal(identifierText(columnName)),
-			);
-			const descriptor = requireEmittedRelationTargetColumn(
-				target,
-				emittedColumn,
-				'selected column',
-				undefined,
-			);
-			if (descriptor) {
-				assertProjectedJsonContainerCanBeAggregated(target, descriptor);
-			}
-			if (descriptor && resolveOutputReadHandling(descriptor).kind !== 'none') {
-				overrides.set(
-					identifierText(columnName),
-					typeCast(sqlColumnRef(columnName, queryLocal(innerAlias)), 'text'),
-				);
-			}
-		}
-		return overrides.size > 0 ? overrides : undefined;
-	}
 	const table = ctx.model?.getTable(targetTable);
 	if (!table) return undefined;
 	const overrides = new Map<string, Node>();
@@ -249,29 +167,6 @@ function compileJsonAggRecursive(
 	if (sourceColumn === undefined || targetColumn === undefined)
 		throw new Error('JSON_AGG include requires resolved correlation keys');
 
-	const resolvedTargetColumn = targetColumn;
-	const sourceTarget = resolveRelationTarget(queryLocal(targetTable), ctx);
-	// Preserve the container-conversion refusal before validating correlation
-	// keys: its diagnostic is more specific for a projected JSON output.
-	for (const column of decision.columns ?? []) {
-		if (column === '*') continue;
-		const descriptor = requireRelationTargetColumn(
-			sourceTarget,
-			queryLocal(column),
-			'selected column',
-			relation,
-		);
-		if (descriptor)
-			assertProjectedJsonContainerCanBeAggregated(sourceTarget, descriptor);
-	}
-	// A CTE target owns only its declared projection. Reject a missing join key
-	// before an inner alias can obscure the relation and its available outputs.
-	requireRelationTargetColumns(
-		sourceTarget,
-		toColumnList(resolvedTargetColumn).map(queryLocal),
-		'column reference',
-		relation,
-	);
 	const parentScope = contextScope(ctx);
 	const innerCtx: CompilerContext = {
 		...ctx,
@@ -284,7 +179,7 @@ function compileJsonAggRecursive(
 	};
 	let whereExpr: Node = buildKeyCorrelation(
 		innerAlias,
-		resolvedTargetColumn,
+		targetColumn,
 		parentAlias,
 		sourceColumn,
 		innerCtx,
@@ -328,31 +223,19 @@ function compileJsonAggRecursive(
 	const resolvedOrder = resolveIncludeOrder(decision, targetTable, innerCtx);
 	const limitedOrder = resolvedOrder.entries;
 
-	const resolvedTarget = resolveRelationTarget(
-		queryLocal(targetTable),
-		innerCtx,
-	);
-	const wholeRowOverlay =
-		resolvedTarget.openPhysicalRow === true &&
-		decision.payloadShape !== undefined &&
-		(decision.columns === undefined ||
-			decision.columns.length === 0 ||
-			decision.columns.includes('*'));
 	const shape = jsonAggContainerShape(decision.relationType);
 	const jsonDialect = ctx.compilerDialect?.includeJson;
 	const table = jsonDialect ? ctx.model?.getTable(targetTable) : undefined;
 	// Presence marker allocation compiles a projection without payloads to inspect its labels.
 	const labelsOnly =
 		jsonDialect !== undefined && decision.payloadShape === undefined;
-	let columns = wholeRowOverlay
-		? undefined
-		: labelsOnly
-			? []
-			: decision.payloadShape
-				? decision.payloadShape.columns.map((column) =>
-						queryLocal(column.publicKey),
-					)
-				: resolveJsonAggProjection(decision, targetTable, innerCtx, shape);
+	let columns = labelsOnly
+		? []
+		: decision.payloadShape
+			? decision.payloadShape.columns.map((column) =>
+					queryLocal(column.publicKey),
+				)
+			: resolveJsonAggProjection(decision, targetTable, innerCtx, shape);
 	let columnValueOverrides = decision.payloadShape
 		? new Map(
 				decision.payloadShape.columns.map((column) => {
@@ -407,25 +290,14 @@ function compileJsonAggRecursive(
 		ctx.dbCasing ?? 'preserve',
 		{ kind: 'table', table: targetTable },
 	);
-	if (resolvedTarget.cteName === undefined)
-		assertDeclaredTableNameable(
-			targetTable,
-			declaredTarget,
-			ctx.scope,
-			ctx.bindingNames,
-			ctx.schema !== undefined,
-		);
 	return sqlJsonAggSubquery(
-		resolvedTarget.cteName ?? declaredTarget,
+		declaredTarget,
 		whereExpr,
 		queryLocal(decision.payloadShape?.outputLabel ?? `${relation}_json`),
-		resolvedTarget.cteName === undefined && ctx.schema !== undefined
-			? queryLocal(ctx.schema)
-			: undefined,
+		ctx.schema !== undefined ? queryLocal(ctx.schema) : undefined,
 		{
 			...(jsonDialect && { jsonDialect }),
 			...(childNodes && { childNodes }),
-			...(wholeRowOverlay && { wholeRowOverlay: true }),
 			innerAlias: queryLocal(innerAlias),
 			...(limit !== undefined && { limit }),
 			...(columns && { columns }),
@@ -439,18 +311,11 @@ function compileJsonAggRecursive(
 						(column) => column.name === entry.field,
 					);
 					return {
-						column:
-							requireRelationTargetColumn(
-								resolvedTarget,
-								queryLocal(entry.field),
-								'order key',
-								relation,
-							)?.outputKey ??
-							resolveDeclaredIdentifier(
-								innerCtx.declaredNames,
-								innerCtx.dbCasing ?? 'preserve',
-								{ kind: 'column', table: targetTable, column: entry.field },
-							),
+						column: resolveDeclaredIdentifier(
+							innerCtx.declaredNames,
+							innerCtx.dbCasing ?? 'preserve',
+							{ kind: 'column', table: targetTable, column: entry.field },
+						),
 						...(declaration && { declaration }),
 						direction: entry.direction,
 						nulls: entry.nulls,

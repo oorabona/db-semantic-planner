@@ -570,44 +570,6 @@ function projectedHydrationPlan(
 	return source.hydrationPlan;
 }
 
-function planAfterAdapterHydration(
-	plan: PlanReport | undefined,
-	targets: readonly ResultTarget[] | undefined,
-): PlanReport | undefined {
-	if (plan === undefined || targets === undefined) return plan;
-	const paths = new Set(
-		targets.flatMap((target) =>
-			'range' in target &&
-			target.nestedPublicKey !== undefined &&
-			target.publicPrefix !== undefined
-				? [target.publicPrefix.slice(0, -1)]
-				: [],
-		),
-	);
-	if (paths.size === 0) return plan;
-	const sanitize = (
-		shape: NonNullable<PlanReport['includePayloads']>[number],
-	) => {
-		if (!paths.has(shape.path)) return shape;
-		const { presence: _presence, ...rest } = shape;
-		return { ...rest, columns: [], children: [] };
-	};
-	return {
-		...plan,
-		...(plan.includePayloads && {
-			includePayloads: plan.includePayloads.map(sanitize),
-		}),
-		...(plan.includePayloadsByNodeId && {
-			includePayloadsByNodeId: Object.fromEntries(
-				Object.entries(plan.includePayloadsByNodeId).map(([id, shape]) => [
-					id,
-					sanitize(shape),
-				]),
-			),
-		}),
-	};
-}
-
 /** Private columns behind the public ones: every slot, then every sort column. */
 export function privateCursorWidth(slots: readonly CursorReadSlot[]): number {
 	return (
@@ -774,10 +736,7 @@ export function fromAstProjection<T = unknown>(
 					}),
 		...(options.hydrationPlan !== undefined
 			? {
-					hydrationPlan: planAfterAdapterHydration(
-						options.hydrationPlan,
-						completeRecordedTargets ?? resultTargets,
-					)!,
+					hydrationPlan: options.hydrationPlan,
 				}
 			: {}),
 	});

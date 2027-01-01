@@ -1638,6 +1638,35 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 
 ## What later releases changed
 
+### The next major release
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A `bind` or a `with` in NQL, `orm.withCte()` or `orm.recursive()` that has the name of a table of the schema ([#2012](https://github.com/oorabona/db-semantic-planner/issues/2012), [#1013](https://github.com/oorabona/db-semantic-planner/issues/1013)) | the named query hid the table: a relation that reaches the table, or a later read or write, could use the rows of the query without an error | refused: `A query cannot be named 'employees': it is the name of table 'employees' of the schema. Give the query another name.` | the names after `bind`, `with`, `withCte(` and `recursive(` that are also tables of `schema()` |
+
+Give the query another name and use that name where you want its rows. If the query had the name of the table on purpose,
+to keep only some rows of a related table, write the condition in the relation:
+
+```text
+-- Before
+employees | where active = true | bind employees
+departments | where some(staff, salary > 100) | select id
+
+-- Now
+departments | where some(staff, active = true and salary > 100) | select id
+```
+
+The name that the table has in the database is refused too. Under `dbCasing: 'snake_case'`, a table `staffMembers` refuses
+both `staffMembers` and `staff_members`, and the message for the second names the table: `A query cannot be named
+'staff_members': it is the name of table 'staffMembers' in the database. Give the query another name.` Under `preserve`,
+`staff_members` stays free.
+
+On a typed ORM, `orm.select()` accepts only the tables of the schema. Where the step of a `recursive()` read the CTE by
+the name of a table, write its new name with a cast, `orm.select('chain' as never)`, or join it by name.
+
+A relation that starts from a named query still works: `employees | where active = true | bind active_staff`, then
+`active_staff | select id, department.name`.
+
 ### `@dbsp/adapter-pgsql` 14.1.1
 
 | Change | Before | Now | Find it |

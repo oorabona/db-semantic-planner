@@ -195,7 +195,7 @@ Run the type check again after the last correction: with `declaration: true` or 
 | an aggregate called through a union of method names: `q[fn]('id')`. Message: `This expression is not callable.` | a function that takes `AnyQueryBuilder` and calls each method by its name |
 | a condition kept in a variable, then replaced by another: `let c = eq('id', 1); c = eq('total', 1)` | `let c: WhereIntent = eq('id', 1)` |
 | `columns([...names])` or `groupBy([...names])`, where `names` is one of several lists | `columns(names)`, `groupBy(names)` |
-| `orm.recursive('orders', …)`, when `orders` is a declared table with other columns | another name for the CTE: under this one it hides the table |
+| `orm.recursive('orders', …)`, when `orders` is a declared table with other columns | another name for the CTE: the name of a table is refused |
 | `subquery(t).select('a.id')`, where `t` is one of two tables | one subquery per table |
 | a column of one table on `orm.select(t)`, or in the condition of an update or a delete, where `t` is one of two tables | write the query where `t` is known: `if (t === 'orders') orm.select(t).where(…)` |
 | `count('')` and `count({ field: '' })` | `count()` |

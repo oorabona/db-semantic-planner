@@ -281,11 +281,11 @@ describe('Compiler — lock clause beside a batch (#1225)', () => {
 		);
 	});
 
-	it('keeps a qualified table whose name a CTE also takes', () => {
+	it('locks a qualified table beside a CTE', () => {
 		expect(
 			snake
 				.withSchema('tenant')
-				.withCte('post_items')
+				.withCte('picked')
 				.as(snake.withSchema('tenant').select('users').columns(['id']))
 				.query((q) =>
 					q
@@ -299,7 +299,7 @@ describe('Compiler — lock clause beside a batch (#1225)', () => {
 				)
 				.dump().sql,
 		).toBe(
-			'WITH post_items AS (SELECT users.id FROM tenant.users) SELECT users.* FROM tenant.users JOIN tenant.post_items AS p ON users.id = p.user_id JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS b ON users.id = b.id FOR UPDATE OF users, p',
+			'WITH picked AS (SELECT users.id FROM tenant.users) SELECT users.* FROM tenant.users JOIN tenant.post_items AS p ON users.id = p.user_id JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS b ON users.id = b.id FOR UPDATE OF users, p',
 		);
 	});
 

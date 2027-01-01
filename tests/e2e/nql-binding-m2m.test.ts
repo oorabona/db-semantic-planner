@@ -1,7 +1,23 @@
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { createOrm, manyToMany, nqlRaw, ref, schema } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	exists,
+	manyToMany,
+	nqlRaw,
+	ref,
+	schema,
+} from '@dbsp/core';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
 import {
 	blogExtendedModel,
 	closeTestDb,
@@ -103,7 +119,7 @@ bt
 	});
 });
 
-describe('a binding that has the name of a table, beside another schema', () => {
+describe('a relation read from a query, beside another schema', () => {
 	const OWN = 'nql_binding_own_e2e';
 	const OTHER = 'nql_binding_other_e2e';
 	const id = { type: 'integer', primaryKey: true } as const;
@@ -161,6 +177,10 @@ describe('a binding that has the name of a table, beside another schema', () => 
 				INSERT INTO ${name}.skill_kinds VALUES (1, '${tag} skill 1'), (2, '${tag} skill 2');
 				INSERT INTO ${name}.staff_members VALUES (1, '${tag} 1', NULL), (2, '${tag} 2', 1), (3, '${tag} 3', 2);
 				INSERT INTO ${name}.staff_skills VALUES (1, ${skill});
+				CREATE TABLE ${name}."skillKinds" AS SELECT id, full_name AS "fullName" FROM ${name}.skill_kinds;
+				CREATE TABLE ${name}."staffMembers" AS SELECT id, full_name AS "fullName", boss_id AS "bossId" FROM ${name}.staff_members;
+				CREATE TABLE ${name}."staffSkills" AS SELECT member_id AS "memberId", skill_id AS "skillId" FROM ${name}.staff_skills;
+				CREATE TABLE ${name}."newNotes" (id integer PRIMARY KEY, "fullName" json);
 			`);
 		}
 	});
@@ -171,38 +191,286 @@ describe('a binding that has the name of a table, beside another schema', () => 
 		await dropSchema(OTHER);
 	});
 
-	const rows = (text: string) =>
+	const rows = (text: string, dbCasing: 'snake_case' | 'preserve') =>
+		createOrm({
+			schema: db,
+			adapter: createPgAdapter(pool, { dbCasing }),
+		}).withSchema(OWN).nql`${nqlRaw(text)}`.all();
+
+	// The rows under a free name, and the table whose name the query cannot have.
+	describe.each(['snake_case', 'preserve'] as const)('%s', (dbCasing) => {
+		it.each<
+			[string, string, string, (name: string) => string, readonly unknown[]]
+		>([
+			[
+				'walks the hierarchy of its own schema',
+				'staffMembers',
+				'staff_members',
+				(
+					n,
+				) => `staffMembers | where id < 3 | select id, fullName, bossId | bind ${n}
+${n} | select id, descendant.fullName as below | order by id`,
+				[
+					{ id: 1, below: ['own 2', 'own 3'] },
+					{ id: 2, below: ['own 3'] },
+				],
+			],
+			[
+				'reads the junction rows of its own schema',
+				'staffSkills',
+				'staff_skills',
+				(n) => `staffSkills | select memberId, skillId | bind ${n}
+staffMembers | where id = 1 | select id | bind m
+m | select id, skills.fullName as names`,
+				[{ id: 1, names: ['own skill 1'] }],
+			],
+			[
+				'writes the values of its own schema',
+				'staffMembers',
+				'staff_members',
+				(
+					n,
+				) => `staffMembers | where id < 3 | select id, fullName, bossId | bind ${n}
+${n} | where id = 1 | select id, descendant.fullName as fullName | bind w
+insert into newNotes from w | select id, fullName`,
+				[{ id: 1, fullName: ['own 2', 'own 3'] }],
+			],
+		])('%s', async (_, declared, stored, program, expected) => {
+			await expect(rows(program(declared), dbCasing)).rejects.toThrow(
+				`A query cannot be named '${declared}': it is the name of table '${declared}' of the schema.`,
+			);
+			if (dbCasing === 'snake_case')
+				await expect(rows(program(stored), dbCasing)).rejects.toThrow(
+					`A query cannot be named '${stored}': it is the name of table '${declared}' in the database.`,
+				);
+			await expect(rows(program('picked'), dbCasing)).resolves.toEqual(
+				expected,
+			);
+		});
+	});
+});
+
+describe('a query has a name that no table has', () => {
+	const SCHEMA = 'nql_query_names_e2e';
+	const id = { type: 'integer', primaryKey: true } as const;
+	const text = { type: 'text', nullable: true } as const;
+	const number = { type: 'integer', nullable: true } as const;
+	const db = schema({
+		departments: { id, name: text },
+		employees: {
+			id,
+			name: text,
+			departmentId: ref('departments', { as: 'department', inverse: 'staff' }),
+			bossId: ref('employees', {
+				nullable: true,
+				roles: { parent: 'boss', children: 'reports' },
+			}),
+		},
+		orgUnits: { id, name: text },
+		staffMembers: {
+			id,
+			name: text,
+			unitId: ref('orgUnits', { as: 'unit', inverse: 'staff' }),
+			bossId: ref('staffMembers', {
+				nullable: true,
+				roles: { parent: 'boss', children: 'reports' },
+			}),
+		},
+		staffCopies: { id, name: text, unitId: number, bossId: number },
+		archive: { id },
+	});
+	let pool: pg.Pool;
+
+	beforeAll(async () => {
+		pool = await getTestPool();
+	});
+	beforeEach(async () => {
+		await dropSchema(SCHEMA);
+		await createSchema(SCHEMA);
+		const people = `VALUES (1, 'a', 1, NULL), (2, 'b', 2, 1), (3, 'c', 1, 2)`;
+		await pool.query(`SET search_path = ${SCHEMA};
+			CREATE TABLE departments (id integer PRIMARY KEY, name text);
+			CREATE TABLE employees (id integer PRIMARY KEY, name text, department_id integer, boss_id integer);
+			CREATE TABLE org_units (id integer PRIMARY KEY, name text);
+			CREATE TABLE staff_members (id integer PRIMARY KEY, name text, unit_id integer, boss_id integer);
+			CREATE TABLE staff_copies (id integer PRIMARY KEY, name text, unit_id integer, boss_id integer);
+			CREATE TABLE archive (id integer PRIMARY KEY);
+			INSERT INTO departments VALUES (1, 'Sales'), (2, 'HR');
+			INSERT INTO org_units VALUES (1, 'Sales'), (2, 'HR');
+			INSERT INTO employees ${people};
+			INSERT INTO staff_members ${people};
+			RESET search_path`);
+	});
+	afterAll(async () => {
+		await dropSchema(SCHEMA);
+	});
+
+	const orm = () =>
 		createOrm({
 			schema: db,
 			adapter: createPgAdapter(pool, { dbCasing: 'snake_case' }),
-		}).withSchema(OWN).nql`${nqlRaw(text)}`.all();
-	const members =
-		'staffMembers | where id < 3 | select id, fullName, bossId | bind staffMembers\n';
-	const skills =
-		'staffSkills | select memberId, skillId | bind staffSkills\nstaffMembers | where id = 1 | select id | bind m\n';
+		}).withSchema(SCHEMA);
+	const run = (program: string) => orm().nql`${nqlRaw(program)}`.all();
+	const taken = (name: string, table = name) =>
+		`A query cannot be named '${name}': it is the name of table '${table}' ${name === table ? 'of the schema' : 'in the database'}. Give the query another name.`;
 
-	it('walks the hierarchy of its own schema', async () => {
-		await expect(
-			rows(
-				`${members}staffMembers | select id, descendant.fullName as below | order by id`,
-			),
-		).resolves.toEqual([
-			{ id: 1, below: ['own 2', 'own 3'] },
-			{ id: 2, below: ['own 3'] },
-		]);
+	// The rows under a free name, and the table whose name the query cannot have.
+	it.each<
+		[string, string, string, (name: string) => string, readonly unknown[]]
+	>([
+		[
+			'#2012: a relation after a write reads the table',
+			'employees',
+			'employees',
+			(n) => `employees | select id, departmentId | bind ${n}
+update employees set departmentId = 2 where id = 1 | select id | bind changed
+departments | where some(staff, id = 1) | select id`,
+			[{ id: 2 }],
+		],
+		[
+			'#2068: a relation beside returned rows reads the table',
+			'employees',
+			'employees',
+			(
+				n,
+			) => `update employees set name = 'z' where id = 1 | select id, name, departmentId | bind ${n}
+departments | where some(staff, id = 2) or id in (${n} | select departmentId) | select id | order by id`,
+			[{ id: 1 }, { id: 2 }],
+		],
+		[
+			'#2068: an insert from a relation reads the table',
+			'employees',
+			'employees',
+			(
+				n,
+			) => `update employees set name = 'z' where id = 1 | select id, name, departmentId | bind ${n}
+departments | where some(staff, id = 2) | select id | bind source
+insert into archive from source | select id`,
+			[{ id: 2 }],
+		],
+		[
+			'#2201: a hierarchy read from a query reads the table',
+			'employees',
+			'employees',
+			(n) => `employees | where id < 3 | select id, name, bossId | bind ${n}
+${n} | select id, descendant.name as below | order by id`,
+			[
+				{ id: 1, below: ['b', 'c'] },
+				{ id: 2, below: ['c'] },
+			],
+		],
+		[
+			'#2201: a hierarchy reads the table, whatever the casing',
+			'staffMembers',
+			'staff_members',
+			(n) => `staffMembers | where id < 3 | select id, name, bossId | bind ${n}
+${n} | select id, descendant.name as below | order by id`,
+			[
+				{ id: 1, below: ['b', 'c'] },
+				{ id: 2, below: ['c'] },
+			],
+		],
+		[
+			'#2301: a last label does not repeat the page',
+			'employees',
+			'employees',
+			(n) => `employees | select id | bind unused
+employees | select id | order by id | limit 2 | offset 1 | bind ${n}`,
+			[{ id: 2 }, { id: 3 }],
+		],
+		[
+			'#2316: a declared relation reads its own table',
+			'departments',
+			'departments',
+			(n) => `departments | where id = 2 | select id, name | bind ${n}
+employees | where id = 1 | select id, departmentId | bind picked
+picked | select id, department.name`,
+			[{ id: 1, 'department.name': 'Sales' }],
+		],
+		[
+			'a relation quantifier reads the table',
+			'staffMembers',
+			'staff_members',
+			(n) => `staffMembers | where id = 2 | select id, unitId | bind ${n}
+orgUnits | where some(staff, id > 0) or id in (${n} | where id = 99 | select unitId) | select id | order by id`,
+			[{ id: 1 }, { id: 2 }],
+		],
+		[
+			'an include reads the table',
+			'staffMembers',
+			'staff_members',
+			(n) => `staffMembers | where id = 2 | select id, unitId | bind ${n}
+orgUnits | select id, staff.id | order by id`,
+			[
+				{ id: 1, staff: [{ id: 1 }, { id: 3 }] },
+				{ id: 2, staff: [{ id: 2 }] },
+			],
+		],
+		[
+			'a with query leaves the table alone',
+			'staffMembers',
+			'staff_members',
+			(n) =>
+				`with ${n} as (staffMembers | where id = 2 | select id, unitId) orgUnits | where some(staff, id > 0) | select id | order by id`,
+			[{ id: 1 }, { id: 2 }],
+		],
+		[
+			'an insert from the query inserts its rows',
+			'staffMembers',
+			'staff_members',
+			(
+				n,
+			) => `staffMembers | where id = 2 | select id, name, unitId, bossId | bind ${n}
+insert into staffCopies from ${n} | select id`,
+			[{ id: 2 }],
+		],
+	])('%s', async (_, declared, stored, program, rows) => {
+		for (const [name, message] of [
+			[declared, taken(declared)],
+			[stored, taken(stored, declared)],
+		] as const) {
+			const sent = vi.spyOn(pool, 'query');
+			const connected = vi.spyOn(pool, 'connect');
+			try {
+				await expect(run(program(name))).rejects.toThrow(message);
+				expect(sent).not.toHaveBeenCalled();
+				expect(connected).not.toHaveBeenCalled();
+			} finally {
+				sent.mockRestore();
+				connected.mockRestore();
+			}
+		}
+		expect(await run(program('picked_rows'))).toEqual(rows);
 	});
 
-	it('reads the junction rows of its own schema', async () => {
-		await expect(
-			rows(`${skills}m | select id, skills.fullName as names`),
-		).resolves.toEqual([{ id: 1, names: ['own skill 1'] }]);
-	});
-
-	it('writes the values of its own schema', async () => {
-		await expect(
-			rows(
-				`${members}staffMembers | where id = 1 | select id, descendant.fullName as fullName | bind w\ninsert into newNotes from w | select id, fullName`,
-			),
-		).resolves.toEqual([{ id: 1, fullName: ['own 2', 'own 3'] }]);
+	it('refuses the stored name in the fluent queries, and reads the table under another (#1013)', async () => {
+		const db = orm();
+		for (const [name, message] of [
+			['staffMembers', taken('staffMembers')],
+			['staff_members', taken('staff_members', 'staffMembers')],
+		] as const) {
+			expect(() =>
+				db
+					.recursive(name, {
+						base: db.select('staffMembers').columns(['id']),
+						step: db.select(name as never),
+					})
+					.dump(),
+			).toThrow(message);
+			expect(() =>
+				db
+					.withCte(name)
+					.as(db.select('staffMembers').columns(['id']))
+					.query((cte) => cte.select(name))
+					.dump(),
+			).toThrow(message);
+		}
+		expect(
+			await db
+				.withCte('picked')
+				.as(db.select('staffMembers').columns(['id']).where(eq('id', 2)))
+				.query((cte) => cte.select('orgUnits').where(exists('staff')))
+				.all(),
+		).toHaveLength(2);
 	});
 });

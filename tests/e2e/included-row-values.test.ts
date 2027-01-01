@@ -526,7 +526,7 @@ describe('included rows by entry point', () => {
 		]);
 	});
 
-	it('reads the aggregates of an included named query', async () => {
+	it('reads the aggregates of a grouped table', async () => {
 		const orm = ormOn(await getTestPool());
 		const totals = {
 			id: 2,
@@ -538,28 +538,6 @@ describe('included rows by entry point', () => {
 		expect(
 			await orm.nql`sales | where shopId = 1 | group by shopId | select max(id) as id, shopId, sum(amount) as total, max(at) as latest, count(*) as n`.all(),
 		).toEqual([totals]);
-		expect(
-			await orm.nql`sales | group by shopId | select max(id) as id, shopId, sum(amount) as total, max(at) as latest, count(*) as n | bind sales
-shops | where id = 1 | select id, sales.*`.all(),
-		).toEqual([{ id: 1, sales: [totals] }]);
-	});
-
-	it('leaves an undeclared column of an open named query as its JSON value', async () => {
-		const orm = ormOn(await getTestPool());
-		expect(
-			await orm.nql`sales | where id = 1 | bind sales
-shops | where id = 1 | select id, sales.*`.all(),
-		).toEqual([{ id: 1, sales: [{ ...sales[0], extra: '2026-05-06' }] }]);
-		expect(
-			await orm.nql`sales | where id = 1 | select *, at as moved | bind sales
-shops | where id = 1 | select id, sales.moved, sales.at`.all(),
-		).toEqual([{ id: 1, sales: [{ moved: sales[0]?.at, at: sales[0]?.at }] }]);
-		expect(
-			await orm.nql`shops | bind shops
-sales | where id = 1 | select id, shop.*`.all(),
-		).toEqual([
-			{ id: 1, shop: { id: 1, opened: new Date(2026, 0, 2), ...ARRAY_VALUES } },
-		]);
 	});
 });
 

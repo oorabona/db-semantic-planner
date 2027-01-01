@@ -1257,6 +1257,42 @@ describe('Semantic Planner', () => {
 		});
 
 		describe('planRecursive', () => {
+			it.each(['categories', 'archive'])(
+				'refuses the name of table %s (#1013)',
+				(cteName) => {
+					const { model } = schema({
+						categories: {
+							id: { type: 'integer', primaryKey: true },
+							parentId: 'integer',
+						},
+						archive: { id: 'integer' },
+					});
+					expect(() =>
+						planRecursive(
+							{
+								type: 'recursive',
+								cteName,
+								start: {
+									from: 'categories',
+									nodeIdExpr: { kind: 'column', name: 'id' },
+								},
+								traversal: {
+									kind: 'adjacency',
+									nodeTable: 'categories',
+									nodeId: 'id',
+									parentId: 'parentId',
+									direction: 'descendants',
+								},
+								maxDepth: 2,
+							},
+							model,
+						),
+					).toThrow(
+						`Invalid recursive: A query cannot be named '${cteName}': it is the name of table '${cteName}' of the schema. Give the query another name.`,
+					);
+				},
+			);
+
 			it('should create recursive-cte decision for adjacency traversal', () => {
 				const intent: RecursiveIntent = {
 					type: 'recursive',

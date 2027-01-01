@@ -718,7 +718,7 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 		);
 	});
 
-	it('gives a table its row type, a CTE unknown, and a shadowed or dynamic name unknown', () => {
+	it('gives a table its row type, a CTE unknown, and a dynamic name unknown', () => {
 		orm
 			.withCte('raw')
 			.as(orm.select('posts').columns(['id']))
@@ -735,15 +735,6 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 			.query((db) => {
 				expectTypeOf(builderTypes(db.select('users'))).toEqualTypeOf<
 					BuilderTypes<typeof usersRow>
-				>();
-				return db.select('users');
-			});
-		orm
-			.withCte('users')
-			.fromUnnest({ id: [1] }, { id: 'int4' })
-			.query((db) => {
-				expectTypeOf(builderTypes(db.select('users'))).toEqualTypeOf<
-					[unknown, unknown, unknown]
 				>();
 				return db.select('users');
 			});

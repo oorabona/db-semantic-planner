@@ -196,7 +196,8 @@ export class ResultHydrator<TResult = unknown> {
 		if (startIds.length === 0) return;
 
 		// Build RecursiveIntent
-		const cteName = `_recursive_${relation}_${direction}`;
+		let cteName = `_recursive_${relation}_${direction}`;
+		while (this.model.getTable(cteName) !== undefined) cteName = `_${cteName}`;
 		const recursiveIntent = this.buildRecursiveIntent(
 			cteName,
 			relationMeta,

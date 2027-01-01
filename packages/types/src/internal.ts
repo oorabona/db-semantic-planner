@@ -117,6 +117,12 @@ export type NqlProgramStatements = {
 	readonly bindingDependencies: readonly string[];
 };
 
+/**
+ * The names that an NQL program gives to its queries, on its compiled result.
+ * The result has no other trace of a name whose query it does not keep.
+ */
+export const NQL_QUERY_NAMES = Symbol.for('dbsp:brand:nql-query-names:v1');
+
 /** Private request and result evidence for a consumed NQL runtime binding. */
 export const NQL_BINDING_PRODUCER = Symbol.for(
 	'dbsp:brand:nql-binding-producer:v1',
@@ -616,6 +622,7 @@ export {
 export {
 	type ColumnSource,
 	escapeDiagnosticText,
+	tableNameTakenMessage,
 	unknownColumnMessage,
 } from './diagnostic-text.js';
 // Re-export all public types for convenience

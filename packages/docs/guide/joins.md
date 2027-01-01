@@ -471,19 +471,14 @@ Compilation follows [Authored intent and execution authority](./observability.md
 
 ## Names under a CTE or binding
 
-A name reads the visible CTE or binding of that name, whether you wrote it (`subquery('users')`,
-`orm.select('users')`, `.join('users', …)`) or the planner reached it through a relation (`include('author')`,
-`exists('author')`, a path such as `author.name`), with or without a schema. A read of the CTE takes no model-table
-default filter, and its columns are the CTE's: a column the CTE does not project is refused.
+A CTE or a binding cannot have the name of a table of the schema: compilation refuses it. So a name that you write (`subquery('recent')`,
+`.join('recent', …)`) reads either the CTE or the table, never one in place of the other, and a relation
+(`include('author')`, `exists('author')`, a path such as `author.name`) always reads its table. A read of the CTE takes
+no model-table default filter, and its columns are the CTE's: a column the CTE does not project is refused.
 
 - A join alias is not a source. `JOIN lookup AS users` does not change what `subquery('users')` reads.
-- A recursive include (`recursive: true`) of such a target is refused.
-- A table whose physical name equals a visible CTE or binding name (for example `userProfiles` under
-  `dbCasing: 'snake_case'` and a CTE `user_profiles`) can be read only with a schema, in a subquery `FROM`, a join, or
-  an include: the table is then emitted as `<schema>.<table>`. Without a schema the query is
-  refused, because no SQL can name the table there. The same holds, inside the base of a `recursive()` CTE, for a
-  table whose physical name is that CTE's name.
-  As the root of a query or of a scalar projection it is refused with or without a schema.
+- The name that the table has in the database counts too. Under `dbCasing: 'snake_case'`, a table `userProfiles` is
+  stored as `user_profiles`, and a CTE or a binding cannot have either name.
 
 ## Names in columns, sorts and groups
 

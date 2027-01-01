@@ -1,5 +1,5 @@
 import { NotYetSupportedError, RangeAllocator } from '@dbsp/types';
-import { inheritValueMarks } from '@dbsp/types/internal';
+import { inheritValueMarks, tableNameTakenMessage } from '@dbsp/types/internal';
 import { copyDefaultFilters, getDefaultFilter } from './default-filter-map.js';
 import {
 	CALLBACK_SCOPE,
@@ -599,6 +599,11 @@ export function planRecursive(
 	options: RecursivePlanOptions = {},
 ): RecursivePlanReport {
 	assertRecursiveEmitNotSet(intent);
+	if (model.getTable(intent.cteName) !== undefined)
+		throw new InvalidOperationError(
+			'recursive',
+			tableNameTakenMessage(intent.cteName, intent.cteName),
+		);
 	const nodeTable =
 		intent.traversal.kind === 'custom'
 			? intent.start.from
@@ -887,7 +892,7 @@ function optimizeInToExists(
 	sourceTable: string,
 	model: ModelIR,
 	// A visible query-local source (an NQL binding, a CTE or a batch) carries none
-	// of the model's nullability guarantees, even when it is named like a model table.
+	// of the model's nullability guarantees.
 	classifySource: ((name: string) => ResolvedRange['source']) | undefined,
 	// negated tracks whether this node is under an odd number of NOT wrappers.
 	// It is used ONLY for the NULL-safety guard — it never determines the rewrite
