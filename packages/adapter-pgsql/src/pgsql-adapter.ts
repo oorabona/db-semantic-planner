@@ -10564,14 +10564,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/**
 	 * DDL helpers are invoked by core with declared logical names.  Keep the
 	 * model-to-physical boundary here: core deliberately does not know about the
-	 * PostgreSQL physical model.  Direct adapter calls without a configured model
-	 * remain catalog-level operations and therefore keep their supplied names.
+	 * PostgreSQL physical model.  A configured model resolves the names; without one,
+	 * the model of the ORM, which core passes, does.  Direct adapter calls without
+	 * either remain catalog-level operations and therefore keep their supplied
+	 * names.
 	 */
-	private helperDeclaredNames(schema?: string) {
-		if (this.model === undefined) return undefined;
+	private helperDeclaredNames(schema?: string, callModel?: ModelIR) {
+		const model = this.model ?? callModel;
+		if (model === undefined) return undefined;
 		return createDeclaredNameResolver(
 			getCachedPgPhysicalModel(
-				this.model,
+				model,
 				schema ?? this.schemaName ?? 'public',
 				this._dbCasing,
 			),
@@ -10660,8 +10663,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 	}
 
-	private helperTableName(table: string, schema?: string): string {
-		const names = this.helperDeclaredNames(schema);
+	private helperTableName(
+		table: string,
+		schema?: string,
+		model?: ModelIR,
+	): string {
+		const names = this.helperDeclaredNames(schema, model);
 		if (names === undefined) return table;
 		const physical = names.table(table);
 		if (physical === undefined) {
@@ -10676,11 +10683,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		table: string,
 		column: string,
 		schema?: string,
+		model?: ModelIR,
 	): string {
-		const names = this.helperDeclaredNames(schema);
+		const names = this.helperDeclaredNames(schema, model);
 		if (names === undefined) return column;
 		const physical = names.column(table, column);
 		if (physical === undefined) {
+			// The adapter has no model of its own: a column that the ORM does not
+			// declare is a database name, as in a direct call.
+			if (this.model === undefined) return column;
 			throw new Error(
 				unknownColumnMessage({ kind: 'table', name: table }, column),
 			);
@@ -10698,9 +10709,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		table: string,
 		schema?: string,
 		options?: { namePattern?: string },
+		model?: ModelIR,
 	): Promise<IndexInfo[]> {
 		this.requireConnection('listIndexes');
-		const physicalTable = this.helperTableName(table, schema);
+		const physicalTable = this.helperTableName(table, schema, model);
 		const params: unknown[] = [
 			physicalTable,
 			this.explicitSchema(schema) ?? null,
@@ -10743,11 +10755,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		name: string,
 		schema: string | undefined,
 		table: string | undefined,
+		model: ModelIR | undefined,
 	): {
 		readonly exact: string;
 		readonly declared?: { readonly name: string; readonly table: string };
 	} {
-		const names = this.helperDeclaredNames(schema);
+		const names = this.helperDeclaredNames(schema, model);
 		if (table === undefined) {
 			const declared = names?.uniqueIndex(name);
 			if (declared !== undefined) return { exact: name, declared };
@@ -10758,7 +10771,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					exact: name,
 					declared: {
 						name: declared,
-						table: this.helperTableName(table, schema),
+						table: this.helperTableName(table, schema, model),
 					},
 				};
 		}
@@ -10777,10 +10790,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		name: string,
 		table: string,
 		schema?: string,
+		model?: ModelIR,
 	): Promise<boolean> {
 		this.requireConnection('indexExists');
-		const { exact, declared } = this.indexNameCandidates(name, schema, table);
-		const physicalTable = this.helperTableName(table, schema);
+		const { exact, declared } = this.indexNameCandidates(
+			name,
+			schema,
+			table,
+			model,
+		);
+		const physicalTable = this.helperTableName(table, schema, model);
 		const result = await this.executeQueryProtectingOpenTransaction<{
 			exists: boolean;
 		}>(
@@ -10804,10 +10823,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		schemaName: string,
 		options?: DropIndexOptions,
 		table?: string,
+		model?: ModelIR,
 	): Promise<void> {
 		this.requireConnection('dropIndex');
 		const physicalTable =
-			table === undefined ? undefined : this.helperTableName(table, schemaName);
+			table === undefined
+				? undefined
+				: this.helperTableName(table, schemaName, model);
 		// pg_temp is the session's alias of a schema with another name.
 		const inSchema =
 			"CASE WHEN $1::pg_catalog.text = 'pg_temp' THEN n.oid = pg_catalog.pg_my_temp_schema() ELSE n.nspname = $1::pg_catalog.text END";
@@ -10854,6 +10876,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			target,
 			schemaName,
 			table,
+			model,
 		);
 		const { rows } = await readIndexes(
 			`${inSchema} AND i.relname = ANY ($2::pg_catalog.text[])`,
@@ -10905,10 +10928,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * @param table - Table name
 	 * @param schema - Schema name (defaults to the search_path-resolved schema)
 	 */
-	async storageSize(table: string, schema?: string): Promise<number> {
+	async storageSize(
+		table: string,
+		schema?: string,
+		model?: ModelIR,
+	): Promise<number> {
 		this.requireConnection('storageSize');
 		const schemaName = this.explicitSchema(schema);
-		const physicalTable = this.helperTableName(table, schema);
+		const physicalTable = this.helperTableName(table, schema, model);
 		// Double any embedded double-quotes to prevent injection.
 		const quotedTable = `"${physicalTable.replace(/"/g, '""')}"`;
 		const identifier =
@@ -10931,9 +10958,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		table: string,
 		schemaName: string,
 		options?: TruncateOptions,
+		model?: ModelIR,
 	): string {
 		return generateTruncateSQL(
-			this.helperTableName(table, schemaName),
+			this.helperTableName(table, schemaName, model),
 			schemaName ?? this.schemaName,
 			options,
 		);
@@ -10947,9 +10975,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		table: string,
 		schemaName: string,
 		options?: VacuumOptions,
+		model?: ModelIR,
 	): string {
 		return generateVacuumSQL(
-			this.helperTableName(table, schemaName),
+			this.helperTableName(table, schemaName, model),
 			schemaName ?? this.schemaName,
 			options,
 		);
@@ -10964,11 +10993,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		schemaName: string,
 		column: string,
 		options: AlterColumnOptions,
+		model?: ModelIR,
 	): string {
 		return generateAlterColumnSQL(
-			this.helperTableName(table, schemaName),
+			this.helperTableName(table, schemaName, model),
 			schemaName ?? this.schemaName,
-			this.helperColumnName(table, column, schemaName),
+			this.helperColumnName(table, column, schemaName, model),
 			options,
 		);
 	}
@@ -10982,6 +11012,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		schemaName: string,
 		input: CreateIndexOptions,
 		purpose?: 'execute',
+		model?: ModelIR,
 	): string {
 		const options = normalizeCreateIndexOptions(input);
 		if (purpose === 'execute' && options.concurrently && this.inTransaction) {
@@ -10990,7 +11021,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				'CREATE INDEX CONCURRENTLY cannot run inside a transaction block',
 			);
 		}
-		const names = this.helperDeclaredNames(schemaName);
+		const names = this.helperDeclaredNames(schemaName, model);
 		const physicalOptions =
 			names === undefined
 				? { ...options, name: identifierText(catalogName(options.name)) }
@@ -11001,25 +11032,25 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							identifierText(catalogName(options.name)),
 						columns: options.columns.map((column) =>
 							typeof column === 'string'
-								? this.helperColumnName(table, column, schemaName)
+								? this.helperColumnName(table, column, schemaName, model)
 								: column,
 						),
 						...(options.include !== undefined && {
 							include: options.include.map((column) =>
-								this.helperColumnName(table, column, schemaName),
+								this.helperColumnName(table, column, schemaName, model),
 							),
 						}),
 						...(options.opclass !== undefined && {
 							opclass: Object.fromEntries(
 								Object.entries(options.opclass).map(([column, opclass]) => [
-									this.helperColumnName(table, column, schemaName),
+									this.helperColumnName(table, column, schemaName, model),
 									opclass,
 								]),
 							),
 						}),
 					};
 		return generateCreateIndexSQL(
-			this.helperTableName(table, schemaName),
+			this.helperTableName(table, schemaName, model),
 			schemaName ?? this.schemaName,
 			physicalOptions,
 			{
