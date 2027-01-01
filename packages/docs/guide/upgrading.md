@@ -1708,6 +1708,15 @@ ledger. The `changes` of the refusal name the columns and the keys. A refused ad
 and run the check again until no refusal is left. Without `SELECT` on the whole table, write a default that is an
 expression as the refusal shows it (`abs(1)`, not `ABS(1)`).
 
+### `@dbsp/adapter-pgsql` 15.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A column of a to-many relation or of a hierarchy selected after a `bind` in NQL, which is a list ([#2145](https://github.com/oorabona/db-semantic-planner/pull/2145)) | the values of the JSON that PostgreSQL sends: `9007199254740992` for the `bigint` 9007199254740993, `0.1` for the `decimal` 0.10, a string for a date or a `bytea`, the string `'NaN'` | the values that a direct select of the column returns: `9007199254740993n`, `'0.10'`, a `Date`, a `Buffer`, `NaN` | NQL programs with `bind` and a selected `relation.column`; `JSON.stringify()` of their rows, which refuses a `bigint`; the type given to `orm.nql<T>`, which the compiler cannot check |
+| The same list of a `bigint` column declared `js: 'number'`, when a value does not fit in a number | rounded, without an error | refused, as a direct select of the column does | columns declared `js: 'number'` in such a list |
+
+[Lists after a `bind`](./includes.md#lists-after-a-bind) says which lists keep their JSON values.
+
 ### `@dbsp/adapter-pgsql` 14.2.2
 
 | Change | Before | Now | Find it |

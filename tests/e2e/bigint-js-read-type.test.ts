@@ -4901,14 +4901,14 @@ articles | select title, author.missing`.all(),
 		await expect(namedCount.all()).resolves.toEqual([{ count: 1n }]);
 	});
 
-	it('returns a relayed json_agg cell read as a relation column as an array', async () => {
+	it('reads a relayed list through a relation column as its declared column', async () => {
 		const { orm } = await local();
 		expect(
 			await orm.nql`users | select id | bind u
 u | select id, authored.amount as amount | bind users
 posts | select id, authorId | bind b
 b | select author.amount as seen`.all(),
-		).toEqual([{ seen: [39, 42] }, { seen: [39, 42] }]);
+		).toEqual([{ seen: [39n, 42n] }, { seen: [39n, 42n] }]);
 	});
 
 	it('converts a relation column read through a binding root (#1237)', async () => {

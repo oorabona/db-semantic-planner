@@ -47,8 +47,13 @@ const WORKSPACE_FORMS = new Set(['workspace:*', 'workspace:^']);
  * A future legitimate comparator or prerelease is a deliberate guard edit:
  * widening to general npm ranges would need semver parsing and would change the
  * published-range policy, not merely recognise another spelling.
+ *
+ * `X.Y.Z-r.N` is the name of every stable `@duckdb/node-api` release: release N
+ * of the client for DuckDB X.Y.Z. It is accepted for that package alone, and as an
+ * exact version only: a range over it would follow npm's rules for prereleases.
  */
-function isAllowedCatalogSpecifier(specifier) {
+function isAllowedCatalogSpecifier(name, specifier) {
+	if (name === '@duckdb/node-api') return /^\d+\.\d+\.\d+-r\.\d+$/.test(specifier);
 	return /^(?:[~^]?\d+\.\d+\.\d+)$/.test(specifier);
 }
 
@@ -151,7 +156,7 @@ if (workspace.catalog !== undefined && (workspace.catalog === null || typeof wor
 	fail('pnpm-workspace.yaml catalog is not a map');
 }
 for (const [name, specifier] of Object.entries(workspace.catalog ?? {})) {
-	if (typeof specifier !== 'string' || !isAllowedCatalogSpecifier(specifier)) {
+	if (typeof specifier !== 'string' || !isAllowedCatalogSpecifier(name, specifier)) {
 		fail(`pnpm-workspace.yaml catalog entry ${name} has disallowed specifier ${String(specifier)}. Catalog entries must use the release policy's closed range grammar.`);
 	}
 }
@@ -194,7 +199,7 @@ if (catalogNames.some((name) => name !== 'default')) {
 	);
 }
 for (const [name, entry] of Object.entries(lock?.catalogs?.default ?? {})) {
-	if (typeof entry?.specifier !== 'string' || !isAllowedCatalogSpecifier(entry.specifier)) {
+	if (typeof entry?.specifier !== 'string' || !isAllowedCatalogSpecifier(name, entry.specifier)) {
 		fail(
 			`catalog entry ${name} has disallowed specifier ${String(entry?.specifier)}. Catalog entries must use the release policy's closed range grammar.`,
 		);
