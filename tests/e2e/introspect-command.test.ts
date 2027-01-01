@@ -7636,7 +7636,7 @@ saved | select moods`.all(),
 				`- Create the object in ${name('hr2')} if the schema does not declare it, and write the SQL text or the dbType for ${name('hr2')}.`,
 				"- For nextval of a text, point the default at the sequence of the copy: { sequence: '<name>' }.",
 				'- For what a declaration cannot say with a schema, such as an operator class, remove the index and create it yourself.',
-				`- To keep the link to ${name('hr')}, change nothing in the item.`,
+				`- To keep the link to ${name('hr')}, write the schema of each object listed above where its SQL leaves it out, and change nothing else in the item.`,
 			].join('\n');
 			for (const args of [
 				['plan', file, '--db', url(), '--schema', evil('hr2')],

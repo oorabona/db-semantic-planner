@@ -152,6 +152,8 @@ function isInModel(model: ModelIR, use: SchemaUse): boolean {
 		table?.columns.find((candidate) => candidate.name === name);
 	if ('default' in use) return column(use.default)?.default !== undefined;
 	if ('type' in use) return column(use.type)?.originalDbType !== undefined;
+	if ('policy' in use)
+		return table?.policies?.some(({ name }) => name === use.policy) === true;
 	return 'check' in use
 		? table?.checkConstraints?.some(({ name }) => name === use.check) === true
 		: table?.indexes.some(({ name }) => name === use.index) === true;
@@ -165,7 +167,9 @@ function itemOf(use: SchemaUse): string {
 				? ['type of column', use.type]
 				: 'check' in use
 					? ['CHECK constraint', use.check]
-					: ['index', use.index];
+					: 'policy' in use
+						? ['policy', use.policy]
+						: ['index', use.index];
 	return escapeDiagnosticText(
 		`${kind} ${JSON.stringify(name)} of table ${JSON.stringify(use.table)}`,
 	);
@@ -191,7 +195,12 @@ export class PgSchemaBindingError extends Error {
 				`- Create the object in ${target} if the schema does not declare it, and write the SQL text or the dbType for ${target}.`,
 				`- For nextval of a text, point the default at the sequence of the copy: { sequence: '<name>' }.`,
 				`- For what a declaration cannot say with a schema, such as an operator class, remove the index and create it yourself.`,
-				`- To keep the link to ${source}, change nothing in the item.`,
+				...(uses.some((use) => 'policy' in use)
+					? [
+							`- For a policy, write its SQL for ${target}, or remove it from the model and create it yourself.`,
+						]
+					: []),
+				`- To keep the link to ${source}, write the schema of each object listed above where its SQL leaves it out, and change nothing else in the item.`,
 			].join('\n'),
 		);
 		this.name = 'PgSchemaBindingError';

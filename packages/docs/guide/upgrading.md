@@ -1638,6 +1638,16 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 
 ## What later releases changed
 
+### `@dbsp/adapter-pgsql` 14.2.2
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A model read from one schema and created in another, with a row-level security policy that calls a function or reads another table of the first schema, also one shared on purpose | the policy was created with its link to the first schema | refused with `PgSchemaBindingError`, as for a CHECK constraint; the message names the policy and the object, and [the guide](./schema.md#names-in-an-introspected-schema) says what to do | `introspect()` or `getSchemaFromDb()`, then another `schema` |
+| The same, when the first schema is in the `search_path` of the connection that reads the model | the policy could be created with the name of that object without its schema, which the `search_path` of the creation then decided | refused in the same way | `search_path` in the role, the database or the connection string |
+| The same, with a policy that queries its own table | the policy was created with the table of the first schema | refused in the same way | a policy with a subquery on its own table |
+| The same, with a policy that compares an enum column, or a `varchar` column whose collation is in the first schema | PostgreSQL refused the enum comparison; the other policy was created | refused in the same way | enum columns, and columns with a `COLLATE` of their own schema |
+| The type `SchemaUse` | four kinds of item | a fifth one, `{ policy }` | code that reads `boundTo.uses` |
+
 ### `@dbsp/adapter-pgsql` 14.1.1
 
 | Change | Before | Now | Find it |

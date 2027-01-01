@@ -967,6 +967,244 @@ export default db;
 	});
 });
 
+describe('policies of a model that was read from another schema', () => {
+	const source = `policy_source_${suffix}`;
+	const target = `policy_target_${suffix}`;
+	beforeEach(async () => {
+		await createSchema(source);
+		await createSchema(target);
+		await executeDdl([
+			`CREATE TABLE ${source}.teams (member text NOT NULL)`,
+			`CREATE TABLE ${source}.employees (id integer NOT NULL, name text NOT NULL)`,
+			`CREATE FUNCTION ${source}.known(name text) RETURNS boolean LANGUAGE sql AS 'SELECT true'`,
+			`CREATE COLLATION ${source}.plain FROM "C"`,
+		]);
+	});
+	afterEach(async () => {
+		await dropSchema(target);
+		await dropSchema(source);
+	});
+
+	const physical = (model: ModelIR, schemaName: string) =>
+		createPgPhysicalModel({ mode: 'physical', model, schema: schemaName });
+
+	it.each([
+		[
+			'USING reads another table',
+			`USING (EXISTS (SELECT 1 FROM ${source}.teams WHERE member = name))`,
+			`table ${source}.teams`,
+		],
+		[
+			'WITH CHECK calls a function',
+			`FOR INSERT WITH CHECK (${source}.known(name))`,
+			`function ${source}.known(text)`,
+		],
+		[
+			'WITH CHECK counts the rows of its own table',
+			`FOR INSERT WITH CHECK ((SELECT count(*) FROM ${source}.employees) < 5)`,
+			`table ${source}.employees`,
+		],
+		[
+			'WITH CHECK compares the row with the rows of its own table',
+			`FOR INSERT WITH CHECK (NOT EXISTS (SELECT 1 FROM ${source}.employees other WHERE other.name = employees.name))`,
+			`table ${source}.employees`,
+		],
+		[
+			'USING names its own table',
+			`USING (pg_catalog.has_table_privilege('${source}.employees'::regclass, 'INSERT'))`,
+			`table ${source}.employees`,
+		],
+		[
+			'USING names a collation',
+			`USING (name COLLATE ${source}.plain < 'm')`,
+			`collation ${source}.plain`,
+		],
+	])('refuses another schema when %s', async (_case, clause, object) => {
+		await executeDdl([
+			`CREATE POLICY "readTeam" ON ${source}.employees ${clause}`,
+		]);
+		const adapter = createPgAdapter(await getTestPool());
+		const read = await adapter.introspect({ schema: source });
+		const { model, extras } = await getSchemaFromDb(adapter, {
+			schema: source,
+		});
+		// The definition has no policy, so it has nothing to handle.
+		expect(extras?.boundTo).toBeUndefined();
+		const refusal = {
+			name: 'PgSchemaBindingError',
+			message: expect.stringContaining(
+				`- policy "readTeam" of table "employees": ${object}\n`,
+			),
+		};
+		for (const bound of [read, model]) {
+			expect(() => physical(bound, target)).toThrow(
+				expect.objectContaining(refusal),
+			);
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					dbCasing: 'snake_case',
+					model: bound,
+					schema: target,
+				}),
+			).toThrow(expect.objectContaining(refusal));
+			// The internal generator and comparison take a model without the factory.
+			expect(() => generateDDL(bound, { schemaName: target })).toThrow(
+				expect.objectContaining(refusal),
+			);
+		}
+		// The schema that was read stays a target, forward and back.
+		const own = physical(read, source);
+		expect(
+			generatePhysicalDDL(own).filter((sql) => sql.includes('CREATE POLICY')),
+		).toHaveLength(1);
+		const diff = await comparePgDatabaseSchema(adapter, own);
+		expect(diff.changes).toEqual([]);
+		await executeDdl([`DROP POLICY "readTeam" ON ${source}.employees`]);
+		const missing = await comparePgDatabaseSchema(adapter, own);
+		await executeDdl(generatePhysicalMigrationSQL(missing));
+		await expect(comparePgDatabaseSchema(adapter, own)).resolves.toMatchObject({
+			changes: [],
+		});
+		await executeDdl(generatePhysicalDownSQL(missing));
+		const { rows } = await (await getTestPool()).query(
+			'SELECT policyname FROM pg_policies WHERE schemaname = $1',
+			[source],
+		);
+		expect(rows).toEqual([]);
+	});
+
+	it('says what to do with a policy that calls a shared function, and keeps the link without its entry', async () => {
+		await executeDdl([
+			`CREATE POLICY shared ON ${source}.employees USING (${source}.known(name))`,
+			`CREATE POLICY team ON ${source}.employees USING (EXISTS (SELECT 1 FROM ${source}.teams WHERE member = name))`,
+		]);
+		const adapter = createPgAdapter(await getTestPool());
+		const read = await adapter.introspect({
+			schema: source,
+			include: ['employees'],
+		});
+		const team = {
+			table: 'employees',
+			policy: 'team',
+			objects: [`table ${source}.teams`],
+		};
+		expect(read.boundTo).toEqual({
+			schema: source,
+			uses: [
+				{
+					table: 'employees',
+					policy: 'shared',
+					objects: [`function ${source}.known(text)`],
+				},
+				team,
+			],
+		});
+		const message = (...items: string[]) =>
+			[
+				`This schema was read from "${source}", and the target is "${target}". These items still use objects of "${source}":`,
+				...items,
+				'For each item, do one of these, then remove its entry from boundTo:',
+				`- Create the object in "${target}" if the schema does not declare it, and write the SQL text or the dbType for "${target}".`,
+				"- For nextval of a text, point the default at the sequence of the copy: { sequence: '<name>' }.",
+				'- For what a declaration cannot say with a schema, such as an operator class, remove the index and create it yourself.',
+				`- For a policy, write its SQL for "${target}", or remove it from the model and create it yourself.`,
+				`- To keep the link to "${source}", write the schema of each object listed above where its SQL leaves it out, and change nothing else in the item.`,
+			].join('\n');
+		const items = [
+			`- policy "shared" of table "employees": function ${source}.known(text)`,
+			`- policy "team" of table "employees": table ${source}.teams`,
+		];
+		expect(() => physical(read, target)).toThrow(
+			expect.objectContaining({ message: message(...items) }),
+		);
+		// An entry that is removed accepts that policy only.
+		const model = Object.assign(read, {
+			boundTo: { schema: source, uses: [team] },
+		});
+		expect(() => physical(model, target)).toThrow(
+			expect.objectContaining({ message: message(items[1]!) }),
+		);
+		await executeDdl([`DROP POLICY team ON ${source}.employees`]);
+		const shared = Object.assign(
+			await adapter.introspect({ schema: source, include: ['employees'] }),
+			{ boundTo: { schema: source, uses: [] } },
+		);
+		await executeDdl(generatePhysicalDDL(physical(shared, target)));
+		const { rows } = await (await getTestPool()).query(
+			'SELECT policyname, qual FROM pg_policies WHERE schemaname = $1',
+			[target],
+		);
+		expect(rows).toEqual([
+			{ policyname: 'shared', qual: `${source}.known(name)` },
+		]);
+	});
+
+	it('keeps the entry of a policy whose names change with dbCasing', async () => {
+		await executeDdl([
+			`CREATE TABLE ${source}."teamRooms" (name text)`,
+			`CREATE POLICY "readRooms" ON ${source}."teamRooms" USING (${source}.known(name))`,
+		]);
+		const read = await createPgAdapter(await getTestPool()).introspect({
+			schema: source,
+			include: ['teamRooms'],
+		});
+		const own = createPgPhysicalModel({
+			mode: 'logical',
+			dbCasing: 'snake_case',
+			model: read,
+			schema: source,
+		});
+		expect(() => generateDDL(own.model, { schemaName: target })).toThrow(
+			expect.objectContaining({
+				message: expect.stringContaining(
+					`- policy "read_rooms" of table "team_rooms": function ${source}.known(text)\n`,
+				),
+			}),
+		);
+	});
+
+	it('creates in another schema the policies that use nothing of the one that was read', async () => {
+		const outside = `policy_outside_${suffix}`;
+		onTestFinished(() => dropSchema(outside));
+		await createSchema(outside);
+		await executeDdl([
+			`CREATE TABLE ${outside}.teams (member text NOT NULL)`,
+			`CREATE POLICY p_all ON ${source}.employees USING (true)`,
+			`CREATE POLICY p_columns ON ${source}.employees USING (id > 0) WITH CHECK (employees.name = CURRENT_USER)`,
+			`CREATE POLICY p_outside ON ${source}.employees USING (EXISTS (SELECT 1 FROM ${outside}.teams WHERE member = name))`,
+			`CREATE POLICY p_row ON ${source}.employees USING (employees IS NOT NULL)`,
+			`CREATE POLICY p_setting ON ${source}.employees USING (lower(name) = current_setting('app.name', true))`,
+			`CREATE POLICY p_text ON ${source}.employees USING (name <> '${source}.teams')`,
+		]);
+		const adapter = createPgAdapter(await getTestPool());
+		const read = await adapter.introspect({
+			schema: source,
+			include: ['employees'],
+		});
+		await executeDdl(generatePhysicalDDL(physical(read, target)));
+		const policies = async (schemaName: string) =>
+			(
+				await (
+					await getTestPool()
+				).query(
+					'SELECT policyname, cmd, qual, with_check FROM pg_policies WHERE schemaname = $1 ORDER BY policyname',
+					[schemaName],
+				)
+			).rows;
+		const copied = await policies(target);
+		expect(copied.map(({ policyname }) => policyname)).toEqual([
+			'p_all',
+			'p_columns',
+			'p_outside',
+			'p_row',
+			'p_setting',
+			'p_text',
+		]);
+		expect(copied).toEqual(await policies(source));
+	});
+});
+
 describe('PostgreSQL DDL generator restored guarantees', () => {
 	describe('P01 automatic foreign-key index namespace', () => {
 		const pk = { name: 'id', type: 'integer', nullable: false } as const;

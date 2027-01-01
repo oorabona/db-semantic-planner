@@ -199,7 +199,7 @@ type RawRelationColumn = RawColumn | { table_name: string; column_name: null };
 /** A default, or an item that uses an object of the schema. */
 interface RawSchemaUse {
 	table_name: string;
-	kind: 'default' | 'type' | 'check' | 'index';
+	kind: 'default' | 'type' | 'check' | 'index' | 'policy';
 	name: string;
 	/** The objects of the schema that the item uses, as PostgreSQL describes them. */
 	objects: string[];
@@ -731,6 +731,15 @@ const schemaUsesQuery = `WITH item AS (
 			   JOIN pg_catalog.pg_class relation ON relation.oid = i.indrelid
 			   JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
 			   WHERE namespace.nspname = $1
+			   UNION ALL
+			   SELECT relation.relname, 'policy', policy.polname, relation.oid,
+			          'pg_catalog.pg_policy'::pg_catalog.regclass, policy.oid,
+			          pg_catalog.concat_ws(' ', policy.polqual::pg_catalog.text, policy.polwithcheck::pg_catalog.text),
+			          NULL
+			   FROM pg_catalog.pg_policy policy
+			   JOIN pg_catalog.pg_class relation ON relation.oid = policy.polrelid
+			   JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+			   WHERE namespace.nspname = $1
 			 ), used AS (
 			   SELECT DISTINCT item.class, item.object, dependency.refclassid,
 			          dependency.refobjid
@@ -743,6 +752,13 @@ const schemaUsesQuery = `WITH item AS (
 			           AND dependency.refobjid = item.relation
 			           -- A default that names its own table uses the table, not a column.
 			           AND (item.kind <> 'default' OR dependency.refobjsubid <> 0)
+			           -- So does a policy, which also has an automatic entry for that table.
+			           -- For a query on its own table that reads columns, pg_depend has the
+			           -- entries of these columns only: the stored expression has the table.
+			           AND (item.kind <> 'policy' OR (
+			             (dependency.refobjsubid <> 0 OR dependency.deptype = 'a')
+			             AND pg_catalog.strpos(item.sql, ':relid ' || item.relation || ' ') = 0
+			           ))
 			         )
 			     -- PostgreSQL converts a default to the domain of its column without
 			     -- a word in the SQL: without a cast or a regtype of it, that SQL does not use the type.
@@ -2187,6 +2203,9 @@ function buildSchemaUses(
 		} else if (row.kind === 'index') {
 			if (table.indexes.some((index) => index.name === name))
 				uses.push({ ...base, index: name });
+		} else if (row.kind === 'policy') {
+			if (table.policies?.some((policy) => policy.name === name))
+				uses.push({ ...base, policy: name });
 		} else {
 			const column = table.columns.find((candidate) => candidate.name === name);
 			if (column === undefined) continue;

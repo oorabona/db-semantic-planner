@@ -1221,6 +1221,7 @@ function physicalizeBinding(
 					...('type' in use && { type: map(use.type) }),
 					...('check' in use && { check: map(use.check) }),
 					...('index' in use && { index: map(use.index) }),
+					...('policy' in use && { policy: map(use.policy) }),
 				}),
 			),
 		),

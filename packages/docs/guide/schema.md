@@ -776,16 +776,34 @@ Queries do not refuse. For each item, do one of these, then remove its entry:
 - For `nextval` of a text, write `default: { sequence: '…' }` with the sequence of the copy. PostgreSQL looks up such a name at
   each insert, so dbsp cannot tell which sequence it is.
 - For what a declaration cannot say with a schema, such as an operator class, remove the index and create it yourself.
-- To keep the link to the source, change nothing in the item.
+- To keep the link to the source, write the schema of each listed object where the SQL leaves it out, and change nothing else. PostgreSQL can leave it
+  out for an object that the `search_path` of the reading connection finds, and a copy then uses the one that its own `search_path` finds.
 
 The list does not have everything:
 
 - `nextval` of a text inside a larger expression, such as `1 + nextval('badge'::text)`, and any other text that holds a name.
+- A name that PostgreSQL does not record as used by the expression: in an array of `regclass` constants, in the type of an
+  empty array or after `RETURNING` in `JSON_VALUE`, and the table of the item itself as a `regclass` constant,
+  always for a CHECK constraint or an index, and beside one of its columns for a policy.
 - An object of an extension. An extension is one for the whole database: dropping the schema where it is installed removes it everywhere.
 - What a function does. A function of a third schema can use the source.
 - A sequence that belongs to a column. A copy does not create it for a default of another column: create it first. `warnings` names it.
 
 A file without `boundTo` is not checked.
+
+**Policies.** Only `model` has the row-level security policies, so `model.boundTo` can list them, and `extras` and the
+file do not. dbsp refuses another schema for a policy that:
+
+- calls a function or reads another table of the source schema, also when you share that object on purpose;
+- uses such an object when the source schema is in the `search_path`: its SQL can then have the name without the schema;
+- queries its own table, such as `(SELECT count(*) FROM hr.employees) < 5`;
+- has a type or a collation of the source schema in its expression. PostgreSQL can add it to a comparison: for an enum column,
+  `status = 'open'` has the type of `'open'`, and a comparison of a `varchar` column has the collation of that column.
+
+Any other policy that reads only the columns of its own row is accepted. Write the expressions of a listed policy for the new
+schema, or remove the policy from the model and create it yourself. To share the object, check that its name has the
+schema. In each case, remove the entry: `Object.assign(model, { boundTo: { ...model.boundTo, uses } })`, where `uses` is the list
+without it.
 
 **Warnings.** The declaration leaves out what a schema cannot express. `warnings` on the result names the indexes, UNIQUE
 constraints, foreign keys, CHECK constraints, defaults of foreign key columns, enums and sequences left out. Some say that
