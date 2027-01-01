@@ -1576,7 +1576,7 @@ try {
 | A `beforeQuery` hook that turns the `paginate()` count into an exists read ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | no check | refused | hooks that set `existsWrap` |
 | `js: 'number'` on a value it cannot hold exactly ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | no such option | throws `RangeError` | `js: 'number'` |
 | `outerRef()` beside a relation path ([#2030](https://github.com/oorabona/db-semantic-planner/pull/2030)) | read the related row | with no query around it: `outerRef() requires an enclosing query range.`, write `ref()`; `outerRef('profile.id')` where `profile` is only included: `outerRef qualifier 'profile' is not visible in an enclosing query.`, write `exists('posts', { where: eq('id', outerRef('profile.id')) })`; a typed column of a table around the body: `WHERE qualifier '…' is not visible in this query.`, as beside a plain column | `outerRef(` beside a dotted first argument |
-| An include that is not recursive, with the `cte` strategy from a relation hint or from `defaultIncludeStrategy` ([#1989](https://github.com/oorabona/db-semantic-planner/pull/1989)) | rows without the relation, a to-many root row repeated per related row; an NQL composed write wrote them as such | throws `InvalidOperationError` at planning, in a builder read, an NQL read, and the final read or source of an NQL composed write, which writes nothing; the message names the hint or the default to change. Remove it: `json_agg` is the default; `join` or `lateral` only for a to-one relation, since a nested `lateral` to-many include repeats the root row ([#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)); a recursive include keeps `cte`. `ResolvedIncludeNode.cteRange` is removed | `includeStrategy: 'cte'`, `defaultIncludeStrategy: 'cte'` |
+| An include that is not recursive, with the `cte` strategy from a relation hint or from `defaultIncludeStrategy` ([#1989](https://github.com/oorabona/db-semantic-planner/pull/1989)) | rows without the relation, a to-many root row repeated per related row; an NQL composed write wrote them as such | throws `InvalidOperationError` at planning, in a builder read, an NQL read, and the final read or source of an NQL composed write, which writes nothing; the message names the hint or the default to change. Remove it: `json_agg` is the default; `join` or `lateral` only for a to-one relation, since a nested `lateral` to-many include repeats the root row, and is refused from `@dbsp/core` 13.0.0 on ([#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)); a recursive include keeps `cte`. `ResolvedIncludeNode.cteRange` is removed | `includeStrategy: 'cte'`, `defaultIncludeStrategy: 'cte'` |
 
 ### `@dbsp/nql`
 
@@ -1674,6 +1674,12 @@ declared name, `pk_<table>`. The name now counts only when dbsp creates the obje
 | `PG_CREATION_DIGEST_FORMAT` | the format of every result of `pgCreationDigest()` | the format for every object but a CHECK, which has 2; read `format` in the result | `PG_CREATION_DIGEST_FORMAT` |
 | `SchemaTranslationAnswers` | `primaryKeyName`, `uniqueConstraintName` | removed; nothing reads them | adapters that implement `schemaTranslation` |
 
+### `@dbsp/core` 13.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A nested include of a to-many relation with the `lateral` strategy, from `defaultIncludeStrategy` or from the hint of the relation ([#2109](https://github.com/oorabona/db-semantic-planner/pull/2109)) | on PostgreSQL, the root row repeated for each related row, and the relation read as one object, or `null`; on SQLite, refused with `NotYetSupportedError` | throws `InvalidOperationError` at planning on both, and the message names the default or the hint to change; an include has one strategy at every level, so check the default and each hint on the path. With `json_agg`, which PostgreSQL takes when nothing asks for another, the root row comes once and the relation is an array, so a loop over the rows that reads `row.employees.id` becomes a loop over `row.employees`. To-one relations and `\| flat` are not concerned | `'lateral'` in `defaultIncludeStrategy` and in relation hints |
+
 ### `@dbsp/nql` 7.0.0
 
 | Change | Before | Now | Find it |
@@ -1698,3 +1704,33 @@ declared name, `pk_<table>`. The name now counts only when dbsp creates the obje
 | The same program with `.explain on`, when it ends with a read | the plan of the one `WITH` | refused; the message says how to get the plan of one statement | `.explain on` in `--input` files |
 | The same program, when a later statement reads a bind that has an `aclitem[]`, an array that contains NULL under `array_nulls = off`, a date in a `DateStyle` other than ISO, or more than about 536 million UTF-16 code units | ran | refused, and the program is rolled back | programs with such a column in a bind |
 | The same program, when a later statement reads a bind that is read before the write with an array column, `order by` and a row lock such as `for update` together, also with the default settings | ran | refused with `cannot preserve the result order of a row-locking producer`, and rolled back; bind only the key and read the array from the table afterwards, as in [this example](./cli-usage.md#an-array-in-an-ordered-and-locked-bind) | programs with `for update` and `order by` in a bind |
+
+## The next major release
+
+### `exportCsv` and `importCsv` are reserved relation names
+
+`orm.tables.<name>` now has the helpers `exportCsv()` and `importCsv()` (see [table transfer](./ddl-helpers.md#table-transfer-csv)), like `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. So `schema()` refuses `exportCsv` and `importCsv` as the declared name of a relation.
+
+| You are concerned if your schema… | What you see | What to write |
+|---|---|---|
+| names a relation `exportCsv` or `importCsv` with `as`, with `inverse`, as a role of a table that refers to itself, or as the key of a many-to-many relation | `schema()` throws a `SchemaValidationError` whose message starts `Duplicate or invalid relation name <table>.exportCsv: the declared name is reserved.` | another name. Change it in every call that names the relation: `include()`, `join()`, `exists()` and dotted paths. |
+| has a foreign key `exportCsvId` or `importCsvId` without `as`, so that the relation takes its name from the column | nothing at `schema()`. Queries keep working. On `orm.tables.<name>`, `exportCsv` is now the helper, not the relation. | the same name if you only use it in queries. To reach the relation as a reference, use `schema.tables.<name>` (below). Or give the foreign key an `as` with another name. |
+| has a column named `exportCsv` or `importCsv` | nothing at `schema()`. Queries keep working. On `orm.tables.<name>`, `exportCsv` is now the helper, not the column. | the same name if you only use it in queries. To reach the column as a reference, use `schema.tables.<name>` (below). |
+
+Search your code for `exportCsv` and `importCsv`.
+
+### A column or a relation that a helper hides
+
+A helper name hides a column or a derived relation of the same name on `orm.tables.<name>` only. This was already so for `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. `schema.tables.<name>` still gives the reference to it, where `schema` is the value that `schema()` returned:
+
+```typescript
+// doctest: skip — illustrates a table that has a column named like a helper
+import { eq, schema } from '@dbsp/core';
+
+const db = schema({
+  reports: { id: 'integer', exportCsv: { type: 'boolean', nullable: true } },
+});
+
+// `orm.tables.reports.exportCsv` is the helper. The column is here:
+const flagged = eq(db.tables.reports.exportCsv, true);
+```

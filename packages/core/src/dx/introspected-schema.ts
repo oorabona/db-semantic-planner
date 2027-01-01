@@ -280,6 +280,8 @@ function allocateRelationNames(
 					'truncate',
 					'vacuum',
 					'storageSize',
+					'exportCsv',
+					'importCsv',
 					'alterColumn',
 					'indexes',
 					// The relations of a hierarchy

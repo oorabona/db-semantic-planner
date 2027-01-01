@@ -125,6 +125,10 @@ const rootTypeAdditions = [
 	'ExplainReadOptions',
 	// The parameter type of a helper that takes any query (#1842).
 	'AnyQueryBuilder',
+	// The file of `orm.tables.<name>.exportCsv()` and `importCsv()`.
+	'CsvExport',
+	'CsvOptions',
+	'CsvSource',
 	// Declared multi-column UNIQUE constraints (#1763).
 	'SchemaPrimaryKeyOptions',
 	'SchemaUniqueConstraintOptions',
@@ -202,6 +206,10 @@ const internalAdditions = [
 	// Adapter schema admission shares the legacy feature detectors (#2257).
 	'DEFAULT_FEATURE_CHECKERS',
 	'unsupportedSchemaFeatures',
+	// The CSV rules that the adapters apply to the files of a table transfer.
+	'csvHeaderRecord',
+	'readCsvHeader',
+	'resolveCsvFormat',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = [
@@ -211,6 +219,7 @@ const internalTypeAdditions = [
 	'TranslatedSchema',
 	// How the CLI follows the run of a program (#2174).
 	'NqlProgramWatch',
+	'CsvHeader',
 ];
 const rootNames = [
 	'NotYetSupportedError',

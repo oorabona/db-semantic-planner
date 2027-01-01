@@ -129,6 +129,21 @@ export function notePgCheckoutError(client: object, error: unknown): void {
 		checkout.fatal ??= error;
 }
 
+/**
+ * Ends the connection of a client dbsp took from a pool, whatever runs on it.
+ * Returns false for a client that dbsp does not own.
+ */
+export function closePgCheckout(client: PoolClient, reason: Error): boolean {
+	const checkout = checkouts.get(client);
+	if (checkout === undefined) return false;
+	checkout.lost ??= reason;
+	// The pool removes a client that has ended when it is released.
+	void (client as unknown as { end(): Promise<void> })
+		.end()
+		.catch(() => undefined);
+	return true;
+}
+
 /** Why the pool must drop a client: its session ended, or probably did. */
 export function pgCheckoutEnding(client: object): Error | undefined {
 	const checkout = checkouts.get(client);

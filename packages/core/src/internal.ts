@@ -63,6 +63,12 @@ export {
 	enableCompileCacheVerification,
 	observeCompileCache,
 } from './dx/compile-cache-observation.js';
+export {
+	type CsvHeader,
+	csvHeaderRecord,
+	readCsvHeader,
+	resolveCsvFormat,
+} from './dx/csv.js';
 export { assertNoOperandReadType } from './dx/expression-read-options.js';
 export { DEFAULT_FEATURE_CHECKERS } from './dx/feature-checkers.js';
 export { hydratedResultColumns } from './dx/include-payload-hydration.js';

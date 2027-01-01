@@ -23,6 +23,7 @@ import type {
 } from './schema.js';
 import {
 	isRef,
+	manyToMany,
 	ref,
 	SchemaValidationError,
 	schema,
@@ -2188,6 +2189,72 @@ describe('declared relation names', () => {
 			option === 'as' ? 'children' : 'parents',
 			JSON.stringify(name),
 			'parentId',
+		);
+	});
+
+	const withForeignKey = (options: RefOptions) =>
+		schema({
+			parents: { id: 'integer' },
+			children: { id: 'integer', parentId: ref('parents', options) },
+		});
+	const withRoles = (roles: { parent: string; children: string }) =>
+		schema({
+			nodes: { id: 'integer', parentId: ref('nodes', { roles }) },
+		});
+	const withManyToMany = (name: string) =>
+		schema(
+			{
+				posts: { id: 'integer' },
+				tags: { id: 'integer' },
+				postTags: { postId: ref('posts'), tagId: ref('tags') },
+			},
+			undefined,
+			{
+				relations: {
+					posts: {
+						[name]: manyToMany('tags', {
+							through: 'postTags',
+							inverse: 'posts',
+							sourceForeignKey: ['postId'],
+							targetForeignKey: ['tagId'],
+						}),
+					},
+				},
+			},
+		);
+	it.each(
+		['exportCsv', 'importCsv'].flatMap(
+			(name) =>
+				[
+					['as', name, 'children', (as) => withForeignKey({ as })],
+					[
+						'inverse',
+						name,
+						'parents',
+						(inverse) => withForeignKey({ inverse }),
+					],
+					[
+						'the role parent',
+						name,
+						'nodes',
+						(parent) => withRoles({ parent, children: 'down' }),
+					],
+					[
+						'the role children',
+						name,
+						'nodes',
+						(children) => withRoles({ parent: 'up', children }),
+					],
+					['the key of a many-to-many', name, 'posts', withManyToMany],
+				] as [string, string, string, (name: string) => unknown][],
+		),
+	)('refuses %s: %j', (_form, name, table, build) => {
+		expect(() => build('files')).not.toThrow();
+		rejection(
+			() => build(name),
+			table,
+			JSON.stringify(name),
+			'the declared name is reserved',
 		);
 	});
 

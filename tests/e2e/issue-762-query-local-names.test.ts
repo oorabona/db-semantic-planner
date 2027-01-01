@@ -228,6 +228,91 @@ describe('Issue #762 — query-local names', () => {
 		expect(await orm.select('camelWidgets').all()).toEqual([]);
 	});
 
+	describe('transfers a table with declared names', () => {
+		/** An adapter that has its schema and its casing, and no model. */
+		const adapterWithoutModel = (
+			pool: Awaited<ReturnType<typeof getTestPool>>,
+		) => createPgAdapter(pool, { schemaName: SCHEMA, dbCasing: 'snake_case' });
+
+		async function fileOf(csv: AsyncIterable<Uint8Array>) {
+			const chunks: Uint8Array[] = [];
+			for await (const chunk of csv) chunks.push(Uint8Array.from(chunk));
+			return Buffer.concat(chunks);
+		}
+
+		it('exports and imports the table of the adapter schema under its declared column names', async () => {
+			const pool = await resetCamelWidgets('first', 'second');
+			const { camelWidgets } = createOrm({
+				schema: issue762Schema,
+				adapter: adapterWithoutModel(pool),
+			}).tables;
+			const file = await fileOf(camelWidgets.exportCsv());
+			// The contract lets an export put any cell between quotes.
+			const [header, ...records] = file
+				.toString('utf8')
+				.replaceAll('"', '')
+				.split('\n');
+			expect(header).toBe('id,displayName,coverLabel');
+			expect(records.sort()).toEqual(['', '1,first,', '2,second,']);
+
+			await resetCamelWidgets();
+			expect(await camelWidgets.importCsv([file])).toBe(2);
+			expect(
+				(
+					await pool.query(
+						`SELECT * FROM "${SCHEMA}".camel_widgets ORDER BY id`,
+					)
+				).rows,
+			).toEqual([
+				{ id: 1, display_name: 'first', cover_label: null },
+				{ id: 2, display_name: 'second', cover_label: null },
+			]);
+		});
+
+		it('writes a declared name of 70 characters whole in the header, and reads it back', async () => {
+			const long =
+				'measuredTemperatureOfTheOutsideAirAtTheNorthernWeatherStationInCelsius';
+			expect(long).toHaveLength(70);
+			const pool = await getTestPool();
+			// PostgreSQL cuts this name to 63 characters.
+			await pool.query(`
+				CREATE TABLE "${SCHEMA}".weather_reports (
+					id integer,
+					measured_temperature_of_the_outside_air_at_the_northern_weather_station_in_celsius text
+				);
+				INSERT INTO "${SCHEMA}".weather_reports VALUES (1, 'cold')
+			`);
+			try {
+				const { weatherReports } = createOrm({
+					schema: schema({
+						weatherReports: {
+							id: 'integer',
+							measuredTemperatureOfTheOutsideAirAtTheNorthernWeatherStationInCelsius:
+								'text',
+						},
+					}),
+					adapter: adapterWithoutModel(pool),
+				}).tables;
+				const file = await fileOf(weatherReports.exportCsv());
+				expect(file.toString('utf8').replaceAll('"', '')).toBe(
+					`id,${long}\n1,cold\n`,
+				);
+
+				await pool.query(`TRUNCATE "${SCHEMA}".weather_reports`);
+				expect(await weatherReports.importCsv([file])).toBe(1);
+				expect(
+					(
+						await pool.query(
+							`SELECT t.*::text AS row FROM "${SCHEMA}".weather_reports t`,
+						)
+					).rows,
+				).toEqual([{ row: '(1,cold)' }]);
+			} finally {
+				await pool.query(`DROP TABLE "${SCHEMA}".weather_reports`);
+			}
+		});
+	});
+
 	describe('table helpers of an adapter created without a model (#2347)', () => {
 		const NOTES_SCHEMA = 'issue_2347_helper_names';
 		const notesSchema = schema(

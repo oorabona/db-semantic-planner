@@ -79,6 +79,8 @@ describe('table-ref-factory coverage', () => {
 						[
 							...keys,
 							'alterColumn',
+							'exportCsv',
+							'importCsv',
 							'indexes',
 							'storageSize',
 							'truncate',

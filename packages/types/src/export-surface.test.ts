@@ -98,6 +98,12 @@ const rootNames = [
 	'WhereFieldRow',
 	// The creation digest a managed step records (#1998).
 	'ManagedStepCreationDigest',
+	// The port that writes a table to CSV and reads it back.
+	'CsvExport',
+	'CsvFormat',
+	'CsvOptions',
+	'CsvSource',
+	'TableTransferAdapter',
 ];
 const rootRuntime = [
 	'RangeAllocator',
