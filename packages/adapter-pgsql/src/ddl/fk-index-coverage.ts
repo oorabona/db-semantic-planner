@@ -1,5 +1,5 @@
 import type { IndexIR, TableIR } from '@dbsp/types';
-import { isReservedKeyword } from '../validate.js';
+import { isPgBuiltInTypeName } from '../db-type.js';
 
 /**
  * Whether a declared key can serve lookups through a single-column foreign key.
@@ -25,13 +25,14 @@ export function hasDeclaredFkIndexCoverage(
 }
 
 /**
- * Whether one index serves every equality lookup through a single-column
- * foreign key, including the lookups of a delete in the referenced table.
+ * Whether one index serves the equality lookups of a single-column foreign key,
+ * the lookups of a delete in the referenced table included.
  *
  * A partial index does when its predicate keeps each row whose key is present,
- * because an equality never selects a NULL key. For a composite type, a row
- * with one NULL field is not `IS NOT NULL` but can still match an equality, so
- * PostgreSQL does not use the partial index.
+ * because an equality never selects a NULL key. The type must be known as a
+ * built-in one: for a composite type, or a domain over it, a row with a NULL
+ * field is not `IS NOT NULL` but can match an equality, and PostgreSQL does not
+ * use the partial index.
  */
 export function servesFkLookup(
 	table: TableIR,
@@ -44,13 +45,26 @@ export function servesFkLookup(
 		(index.method === undefined || index.method === 'btree') &&
 		(index.where === undefined ||
 			(isPresencePredicate(index.where, fkColumn) &&
-				!table.columns.some(
-					(column) =>
-						column.name === fkColumn &&
-						column.originalDbTypeKind === 'composite',
-				)))
+				hasBuiltInType(table, fkColumn)))
 	);
 }
+
+function hasBuiltInType(table: TableIR, name: string): boolean {
+	const column = table.columns.find((candidate) => candidate.name === name);
+	if (column === undefined) return false;
+	const { originalDbType, originalDbTypeSchema } = column;
+	if (
+		originalDbTypeSchema !== undefined &&
+		originalDbTypeSchema !== 'pg_catalog'
+	)
+		return false;
+	return originalDbType === undefined
+		? (column.type as string) !== 'unknown'
+		: isPgBuiltInTypeName(originalDbType);
+}
+
+/** The words that PostgreSQL reads as a constant, not as a column. */
+const CONSTANT_WORDS = new Set(['null', 'true', 'false']);
 
 /**
  * Whether a predicate is exactly `<column> IS NOT NULL`, with at most the
@@ -63,11 +77,12 @@ function isPresencePredicate(where: string, column: string): boolean {
 	const suffix = ' IS NOT NULL';
 	if (text.slice(-suffix.length).toUpperCase() !== suffix) return false;
 	const operand = text.slice(0, -suffix.length);
+	if (operand === `"${column.replaceAll('"', '""')}"`) return true;
+	// PostgreSQL folds an unquoted name to lower case.
 	return (
-		operand === `"${column.replaceAll('"', '""')}"` ||
-		(operand === column &&
-			/^[a-z_][a-z0-9_]*$/.test(column) &&
-			!isReservedKeyword(column))
+		/^[a-z_][a-z0-9_$]*$/.test(column) &&
+		!CONSTANT_WORDS.has(column) &&
+		operand.toLowerCase() === column
 	);
 }
 

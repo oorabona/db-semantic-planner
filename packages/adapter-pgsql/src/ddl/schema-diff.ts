@@ -81,7 +81,10 @@ import {
 } from '../sequence-name.js';
 import { escapeDiagnosticText, validateIdentifier } from '../validate.js';
 import { canGenerateCreateIndex } from './ddl-generator.js';
-import { servesFkLookup } from './fk-index-coverage.js';
+import {
+	hasDeclaredFkIndexCoverage,
+	servesFkLookup,
+} from './fk-index-coverage.js';
 import {
 	foreignKeyDifference,
 	foreignKeyLabel,
@@ -3375,13 +3378,38 @@ function compareIndexes(
 		...automatic.filter((item) => !item.retained).map((item) => item.index),
 		...pendingCreates.map((item) => item.index),
 	];
+	const keptIndexes = {
+		...db,
+		indexes: unmatchedDbIndexes.flatMap(({ index, matched }) =>
+			matched ? [index] : [],
+		),
+	};
+	// A partial index can be the only lookup of a key. Its name stays free for a
+	// new definition, which cannot be built before the old one is dropped.
+	const partialLookupColumn = ({
+		index,
+		observed,
+		replacementKey,
+	}: PendingIndexDrop) => {
+		const column = index.columns[0];
+		return index.where !== undefined &&
+			(!namespace || observed !== undefined) &&
+			column !== undefined &&
+			fkColumns.has(column) &&
+			servesFkLookup(db, index, column) &&
+			!hasDeclaredFkIndexCoverage(keptIndexes, column) &&
+			!pendingCreates.some((item) => item.replacementKey === replacementKey)
+			? column
+			: undefined;
+	};
 	const replacements = new Map(
 		pendingDrops.flatMap((drop) => {
-			if (drop.lookupColumn === undefined) return [];
+			const column = drop.lookupColumn ?? partialLookupColumn(drop);
+			if (column === undefined) return [];
 			const index = newCoverage.find(
 				(item) =>
 					indexReplacementKey(schema.name, item) !== drop.replacementKey &&
-					servesFkLookup(schema, item, drop.lookupColumn!),
+					servesFkLookup(schema, item, column),
 			);
 			return index === undefined ? [] : [[drop, index] as const];
 		}),
@@ -3421,10 +3449,13 @@ function compareIndexes(
 		changes.push({
 			kind: 'drop_index',
 			table: schema.name,
-			destructive: drop.destructive,
+			destructive: drop.destructive || replacement !== undefined,
 			details: drop.details,
 			meta: {
 				index: drop.index,
+				...(replacement === undefined
+					? {}
+					: { lookupReplacement: replacement }),
 				...(drop.retiredAutomaticLookup
 					? { retiredAutomaticLookup: { schema: drop.observed?.schema } }
 					: {}),
@@ -3438,11 +3469,6 @@ function compareIndexes(
 							...(drop.observed === undefined
 								? {}
 								: { observedIndex: drop.observed }),
-							...(replacement === undefined
-								? {}
-								: {
-										lookupReplacement: replacement,
-									}),
 						}),
 			},
 		});

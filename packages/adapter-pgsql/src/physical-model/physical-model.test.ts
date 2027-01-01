@@ -1,4 +1,4 @@
-import { schema } from '@dbsp/core';
+import { ref, schema } from '@dbsp/core';
 import {
 	declarationSetFromModel,
 	recordForeignKeyName,
@@ -772,25 +772,42 @@ describe('createPgPhysicalModel', () => {
 	});
 
 	it.each([
-		['owner_id IS NOT NULL', undefined, []],
-		['"ownerId" IS NOT NULL', undefined, ['idx_order_items_owner_id']],
-		['owner_id IS NOT NULL', 'composite', ['idx_order_items_owner_id']],
+		['alone', { where: 'owner_id IS NOT NULL' }, []],
+		['quoted', { where: '"owner_id" IS NOT NULL' }, []],
+		[
+			'with a second column',
+			{ columns: ['ownerId', 'createdAt'], where: 'owner_id IS NOT NULL' },
+			[],
+		],
+		[
+			'by the model name',
+			{ where: '"ownerId" IS NOT NULL' },
+			['idx_order_items_owner_id'],
+		],
+		[
+			'with a second condition',
+			{ where: 'owner_id IS NOT NULL AND id > 0' },
+			['idx_order_items_owner_id'],
+		],
+		[
+			'in an equivalent form',
+			{ where: 'NOT (owner_id IS NULL)' },
+			['idx_order_items_owner_id'],
+		],
+		[
+			'with an expression',
+			{ expressions: ['(id + 1)'], where: 'owner_id IS NOT NULL' },
+			['idx_order_items_owner_id'],
+		],
 	] as const)(
-		'allocates beside an index WHERE %s on a %s column: %j',
-		(where, kind, expected) => {
-			const columns = orderItems.columns.map((column) => {
-				const copy = { ...column };
-				if (kind !== undefined && column.name === 'ownerId')
-					Object.defineProperty(copy, 'originalDbTypeKind', { value: kind });
-				return copy;
-			});
+		'allocates beside an index on the present keys %s',
+		(_case, index, expected) => {
 			const physical = createPgPhysicalModel({
 				mode: 'logical',
 				model: model([
 					{
 						...orderItems,
-						columns,
-						indexes: [{ name: 'ownedItems', columns: ['ownerId'], where }],
+						indexes: [{ name: 'ownedItems', columns: ['ownerId'], ...index }],
 					},
 					{
 						name: 'customerAccounts',
@@ -806,10 +823,45 @@ describe('createPgPhysicalModel', () => {
 				expected,
 			);
 			expect(
-				generateDDL(physical).filter((sql) => sql.includes('"owner_id")')),
-			).toHaveLength(1 + expected.length + 1);
+				generateDDL(physical).filter((sql) =>
+					sql.startsWith('CREATE INDEX "idx_order_items_owner_id"'),
+				),
+			).toHaveLength(expected.length);
 		},
 	);
+
+	it('keeps the automatic index of a reference to a composite key', () => {
+		const source = schema(
+			{
+				parts: {
+					id: {
+						type: 'string',
+						dbType: 'app.pair',
+						dbTypeKind: 'composite',
+						primaryKey: true,
+					},
+				},
+				uses: {
+					id: { type: 'integer', primaryKey: true },
+					part: ref('parts', { dbType: 'app.pair', nullable: true }),
+				},
+			},
+			{
+				uses: {
+					indexes: [
+						{ name: 'present', columns: ['part'], where: 'part IS NOT NULL' },
+					],
+				},
+			},
+		).model;
+		expect(
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: source,
+				schema: 'app',
+			}).automaticIndexes.map(({ index }) => index.name),
+		).toEqual(['idx_uses_part']);
+	});
 
 	it('accepts a policy name reused by a CHECK on its table', () => {
 		const source = model([

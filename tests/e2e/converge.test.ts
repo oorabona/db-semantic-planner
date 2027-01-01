@@ -9981,7 +9981,7 @@ describe('PostgreSQL schema migration', () => {
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
-				'converge refuses fresh foreign keys without a declared foreign key index: fk_auto_index_refusal_child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column',
+				'converge refuses fresh foreign keys without a declared foreign key index: fk_auto_index_refusal_child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or WHERE <column> IS NOT NULL) whose first column is that column',
 			),
 		});
 		for (const tableName of [
@@ -10043,7 +10043,7 @@ describe('PostgreSQL schema migration', () => {
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
-				`converge refuses fresh foreign keys without a declared foreign key index: ${unindexedChild}.parent_id; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column`,
+				`converge refuses fresh foreign keys without a declared foreign key index: ${unindexedChild}.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or WHERE <column> IS NOT NULL) whose first column is that column`,
 			),
 		});
 		await expect(
@@ -18163,7 +18163,7 @@ describe('PostgreSQL schema migration', () => {
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
-					'converge refuses fresh foreign keys without a declared foreign key index: child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column',
+					'converge refuses fresh foreign keys without a declared foreign key index: child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (without expressions, non-partial or WHERE <column> IS NOT NULL) whose first column is that column',
 			});
 			await expect(foreignKeys(target)).resolves.toEqual([]);
 		});
@@ -18194,6 +18194,54 @@ describe('PostgreSQL schema migration', () => {
 				kind: 'applied',
 				applied: ['add_foreign_key', 'validate_constraint'],
 			});
+		});
+
+		it('F3 / index on the present keys: a multi-column one admits the foreign key, one on fewer keys does not', async () => {
+			const pool = await getTestPool();
+			const index = (where: string) => [
+				{ name: 'child_present', columns: ['parent_id', 'id'], where },
+			];
+			const present = index('parent_id IS NOT NULL');
+			const fewer = index('parent_id IS NOT NULL AND id > 0');
+			const migrate = (target: string, indexes: ReturnType<typeof index>) =>
+				migratePgInternal(
+					pool,
+					model([
+						parentTable(),
+						childTable([fkTo('parent_id', 'parent')], indexes),
+					]),
+					{ schema: target, fkAutoIndex: false },
+				);
+
+			const existing = await managedTables([
+				parentTable(),
+				childTable([], present),
+			]);
+			await expect(migrate(existing, present)).resolves.toEqual({
+				kind: 'applied',
+				applied: ['add_foreign_key', 'validate_constraint'],
+			});
+			const refused = await managedTables([
+				parentTable(),
+				childTable([], fewer),
+			]);
+			await expect(migrate(refused, fewer)).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: expect.stringContaining('child.parent_id'),
+			});
+			await expect(foreignKeys(refused)).resolves.toEqual([]);
+
+			const fresh = await managedTables([parentTable()]);
+			await expect(migrate(fresh, fewer)).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: expect.stringContaining('child.parent_id'),
+			});
+			await expect(migrate(fresh, present)).resolves.toMatchObject({
+				kind: 'applied',
+			});
+			await expect(foreignKeys(fresh)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: true },
+			]);
 		});
 
 		it('F3 / owned referencing index: an index an after-generated-ddl assert owns admits the foreign key', async () => {

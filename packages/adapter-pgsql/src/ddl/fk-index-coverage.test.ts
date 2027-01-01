@@ -143,6 +143,9 @@ describe('a partial index on the present rows', () => {
 		['departmentId', 'departmentId IS NOT NULL', false],
 		['null', '"null" IS NOT NULL', true],
 		['null', 'null IS NOT NULL', false],
+		['parent$id', 'parent$id IS NOT NULL', true],
+		['timestamp', 'timestamp IS NOT NULL', true],
+		['department_id', 'Department_id IS NOT NULL', true],
 		['say"so', '"say""so" IS NOT NULL', true],
 	] as const)(
 		'reads column %s in %s as PostgreSQL does',
@@ -155,15 +158,32 @@ describe('a partial index on the present rows', () => {
 		},
 	);
 
-	it('does not cover a composite-type column', () => {
-		const column = { name: 'project_id', type: 'unknown', nullable: true };
-		Object.defineProperty(column, 'originalDbTypeKind', { value: 'composite' });
-		const declared = table({
-			columns: [column as TableIR['columns'][number]],
-			indexes: [{ columns: ['project_id'], where: 'project_id IS NOT NULL' }],
-		});
-		expect(hasDeclaredFkIndexCoverage(declared, 'project_id')).toBe(false);
-	});
+	it.each([
+		['varchar(20)', undefined, true],
+		['uuid', undefined, true],
+		['app.pair', undefined, false],
+		['pair_domain', undefined, false],
+		['box', 'app', false],
+	] as const)(
+		'on a key of type %s in schema %s: %s',
+		(originalDbType, originalDbTypeSchema, covered) => {
+			const declared = table({
+				columns: [
+					{
+						name: 'project_id',
+						type: 'string',
+						nullable: true,
+						originalDbType,
+						...(originalDbTypeSchema === undefined
+							? {}
+							: { originalDbTypeSchema }),
+					},
+				],
+				indexes: [{ columns: ['project_id'], where: 'project_id IS NOT NULL' }],
+			});
+			expect(hasDeclaredFkIndexCoverage(declared, 'project_id')).toBe(covered);
+		},
+	);
 });
 
 describe('hasDeclaredFkIndexAdmission', () => {

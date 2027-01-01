@@ -2108,45 +2108,60 @@ describe('SQLite schema comparison', () => {
 		]);
 	});
 
-	it.for([
-		'departmentId IS NOT NULL',
-		'"departmentId" IS NOT NULL',
-		'departmentid is not null',
-	])(
-		'counts an index WHERE %s as the FK lookup and retains an old full one',
-		(where, test) => {
-			const database = open(test);
-			const model = schema(
-				{
-					departments: { id: { type: 'integer', primaryKey: true } },
-					employees: {
-						id: { type: 'integer', primaryKey: true },
-						departmentId: ref('departments', { nullable: true }),
-					},
+	it('keeps the automatic index beside an index on the present keys', (test) => {
+		const database = open(test);
+		const model = schema(
+			{
+				departments: { id: { type: 'integer', primaryKey: true } },
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					departmentId: ref('departments', { nullable: true }),
 				},
-				{
-					employees: {
-						indexes: [{ name: 'present', columns: ['departmentId'], where }],
-					},
+			},
+			{
+				employees: {
+					indexes: [
+						{
+							name: 'present',
+							columns: ['departmentId'],
+							where: '"departmentId" IS NOT NULL',
+						},
+					],
 				},
-			).model;
-			expect(
-				generateDDL(model).filter((sql) => sql.startsWith('CREATE INDEX')),
-			).toStrictEqual([
-				`CREATE INDEX "main"."present" ON "employees" ("departmentId") WHERE ${where};`,
-			]);
-			provision(database, model);
-			expect(
-				changes(compareSchemata(model, introspect(database))),
-			).toStrictEqual([]);
-			database.exec(
-				'CREATE INDEX "idx_employees_departmentId" ON employees("departmentId")',
-			);
-			expect(
-				changes(compareSchemata(model, introspect(database))),
-			).toStrictEqual([]);
-		},
-	);
+			},
+		).model;
+		expect(
+			generateDDL(model).filter((sql) => sql.startsWith('CREATE INDEX')),
+		).toStrictEqual([
+			'CREATE INDEX "main"."present" ON "employees" ("departmentId") WHERE "departmentId" IS NOT NULL;',
+			'CREATE INDEX "main"."idx_employees_departmentId" ON "employees" ("departmentId");',
+		]);
+		provision(database, model);
+		expect(compareSchemata(model, introspect(database))).toMatchObject({
+			changes: [],
+			refusals: [],
+		});
+
+		database.exec('DROP INDEX "idx_employees_departmentId"');
+		expect(changes(compareSchemata(model, introspect(database)))).toStrictEqual(
+			['create_index employees'],
+		);
+		const full = new ModelIRImpl(
+			new Map(model.tables).set('employees', {
+				...model.tables.get('employees')!,
+				indexes: [],
+			}),
+			new Map(),
+		);
+		expect(
+			compareSchemata(full, introspect(database)).changes.map(
+				({ kind, destructive }) => [kind, destructive],
+			),
+		).toStrictEqual([
+			['create_index', false],
+			['drop_index', false],
+		]);
+	});
 
 	it('keeps logical compound UNIQUE names distinct from SQLite autoindex identities', (test) => {
 		const database = open(test);

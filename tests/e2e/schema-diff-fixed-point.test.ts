@@ -1881,6 +1881,95 @@ export default { ...schema({}), model: new ModelIRImpl(
 			expect((await comparePhysical(declared)).changes).toEqual([]);
 		});
 
+		it('does not pair a dropped lookup with an index on some of the present keys (#2348)', async () => {
+			const full = { name: 'children_parent', columns: ['parent_id'] };
+			await execute(
+				generatePhysicalDDL(
+					desired({ ...optionalChildren, indexes: [full] }, false),
+				),
+			);
+			const diff = await comparePhysical(
+				desired(
+					{
+						...optionalChildren,
+						indexes: [{ ...presentRows, where: 'parent_id > 0' }],
+					},
+					false,
+				),
+			);
+			expect(generateMigrationSQL(diff, { schemaName: SCHEMA })).toEqual([
+				expect.stringMatching(
+					/^-- Before dropping [^\n]+\nDROP INDEX IF EXISTS "schema_diff_fixed_point_797"\."children_parent";$/,
+				),
+				`CREATE INDEX "${presentRows.name}" ON ${qualified('children')} ("parent_id") WHERE (parent_id > 0);`,
+			]);
+		});
+
+		it.each(['automatic', 'authored'] as const)(
+			'builds the %s full lookup before it drops the only one, on the present keys (#2348)',
+			async (kind) => {
+				await execute(
+					generatePhysicalDDL(
+						desired({ ...optionalChildren, indexes: [presentRows] }),
+					),
+				);
+				const name = kind === 'automatic' ? lookupName : 'children_parent';
+				const declared = desired({
+					...optionalChildren,
+					indexes:
+						kind === 'automatic' ? [] : [{ name, columns: ['parent_id'] }],
+				});
+				const introspected = compareSchemata(
+					declared.model,
+					await adapter.introspect({ schema: SCHEMA }),
+				);
+				for (const diff of [await comparePhysical(declared), introspected]) {
+					expect(
+						generateMigrationSQL(diff, {
+							schemaName: SCHEMA,
+							includeDestructive: false,
+						}),
+					).toEqual([
+						`CREATE INDEX "${name}" ON ${qualified('children')} ("parent_id");`,
+					]);
+					const up = generateMigrationSQL(diff, { schemaName: SCHEMA });
+					expect(up).toHaveLength(1);
+					const creation = up[0]!.indexOf(`CREATE INDEX "${name}"`);
+					expect(creation).toBeGreaterThanOrEqual(0);
+					expect(
+						up[0]!.indexOf(
+							`DROP INDEX IF EXISTS ${qualified(presentRows.name)}`,
+						),
+					).toBeGreaterThan(creation);
+				}
+				await execute(
+					generateMigrationSQL(introspected, { schemaName: SCHEMA }),
+				);
+				expect(await indexOid(name)).not.toBeNull();
+				expect(await indexOid(presentRows.name)).toBeNull();
+				expect((await comparePhysical(declared)).changes).toEqual([]);
+			},
+		);
+
+		it('redefines the only lookup under its own name (#2348)', async () => {
+			await execute(
+				generatePhysicalDDL(
+					desired({ ...optionalChildren, indexes: [presentRows] }),
+				),
+			);
+			const declared = desired({
+				...optionalChildren,
+				indexes: [{ ...presentRows, where: 'parent_id > 0' }],
+			});
+			await execute(
+				generateMigrationSQL(await comparePhysical(declared), {
+					schemaName: SCHEMA,
+				}),
+			);
+			expect(await indexOid(lookupName)).not.toBeNull();
+			expect((await comparePhysical(declared)).changes).toEqual([]);
+		});
+
 		it.each(['automatic', 'authored'] as const)(
 			'R6 preserves lookup coverage when either half of an %s replacement fails',
 			async (kind) => {

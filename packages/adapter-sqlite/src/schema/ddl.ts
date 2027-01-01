@@ -495,25 +495,8 @@ export function lookupIndexBase(table: string, column: string): string {
 	return `idx_${table}_${column}`;
 }
 
-/** Whether a foreign-key column has no declared lookup, by SQLite's case-insensitive names. */
-export function missingLookup(table: TableIR): (column: string) => boolean {
-	const coverage = {
-		...table,
-		primaryKey: primaryColumns(table).map(sqliteName),
-		columns: table.columns.map((column) => ({
-			...column,
-			name: sqliteName(column.name),
-		})),
-		indexes: table.indexes.map((index) => ({
-			...index,
-			columns: index.columns.map(sqliteName),
-			...(index.method === undefined
-				? {}
-				: { method: sqliteName(index.method) }),
-			...(index.where === undefined ? {} : { where: sqliteName(index.where) }),
-		})),
-	};
-	return (column) => shouldEmitAutoFkIndex(coverage, sqliteName(column));
+export function isFullIndex(index: IndexIR): boolean {
+	return index.where === undefined;
 }
 
 export function schemaIndexes(
@@ -540,14 +523,29 @@ export function schemaIndexes(
 		);
 	}
 	for (const table of model.tables.values()) {
-		const lacksLookup = missingLookup(table);
+		const coverage = {
+			...table,
+			primaryKey: primaryColumns(table).map(sqliteName),
+			columns: table.columns.map((column) => ({
+				...column,
+				name: sqliteName(column.name),
+			})),
+			// A partial index does not replace the automatic index on SQLite.
+			indexes: table.indexes.filter(isFullIndex).map((index) => ({
+				...index,
+				columns: index.columns.map(sqliteName),
+				...(index.method === undefined
+					? {}
+					: { method: sqliteName(index.method) }),
+			})),
+		};
 		const allocated = indexes.get(table.name);
 		for (const foreignKey of table.foreignKeys) {
 			const [column] = foreignKey.columns;
 			if (
 				foreignKey.columns.length !== 1 ||
 				column === undefined ||
-				!lacksLookup(column)
+				!shouldEmitAutoFkIndex(coverage, sqliteName(column))
 			)
 				continue;
 			const physical = table.columns.find(

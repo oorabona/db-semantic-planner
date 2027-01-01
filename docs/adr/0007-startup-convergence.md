@@ -57,8 +57,8 @@ a check mode to `convergePg` that plans without executing; `dbsp migrate` does n
   a unique column or a declared unique index that is neither partial nor on an expression, and, for a
   single-column key, a declared index on its referencing column: any single-column index on it, or a
   primary key or btree index without expressions whose first column it is, non-partial (#830) or
-  limited to `<column> IS NOT NULL` (#2348). DDL generation adds an automatic index for the foreign
-  key unless such a primary key, unique column or btree index covers it.
+  limited to `<column> IS NOT NULL` on a key of a built-in type (#2348). DDL generation adds an
+  automatic index for the foreign key unless such a primary key, unique column or btree index covers it.
 - Columns added to managed tables: nullable without a default, or NOT NULL with a boolean,
   finite-number or non-function string literal default; a defaulted column's type must be a
   PostgreSQL built-in base type or an enum.
