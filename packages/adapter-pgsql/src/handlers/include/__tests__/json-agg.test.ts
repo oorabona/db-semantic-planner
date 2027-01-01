@@ -152,7 +152,13 @@ describe('json-agg handler', () => {
 			"select coalesce((select json_agg(__lim.__row order by __lim.__key0 desc nulls first, __lim.__key1 asc nulls last, __lim.__key2 asc nulls last) from (select to_jsonb(__t__) as __row, __t__.created_at as __key0, __t__.tenant_id as __key1, __t__.id as __key2 from posts as __t__ where __t__.user_id = users.id order by __t__.created_at desc nulls first, __t__.tenant_id asc nulls last, __t__.id asc nulls last limit 2) as __lim), '[]'::json) as posts_json from dummy",
 		);
 	});
-	it('allows unique nonnullable ordering without a primary key', () => {
+	it.each([
+		['a unique index', { indexes: [{ columns: ['slug'], unique: true }] }],
+		[
+			'a UNIQUE constraint (#2172)',
+			{ uniqueConstraints: [{ name: 'u', columns: ['slug'] }] },
+		],
+	])('orders by %s without a primary key', (_kind, facts) => {
 		const model = makeModel({ posts: { columns: ['user_id', 'slug'] } });
 		const table = model.getTable('posts')!;
 		const ctx = {
@@ -161,7 +167,7 @@ describe('json-agg handler', () => {
 				...model,
 				getTable: () => ({
 					...table,
-					indexes: [{ columns: ['slug'], unique: true }],
+					...facts,
 					columns: table.columns.map((column) => ({
 						...column,
 						nullable: false,

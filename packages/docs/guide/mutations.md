@@ -24,7 +24,9 @@ orm.insert('users')
 
 ### Bulk Insert
 
-Pass an array to `.values()` to insert multiple rows in a single statement. Missing enumerable own keys use the column DEFAULT in that row. Explicit `undefined` or `null` uses SQL NULL on the VALUES path. Heterogeneous inserts and large batches whose cells a column array cannot carry use VALUES (see [Large batches](#large-batches)). Heterogeneous inserts are limited to 131,070 cells (rows × union columns, twice the PostgreSQL bind limit). Split larger batches by shape.
+Pass an array to `.values()` to insert multiple rows. On PostgreSQL, this uses a single statement. Missing enumerable own keys use the column DEFAULT in that row. Explicit `undefined` or `null` uses SQL NULL on the VALUES path. Heterogeneous inserts and large batches whose cells a column array cannot carry use VALUES (see [Large batches](#large-batches)). PostgreSQL limits heterogeneous inserts to 131,070 cells (rows × union columns, twice its bind limit). Split larger PostgreSQL batches by shape.
+
+SQLite uses one statement when every row specifies the same fields. With different field lists, SQLite runs ordered statements atomically, and omitted fields use their live defaults.
 
 ```typescript
 orm.insert('users')
@@ -47,7 +49,7 @@ const { sql: newUserSql } = orm.insert('users')
 
 ```
 
-Plain multi-row `returning(columns)` promises no order.
+Plain multi-row `returning(columns)` on a single statement promises no order. With `returning(columns)`, a SQLite mixed-field insert yields its rows in input order.
 
 #### Match returned rows to inputs
 
@@ -612,7 +614,7 @@ The basic upsert patterns above cover most use cases. The following patterns han
 
 #### Selecting a specific constraint
 
-When a table has multiple unique constraints, specify which one governs conflict detection. Use `.onConflictConstraint(name)` to target a constraint declared on the target table instead of listing columns. The declared constraint is resolved to its physical database name; a name absent from that table's model declaration is rejected rather than passed through as a catalog constraint.
+When a table has multiple unique constraints, specify which one governs conflict detection. Use `.onConflictConstraint(name)` to target a constraint declared on the target table instead of listing columns. The declared constraint is resolved to its physical database name; any other name is rejected rather than passed through as a catalog constraint, except `pk_<table>`. For the primary key, use the [name that the schema declares](/guide/schema#primary-key-its-order-its-name-or-none). `pk_<table>`, with the name of the table in the schema, is also accepted when no constraint is declared under that name and no other constraint of the table has the computed name: it stands for the name that dbsp computes for the key of that table, and the database must have a constraint with the computed name.
 
 ```typescript
 // doctest: skip — constraint names are DB-specific

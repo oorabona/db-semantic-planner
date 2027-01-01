@@ -13,6 +13,7 @@ import type {
 	CteQueryIntent,
 	DeleteIntent,
 	ExpressionIntent,
+	IncludeIntent,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -23,9 +24,11 @@ import type {
 	UpsertFromIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
+	WhereIntent,
 } from './intent-ast.js';
 import type {
 	CheckConstraintIR,
+	ColumnDefaultFacts,
 	ColumnIR,
 	ColumnJsReadType,
 	ColumnReadFamily,
@@ -37,12 +40,18 @@ import type {
 	ModelIR,
 	NqlBindingRelationType,
 	PartitionIR,
+	RelationIR,
+	SchemaBinding,
 	SequenceIR,
 	TableIR,
 	UniqueConstraintIR,
 } from './model-ir.js';
 import type { OutputDescriptor } from './output-provenance.js';
-import type { PlanReport, RecursivePlanReport } from './planner.js';
+import type {
+	PlanReport,
+	RecursivePlanReport,
+	ResolvedIncludeStrategy,
+} from './planner.js';
 
 declare const compiledQueryBrand: unique symbol;
 
@@ -70,7 +79,11 @@ export interface AdapterLogger {
  * Used for feature detection and graceful degradation.
  */
 export interface AdapterCapabilities {
+	/** Withhold this adapter's NQL path before planning. */
+	readonly nqlRefusal?: { readonly position: string; readonly issue: number };
+	/** Describes support for returned mutation columns. The mutation compiler decides. */
 	readonly supportsReturning: boolean;
+	/** Describes schema support. The adapter's `withSchema()` method decides. */
 	readonly supportsSchemas: boolean;
 	readonly supportsStreaming: boolean;
 	readonly supportsTransactions: boolean;
@@ -103,7 +116,9 @@ export interface AdapterCapabilities {
 	 */
 	readonly supportsSetOperationTail?: boolean;
 	readonly supportsRecursiveCTE: boolean;
+	/** Describes window support. The SQL compiler decides which expressions it accepts. */
 	readonly supportsWindowFunctions: boolean;
+	/** Describes native array support. The SQL compiler decides which syntax it accepts. */
 	readonly supportsArrayType: boolean;
 }
 
@@ -307,6 +322,8 @@ export type NqlBindingColumnUntypeableReason =
 
 export interface NqlBindingOutputSchema {
 	readonly columns: readonly string[];
+	/** The read forwards a wildcard whose physical columns can exceed the model. */
+	readonly openPhysicalWildcard?: true;
 	/**
 	 * Neutral output descriptors declared by the compiler for runtime/materialized
 	 * binding rows. Only scalar model-column descriptors are eligible for scalar
@@ -412,6 +429,12 @@ export interface AdapterStreamOptions extends TransactionBeginOptions {
 	readonly chunkSize?: number;
 	/** AbortSignal is intentionally unsupported on stream-owned transactions. */
 	readonly signal?: never;
+}
+
+/** Options for a typed read stream. Adapters validate the options they accept. */
+export interface AdapterTypedStreamOptions
+	extends Omit<AdapterStreamOptions, 'signal'> {
+	readonly signal?: AbortSignal;
 }
 
 /**
@@ -548,10 +571,69 @@ export interface BaseAdapter {
 	validateIdentifier(value: string, type: string): void;
 }
 
+/** A resolved relation and its authored result shape, before the compiler chooses SQL. */
+export interface IncludeStrategyRequest {
+	readonly relation: RelationIR;
+	/** Selection, filter, order and limits, including those of descendant includes. */
+	readonly include: IncludeIntent;
+	/** The requested output after inheriting a flat parent. */
+	readonly output: 'flat' | 'nested';
+	/** This include or one of its descendants limits rows per parent. */
+	readonly hasPerParentLimit: boolean;
+	/** The active default filter on the target table. */
+	readonly defaultFilter: WhereIntent | undefined;
+	readonly intentPath: string;
+	readonly relationPath: string;
+	readonly parent:
+		| {
+				readonly strategy: ResolvedIncludeStrategy;
+				readonly output: 'flat' | 'nested';
+		  }
+		| undefined;
+	readonly joinDropsData: boolean;
+	/** Binding choice from the explicit join, relation hint or applicable planner default. */
+	readonly requested:
+		| Pick<IncludeStrategyDecision, 'strategy' | 'reason'>
+		| undefined;
+}
+
+/** The chosen SQL strategy, its cause and other candidates in preference order. */
+export interface IncludeStrategyDecision {
+	readonly strategy: ResolvedIncludeStrategy;
+	readonly reason: string;
+	readonly alternatives: readonly ResolvedIncludeStrategy[];
+	/** The requested strategy whose validation and result shape this decision preserves. */
+	readonly equivalentTo?: ResolvedIncludeStrategy;
+	/** The author's capability override changed which strategy the compiler chose. */
+	readonly chosenByCapabilityOverride?: true;
+}
+
 /**
  * Compiling adapter - can compile plans to SQL queries.
  */
 export interface CompilingAdapter extends BaseAdapter {
+	/** Validate the original NQL bundle and optionally return its normalized form. */
+	validateNqlBundle?(
+		bundle: CompiledNqlQuery,
+		options?: CompileOptions,
+		// biome-ignore lint/suspicious/noConfusingVoidType: An adapter may validate the bundle without replacing it.
+	): CompiledNqlQuery | void;
+	/** Check a program step's read shape before execution opens a transaction or runs hooks. */
+	preflightNqlProgramStep?(
+		bundle: CompiledNqlQuery,
+		options: CompileOptions,
+	): void;
+
+	/**
+	 * Choose how to realize an ordinary include. The compiler emits the chosen
+	 * strategy. A free choice for nested output must preserve root cardinality.
+	 * An explicit author choice retains its semantics.
+	 */
+	resolveIncludeStrategy?(
+		request: IncludeStrategyRequest,
+		dialectCapabilitiesOverride?: DialectCapabilities,
+	): IncludeStrategyDecision;
+
 	/** Compile a plan to executable SQL. */
 	compile<T = unknown>(
 		plan: PlanReport | CompiledNqlQuery,
@@ -694,10 +776,17 @@ export interface ExplainReadOptions {
  * Streaming adapter - can stream query results.
  */
 export interface StreamingAdapter extends BaseAdapter {
+	/**
+	 * Validate typed stream options before preparing the stream or invoking
+	 * query hooks. Adapters implementing this method participate in typed
+	 * stream cancellation, including closure while a query hook is pending.
+	 */
+	validateStreamOptions?(options: AdapterTypedStreamOptions | undefined): void;
+
 	/** Stream query results as an async iterable iterator. */
 	stream<T>(
 		query: CompiledQuery<T>,
-		options?: AdapterStreamOptions,
+		options?: AdapterTypedStreamOptions,
 	): AsyncIterableIterator<T>;
 }
 
@@ -713,6 +802,45 @@ export interface IntrospectionOptions {
 	readonly exclude?: readonly string[];
 	/** Also give `catalogNames` in the result. */
 	readonly catalogNames?: boolean;
+	/** Also give `unsaid` in the result. */
+	readonly unsaid?: boolean;
+}
+
+/**
+ * What a fact is about. The order of the warnings depends on it. `rowSecurity`
+ * says that row-level security is enabled: for a table of the model, one warning
+ * with its policies replaces the text of the fact.
+ */
+export type UnsaidFactKind =
+	| 'rowSecurity'
+	| 'forcedRowSecurity'
+	| 'trigger'
+	| 'rule'
+	| 'exclusion'
+	| 'keyOption'
+	| 'primaryKey'
+	| 'partitioning'
+	| 'inheritance'
+	| 'materializedView'
+	| 'view'
+	| 'foreignTable'
+	| 'sequence'
+	| 'enum'
+	| 'generated'
+	| 'identity'
+	| 'indexOrder'
+	| 'collation'
+	| 'storage'
+	| 'notNull'
+	| 'comment';
+
+/** Something that the database has and that a declared schema does not say. */
+export interface UnsaidFact {
+	/** The whole warning, with the names of the database. */
+	readonly text: string;
+	readonly kind?: UnsaidFactKind;
+	/** The table, or the relation of another kind, that has it. */
+	readonly relation?: string;
 }
 
 /**
@@ -731,6 +859,11 @@ export interface IntrospectionResult extends ModelIR {
 	 * columns, also those that the options leave out. Only when asked for.
 	 */
 	readonly catalogNames?: ReadonlyMap<string, readonly string[]>;
+	/**
+	 * The tables whose primary key the role of the connection cannot read whole, so
+	 * that the model gives them none. Absent when there is no such table.
+	 */
+	readonly unreadPrimaryKeys?: readonly string[];
 	/** Hierarchy patterns detected during introspection (adjacency-list / edge-table) */
 	readonly hierarchies?: readonly HierarchyIR[];
 	/**
@@ -741,6 +874,34 @@ export interface IntrospectionResult extends ModelIR {
 		string,
 		readonly UniqueConstraintIR[]
 	>;
+	/** The CHECK constraints that the database has, by table, to declare them. */
+	readonly checkConstraints?: ReadonlyMap<
+		string,
+		readonly IntrospectedCheckConstraint[]
+	>;
+	/** The defaults that are exactly a label of an enum or the next value of a sequence. */
+	readonly defaultFacts?: ColumnDefaultFacts;
+	/** The columns whose type is an object of the schema that was read. */
+	readonly schemaTypes?: SchemaBinding;
+	/**
+	 * What the database has and the model does not say. An empty list says that
+	 * there is none. Without a list, the adapter does not read them, or was not asked.
+	 */
+	readonly unsaid?: readonly UnsaidFact[];
+}
+
+/** A CHECK constraint of the database. */
+export interface IntrospectedCheckConstraint {
+	readonly name: string;
+	/** The condition alone, in SQL that the adapter accepts in a declaration. */
+	readonly expression: string;
+	/** The columns that the condition uses, by their database names. */
+	readonly columns: readonly string[];
+	/** The condition uses the whole row, by the name of the table. */
+	readonly wholeRow?: true;
+	readonly notValid?: true;
+	readonly noInherit?: true;
+	readonly notEnforced?: true;
 }
 
 /**
@@ -803,8 +964,33 @@ export interface IntrospectingAdapter extends BaseAdapter {
 export interface SchemaTranslationAnswers {
 	/** The database name written for a name of the schema. */
 	readonly databaseName?: (name: string, casing: DbCasing) => string;
+	/** A seed for relation aliases when the catalogue has multiple unnamed keys to one table. */
+	readonly unnamedForeignKeyIdentity?: (key: ForeignKeyIR) => string;
 	/** Why the adapter cannot create this index, or nothing. */
 	readonly indexRefusal?: (table: string, index: IndexIR) => string | undefined;
+	/** How to declare the type of a column, with the enums that are declared. */
+	readonly columnType?: (
+		column: ColumnIR,
+		enums: readonly EnumIR[],
+	) => {
+		/** The `dbType` to write. Absent when the schema type is enough. */
+		readonly dbType?: string | { readonly enum: string; readonly array?: true };
+		/** A type that the adapter does not create. */
+		readonly missing?: string;
+		/** Why the type cannot be written. */
+		readonly refusal?: string;
+	};
+	/** Why the adapter cannot create this enum, or nothing. */
+	readonly enumRefusal?: (value: EnumIR) => string | undefined;
+	/** Why the adapter cannot create a sequence of this name, or nothing. */
+	readonly sequenceRefusal?: (name: string) => string | undefined;
+	/** Why the adapter cannot write this default from a declaration, or nothing. */
+	readonly defaultRefusal?: (value: unknown) => string | undefined;
+	/** Why the adapter cannot create this CHECK constraint, or nothing. */
+	readonly checkRefusal?: (
+		name: string,
+		expression: string,
+	) => string | undefined;
 }
 
 /**
@@ -834,7 +1020,7 @@ export interface TransactionalAdapter<DB = unknown> extends BaseAdapter {
  * Raw SQL adapter - can execute raw SQL directly.
  *
  * @warning **SECURITY RISK: POTENTIAL SQL INJECTION**
- * Use parameter placeholders ($1, $2, etc.) for ALL values.
+ * Use the adapter dialect's parameter placeholders for all values.
  */
 export interface RawSqlAdapter extends BaseAdapter {
 	/**
@@ -915,7 +1101,7 @@ export type AlterColumnOptions = {
 
 /** Index metadata returned by listIndexes(). */
 export type IndexInfo = {
-	/** What the database identifies this index by. A recreated index has another one. */
+	/** Adapter identity for checked drops. PostgreSQL gives a recreated index a new identity. SQLite checks the table and definition. */
 	readonly id: string;
 	readonly name: string;
 	readonly definition: string;
@@ -933,6 +1119,21 @@ export type IndexInfo = {
  * to these methods instead of generating SQL inline.
  */
 export interface TableDDLGeneratorAdapter {
+	/** Truncate a table when the adapter must check live state within the write. */
+	truncateTable?(
+		table: string,
+		schemaName: string,
+		options?: TruncateOptions,
+	): Promise<void>;
+
+	/** Alter a column when the adapter must check live state within the write. */
+	alterTableColumn?(
+		table: string,
+		schemaName: string,
+		column: string,
+		options: AlterColumnOptions,
+	): Promise<void>;
+
 	/**
 	 * Generate SQL for TRUNCATE TABLE.
 	 */
@@ -977,10 +1178,9 @@ export interface TableDDLGeneratorAdapter {
 	 * Drop one index of `schemaName`, or one index of `table` in that schema.
 	 *
 	 * A string designates the live index of that exact name or the index that the
-	 * model declares under it. An entry that `listIndexes()` returned designates
-	 * the index of that `id` only, and is refused when that live index is on another
-	 * table or in another schema. The adapter reads the live indexes first and
-	 * refuses, before it removes anything, when the target designates two indexes,
+	 * model declares under it. With an entry from `listIndexes()`, the adapter
+	 * checks the live identity and refuses a different table or schema. The adapter
+	 * reads the live indexes first and refuses when the target designates two indexes,
 	 * or none and `ifExists` is not set.
 	 */
 	dropIndex?(
@@ -1044,6 +1244,12 @@ export interface Adapter<DB = unknown>
 	captureCompiler?(
 		captureModel: (source: ModelIR) => ModelIR | undefined,
 	): CapturedCompiler | undefined;
+
+	/** Report unsupported uses of DDL features for a new ORM. */
+	schemaFeatureAdmission?(
+		model: ModelIR,
+		profile?: DialectCapabilities,
+	): SchemaFeatureAdmission;
 
 	/**
 	 * Execute a DDL statement directly (e.g. TRUNCATE, VACUUM, ALTER TABLE, CREATE INDEX).
@@ -1142,6 +1348,18 @@ export type DDLFeature =
 	| 'expressionIndex'
 	| 'indexNullsNotDistinct'
 	| 'rowLevelSecurity';
+
+/** A declared schema feature that an adapter cannot support. */
+export interface UnsupportedSchemaFeature {
+	readonly feature: DDLFeature;
+	readonly element: string;
+}
+
+/** Ordered adapter diagnostics before ORM warning and error policy is applied. */
+export interface SchemaFeatureAdmission {
+	readonly adapter: string;
+	readonly unsupported: Iterable<UnsupportedSchemaFeature>;
+}
 
 /** Version range for a DDL feature — resolved at createDialectCapabilities() time */
 export interface DDLFeatureVersionRange {

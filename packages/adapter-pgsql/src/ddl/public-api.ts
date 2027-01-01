@@ -34,7 +34,11 @@ export interface GenerateDDLOptions
 export interface CompareSchemataOptions
 	extends Omit<
 		InternalCompareSchemataOptions,
-		'schema' | 'dbCasing' | 'declaredSequenceNames' | 'physicalIndexModel'
+		| 'schema'
+		| 'dbCasing'
+		| 'declaredSequenceNames'
+		| 'physicalIndexModel'
+		| 'provenIndexNames'
 	> {}
 export interface ComparePgDatabaseSchemaOptions
 	extends Omit<
@@ -43,6 +47,7 @@ export interface ComparePgDatabaseSchemaOptions
 		| 'dbCasing'
 		| 'declaredSequenceNames'
 		| 'physicalIndexModel'
+		| 'provenIndexNames'
 		| 'respectIndexLedger'
 	> {}
 export interface MigrationSQLOptions

@@ -1,7 +1,5 @@
 /**
- * Package-internal managed-outcome authority. This subpath exists solely for
- * the PostgreSQL adapter and CLI orchestration; it is not part of the
- * documented @dbsp/core API.
+ * Package-internal implementation surface for adapters and CLI orchestration.
  */
 
 export {
@@ -54,6 +52,7 @@ export {
 	assertCompatibleValue,
 	coerceReference,
 	coerceValue,
+	directColumnReference,
 	hasReservedValueMark,
 	isValueExpression,
 	leafKind,
@@ -65,6 +64,8 @@ export {
 	observeCompileCache,
 } from './dx/compile-cache-observation.js';
 export { assertNoOperandReadType } from './dx/expression-read-options.js';
+export { DEFAULT_FEATURE_CHECKERS } from './dx/feature-checkers.js';
+export { hydratedResultColumns } from './dx/include-payload-hydration.js';
 export {
 	countDistinctRelationPathsByName,
 	deriveRelationPathFromIntentPath,
@@ -89,7 +90,15 @@ export {
 	readMutationCell,
 	requiresScalarDocumentTransport,
 } from './dx/mutation-capture.js';
-export { compileNqlRead, createBindingFinalPlan } from './dx/nql.js';
+export { unsupportedSchemaFeatures } from './dx/negotiate-features.js';
+export {
+	assertNqlDefaultFilters,
+	compileNqlRead,
+	createBindingFinalPlan,
+	createBindingIncludeDecisions,
+	createNqlProgram,
+	type NqlProgramWatch,
+} from './dx/nql.js';
 export { type RefDefinition, validateSchemaIndexOptions } from './dx/schema.js';
 export { copyDeclaredExtensions } from './extension-declaration.js';
 export {
@@ -127,12 +136,15 @@ export type {
 	TableReaddressDeclaration,
 } from './model-ir.js';
 export { inspectMutationRows } from './mutation-rows.js';
+export { forEachIntentNode } from './path-ref-scan.js';
 export {
 	assertRecursiveEmitNotSet,
+	includeStrategyOf,
 	normalizeRecursiveIncludeOptions,
 	type PlanScope,
 	planInScope,
 	type RecursivePlanReport,
+	selectDeclaredIncludeStrategy,
 	validateIncludeInput,
 	validateIncludeOptions,
 	validateIncludeOrdering,
@@ -148,12 +160,14 @@ export {
 	severalBranchesMessage,
 } from './range-refusals.js';
 export {
-	getOuterOperandModel,
+	getDeclaringModel,
 	getRelationalReadPlan,
 	getRelationalReadPolicy,
 } from './relational-read-plans.js';
 export {
+	isRewrittenSubqueryPredicate,
 	resolveFromlessExpression,
+	resolveReadWhereColumn,
 	resolveSelectWhere,
 	resolveValueExpression,
 } from './resolved-conditions.js';
@@ -270,6 +284,7 @@ export {
 	consumeClaimToken,
 	mintClaimToken,
 } from './transition/outcome-protocol.js';
+export { comparablePolicy } from './transition/policy-comparison.js';
 export {
 	markTransitionClientCompromised,
 	transitionPhysicalSessionIsCompromised,

@@ -31,10 +31,11 @@ import {
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
+import { assertModelTarget } from '../schema-binding.js';
 import {
 	escapeDiagnosticText,
 	validateIdentifier,
-	validateSqlExpression,
+	validateSchemaExpression,
 } from '../validate.js';
 import {
 	foreignKeyClausesSQL,
@@ -68,7 +69,7 @@ import {
 	collectModelScopeEvidence,
 	MODEL_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
-import { mapColumnType } from './type-mapping.js';
+import { impliesNotNull, mapColumnType } from './type-mapping.js';
 import { uniqueConstraintIndexSpec } from './unique-constraint.js';
 
 // ============================================================================
@@ -153,6 +154,7 @@ export function generateDDL(
 	options: GenerateDDLOptions = {},
 ): string[] {
 	const { naming, ...renderOptions } = options;
+	assertModelTarget(schema, renderOptions.schemaName ?? 'public');
 	const temporal = [...schema.tables.values()].flatMap((table) =>
 		table.foreignKeys
 			.filter((fk) => fk.period === true)
@@ -502,14 +504,14 @@ export function generateColumnDef(
 	const type = mapColumnType(col, targetSchema);
 	parts.push(type);
 
-	// NOT NULL constraint (SERIAL/BIGSERIAL imply NOT NULL)
-	if (!col.nullable && type !== 'SERIAL' && type !== 'BIGSERIAL') {
+	// NOT NULL constraint (SMALLSERIAL/SERIAL/BIGSERIAL imply NOT NULL)
+	if (!col.nullable && !impliesNotNull(type)) {
 		parts.push('NOT NULL');
 	}
 
 	// DEFAULT constraint
 	if (col.default !== undefined) {
-		parts.push(`DEFAULT ${formatDefaultValue(col.default)}`);
+		parts.push(`DEFAULT ${formatDefaultValue(col.default, targetSchema)}`);
 	}
 
 	// UNIQUE constraint
@@ -540,14 +542,16 @@ export function generateColumnDef(
 /**
  * Format a default value for SQL.
  *
- * @security The `{ sql: string }` escape hatch is validated via validateSqlExpression()
- * before interpolation to prevent injection of multi-statement or comment-bearing strings.
+ * @security See formatSqlDefault, which checks an authored `{ sql: string }`.
  */
 // M-6: formatDefaultValue is now a thin alias for the shared formatSqlDefault from phases/utils.
 // The duplicate implementations have been consolidated.
 // The doc-comment security note is on formatSqlDefault in packages/adapter-pgsql/src/ddl/phases/utils.ts.
-function formatDefaultValue(value: unknown): string {
-	return formatSqlDefault(value, 'ddl-generator default');
+function formatDefaultValue(
+	value: unknown,
+	schema: string | undefined,
+): string {
+	return formatSqlDefault(value, 'ddl-generator default', schema);
 }
 
 // ============================================================================
@@ -685,7 +689,7 @@ export function generateCreatePolicy(
 				`RLS policy USING: expression must be a plain string, got ${typeof usingExpr}.`,
 			);
 		}
-		validateSqlExpression(usingExpr, 'policy USING expression');
+		validateSchemaExpression(usingExpr, 'policy USING expression');
 	}
 	const withCheckExpr = policy.withCheck;
 	if (
@@ -698,7 +702,7 @@ export function generateCreatePolicy(
 				`RLS policy WITH CHECK: expression must be a plain string, got ${typeof withCheckExpr}.`,
 			);
 		}
-		validateSqlExpression(withCheckExpr, 'policy WITH CHECK expression');
+		validateSchemaExpression(withCheckExpr, 'policy WITH CHECK expression');
 	}
 	const usingClause = usingExpr ? ` USING (${usingExpr})` : '';
 	const withCheckClause = withCheckExpr ? ` WITH CHECK (${withCheckExpr})` : '';

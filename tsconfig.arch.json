@@ -6,6 +6,7 @@
 			"@dbsp/adapter-pgsql/internal": [
 				"packages/adapter-pgsql/src/internal.ts"
 			],
+			"@dbsp/adapter-sqlite": ["packages/adapter-sqlite/src/index.ts"],
 			"@dbsp/cli": ["packages/cli/src/index.ts"],
 			"@dbsp/cli/generators/schema-codegen": [
 				"packages/cli/src/generators/schema-codegen.ts"

@@ -22,7 +22,10 @@ import {
 } from '@dbsp/types';
 import type { RefusalCode } from '@dbsp/types/internal';
 import { Command } from 'commander';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+} from '../utils/db-utils.js';
 import { printCliJson, serializeCliJson } from '../utils/output.js';
 
 export interface InspectOptions {
@@ -256,6 +259,7 @@ export async function runInspect(
 	selector: string | undefined,
 	options: InspectOptions,
 ): Promise<InspectResult> {
+	requirePostgresLedgerUrl(options.db, 'introspect');
 	const { pool } = await createDbConnection(options.db);
 	const schema = options.schema ?? 'public';
 	const ledger: LedgerHome = options.databaseLedger

@@ -642,6 +642,8 @@ export interface BatchUpdateConfig {
 	allColumns: SqlIdentifier[];
 	/** Column-major arrays: [[match_vals...], [update_vals...], ...] */
 	columnArrays: unknown[][];
+	/** A dialect-specific range binds its parameters in the current statement. */
+	compileRange?: (alias: string, state: CompilerState) => Node;
 	/** MSB-first row positions serialized from JavaScript arrays, by column. */
 	serializedArrays?: ReadonlyMap<number, Uint8Array>;
 	duplicateMatchCheck?: true;
@@ -693,50 +695,56 @@ export function compileUnnestUpdateParts(
 } {
 	const { table, matchColumns, allColumns, columnArrays, columnTypes } = config;
 	const dbTable = table;
+	const tableIdentity = config.compileRange ? dbTable.toLowerCase() : dbTable;
 	let sourceAlias = 't';
-	for (let index = 1; sourceAlias === dbTable; index++)
+	for (let index = 1; sourceAlias === tableIdentity; index++)
 		sourceAlias = `t${index}`;
 	const dbMatchColumns = matchColumns;
 	const dbAllColumns = allColumns;
+	const customRange = config.compileRange?.(sourceAlias, state);
 	// Build unnest arguments: CAST($N AS type[]) for each column
-	const transport: JsonInputColumn[] = dbAllColumns.map((col, i) => {
-		const colArray: unknown[] = columnArrays[i] ?? [];
-		const pgArrayType = inferPgArrayType(col, columnTypes, 'batchSet');
-		// pgArrayType is already "type[]"; strip [] to get base type for createTypeCastParamRef
-		const pgBaseType = stripArraySuffix(pgArrayType);
+	const transport: JsonInputColumn[] = (customRange ? [] : dbAllColumns).map(
+		(col, i) => {
+			const colArray: unknown[] = columnArrays[i] ?? [];
+			const pgArrayType = inferPgArrayType(col, columnTypes, 'batchSet');
+			// pgArrayType is already "type[]"; strip [] to get base type for createTypeCastParamRef
+			const pgBaseType = stripArraySuffix(pgArrayType);
 
-		state.parameters.push(colArray);
-		state.paramIndex++;
-		const paramIdx = state.paramIndex;
+			state.parameters.push(colArray);
+			state.paramIndex++;
+			const paramIdx = state.paramIndex;
 
-		const metadata = columnTypes?.[col];
-		const json =
-			typeof metadata === 'object' &&
-			metadata.implicitJson &&
-			!dbMatchColumns.includes(col)
-				? authoredJsonPositions(colArray, config.serializedArrays?.get(i))
-				: undefined;
-		return {
-			name: col,
-			array:
-				json === undefined
-					? createTypeCastParamRef(
-							paramIdx,
-							pgBaseType,
-							true,
-							undefined,
-							dbMatchColumns.includes(col)
-								? undefined
-								: mutationAssignmentInput(columnTypes, col, true),
-						)
-					: inferJsonArrayType(paramIdx, dbTable, col, ctx.schema, state),
-			...(json !== undefined && { json }),
-		};
-	});
-	const unnestArgs = transport.map(({ array }) => array);
-	const arrayGuard = guardColumnArrayNulls(columnArrays, unnestArgs, () =>
-		batchMutationLabel('update', dbTable, ctx.schema),
+			const metadata = columnTypes?.[col];
+			const json =
+				typeof metadata === 'object' &&
+				metadata.implicitJson &&
+				!dbMatchColumns.includes(col)
+					? authoredJsonPositions(colArray, config.serializedArrays?.get(i))
+					: undefined;
+			return {
+				name: col,
+				array:
+					json === undefined
+						? createTypeCastParamRef(
+								paramIdx,
+								pgBaseType,
+								true,
+								undefined,
+								dbMatchColumns.includes(col)
+									? undefined
+									: mutationAssignmentInput(columnTypes, col, true),
+							)
+						: inferJsonArrayType(paramIdx, dbTable, col, ctx.schema, state),
+				...(json !== undefined && { json }),
+			};
+		},
 	);
+	const unnestArgs = transport.map(({ array }) => array);
+	const arrayGuard = customRange
+		? undefined
+		: guardColumnArrayNulls(columnArrays, unnestArgs, () =>
+				batchMutationLabel('update', dbTable, ctx.schema),
+			);
 
 	// Build SET clause: update cols = t."col", scalar cols = $N
 	const scalarSet = (config.scalarSet ?? []).map(({ column, value }) => ({
@@ -763,8 +771,9 @@ export function compileUnnestUpdateParts(
 				],
 			)
 		: undefined;
-	const from: Node[] =
-		lexical === undefined
+	const from: Node[] = customRange
+		? [customRange]
+		: lexical === undefined
 			? [unnestRange(sourceAlias, transport, undefined, arrayGuard)]
 			: [
 					lexical.range,
@@ -781,14 +790,14 @@ export function compileUnnestUpdateParts(
 					},
 				];
 	const setClause = [
-		...transport.flatMap(({ name, json }, index) =>
+		...dbAllColumns.flatMap((name, index) =>
 			dbMatchColumns.includes(name)
 				? []
 				: [
 						{
 							column: name,
 							value:
-								json === undefined || lexical === undefined
+								transport[index]?.json === undefined || lexical === undefined
 									? sqlColumnRef(name, source)
 									: lexical.assignment(index),
 						},
@@ -804,7 +813,7 @@ export function compileUnnestUpdateParts(
 			column,
 			parameter: unnestArgs[dbAllColumns.indexOf(column)] as Node,
 			operator:
-				typeof metadata === 'object' && metadata.catalogArrayKey
+				!customRange && typeof metadata === 'object' && metadata.catalogArrayKey
 					? ['pg_catalog', '=']
 					: '=',
 		};

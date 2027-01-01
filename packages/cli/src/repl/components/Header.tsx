@@ -4,13 +4,14 @@ import React from 'react';
  * CLI-013: Enhanced status line with dialect, strategy, aliasing mode
  */
 
-import { Box, Text } from 'ink';
+import { Box } from 'ink';
 import type {
 	AliasingMode,
 	DialectMode,
 	IncludeStrategyMode,
 	QueryMode,
 } from '../types.js';
+import { Text } from './Text.js';
 
 interface HeaderProps {
 	schemaPath: string;

@@ -4,7 +4,9 @@ import type {
 	PlanOptions,
 	PlanReport,
 	QueryIntent,
+	ResolvedColumnOperand,
 	ResolvedRange,
+	ResolvedRelationPredicate,
 } from '@dbsp/types';
 import { issuedValueMark, issueValue } from '@dbsp/types/internal';
 import type { Adapter } from './adapter.js';
@@ -12,8 +14,11 @@ import type { Adapter } from './adapter.js';
 /** Classify the name a FROM writes in the scope a query is compiled in. */
 export type SourceClassifier = (name: string) => ResolvedRange['source'];
 
+type IncludeCompiler = Pick<Adapter, 'resolveIncludeStrategy'>;
+
 interface IssuingReadContext {
 	readonly model: ModelIR;
+	readonly adapter: Adapter | undefined;
 	readonly schemaName: string | undefined;
 	readonly dbCasing: DbCasing | undefined;
 }
@@ -32,11 +37,9 @@ export function issuingReadContext(
 	const readAdapter = adapter as AdapterReadContext | undefined;
 	return {
 		model,
+		adapter,
 		schemaName: schemaName ?? readAdapter?.getSchemaName?.(),
-		dbCasing:
-			readAdapter?.dialectCapabilities?.name === 'postgresql'
-				? readAdapter.dbCasing
-				: undefined,
+		dbCasing: readAdapter?.dbCasing,
 	};
 }
 
@@ -53,15 +56,18 @@ export interface RelationalReadEntry extends IssuingReadContext {
 	readonly filters: PlanOptions['defaultFilters'];
 	/**
 	 * Plan the issuer's query in a compile scope, with the issuer's own plan
-	 * options, relation hints and filters.
+	 * options, relation hints and filters, and the receiving compiler's strategies.
 	 */
-	readonly planIn?: (classifySource: SourceClassifier) => PlanReport;
+	readonly planIn?: (
+		classifySource: SourceClassifier,
+		compiler?: IncludeCompiler,
+	) => PlanReport;
 }
 
 // Retain the plan issued with each builder's policy, including opted-out leaves.
 // These bodies are in-process intents; policy is not public intent syntax.
 const READ_POLICY = Symbol.for('dbsp:brand:relational-read-policy:v1');
-const OUTER_OPERAND_MODEL = Symbol.for('dbsp:brand:outer-operand-model:v1');
+const DECLARING_MODEL = Symbol.for('dbsp:brand:outer-operand-model:v1');
 
 export function registerRelationalReadPlan(
 	report: PlanReport,
@@ -116,15 +122,19 @@ export function retainRelationalReadPolicy<T extends object>(
 	return policy === undefined ? value : issueValue(value, READ_POLICY, policy);
 }
 
-export function registerOuterOperandModel<T extends object>(
-	operand: T,
-	model: ModelIR | undefined,
-): T {
-	return model === undefined
-		? operand
-		: issueValue(operand, OUTER_OPERAND_MODEL, model);
+/**
+ * Keep the model that declares a column or a range of an enclosing query, or a
+ * relation from it, when the nested query is compiled with another model.
+ */
+export function registerDeclaringModel(
+	read: ResolvedColumnOperand | ResolvedRange | ResolvedRelationPredicate,
+	model: ModelIR,
+): void {
+	issueValue(read, DECLARING_MODEL, model);
 }
 
-export function getOuterOperandModel(operand: object): ModelIR | undefined {
-	return issuedValueMark(operand, OUTER_OPERAND_MODEL) as ModelIR | undefined;
+export function getDeclaringModel(
+	read: ResolvedColumnOperand | ResolvedRange | ResolvedRelationPredicate,
+): ModelIR | undefined {
+	return issuedValueMark(read, DECLARING_MODEL) as ModelIR | undefined;
 }

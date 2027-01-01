@@ -1,5 +1,4 @@
 import { andExpr } from '../../ast-helpers.js';
-import { compileResolvedCondition } from '../../resolved-condition-compiler.js';
 /**
  * LATERAL Include Strategy Handler
  *
@@ -22,7 +21,11 @@ import {
 	sqlRangeVar,
 	sqlResTarget,
 } from '../../ast-helpers.js';
-import { rangeBinding, withRanges } from '../../binding-registry.js';
+import {
+	assertDeclaredTableNameable,
+	rangeBinding,
+	withRanges,
+} from '../../binding-registry.js';
 import {
 	contextScope,
 	requireRelationTargetColumns,
@@ -39,6 +42,7 @@ import type {
 import { expressionQualifiedColumnRef } from '../types.js';
 import { buildKeyCorrelation } from '../where/exists.js';
 import {
+	compileIncludeDefaultFilter,
 	includeRequestsWildcard,
 	resolveIncludeOrder,
 	wildcardAliasColumns,
@@ -81,11 +85,25 @@ function buildLateralSubquery(
 	decision: Decision,
 	ctx: CompilerContext,
 	state: CompilerState,
-): Node {
+): SelectStmt {
 	const localTarget = resolveRelationTarget(
 		queryLocal(targetTable),
 		ctx,
 	).cteName;
+	const tableName =
+		localTarget ??
+		resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
+			kind: 'table',
+			table: targetTable,
+		});
+	if (localTarget === undefined)
+		assertDeclaredTableNameable(
+			targetTable,
+			tableName,
+			ctx.scope,
+			ctx.bindingNames,
+			ctx.schema !== undefined,
+		);
 	// Build the correlation condition
 	// LATERAL can reference outer columns directly
 	let whereClause = buildKeyCorrelation(
@@ -96,12 +114,12 @@ function buildLateralSubquery(
 		ctx,
 	);
 
-	const defaultFilter = decision.resolvedInclude?.defaultFilter;
-	if (defaultFilter)
-		whereClause = andExpr(
-			whereClause,
-			compileResolvedCondition(defaultFilter, ctx, state),
-		);
+	const defaultFilter = compileIncludeDefaultFilter(
+		decision.resolvedInclude,
+		ctx,
+		state,
+	);
+	if (defaultFilter) whereClause = andExpr(whereClause, defaultFilter);
 
 	// Build target list
 	const targetList = buildLateralTargets(
@@ -131,19 +149,16 @@ function buildLateralSubquery(
 			),
 		);
 
-	const stmt: SelectStmt = {
+	const flatOrder =
+		decision.resolvedInclude?.outputMode === 'flat'
+			? ctx.compilerDialect?.includeFlat?.order
+			: undefined;
+	const flatOrderTable = flatOrder && ctx.model?.getTable(targetTable);
+	return {
 		targetList,
 		fromClause: [
 			sqlRangeVar(
-				localTarget ??
-					resolveDeclaredIdentifier(
-						ctx.declaredNames,
-						ctx.dbCasing ?? 'preserve',
-						{
-							kind: 'table',
-							table: targetTable,
-						},
-					),
+				tableName,
 				queryLocal(innerAlias),
 				localTarget !== undefined || ctx.schema === undefined
 					? undefined
@@ -152,21 +167,28 @@ function buildLateralSubquery(
 		],
 		whereClause,
 		...(limit !== undefined && {
-			sortClause: resolveIncludeOrder(decision, targetTable, ctx).entries.map(
-				(entry) =>
-					sortBy(
-						expressionQualifiedColumnRef(entry.field, innerAlias, ctx),
-						entry.direction,
-						entry.nulls,
-					),
-			),
+			sortClause: resolveIncludeOrder(
+				decision,
+				targetTable,
+				ctx,
+			).entries.flatMap((entry) => {
+				const sort = sortBy(
+					expressionQualifiedColumnRef(entry.field, innerAlias, ctx),
+					entry.direction,
+					entry.nulls,
+				);
+				const column = flatOrderTable?.columns.find(
+					({ name }) => name === entry.field,
+				);
+				return flatOrder && column && 'SortBy' in sort
+					? flatOrder(sort, column)
+					: [sort];
+			}),
 		}),
 		...(limit !== undefined && {
 			limitCount: { A_Const: { ival: { ival: limit } } },
 		}),
 	};
-
-	return { SelectStmt: stmt };
 }
 
 /**
@@ -274,8 +296,22 @@ function compileLateralCascade(
 		state,
 	);
 
-	// Build the JOIN LATERAL
-	const join = buildLateralJoin(subquery, lateralAlias);
+	const flatJoin =
+		decision.resolvedInclude?.outputMode === 'flat'
+			? scopedCtx.compilerDialect?.includeFlat?.join
+			: undefined;
+	const join = flatJoin
+		? flatJoin(
+				subquery,
+				lateralAlias,
+				toColumnList(ctx.model?.getTable(targetTable)?.primaryKey).map(
+					(field) => ({
+						inner: expressionQualifiedColumnRef(field, innerAlias, scopedCtx),
+						outer: expressionQualifiedColumnRef(field, lateralAlias, scopedCtx),
+					}),
+				),
+			)
+		: buildLateralJoin({ SelectStmt: subquery }, lateralAlias);
 	const joins: Node[] = [join];
 
 	// Build outer SELECT targets referencing the lateral alias

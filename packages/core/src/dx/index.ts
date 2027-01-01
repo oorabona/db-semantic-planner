@@ -330,6 +330,7 @@ export {
 	type SchemaIndexOptions,
 	// E17: Schema options with default filters
 	type SchemaOptions,
+	type SchemaPrimaryKeyOptions,
 	type SchemaTableOptions,
 	type SchemaUniqueConstraintOptions,
 	SchemaValidationError,

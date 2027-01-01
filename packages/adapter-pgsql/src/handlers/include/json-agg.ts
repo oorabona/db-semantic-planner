@@ -1,4 +1,3 @@
-import { compileResolvedCondition } from '../../resolved-condition-compiler.js';
 /**
  * JSON_AGG Include Strategy Handler
  *
@@ -51,7 +50,7 @@ import type {
 	ResTargetNode,
 } from '../types.js';
 import { buildKeyCorrelation } from '../where/exists.js';
-import { resolveIncludeOrder } from './shared.js';
+import { compileIncludeDefaultFilter, resolveIncludeOrder } from './shared.js';
 
 export function chosenRelationColumnAlias(
 	alias: string | undefined,
@@ -291,12 +290,12 @@ function compileJsonAggRecursive(
 		innerCtx,
 	);
 
-	const defaultFilter = decision.resolvedInclude?.defaultFilter;
-	if (defaultFilter)
-		whereExpr = andExpr(
-			whereExpr,
-			compileResolvedCondition(defaultFilter, innerCtx, state),
-		);
+	const defaultFilter = compileIncludeDefaultFilter(
+		decision.resolvedInclude,
+		innerCtx,
+		state,
+	);
+	if (defaultFilter) whereExpr = andExpr(whereExpr, defaultFilter);
 
 	// Recursively compile children
 	let childNodes: { key: SqlIdentifier; node: Node }[] | undefined;
@@ -340,25 +339,38 @@ function compileJsonAggRecursive(
 			decision.columns.length === 0 ||
 			decision.columns.includes('*'));
 	const shape = jsonAggContainerShape(decision.relationType);
+	const jsonDialect = ctx.compilerDialect?.includeJson;
+	const table = jsonDialect ? ctx.model?.getTable(targetTable) : undefined;
+	// Presence marker allocation compiles a projection without payloads to inspect its labels.
+	const labelsOnly =
+		jsonDialect !== undefined && decision.payloadShape === undefined;
 	let columns = wholeRowOverlay
 		? undefined
-		: decision.payloadShape
-			? decision.payloadShape.columns.map((column) =>
-					queryLocal(column.publicKey),
-				)
-			: resolveJsonAggProjection(decision, targetTable, innerCtx, shape);
+		: labelsOnly
+			? []
+			: decision.payloadShape
+				? decision.payloadShape.columns.map((column) =>
+						queryLocal(column.publicKey),
+					)
+				: resolveJsonAggProjection(decision, targetTable, innerCtx, shape);
 	let columnValueOverrides = decision.payloadShape
 		? new Map(
-				decision.payloadShape.columns.map((column) => [
-					column.publicKey,
-					includedValueNode(
-						sqlColumnRef(
-							queryLocal(column.physicalName),
-							queryLocal(innerAlias),
-						),
-						column,
-					),
-				]),
+				decision.payloadShape.columns.map((column) => {
+					const value = sqlColumnRef(
+						queryLocal(column.physicalName),
+						queryLocal(innerAlias),
+					);
+					if (!jsonDialect)
+						return [column.publicKey, includedValueNode(value, column)];
+					const declared = table?.columns.find(
+						(candidate) => candidate.name === column.logicalName,
+					);
+					if (!declared)
+						throw new Error(
+							`Missing declared include column "${column.logicalName}".`,
+						);
+					return [column.publicKey, jsonDialect.encodeValue(value, declared)];
+				}),
 			)
 		: buildJsonAggColumnValueOverrides(
 				targetTable,
@@ -411,30 +423,39 @@ function compileJsonAggRecursive(
 			? queryLocal(ctx.schema)
 			: undefined,
 		{
+			...(jsonDialect && { jsonDialect }),
 			...(childNodes && { childNodes }),
 			...(wholeRowOverlay && { wholeRowOverlay: true }),
 			innerAlias: queryLocal(innerAlias),
 			...(limit !== undefined && { limit }),
 			...(columns && { columns }),
-			...(decision.emptyProjection && { emptyProjection: true }),
+			...((decision.emptyProjection || labelsOnly) && {
+				emptyProjection: true,
+			}),
 			...(columnValueOverrides && { columnValueOverrides }),
 			...(limitedOrder && {
-				limitedOrder: limitedOrder.map((entry) => ({
-					column:
-						requireRelationTargetColumn(
-							resolvedTarget,
-							queryLocal(entry.field),
-							'order key',
-							relation,
-						)?.outputKey ??
-						resolveDeclaredIdentifier(
-							innerCtx.declaredNames,
-							innerCtx.dbCasing ?? 'preserve',
-							{ kind: 'column', table: targetTable, column: entry.field },
-						),
-					direction: entry.direction,
-					nulls: entry.nulls,
-				})),
+				limitedOrder: limitedOrder.map((entry) => {
+					const declaration = table?.columns.find(
+						(column) => column.name === entry.field,
+					);
+					return {
+						column:
+							requireRelationTargetColumn(
+								resolvedTarget,
+								queryLocal(entry.field),
+								'order key',
+								relation,
+							)?.outputKey ??
+							resolveDeclaredIdentifier(
+								innerCtx.declaredNames,
+								innerCtx.dbCasing ?? 'preserve',
+								{ kind: 'column', table: targetTable, column: entry.field },
+							),
+						...(declaration && { declaration }),
+						direction: entry.direction,
+						nulls: entry.nulls,
+					};
+				}),
 			}),
 			...(resolvedOrder.fallback && { orderByFallback: true }),
 		},

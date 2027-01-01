@@ -716,6 +716,58 @@ describe('insert returning matchInput', () => {
 		}
 	});
 
+	it('accepts a UNIQUE constraint with the name dbsp computes for a key', () => {
+		const tables = new Map(model.tables);
+		tables.set('t', {
+			...(tables.get('t') as TableIR),
+			uniqueConstraints: [{ name: 'pk_t', columns: ['k', 'n'] }],
+		});
+		const dump = createOrm({
+			model: new ModelIRImpl(tables, new Map(model.relations)),
+			adapter: createPgCompileOnlyAdapter(),
+		})
+			.upsert('t')
+			.values(shortRows)
+			.onConflictConstraint('pk_t')
+			.doNothing()
+			.returning(['id', 'k'], enabled)
+			.dump();
+		expect(dump.sql).toBe(
+			expectedUpsert.replace(
+				'ON CONFLICT (k) DO NOTHING',
+				'ON CONFLICT ON CONSTRAINT pk_t DO NOTHING',
+			),
+		);
+	});
+
+	it('refuses pk_<table> when a UNIQUE constraint has that name once mapped', () => {
+		const upsert = createOrm({
+			model: new ModelIRImpl(
+				new Map([
+					[
+						'tBox',
+						{
+							...(model.tables.get('t') as TableIR),
+							name: 'tBox',
+							primaryKeyName: 't_box_pkey',
+							uniqueConstraints: [{ name: 'pk_t_box', columns: ['k', 'n'] }],
+						},
+					],
+				]),
+				new Map(),
+			),
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+		})
+			.upsert('tBox')
+			.values(shortRows)
+			.onConflictConstraint('pk_tBox')
+			.doNothing();
+		for (const statement of [upsert, upsert.returning(['id', 'k'], enabled)])
+			expect(() => statement.dump()).toThrow(
+				"Declared constraint 'tBox.pk_tBox' is absent from the physical model.",
+			);
+	});
+
 	it('refuses batch and CTE sources, including after where', () => {
 		const batch = orm.batchValues([['x']], ['k'], ['text']);
 		const filter = eq('k', 'x');

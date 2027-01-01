@@ -4,7 +4,9 @@ import type {
 	FeatureBehaviorConfig,
 	FeatureWarning,
 	ModelIR,
+	SchemaFeatureAdmission,
 	UnsupportedFeatureBehavior,
+	UnsupportedSchemaFeature,
 } from '@dbsp/types';
 
 /** Error thrown when behavior = 'error' and unsupported feature detected */
@@ -60,32 +62,89 @@ export function negotiateFeatures(
 	checkers: readonly FeatureChecker[] = DEFAULT_FEATURE_CHECKERS,
 ): NegotiationResult {
 	const warnings: FeatureWarning[] = [];
-	const adapterName = capabilities.name;
-
-	for (const checker of checkers) {
-		if (capabilities[checker.capability]) continue; // supported
-		const usages = checker.detectUsage(model);
-		if (usages.length === 0) continue; // not used
-		const effectiveBehavior = resolveBehavior(checker.feature, behavior);
-		if (effectiveBehavior === 'ignore') continue;
+	for (const { feature, usages } of unsupportedFeatureUsages(
+		model,
+		capabilities,
+		checkers,
+	)) {
+		const effective = resolveBehavior(feature, behavior);
+		if (effective === 'ignore') continue;
 		for (const usage of usages) {
-			if (effectiveBehavior === 'error') {
-				throw new UnsupportedFeatureError(
-					checker.feature,
-					adapterName,
-					usage.detail,
-				);
-			}
-			// warning mode
-			const message = `Unsupported feature "${checker.feature}" on adapter "${adapterName}" for "${usage.detail}"`;
-			warnings.push({
-				feature: checker.feature,
-				adapter: adapterName,
-				element: usage.detail,
-				message,
-			});
+			recordFeatureDiagnostic(
+				warnings,
+				capabilities.name,
+				feature,
+				usage.detail,
+				effective,
+			);
 		}
 	}
+	return { warnings };
+}
 
+function* unsupportedFeatureUsages(
+	model: ModelIR,
+	capabilities: DialectCapabilities,
+	checkers: readonly FeatureChecker[],
+) {
+	for (const checker of checkers) {
+		if (capabilities[checker.capability]) continue;
+		const usages = checker.detectUsage(model);
+		if (usages.length) yield { feature: checker.feature, usages };
+	}
+}
+
+export function* unsupportedSchemaFeatures(
+	model: ModelIR,
+	capabilities: DialectCapabilities,
+): Iterable<UnsupportedSchemaFeature> {
+	for (const { feature, usages } of unsupportedFeatureUsages(
+		model,
+		capabilities,
+		DEFAULT_FEATURE_CHECKERS,
+	)) {
+		for (const usage of usages) {
+			yield {
+				feature,
+				get element() {
+					return usage.detail;
+				},
+			};
+		}
+	}
+}
+
+function recordFeatureDiagnostic(
+	warnings: FeatureWarning[],
+	adapter: string,
+	feature: DDLFeature,
+	element: string,
+	behavior: 'warning' | 'error',
+): void {
+	if (behavior === 'error')
+		throw new UnsupportedFeatureError(feature, adapter, element);
+	const message = `Unsupported feature "${feature}" on adapter "${adapter}" for "${element}"`;
+	warnings.push({ feature, adapter, element, message });
+}
+
+export function applySchemaFeaturePolicy(
+	admission: SchemaFeatureAdmission,
+	behavior: UnsupportedFeatureBehavior | FeatureBehaviorConfig,
+): NegotiationResult {
+	const warnings: FeatureWarning[] = [];
+	if (behavior === 'ignore') return { warnings };
+	const { adapter, unsupported } = admission;
+	for (const usage of unsupported) {
+		const { feature } = usage;
+		const effectiveBehavior = resolveBehavior(feature, behavior);
+		if (effectiveBehavior === 'ignore') continue;
+		recordFeatureDiagnostic(
+			warnings,
+			adapter,
+			feature,
+			usage.element,
+			effectiveBehavior,
+		);
+	}
 	return { warnings };
 }

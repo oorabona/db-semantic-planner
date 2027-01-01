@@ -29,6 +29,7 @@ import {
 	appendPgLedgerResolution,
 	executeGeneratorPlan,
 	lockPgJournalRun,
+	lookupIndexHistory,
 	openPgOutcomeClaimGroup,
 	resolvePgOutcomeClaimGroup,
 } from '@dbsp/adapter-pgsql/internal';
@@ -64,6 +65,7 @@ import {
 	vi,
 } from 'vitest';
 import {
+	applyCommand,
 	runApply,
 	runNoArgumentApply,
 } from '../../packages/cli/src/commands/apply.js';
@@ -74,6 +76,7 @@ import {
 	fixtureOutcomeClaim,
 	openFixtureOutcomeClaim,
 } from './outcome-claim-fixture.js';
+import { executeCli } from './testkit/cli.js';
 import { dropSchema, getTestPool } from './testkit/index.js';
 
 const schemas: string[] = [];
@@ -567,6 +570,11 @@ async function executeDrop(input: {
 	accepts?: readonly string[];
 	/** The schema module; a schema without any object by default. */
 	source?: string;
+	replace?: readonly string[];
+	/** The scope that the acceptance is limited to; an empty list sets no limit. */
+	scope?: readonly { kind?: string; name?: string; within?: string }[];
+	/** Receives the refusal that the command prints. */
+	onRefusal?: (refusal: unknown) => void;
 }) {
 	const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
 	await writeFile(
@@ -582,13 +590,42 @@ async function executeDrop(input: {
 			schemaFile: path,
 			schema: input.schema,
 			yes: true,
+			...(input.replace ? { replace: input.replace } : {}),
 		},
 		async () => true,
-		(runId, options) =>
-			runApply(
+		async (runId, options) => {
+			const policy = `${path}.json`;
+			if (input.scope) {
+				await writeFile(
+					policy,
+					JSON.stringify([
+						{
+							class: `destructive-plan-accepted:${options.planDigest}`,
+							withinScope: input.scope.map(({ within, ...selector }) => ({
+								...selector,
+								schema: input.schema,
+								...(within === undefined
+									? {}
+									: {
+											within: {
+												engine: 'postgresql',
+												database: input.database,
+												schema: input.schema,
+												kind: 'table',
+												name: within,
+											},
+										}),
+							})),
+						},
+					]),
+				);
+				schemaFiles.push(policy);
+			}
+			return runApply(
 				runId,
 				{
 					...options,
+					...(input.scope ? { acceptPolicy: policy } : {}),
 					...(input.accepts?.length
 						? {
 								accept: [
@@ -599,13 +636,17 @@ async function executeDrop(input: {
 						: {}),
 				},
 				pool,
-			),
+			);
+		},
 	);
 	if (!('result' in applied))
 		throw new Error(
 			`no-argument apply did not execute removal: ${applied.outcome}`,
 			{ cause: applied },
 		);
+	input.onRefusal?.(
+		(applied.result as { readonly refusal?: unknown } | undefined)?.refusal,
+	);
 	return applied.result &&
 		typeof applied.result === 'object' &&
 		'result' in applied.result
@@ -813,16 +854,54 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
 			'INSERT INTO $S.parent VALUES (1)',
 		];
+		// A NOT NULL is a dependency of its own on PostgreSQL 18.
+		const nullable = tree.map((sql) => sql.replace(' NOT NULL', ''));
 		const undecidable = (detail = '') => ({
 			outcome: 'destructive-authority-refused',
-			detail: `containment closure is undecidable${detail}; destructive closure changed under lock; replan required`,
+			detail: `containment closure is undecidable${detail}`,
 			refusal: { withheldAuthority: 'destructive containment authority' },
 		});
+
+		// The schema of the run is written $S.
+		const keepsPartition = (
+			table: string,
+			partition: string,
+			reason: string,
+			parent: string,
+			advice: string,
+			partitionSchema = '$S',
+		) => ({
+			outcome: 'destructive-authority-refused',
+			detail: `table "$S"."${table}" cannot be removed: PostgreSQL also removes its partition "${partitionSchema}"."${partition}", which ${reason}. To keep the partition, run ALTER TABLE "$S"."${parent}" DETACH PARTITION "${partitionSchema}"."${partition}"${advice}`,
+			refusal: {
+				withheldAuthority: 'destructive containment authority',
+				address: expect.objectContaining({
+					kind: 'table',
+					schema: '$S',
+					name: table,
+				}),
+			},
+		});
+		const unnamed = (result: unknown, schema: string) =>
+			JSON.parse(JSON.stringify(result).replaceAll(schema, '$S'));
+		const notRemoved = 'this plan does not remove';
+		const notRemovedFirst = 'this plan does not remove first';
+		const removeToo = '; otherwise remove it from the schema too';
+		const notManaged = 'dbsp does not manage';
+		const dropYourself = '; otherwise drop it yourself';
+		const twoLevels = [
+			'CREATE TABLE $S.parent (id integer) PARTITION BY RANGE (id)',
+			'CREATE TABLE $S.middle PARTITION OF $S.parent FOR VALUES FROM (0) TO (9) PARTITION BY RANGE (id)',
+			'CREATE TABLE $S.leaf PARTITION OF $S.middle FOR VALUES FROM (0) TO (5)',
+			'INSERT INTO $S.parent VALUES (1)',
+		];
 
 		async function run(input: {
 			ddl: readonly string[];
 			managed: readonly (readonly [string, string, string?])[];
 			source: string;
+			replace?: readonly string[];
+			scope?: readonly { kind?: string; name?: string; within?: string }[];
 		}) {
 			const { schema, database: databaseId } = await fixture();
 			const pool = await getTestPool();
@@ -842,15 +921,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					`SELECT count(*)::int AS plans FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE}`,
 				);
 			const before = await plans();
+			let refusal: unknown;
 			const result = await executeDrop({
 				schema,
 				database: databaseId,
 				name: '',
-				accepts: ['accept'],
+				...(input.scope ? { scope: input.scope } : { accepts: ['accept'] }),
 				source: input.source,
+				...(input.replace ? { replace: input.replace } : {}),
+				onRefusal: (value) => {
+					refusal = value;
+				},
 			}).catch((error: unknown) => error);
 			return {
 				result,
+				refusal,
 				rows,
 				schema,
 				persisted: JSON.stringify(await plans()) !== JSON.stringify(before),
@@ -859,20 +944,8 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 
 		it.each([
 			{
-				name: 'a removed parent keeps its declared partition',
-				ddl: tree,
-				managed: [
-					['table', 'parent'],
-					['table', 'leaf'],
-				] as const,
-				tables: [table('leaf')],
-				outcome: undecidable(),
-				read: 'SELECT id FROM $S.leaf',
-				left: [{ id: 1 }],
-			},
-			{
 				name: 'a parent and its partition, both managed, go',
-				ddl: tree,
+				ddl: nullable,
 				managed: [
 					['table', 'parent'],
 					['table', 'leaf'],
@@ -883,13 +956,31 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				left: [{ parent: null, leaf: null }],
 			},
 			{
-				name: 'a removed parent keeps a partition that is not managed',
-				ddl: tree,
-				managed: [['table', 'parent']] as const,
-				tables: [table('leaf')],
-				outcome: undecidable(),
-				read: 'SELECT id FROM $S.leaf',
-				left: [{ id: 1 }],
+				name: 'a parent and its partition go when the name of the parent comes first',
+				ddl: nullable.map((sql) => sql.replaceAll('.parent', '.a_parent')),
+				managed: [
+					['table', 'a_parent'],
+					['table', 'leaf'],
+				] as const,
+				tables: [],
+				outcome: { outcome: 'completed' },
+				read: "SELECT to_regclass('$S.a_parent') AS parent, to_regclass('$S.leaf') AS leaf",
+				left: [{ parent: null, leaf: null }],
+			},
+			{
+				name: 'a parent, its partition and the partition of that one, all managed, go',
+				ddl: twoLevels.map((sql) =>
+					sql.replaceAll('.middle', '.a_middle').replaceAll('.leaf', '.z_leaf'),
+				),
+				managed: [
+					['table', 'parent'],
+					['table', 'a_middle'],
+					['table', 'z_leaf'],
+				] as const,
+				tables: [],
+				outcome: { outcome: 'completed' },
+				read: "SELECT to_regclass('$S.parent') AS parent, to_regclass('$S.a_middle') AS middle, to_regclass('$S.z_leaf') AS leaf",
+				left: [{ parent: null, middle: null, leaf: null }],
 			},
 			{
 				name: 'two tables joined by a foreign key stay',
@@ -906,7 +997,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: {
 					...undecidable(),
 					detail: expect.stringMatching(
-						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for \d+; destructive closure changed under lock; replan required$/,
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for [^;]*\bRI_ConstraintTrigger_[ac]_\d+\b[^;]*\bdestructive_generator_[0-9a-f]+\.[ab]\b[^;]*$/,
 					),
 				},
 				read: "SELECT to_regclass('$S.a') IS NOT NULL AS a, to_regclass('$S.b') IS NOT NULL AS b",
@@ -946,6 +1037,155 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				read: "SELECT (SELECT array_agg(id) FROM $S.kept) AS ids, to_regclass('$S.kept_gone') AS index, (SELECT array_agg(attname::text) FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attnum > 0 AND NOT attisdropped) AS columns",
 				left: [{ ids: [1], index: null, columns: ['id'] }],
 			},
+			{
+				name: 'a NOT NULL column goes',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer NOT NULL)',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept')],
+				outcome: { outcome: 'completed' },
+				read: 'SELECT * FROM $S.kept',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'a column goes from the partitions, with the copies of what the parent has',
+				ddl: [
+					'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL DEFAULT 1 CONSTRAINT positive CHECK (gone > 0)) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.parent (gone DEFAULT 2) FOR VALUES FROM (0) TO (5)',
+					'CREATE INDEX parent_gone ON $S.parent (gone)',
+					'CREATE INDEX leaf_id ON $S.leaf (id)',
+					'INSERT INTO $S.parent VALUES (1, 3)',
+				],
+				managed: [
+					['table', 'parent'],
+					['column', 'gone', 'parent'],
+					['constraint', 'positive', 'parent'],
+					['index', 'parent_gone', 'parent'],
+				] as const,
+				tables: [table('parent', {}, byId)],
+				outcome: { outcome: 'completed' },
+				read: 'SELECT * FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			...(
+				[
+					[
+						'a CHECK constraint',
+						'ALTER TABLE $S.leaf ADD CONSTRAINT own CHECK (gone < 9)',
+						/ from "[^"]+"\."leaf", where .*: constraint own on table .*leaf; remove that object first/,
+					],
+					[
+						'an index',
+						'CREATE INDEX own ON $S.leaf (gone)',
+						/ from "[^"]+"\."leaf", where .*: index .*own; remove that object first/,
+					],
+				] as const
+			).map(([object, statement, dependent]) => ({
+				name: `a column stays when a partition of a partition has ${object} of its own on it`,
+				ddl: [
+					'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.middle PARTITION OF $S.parent FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf (gone integer NOT NULL, id integer NOT NULL)',
+					'ALTER TABLE $S.middle ATTACH PARTITION $S.leaf FOR VALUES FROM (0) TO (5)',
+					statement,
+					'INSERT INTO $S.parent VALUES (1, 3)',
+				],
+				managed: [
+					['table', 'parent'],
+					['column', 'gone', 'parent'],
+				] as const,
+				tables: [table('parent', {}, byId)],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(dependent),
+				},
+				read: 'SELECT id, gone FROM $S.leaf',
+				left: [{ id: 1, gone: 3 }],
+			})),
+			{
+				name: 'a column stays when a generated column of its table reads it',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer, derived integer GENERATED ALWAYS AS (gone + 1) STORED)',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept', { derived: { type: 'integer' } })],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/the generated column "derived" of "[^"]+"\."kept" reads the column; change or remove that generated column first/,
+					),
+				},
+				read: 'SELECT * FROM $S.kept',
+				left: [{ id: 1, gone: 2, derived: 3 }],
+			},
+			{
+				name: 'a column stays when it is the partition key of a partition',
+				ddl: [
+					'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (gone)',
+				],
+				managed: [
+					['table', 'parent'],
+					['column', 'gone', 'parent'],
+				] as const,
+				tables: [table('parent', {}, byId)],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/the column is in the partition key of "[^"]+"\."leaf", so PostgreSQL cannot remove it/,
+					),
+				},
+				read: 'SELECT count(gone)::int AS gone FROM $S.leaf',
+				left: [{ gone: 0 }],
+			},
+			{
+				name: 'a column a view reads stays, and the refusal names the view (#1722)',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer)',
+					'CREATE VIEW $S.reader AS SELECT gone FROM $S.kept',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept')],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for [^;]*\b_RETURN\b[^;]*\bdestructive_generator_[0-9a-f]+\.reader$/,
+					),
+				},
+				read: "SELECT (SELECT array_agg(gone) FROM $S.kept) AS gone, to_regclass('$S.reader') IS NOT NULL AS reader",
+				left: [{ gone: [2], reader: true }],
+			},
+			{
+				name: 'a table a view reads stays, and the refusal names the view (#1722)',
+				ddl: [
+					'CREATE TABLE $S.gone (id integer NOT NULL)',
+					'CREATE VIEW $S.reader AS SELECT id FROM $S.gone',
+					'INSERT INTO $S.gone VALUES (1)',
+				],
+				managed: [['table', 'gone']] as const,
+				tables: [],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for [^;]*\b_RETURN\b[^;]*\bdestructive_generator_[0-9a-f]+\.reader$/,
+					),
+				},
+				read: "SELECT (SELECT array_agg(id) FROM $S.gone) AS ids, to_regclass('$S.reader') IS NOT NULL AS reader",
+				left: [{ ids: [1], reader: true }],
+			},
 		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
 			const { result, rows } = await run({
 				ddl,
@@ -955,6 +1195,883 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			expect(await rows(read)).toEqual(left);
 			expect(result).toEqual(outcome);
 		});
+
+		it.each([
+			{
+				name: 'a removed parent keeps its declared partition',
+				ddl: nullable,
+				managed: [
+					['table', 'parent'],
+					['table', 'leaf'],
+				] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notRemoved,
+					'parent',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'a removed parent keeps a declared partition that is not managed',
+				ddl: nullable,
+				managed: [['table', 'parent']] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notRemoved,
+					'parent',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'nothing goes when one partition of the plan is not managed',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL)',
+					'CREATE INDEX kept_idx ON $S.kept (id)',
+					...nullable,
+				],
+				managed: [
+					['table', 'kept'],
+					['index', 'kept_idx', 'kept'],
+					['table', 'parent'],
+				] as const,
+				tables: [table('kept')],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notManaged,
+					'parent',
+					dropYourself,
+				),
+				read: "SELECT id, to_regclass('$S.kept_idx') IS NOT NULL AS index FROM $S.leaf",
+				left: [{ id: 1, index: true }],
+			},
+			{
+				name: 'a managed partition of a parent that is not managed stays',
+				ddl: nullable,
+				managed: [['table', 'leaf']] as const,
+				tables: [],
+				outcome: {
+					outcome: 'destructive-authority-refused',
+					detail:
+						'table "$S"."parent" cannot be removed: dbsp does not manage it',
+					refusal: {
+						withheldAuthority: 'destructive ownership authority',
+						address: expect.objectContaining({ kind: 'table', name: 'parent' }),
+					},
+				},
+				read: 'SELECT id FROM $S.parent',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'a partition of a partition stays',
+				ddl: twoLevels,
+				managed: [
+					['table', 'parent'],
+					['table', 'middle'],
+					['table', 'leaf'],
+				] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'middle',
+					'leaf',
+					notRemoved,
+					'middle',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
+			const { result, rows, schema } = await run({
+				ddl,
+				managed,
+				source: source(tables),
+			});
+			expect(await rows(read)).toEqual(left);
+			expect(unnamed(result, schema)).toEqual(outcome);
+		});
+
+		it('keeps a partition that is in another schema', async () => {
+			const pool = await getTestPool();
+			const suffix = randomUUID().replaceAll('-', '');
+			const archive = `"archive""${suffix}"`;
+			try {
+				const { result, schema } = await run({
+					ddl: [
+						...nullable,
+						`CREATE SCHEMA ${archive}`,
+						`CREATE TABLE ${archive}.leaf PARTITION OF $S.parent FOR VALUES FROM (5) TO (9)`,
+						'INSERT INTO $S.parent VALUES (6)',
+					],
+					managed: [
+						['table', 'parent'],
+						['table', 'leaf'],
+					],
+					source: source([]),
+				});
+				expect(
+					(await pool.query(`SELECT id FROM ${archive}.leaf`)).rows,
+				).toEqual([{ id: 6 }]);
+				expect(unnamed(result, schema)).toEqual(
+					keepsPartition(
+						'parent',
+						'leaf',
+						notRemoved,
+						'parent',
+						'',
+						`archive""${suffix}`,
+					),
+				);
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${archive} CASCADE`);
+			}
+		});
+
+		it('keeps a column of a partition that a view in another schema reads', async () => {
+			const pool = await getTestPool();
+			const reports = `reports_${randomUUID().replaceAll('-', '')}`;
+			try {
+				const { result, rows } = await run({
+					ddl: [
+						'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
+						'INSERT INTO $S.parent VALUES (1, 3)',
+						`CREATE SCHEMA ${reports}`,
+						`CREATE VIEW ${reports}.seen AS SELECT gone FROM $S.leaf`,
+					],
+					managed: [
+						['table', 'parent'],
+						['column', 'gone', 'parent'],
+					],
+					source: source([table('parent', {}, byId)]),
+				});
+				expect(await rows('SELECT id, gone FROM $S.leaf')).toEqual([
+					{ id: 1, gone: 3 },
+				]);
+				// PostgreSQL refuses this removal, which would leave the run to recover.
+				expect(result).toEqual({
+					...undecidable(),
+					detail: expect.stringMatching(
+						/ from "[^"]+"\."leaf", where .*: rule .* on view .*seen; remove that object first/,
+					),
+				});
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${reports} CASCADE`);
+			}
+		});
+
+		it('keeps a partition that the plan replaces after its parent', async () => {
+			const { result, rows, schema } = await run({
+				ddl: nullable,
+				managed: [
+					['table', 'parent'],
+					['table', 'leaf'],
+				],
+				source: source([table('leaf', {}, { replace: true })]),
+				replace: ['leaf'],
+			});
+			expect(await rows('SELECT id FROM $S.parent')).toEqual([{ id: 1 }]);
+			expect(unnamed(result, schema)).toEqual(
+				keepsPartition('parent', 'leaf', notRemovedFirst, 'parent', ''),
+			);
+		});
+
+		it('keeps a partition whose concurrent detach did not finish', async () => {
+			const pool = await getTestPool();
+			const { schema, database } = await fixture();
+			const at = (sql: string) => sql.replaceAll('$S', quote(schema));
+			for (const sql of nullable) await pool.query(at(sql));
+			await adopt(tableAddress(schema, database, 'parent'));
+			const reader = await pool.connect();
+			const detacher = await pool.connect();
+			try {
+				await reader.query('BEGIN');
+				await reader.query(at('SELECT id FROM $S.parent'));
+				await detacher.query("SET lock_timeout = '500ms'");
+				await expect(
+					detacher.query(
+						at('ALTER TABLE $S.parent DETACH PARTITION $S.leaf CONCURRENTLY'),
+					),
+				).rejects.toThrow('lock timeout');
+			} finally {
+				await reader.query('ROLLBACK');
+				reader.release();
+				await detacher.query('RESET lock_timeout');
+				detacher.release();
+			}
+			const result = await executeDrop({
+				schema,
+				database,
+				name: '',
+				accepts: ['accept'],
+				source: source([]),
+			});
+			expect((await pool.query(at('SELECT id FROM $S.leaf'))).rows).toEqual([
+				{ id: 1 },
+			]);
+			expect(unnamed(result, schema)).toEqual(
+				keepsPartition(
+					'parent',
+					'leaf',
+					notManaged,
+					'parent',
+					` FINALIZE${dropYourself}`,
+				),
+			);
+		});
+
+		it.each([
+			{
+				leaf: 'new',
+				ddl: [],
+				managed: [],
+				reason: notRemoved,
+				advice: removeToo,
+			},
+			{
+				leaf: 'planned',
+				ddl: [
+					'CREATE TABLE $S.z_leaf (id integer)',
+					'INSERT INTO $S.z_leaf VALUES (1)',
+				],
+				managed: [['table', 'z_leaf']] as const,
+				reason: notRemovedFirst,
+				advice: '',
+			},
+		])(
+			'keeps a $leaf partition that is attached while the plan runs',
+			async ({ ddl, managed, reason, advice }) => {
+				const pool = await getTestPool();
+				const trigger = `attach_${randomUUID().replaceAll('-', '')}`;
+				try {
+					const { result, refusal, rows, schema } = await run({
+						ddl: [
+							...ddl,
+							'CREATE TABLE $S.a_first (id integer)',
+							nullable[0]!,
+							`CREATE FUNCTION $S.attach() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+						  IF EXISTS (SELECT FROM pg_event_trigger_dropped_objects() WHERE object_name = 'a_first' AND format('%I', schema_name) = trim('$S', '"')) THEN
+						    ${
+									ddl.length === 0
+										? 'CREATE TABLE $S.z_leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5); INSERT INTO $S.parent VALUES (1);'
+										: 'ALTER TABLE $S.parent ATTACH PARTITION $S.z_leaf FOR VALUES FROM (0) TO (5);'
+								}
+						  END IF; END $f$`,
+							`CREATE EVENT TRIGGER ${trigger} ON sql_drop EXECUTE FUNCTION $S.attach()`,
+						],
+						managed: [['table', 'a_first'], ['table', 'parent'], ...managed],
+						source: source([]),
+					});
+					expect(await rows('SELECT id FROM $S.z_leaf')).toEqual([{ id: 1 }]);
+					expect(unnamed(result, schema)).toEqual({
+						...keepsPartition('parent', 'z_leaf', reason, 'parent', advice),
+						outcome: 'partially-applied',
+						completedStepKeys: ['generator:0'],
+						notStartedStepKeys: [
+							'generator:1',
+							...managed.map(() => 'generator:2'),
+						],
+					});
+					expect(refusal).toMatchObject({
+						address: { kind: 'table', schema, name: 'parent' },
+					});
+				} finally {
+					await pool.query(`DROP EVENT TRIGGER IF EXISTS ${trigger}`);
+				}
+			},
+		);
+
+		const foreignKeyIndex = [
+			'CREATE TABLE $S.parents (id integer CONSTRAINT pk_parents PRIMARY KEY)',
+			'CREATE TABLE $S.children (id integer CONSTRAINT pk_children PRIMARY KEY, parent_id integer NOT NULL CONSTRAINT fk_children_parent_id REFERENCES $S.parents (id))',
+			'CREATE INDEX idx_children_parent_id ON $S.children (parent_id)',
+			'CREATE INDEX aaa_full ON $S.children (parent_id)',
+			"COMMENT ON INDEX $S.aaa_full IS 'kept with it'",
+		];
+		const withForeignKey = `import { ref, schema } from '@dbsp/core';
+const id = { type: 'integer', primaryKey: true };
+export default schema({ parents: { id }, children: { id, parent_id: ref('parents', { nullable: false }) } });`;
+		const keptWith = (column: string) => [
+			`CREATE TABLE $S.kept (id integer NOT NULL, ${column})`,
+			'INSERT INTO $S.kept VALUES (1, 2)',
+		];
+		const constrained = (name: string) =>
+			`SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid = '$S.kept'::regclass AND conname = '${name}') AS kept`;
+		describe.each([
+			{
+				object: ['table', 'gone'],
+				label: 'table "$S"."gone"',
+				ddl: ['CREATE TABLE $S.gone (id integer)'],
+				managed: [['table', 'gone']] as const,
+				source: source([]),
+				read: "SELECT to_regclass('$S.gone') IS NOT NULL AS kept",
+			},
+			{
+				object: ['column', 'gone'],
+				label: 'column "gone" of table "$S"."kept"',
+				ddl: keptWith('gone integer'),
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				source: source([table('kept')]),
+				read: "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attname = 'gone') AS kept",
+			},
+			{
+				object: ['column', 'code'],
+				label: 'column "code" of table "$S"."kept"',
+				change: 'the type of ',
+				ddl: keptWith('code integer NOT NULL'),
+				managed: [
+					['table', 'kept'],
+					['column', 'code', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'text' } })]),
+				read: "SELECT atttypid = 'integer'::regtype AS kept FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attname = 'code'",
+			},
+			{
+				object: ['index', 'kept_gone'],
+				label: 'index "kept_gone" of table "$S"."kept"',
+				ddl: [
+					...keptWith('code integer NOT NULL'),
+					'CREATE INDEX kept_gone ON $S.kept (code)',
+				],
+				managed: [
+					['table', 'kept'],
+					['index', 'kept_gone', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'integer' } })]),
+				read: "SELECT to_regclass('$S.kept_gone') IS NOT NULL AS kept",
+			},
+			{
+				object: ['index', 'aaa_full'],
+				label: 'index "aaa_full" of table "$S"."children"',
+				outcome: 'execution-failed',
+				elsewhere: 'parents',
+				change: 'on a foreign key, ',
+				ddl: foreignKeyIndex,
+				managed: [
+					['table', 'children'],
+					['index', 'aaa_full', 'children'],
+				] as const,
+				source: withForeignKey,
+				read: "SELECT to_regclass('$S.aaa_full') IS NOT NULL AND obj_description(to_regclass('$S.aaa_full')) = 'kept with it' AS kept",
+			},
+			{
+				object: ['constraint', 'kept_code_check'],
+				label: 'constraint "kept_code_check" of table "$S"."kept"',
+				ddl: keptWith(
+					'code integer NOT NULL CONSTRAINT kept_code_check CHECK (code > 0)',
+				),
+				managed: [
+					['table', 'kept'],
+					['constraint', 'kept_code_check', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'integer' } })]),
+				read: constrained('kept_code_check'),
+			},
+			{
+				object: ['constraint', 'kept_code_key'],
+				label: 'constraint "kept_code_key" of table "$S"."kept"',
+				ddl: keptWith('code integer NOT NULL CONSTRAINT kept_code_key UNIQUE'),
+				managed: [
+					['table', 'kept'],
+					['constraint', 'kept_code_key', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'integer' } })]),
+				read: constrained('kept_code_key'),
+			},
+			{
+				object: ['constraint', 'kept_pkey'],
+				label: 'constraint "kept_pkey" of table "$S"."kept"',
+				ddl: keptWith('code integer NOT NULL, PRIMARY KEY (id)'),
+				managed: [
+					['table', 'kept'],
+					['constraint', 'kept_pkey', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'integer' } })]),
+				read: constrained('kept_pkey'),
+			},
+			{
+				object: ['enum', 'tone'],
+				label: 'enum "$S"."tone"',
+				ddl: ["CREATE TYPE $S.tone AS ENUM ('low')"],
+				managed: [['enum', 'tone']] as const,
+				source: source([]),
+				read: "SELECT to_regtype('$S.tone') IS NOT NULL AS kept",
+			},
+			{
+				object: ['sequence', 'numbers'],
+				label: 'sequence "$S"."numbers"',
+				ddl: ['CREATE SEQUENCE $S.numbers'],
+				managed: [['sequence', 'numbers']] as const,
+				source: source([], [], []),
+				read: "SELECT to_regclass('$S.numbers') IS NOT NULL AS kept",
+			},
+		])(
+			'the acceptance and $change$object (#2163)',
+			({
+				object,
+				label,
+				outcome = 'destructive-authority-refused',
+				elsewhere = 'another',
+				ddl,
+				managed,
+				source,
+				read,
+			}) => {
+				const [kind, name] = object as [string, string];
+				it('keeps it when the scope names another object', async () => {
+					const { result, rows, schema } = await run({
+						ddl,
+						managed,
+						source,
+						scope: [
+							{ kind, name: 'another' },
+							{ kind: 'view', name },
+						],
+					});
+					expect(await rows(read)).toEqual([{ kept: true }]);
+					expect(unnamed(result, schema)).toMatchObject({
+						outcome,
+						detail: `operator acceptance does not cover ${label}: its scope is [{"kind":"${kind}","name":"another","schema":"$S"},{"kind":"view","name":"${name}","schema":"$S"}]`,
+					});
+				});
+
+				it.each([
+					{ covered: 'names it', scope: [{ name: 'another' }, { kind, name }] },
+					{ covered: 'is empty', scope: [] },
+				])('changes it when the scope $covered', async ({ scope }) => {
+					const { result, rows } = await run({ ddl, managed, source, scope });
+					expect(result).toEqual({ outcome: 'completed' });
+					expect(await rows(read)).toEqual([{ kept: false }]);
+				});
+
+				const parent = managed.find((entry) => entry[1] === name)?.[2];
+				if (parent === undefined) return;
+				it('keeps it when the scope is within another table', async () => {
+					const { result, rows, schema } = await run({
+						ddl,
+						managed,
+						source,
+						scope: [{ kind, within: elsewhere }],
+					});
+					expect(await rows(read)).toEqual([{ kept: true }]);
+					expect(unnamed(result, schema)).toMatchObject({
+						outcome,
+						detail: `operator acceptance does not cover ${label}: its scope is [{"kind":"${kind}","schema":"$S","within":{"database":${JSON.stringify(await database())},"engine":"postgresql","kind":"table","name":"${elsewhere}","schema":"$S"}}]`,
+					});
+				});
+
+				it('changes it when the scope is within its table', async () => {
+					const { result, rows } = await run({
+						ddl,
+						managed,
+						source,
+						scope: [{ within: parent }],
+					});
+					expect(result).toEqual({ outcome: 'completed' });
+					expect(await rows(read)).toEqual([{ kept: false }]);
+				});
+			},
+		);
+
+		it('keeps the second of two indexes when the scope names the first (#2163)', async () => {
+			const { result, rows, schema } = await run({
+				ddl: [
+					...foreignKeyIndex,
+					'CREATE INDEX aab_full ON $S.children (parent_id)',
+				],
+				managed: [
+					['table', 'children'],
+					['index', 'aaa_full', 'children'],
+					['index', 'aab_full', 'children'],
+				],
+				source: withForeignKey,
+				scope: [{ kind: 'index', name: 'aaa_full' }],
+			});
+			expect(unnamed(result, schema)).toEqual({
+				outcome: 'partially-applied',
+				detail:
+					'operator acceptance does not cover index "aab_full" of table "$S"."children": its scope is [{"kind":"index","name":"aaa_full","schema":"$S"}]',
+				completedStepKeys: ['generator:0'],
+				notStartedStepKeys: ['generator:1'],
+			});
+			expect(
+				await rows(
+					"SELECT to_regclass('$S.aaa_full') IS NOT NULL AS first, to_regclass('$S.aab_full') IS NOT NULL AS second",
+				),
+			).toEqual([{ first: false, second: true }]);
+		});
+
+		it('names the steps done before a removal is refused, and the next plan holds the rest (#2144)', async () => {
+			const pool = await getTestPool();
+			const reason = expect.stringMatching(
+				/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for [^;]*\b_RETURN\b[^;]*\breports_[0-9a-f]+\.seen$/,
+			);
+			const reports = `reports_${randomUUID().replaceAll('-', '')}`;
+			try {
+				const { result, refusal, rows, schema } = await run({
+					ddl: [
+						'CREATE TABLE $S.items (id integer NOT NULL, gone integer)',
+						'CREATE TABLE $S.old_items (id integer)',
+						'CREATE TABLE $S.older_items (id integer)',
+						`CREATE SCHEMA ${reports}`,
+						`CREATE VIEW ${reports}.seen AS SELECT gone FROM $S.items`,
+					],
+					managed: [
+						['table', 'items'],
+						['column', 'gone', 'items'],
+						['table', 'old_items'],
+						['table', 'older_items'],
+					],
+					source: source([table('items')]),
+				});
+				expect(unnamed(result, schema)).toEqual({
+					outcome: 'partially-applied',
+					detail: reason,
+					completedStepKeys: ['generator:0', 'generator:1'],
+					notStartedStepKeys: ['generator:2'],
+					refusal: { withheldAuthority: 'destructive containment authority' },
+				});
+				expect(
+					await rows(
+						`SELECT to_regclass('$S.old_items') AS old, to_regclass('$S.older_items') AS older, count(gone)::int AS seen FROM ${reports}.seen`,
+					),
+				).toEqual([{ old: null, older: null, seen: 0 }]);
+				expect(unnamed(refusal, schema)).toMatchObject({
+					address: {
+						kind: 'column',
+						schema: '$S',
+						name: 'gone',
+						parent: { kind: 'table', schema: '$S', name: 'items' },
+					},
+					refusal: {
+						withheldAuthority: 'destructive containment authority',
+					},
+				});
+				const again = await executeDrop({
+					schema,
+					database: await database(),
+					name: '',
+					accepts: ['accept'],
+					source: source([table('items')]),
+				});
+				expect(again).toEqual({
+					outcome: 'destructive-authority-refused',
+					detail: reason,
+					refusal: { withheldAuthority: 'destructive containment authority' },
+				});
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${reports} CASCADE`);
+			}
+		});
+
+		it('names the table outside the acceptance, and starts nothing after it (#2144)', async () => {
+			const { result, refusal, rows, schema } = await run({
+				ddl: [
+					'CREATE TABLE $S.a_first (id integer)',
+					'CREATE TABLE $S.b_second (id integer)',
+					'CREATE TABLE $S.c_third (id integer)',
+				],
+				managed: [
+					['table', 'a_first'],
+					['table', 'b_second'],
+					['table', 'c_third'],
+				],
+				source: source([]),
+				scope: [
+					{ kind: 'table', name: 'a_first' },
+					{ kind: 'table', name: 'c_third' },
+				],
+			});
+			expect(result).toEqual({
+				outcome: 'partially-applied',
+				detail: `operator acceptance does not cover table "${schema}"."b_second": its scope is [{"kind":"table","name":"a_first","schema":"${schema}"},{"kind":"table","name":"c_third","schema":"${schema}"}]`,
+				completedStepKeys: ['generator:0'],
+				notStartedStepKeys: ['generator:1', 'generator:2'],
+				refusal: {
+					withheldAuthority: 'destructive operator acceptance authority',
+				},
+			});
+			expect(refusal).toMatchObject({
+				address: { kind: 'table', schema, name: 'b_second' },
+				refusal: {
+					withheldAuthority: 'destructive operator acceptance authority',
+				},
+			});
+			expect(
+				await rows(
+					"SELECT to_regclass('$S.a_first') IS NULL AS a, to_regclass('$S.b_second') IS NULL AS b, to_regclass('$S.c_third') IS NULL AS c",
+				),
+			).toEqual([{ a: true, b: false, c: false }]);
+		});
+
+		it('says that nothing was applied when the steps before the refusal had nothing to do (#2144)', async () => {
+			const { result, refusal, rows, schema } = await run({
+				ddl: [
+					'CREATE TABLE $S.items (id integer NOT NULL)',
+					'CREATE TABLE $S.old_items (id integer)',
+				],
+				managed: [
+					['table', 'items'],
+					['table', 'old_items'],
+				],
+				source: source([table('items', {}, { adopt: true })]),
+				scope: [{ kind: 'table', name: 'another' }],
+			});
+			expect(result).toEqual({
+				outcome: 'destructive-authority-refused',
+				detail: `operator acceptance does not cover table "${schema}"."old_items": its scope is [{"kind":"table","name":"another","schema":"${schema}"}]`,
+				refusedStepKey: 'generator:0',
+				refusal: {
+					withheldAuthority: 'destructive operator acceptance authority',
+				},
+			});
+			expect(refusal).toMatchObject({
+				address: { kind: 'table', schema, name: 'old_items' },
+			});
+			expect(
+				await rows("SELECT to_regclass('$S.old_items') IS NOT NULL AS kept"),
+			).toEqual([{ kept: true }]);
+		});
+
+		it.each([
+			{ format: 'text', first: 'removed', exitCode: 11 },
+			{ format: 'json', first: 'removed', exitCode: 11 },
+			{ format: 'text', first: 'already adopted', exitCode: 59 },
+			{ format: 'json', first: 'already adopted', exitCode: 59 },
+		])(
+			'prints a removal refused after a table $first and exits with $exitCode, as $format (#2144)',
+			async ({ format, first, exitCode }) => {
+				const partial = first === 'removed';
+				const outcome = partial
+					? 'partially-applied'
+					: 'destructive-authority-refused';
+				const { schema, database: databaseId } = await fixture();
+				const pool = await getTestPool();
+				for (const name of ['a_first', 'b_second']) {
+					await pool.query(
+						`CREATE TABLE ${quote(schema)}.${name} (id integer NOT NULL)`,
+					);
+					await adopt(tableAddress(schema, databaseId, name));
+				}
+				const file = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+				const policy = `${file}.json`;
+				schemaFiles.push(file, policy);
+				await writeFile(
+					file,
+					source(partial ? [] : [table('a_first', {}, { adopt: true })]),
+				);
+				const apply = (...args: string[]) =>
+					executeCli(process.cwd(), [
+						'apply',
+						'--db',
+						process.env.DATABASE_URL!,
+						'--schema-file',
+						file,
+						'--schema',
+						schema,
+						'--format',
+						format,
+						...args,
+					]);
+				// Without a terminal, the first call shows the plan and applies nothing.
+				const planned = apply();
+				const planDigest = /[0-9a-f]{64}/.exec(planned.stdout)?.[0];
+				await writeFile(
+					policy,
+					JSON.stringify([
+						{
+							class: `destructive-plan-accepted:${planDigest}`,
+							withinScope: [{ kind: 'table', schema, name: 'a_first' }],
+						},
+					]),
+				);
+				const applied = apply('--yes', '--accept-policy', policy);
+				expect(applied.stderr).toBe('');
+				expect(applied.status).toBe(exitCode);
+				const detail = `operator acceptance does not cover table "${schema}"."b_second": its scope is [{"kind":"table","name":"a_first","schema":"${schema}"}]`;
+				const refusal = {
+					cause: 'removal containment cannot be proven',
+					state: 'managed',
+					withheldAuthority: 'destructive operator acceptance authority',
+					resolvingCommand: 'dbsp apply',
+				};
+				const address = tableAddress(schema, databaseId, 'b_second');
+				if (format === 'json') {
+					const document = JSON.parse(applied.stdout);
+					expect(document).toMatchObject({
+						outcome,
+						exitCode,
+						apply: {
+							outcome,
+							result: {
+								outcome,
+								detail,
+								...(partial
+									? {
+											completedStepKeys: ['generator:0'],
+											notStartedStepKeys: ['generator:1'],
+										}
+									: { refusedStepKey: 'generator:0' }),
+								refusal: { withheldAuthority: refusal.withheldAuthority },
+							},
+							refusal: { address, refusal: { code: 'ERR-04', ...refusal } },
+						},
+					});
+					return;
+				}
+				const printed = applied.stdout.slice(
+					applied.stdout.indexOf(`${outcome}: `),
+				);
+				const lines = printed.trimEnd().split('\n');
+				const printedAddress = lines.find((line) =>
+					line.startsWith('address: '),
+				);
+				expect(JSON.parse(printedAddress!.slice('address: '.length))).toEqual(
+					address,
+				);
+				expect(lines).toEqual([
+					expect.stringMatching(new RegExp(`^${outcome}: dbsp-generator-`)),
+					...(partial
+						? ['completed: generator:0', 'not started: generator:1']
+						: []),
+					`refusal: ${refusal.cause}`,
+					printedAddress,
+					`state: ${refusal.state}`,
+					`withheld authority: ${refusal.withheldAuthority}`,
+					`resolving command: ${refusal.resolvingCommand}`,
+					`detail: ${detail}`,
+				]);
+			},
+		);
+
+		const unknown = 'ownership is unknown; catalogue identity is differs';
+		const cannot = (object: string, verb: string, reasons = unknown) =>
+			`${object} cannot be ${verb}: dbsp cannot show that it manages it (${reasons}). Write and review a migration for it by hand`;
+		const employees = 'of table "$S"."employees"';
+		const kept = [
+			{ attname: 'id', type: 'integer', unique: 'employees_code_key' },
+			{ attname: 'code', type: 'integer', unique: 'employees_code_key' },
+		];
+		it.each([
+			{
+				change: 'the UNIQUE constraint of a column',
+				tables: [
+					table('employees', { code: { type: 'integer', nullable: true } }),
+				],
+				detail: cannot(
+					`constraint "employees_code_key" ${employees}`,
+					'removed',
+				),
+				address: {
+					kind: 'constraint',
+					name: 'employees_code_key',
+					parent: expect.objectContaining({
+						kind: 'table',
+						schema: '$S',
+						name: 'employees',
+					}),
+				},
+				left: kept,
+				// A managed table the plan removes first: the refusal still names
+				// the constraint, not the plan's first address.
+				before: 'a_first',
+			},
+			{
+				change: 'the type of a column',
+				tables: [
+					table('employees', { code: { type: 'bigint', nullable: true } }),
+				],
+				detail: cannot(`column "code" ${employees}`, 'changed'),
+				address: {
+					kind: 'column',
+					name: 'code',
+					parent: expect.objectContaining({
+						kind: 'table',
+						schema: '$S',
+						name: 'employees',
+					}),
+				},
+				left: kept,
+			},
+			{
+				change: 'a column',
+				tables: [table('employees')],
+				detail: cannot(
+					`column "code" ${employees}`,
+					'removed',
+					`${unknown}; containment closure is undecidable`,
+				),
+				address: {
+					kind: 'column',
+					name: 'code',
+					parent: expect.objectContaining({
+						kind: 'table',
+						schema: '$S',
+						name: 'employees',
+					}),
+				},
+				left: kept,
+			},
+			{
+				change: 'a table',
+				tables: [],
+				detail: cannot('table "$S"."employees"', 'removed'),
+				address: { kind: 'table', name: 'employees' },
+				left: kept,
+			},
+		])(
+			'names $change that has no record of its own, and leaves it (#1919)',
+			async ({ tables, detail, address, left, before }) => {
+				const { result, refusal, rows, schema } = await run({
+					ddl: [
+						'CREATE TABLE $S.employees (id integer NOT NULL, code integer UNIQUE)',
+						...(before === undefined
+							? []
+							: [`CREATE TABLE $S.${before} (id integer)`]),
+					],
+					// Only the table is recorded, as when dbsp's CREATE TABLE wrote it;
+					// the last case records nothing.
+					managed: [
+						...(tables.length === 0 ? [] : [['table', 'employees'] as const]),
+						...(before === undefined ? [] : [['table', before] as const]),
+					],
+					source: source(tables),
+				});
+				expect(unnamed(result, schema)).toEqual({
+					...(before === undefined
+						? { outcome: 'destructive-authority-refused' }
+						: {
+								outcome: 'partially-applied',
+								completedStepKeys: ['generator:0'],
+								notStartedStepKeys: ['generator:1'],
+							}),
+					detail,
+					refusal: {
+						withheldAuthority: 'destructive ownership authority',
+						address: expect.objectContaining({ ...address, schema: '$S' }),
+					},
+				});
+				expect(unnamed(refusal, schema)).toMatchObject({
+					address: { ...address, schema: '$S' },
+				});
+				expect(
+					await rows(
+						"SELECT attname, format_type(atttypid, atttypmod) AS type, (SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = attrelid AND contype = 'u') AS unique FROM pg_catalog.pg_attribute WHERE attrelid = '$S.employees'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+					),
+				).toEqual(left);
+			},
+		);
 
 		it('removes an unused enum before a sequence takes its name', async () => {
 			const { result, rows } = await run({
@@ -1053,12 +2170,16 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: {
 					outcome: 'adoption-refused',
 					detail: 'declared adoption for parent refuses live shape mismatch',
+					refusal: {
+						address: expect.objectContaining({ kind: 'table', name: 'parent' }),
+					},
 				},
 				steps: [
 					{
 						step: 'generator:0',
 						claim: 'intent',
 						lifecycle: 'adoption-refused',
+						digest: false,
 						attempts: 1,
 					},
 				],
@@ -1070,19 +2191,25 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					outcome: 'destructive-authority-refused',
 					detail:
 						'replacement requires a named --replace selector from the reviewed plan',
-					refusal: { withheldAuthority: 'destructive declaration authority' },
+					refusal: {
+						withheldAuthority: 'destructive declaration authority',
+						address: expect.objectContaining({ kind: 'table', name: 'parent' }),
+						state: 'managed',
+					},
 				},
 				steps: [
 					{
 						step: 'generator:0:replacement-retire',
 						claim: 'retire-intent',
 						lifecycle: null,
+						digest: false,
 						attempts: 1,
 					},
 					{
 						step: 'generator:0:replacement-create',
 						claim: 'intent',
 						lifecycle: null,
+						digest: true,
 						attempts: 1,
 					},
 				],
@@ -1100,7 +2227,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				// The persisted plan records what the directive decided.
 				expect(
 					await rows(
-						`SELECT step->>'stepKey' AS step, step->>'claimKind' AS claim, step->'lifecycle'->>'kind' AS lifecycle, (SELECT count(*)::int FROM dbsp_meta.${DBSP_TRANSITION_JOURNAL_TABLE} j WHERE j.run_id = p.run_id) AS attempts FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE step->'address'->>'schema' = '${schema}' ORDER BY (step->>'order')::int, 1`,
+						`SELECT step->>'stepKey' AS step, step->>'claimKind' AS claim, step->'lifecycle'->>'kind' AS lifecycle, step ? 'creationDigest' AS digest, (SELECT count(*)::int FROM dbsp_meta.${DBSP_TRANSITION_JOURNAL_TABLE} j WHERE j.run_id = p.run_id) AS attempts FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE step->'address'->>'schema' = '${schema}' ORDER BY (step->>'order')::int, 1`,
 					),
 				).toEqual(steps);
 				expect(
@@ -1540,6 +2667,187 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		} finally {
 			await pool.query(`DROP SCHEMA IF EXISTS ${quote(archive)} CASCADE`);
 		}
+	});
+
+	it('counts the NOT NULL of a removed column as part of it, and nothing else', async () => {
+		const { schema, database } = await fixture();
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${quote(schema)}.kept (plain integer NOT NULL, checked integer NOT NULL CONSTRAINT positive CHECK (checked > 0))`,
+		);
+		const closureOf = (column: string) =>
+			readPgRemovalEffectsClosure({
+				executor: pool,
+				root: {
+					...tableAddress(schema, database, 'kept'),
+					kind: 'column',
+					name: column,
+					parent: tableAddress(schema, database, 'kept'),
+				} as Parameters<typeof readPgRemovalEffectsClosure>[0]['root'],
+				isManaged: async () => false,
+			});
+		const plain = await closureOf('plain');
+		expect(plain.kind).toBe('all-contained-or-managed');
+		const { rows } = await pool.query<{ version: number }>(
+			"SELECT current_setting('server_version_num')::int AS version",
+		);
+		// PostgreSQL stores it as a constraint from version 18 on.
+		if ((rows[0]?.version ?? 0) >= 180_000)
+			expect(plain).toMatchObject({
+				effects: [
+					{
+						address: { kind: 'constraint', name: 'kept_plain_not_null' },
+						internalOwned: true,
+					},
+				],
+			});
+		expect((await closureOf('checked')).kind).toBe('reaches-unmanaged');
+	});
+
+	const partitioned =
+		'CREATE TABLE $S.parent (id integer, gone integer) PARTITION BY RANGE (id)';
+	const itsObject = (object: string) =>
+		`the column is also removed from "$O"."leaf", where it has an object of its own: ${object}; remove that object first`;
+	it.each([
+		{
+			name: 'a copy of an index or of a CHECK of the parent is not an object of the partition',
+			ddl: [
+				partitioned,
+				'CREATE TABLE $O.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
+				'CREATE INDEX parent_gone ON $S.parent (gone)',
+				'ALTER TABLE $S.parent ADD CONSTRAINT positive CHECK (gone > 0)',
+			],
+			closure: { kind: 'reaches-unmanaged' },
+		},
+		{
+			name: 'an index of a partition in another schema counts',
+			ddl: [
+				partitioned,
+				'CREATE TABLE $O.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'undecidable', reason: itsObject('index $O.own') },
+		},
+		{
+			name: 'a generated column of a partition counts',
+			since: 160000, // before, a partition must have the expression of the parent
+			ddl: [
+				partitioned,
+				'ALTER TABLE $S.parent ADD COLUMN derived integer GENERATED ALWAYS AS (id) STORED',
+				'CREATE TABLE $O.leaf (id integer, gone integer, derived integer GENERATED ALWAYS AS (gone) STORED)',
+				'ALTER TABLE $S.parent ATTACH PARTITION $O.leaf FOR VALUES FROM (0) TO (5)',
+			],
+			closure: {
+				kind: 'undecidable',
+				reason:
+					'the generated column "derived" of "$O"."leaf" reads the column; change or remove that generated column first',
+			},
+		},
+		{
+			name: 'the partition key of the table itself counts',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer) PARTITION BY RANGE (gone)',
+			],
+			closure: {
+				kind: 'undecidable',
+				reason:
+					'the column is in the partition key of "$S"."parent", so PostgreSQL cannot remove it',
+			},
+		},
+		...['gone', '(gone + 1)'].map((key) => ({
+			name: `the partition key ${key} of a partition counts`,
+			ddl: [
+				partitioned,
+				`CREATE TABLE $O.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (${key})`,
+			],
+			closure: {
+				kind: 'undecidable',
+				reason:
+					'the column is in the partition key of "$O"."leaf", so PostgreSQL cannot remove it',
+			},
+		})),
+		{
+			name: 'an index of a table that inherits the column counts',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer)',
+				'CREATE TABLE $O.leaf () INHERITS ($S.parent)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'undecidable', reason: itsObject('index $O.own') },
+		},
+		{
+			name: 'an index of a table that declares the column too does not count',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer)',
+				'CREATE TABLE $O.leaf (gone integer) INHERITS ($S.parent)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'all-contained-or-managed' },
+		},
+		{
+			name: 'an index of a table that keeps the column from another parent does not count',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer)',
+				'CREATE TABLE $S.other (gone integer)',
+				'CREATE TABLE $O.leaf () INHERITS ($S.parent, $S.other)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'all-contained-or-managed' },
+		},
+	])('for the removal of a column, $name', async (item) => {
+		const { ddl, closure } = item;
+		const { schema, database } = await fixture();
+		const other = `other_${randomUUID().replaceAll('-', '')}`;
+		schemas.push(other);
+		const pool = await getTestPool();
+		const at = (sql: string) =>
+			sql.replaceAll('$S', quote(schema)).replaceAll('$O', quote(other));
+		const { rows: server } = await pool.query(
+			"SELECT current_setting('server_version_num')::int AS version",
+		);
+		if ('since' in item && server[0].version < item.since) return;
+		for (const sql of ['CREATE SCHEMA $O', ...ddl]) await pool.query(at(sql));
+		const address = tableAddress(schema, database, 'parent');
+		const read = await readPgRemovalEffectsClosure({
+			executor: pool,
+			root: {
+				...address,
+				kind: 'column',
+				name: 'gone',
+				parent: address,
+			} as Parameters<typeof readPgRemovalEffectsClosure>[0]['root'],
+			isManaged: async () => false,
+		});
+		expect(
+			JSON.parse(
+				JSON.stringify(read).replaceAll(other, '$O').replaceAll(schema, '$S'),
+			),
+		).toMatchObject(closure);
+	});
+
+	it('removes a NOT NULL column that an earlier apply added', async () => {
+		const { schema, database } = await fixture();
+		const pool = await getTestPool();
+		const apply = (columns: string) =>
+			executeDrop({
+				schema,
+				database,
+				name: 'items',
+				accepts: ['yes'],
+				source: `import { schema } from '@dbsp/core';\nexport default schema({ items: { id: { type: 'integer', primaryKey: true }${columns} } });\n`,
+			});
+		const columns = async () =>
+			(
+				await pool.query(
+					'SELECT attname::text AS name FROM pg_catalog.pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum',
+					[`${quote(schema)}.items`],
+				)
+			).rows.map(({ name }) => name);
+		await apply('');
+		await apply(", x: 'integer'");
+		expect(await columns()).toEqual(['id', 'x']);
+		expect(await apply('')).toMatchObject({ outcome: 'completed' });
+		expect(await columns()).toEqual(['id']);
 	});
 
 	it('OBL-CTRL4 / OBL-AUTH8 containment: a superuser-planted pg_catalog dependent is positive unmanaged evidence and no removal DDL is issued', async () => {
@@ -2339,6 +3647,1639 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			}
 		},
 	);
+
+	describe('a stored plan replayed after another one (#556)', () => {
+		async function apply(
+			schema: string,
+			index: string | readonly (readonly [string, string])[],
+			yes: boolean,
+		) {
+			const indexes =
+				typeof index === 'string'
+					? index === ''
+						? []
+						: [['employees_lookup', index] as const]
+					: index;
+			const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`
+				import { schema } from '@dbsp/core';
+				export default schema(
+					{ employees: { id: { type: 'integer', primaryKey: true }, area: 'text', code: 'text' } },
+					${indexes.length === 0 ? '{}' : `{ employees: { indexes: [${indexes.map(([name, column]) => `{ name: '${name}', columns: ['${column}'] }`).join(', ')}] } }`},
+				);
+			`,
+			);
+			const pool = await getTestPool();
+			return runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+				async () => yes,
+				(runId, options) => runApply(runId, options, pool),
+			);
+		}
+
+		it('completes a stored plan whose creation another plan made the same way', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+			await expect(
+				runApply(
+					planA.runId!,
+					{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+					pool,
+				),
+			).resolves.toMatchObject({ outcome: 'completed' });
+		});
+
+		it('AC1/index: refuses a creation that another declaration made at its address (#556, #1998)', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await apply(schema, 'code', true)).outcome).toBe('completed');
+
+			const replayed = await runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				pool,
+			);
+			expect(replayed).toMatchObject({
+				outcome: 'execution-failed',
+				result: {
+					outcome: 'execution-failed',
+					detail: expect.stringMatching(
+						/^creation claim \S+ refuses occupied live address employees_lookup: another declaration created it; this stored plan's declaration differs\. Plan again: a new plan does nothing where the database already matches\.$/,
+					),
+				},
+			});
+			expect(
+				(
+					await pool.query(
+						`SELECT pg_get_indexdef(to_regclass($1)) AS definition`,
+						[`${quote(schema)}.employees_lookup`],
+					)
+				).rows,
+			).toEqual([
+				{
+					definition: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (code)`,
+				},
+			]);
+		});
+
+		/** Applies the stored plan of a run that asked for confirmation. */
+		async function replay(planA: {
+			readonly runId: string | null;
+			readonly planDigest: string | null;
+		}) {
+			return runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				await getTestPool(),
+			);
+		}
+
+		async function definitions(schema: string) {
+			return (
+				await (
+					await getTestPool()
+				).query(
+					`SELECT indexname, indexdef FROM pg_indexes
+					 WHERE schemaname = $1 AND tablename = 'employees' AND indexname <> 'pk_employees'
+					 ORDER BY indexname`,
+					[schema],
+				)
+			).rows;
+		}
+
+		const occupied = (index: string) => ({
+			outcome: 'execution-failed',
+			result: {
+				outcome: 'execution-failed',
+				detail: expect.stringMatching(
+					new RegExp(
+						`^creation claim \\S+ refuses occupied live address ${index}$`,
+					),
+				),
+			},
+		});
+
+		/** The refusal of a creation another declaration made at `address` (#1998). */
+		const declaredOtherwise = (address: string) => ({
+			outcome: 'execution-failed',
+			result: {
+				outcome: 'execution-failed',
+				detail: expect.stringMatching(
+					new RegExp(
+						`^creation claim \\S+ refuses occupied live address ${address}: another declaration created it; this stored plan's declaration differs\\. Plan again: a new plan does nothing where the database already matches\\.$`,
+					),
+				),
+			},
+		});
+
+		it('still completes a plan that matches after another plan was refused', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			const planC = await apply(schema, 'code', false);
+			expect((await apply(schema, 'code', true)).outcome).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject(
+				declaredOtherwise('employees_lookup'),
+			);
+			expect(await replay(planC)).toEqual({
+				outcome: 'completed',
+				runId: planC.runId,
+				result: { outcome: 'completed' },
+			});
+			expect(await definitions(schema)).toEqual([
+				{
+					indexname: 'employees_lookup',
+					indexdef: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (code)`,
+				},
+			]);
+		});
+
+		it('creates the next index of a plan whose first index another plan made', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(
+				schema,
+				[
+					['employees_lookup', 'area'],
+					['employees_code', 'code'],
+				],
+				false,
+			);
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject({ outcome: 'completed' });
+			expect(await definitions(schema)).toEqual([
+				{
+					indexname: 'employees_code',
+					indexdef: `CREATE INDEX employees_code ON ${schema}.employees USING btree (code)`,
+				},
+				{
+					indexname: 'employees_lookup',
+					indexdef: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (area)`,
+				},
+			]);
+		});
+
+		it('refuses an identical index that no plan created', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			await (await getTestPool()).query(
+				`CREATE INDEX employees_lookup ON ${quote(schema)}.employees (area)`,
+			);
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+		});
+
+		it('refuses an identical index that replaced the one a plan created', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+			await (await getTestPool()).query(
+				`DROP INDEX ${quote(schema)}.employees_lookup;
+				 CREATE INDEX employees_lookup ON ${quote(schema)}.employees (area)`,
+			);
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+		});
+
+		it('AC1/column: refuses a column another declaration added before its proof reads the default (#1998)', async () => {
+			const { schema } = await fixture();
+			const withNote = async (note: string, yes: boolean) => {
+				const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+				schemaFiles.push(path);
+				await writeFile(
+					path,
+					`
+					import { schema } from '@dbsp/core';
+					export default schema({
+						employees: { id: { type: 'integer', primaryKey: true }, area: 'text', code: 'text'${note} },
+					});
+				`,
+				);
+				const pool = await getTestPool();
+				return runNoArgumentApply(
+					{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+					async () => yes,
+					(runId, options) => runApply(runId, options, pool),
+				);
+			};
+			expect((await withNote('', true)).outcome).toBe('completed');
+			const planA = await withNote(
+				`, note: { type: 'text', nullable: true, default: 'pending' }`,
+				false,
+			);
+			expect(
+				(await withNote(`, note: { type: 'integer', nullable: true }`, true))
+					.outcome,
+			).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject({
+				runId: planA.runId,
+				...declaredOtherwise('note'),
+			});
+			expect(
+				(
+					await (
+						await getTestPool()
+					).query(
+						`SELECT data_type, column_default FROM information_schema.columns
+						 WHERE table_schema = $1 AND table_name = 'employees' AND column_name = 'note'`,
+						[schema],
+					)
+				).rows,
+			).toEqual([{ data_type: 'integer', column_default: null }]);
+		});
+	});
+
+	describe('an identity that the schema file does not declare (#2164)', () => {
+		const ID = `id: { type: 'integer', primaryKey: true }`;
+
+		async function apply(
+			schema: string,
+			tables: string,
+			dryRun = false,
+			accept: string[] = [],
+		) {
+			const path = `${process.cwd()}/.unit2164-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`import { schema } from '@dbsp/core';\nexport default schema(${tables});\n`,
+			);
+			const pool = await getTestPool();
+			return runNoArgumentApply(
+				{
+					db: process.env.DATABASE_URL!,
+					schemaFile: path,
+					schema,
+					yes: true,
+					dryRun,
+					accept,
+				},
+				async () => true,
+				(runId, options) => runApply(runId, options, pool),
+			);
+		}
+
+		/** `employees` and `teams`, created by dbsp, their identity added by hand. */
+		async function withIdentities(): Promise<string> {
+			const { schema } = await fixture();
+			expect(
+				(await apply(schema, `{ employees: { ${ID} }, teams: { ${ID} } }`))
+					.outcome,
+			).toBe('completed');
+			await (await getTestPool()).query(
+				`ALTER TABLE ${quote(schema)}.employees ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY;
+				 ALTER TABLE ${quote(schema)}.teams ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY;`,
+			);
+			return schema;
+		}
+
+		async function columns(schema: string) {
+			const { rows } = await (await getTestPool()).query(
+				`SELECT c.relname || '.' || a.attname || ' ' || a.attidentity::text AS fact
+				   FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+				  WHERE c.relnamespace = $1::text::regnamespace
+				    AND c.relname IN ('employees', 'teams') AND a.attnum > 0 AND NOT a.attisdropped
+				  ORDER BY c.relname, a.attnum`,
+				[schema],
+			);
+			return rows.map(({ fact }) => fact.trim());
+		}
+
+		const kept = (...names: readonly string[]) => [
+			`The plan leaves alone what a schema file cannot declare: the identity of ${names.join(', ')}`,
+		];
+
+		it('keeps it, says so once, and applies the rest of the plan', async () => {
+			const schema = await withIdentities();
+			const applied = await apply(
+				schema,
+				`{ employees: { ${ID}, area: { type: 'text', nullable: true } }, teams: { ${ID} } }`,
+			);
+			expect(applied.outcome).toBe('completed');
+			expect(applied.plan.sql).toContain('ADD COLUMN "area" TEXT;');
+			expect(applied.plan.sql).not.toContain('IDENTITY');
+			expect(applied.plan.warnings).toEqual(
+				kept('"employees"."id"', '"teams"."id"'),
+			);
+			expect(await columns(schema)).toEqual([
+				'employees.id d',
+				'employees.area',
+				'teams.id a',
+			]);
+
+			const removal = await apply(
+				schema,
+				`{ employees: { ${ID} }, teams: { ${ID} } }`,
+				true,
+			);
+			expect(removal.plan.sql).toContain('DROP COLUMN "area";');
+			expect(removal.plan.sql).not.toContain('IDENTITY');
+		});
+
+		it.each([false, true])(
+			'says so when nothing else differs (dry run: %s)',
+			async (dryRun) => {
+				const schema = await withIdentities();
+				const applied = await apply(
+					schema,
+					`{ employees: { ${ID} }, teams: { ${ID} } }`,
+					dryRun,
+				);
+				expect(applied.plan).toMatchObject({
+					proveKind: 'no-drift',
+					persisted: false,
+					warnings: kept('"employees"."id"', '"teams"."id"'),
+				});
+				expect(await columns(schema)).toEqual(['employees.id d', 'teams.id a']);
+			},
+		);
+
+		it('names it in the output of the commands', async () => {
+			const schema = await withIdentities();
+			const path = `${process.cwd()}/.unit2164-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`import { schema } from '@dbsp/core';\nexport default schema({ employees: { ${ID}, area: { type: 'text', nullable: true } }, teams: { ${ID} } });\n`,
+			);
+			const db = process.env.DATABASE_URL!;
+			const preview = (...format: string[]) =>
+				executeCli(process.cwd(), [
+					...['apply', '--db', db, '--schema-file', path],
+					...['--schema', schema, '--dry-run', ...format],
+				]);
+			const [warning] = kept('"employees"."id"', '"teams"."id"');
+			const text = preview();
+			expect(text.status).toBe(0);
+			expect(text.stdout).toContain('ADD COLUMN "area" TEXT;');
+			expect(text.stdout).not.toContain('DROP IDENTITY');
+			expect(
+				text.stdout.split('\n').filter((line) => line.startsWith('Warning:')),
+			).toEqual([`Warning: ${warning}`]);
+			const { plan } = JSON.parse(preview('--format', 'json').stdout);
+			expect(plan.warnings).toEqual([warning]);
+			expect(JSON.stringify(plan)).not.toContain('DROP IDENTITY');
+
+			const verified = executeCli(process.cwd(), [
+				...['verify', '--db', db, '--schema', path],
+				...['--schema-name', schema, '--json'],
+			]);
+			expect(
+				JSON.parse(verified.stdout).issues.filter(
+					({ type }: { type: string }) => type === 'identity_mismatch',
+				),
+			).toMatchObject([
+				{
+					severity: 'warning',
+					message:
+						'Column "employees"."id" is an identity column, which a schema file cannot declare',
+				},
+				{
+					severity: 'warning',
+					message:
+						'Column "teams"."id" is an identity column, which a schema file cannot declare',
+				},
+			]);
+		});
+
+		it('changes the type of its column and keeps it', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			// `teams` has a column of the same name without an identity.
+			const badge = (type: string) =>
+				`{ employees: { ${ID}, badge: '${type}' }, teams: { ${ID}, badge: '${type}' } }`;
+			// A column added after its table: dbsp can change its type.
+			for (const source of [
+				`{ employees: { ${ID} }, teams: { ${ID} } }`,
+				badge('integer'),
+			])
+				expect((await apply(schema, source)).outcome).toBe('completed');
+			await pool.query(
+				`ALTER TABLE ${quote(schema)}.employees ALTER COLUMN badge ADD GENERATED ALWAYS AS IDENTITY`,
+			);
+			const refused = await apply(schema, badge('bigint'));
+			expect(refused.outcome).toBe('destructive-authority-refused');
+			const applied = await apply(schema, badge('bigint'), false, [
+				`destructive-plan-accepted:${refused.planDigest}`,
+			]);
+			expect(applied).toMatchObject({
+				outcome: 'completed',
+				plan: { warnings: kept('"employees"."badge"') },
+			});
+			expect(await columns(schema)).toEqual([
+				'employees.id',
+				'employees.badge a',
+				'teams.id',
+				'teams.badge',
+			]);
+			expect(
+				(
+					await pool.query(
+						`SELECT data_type FROM information_schema.columns
+						  WHERE table_schema = $1 AND column_name = 'badge'`,
+						[schema],
+					)
+				).rows,
+			).toEqual([{ data_type: 'bigint' }, { data_type: 'bigint' }]);
+		});
+
+		it('does not call the identity of a replaced table kept', async () => {
+			const schema = await withIdentities();
+			const applied = await apply(
+				schema,
+				`{ employees: { ${ID} }, teams: { ${ID} } }, { employees: { replace: true } }`,
+				true,
+			);
+			expect(applied.plan.proveKind).toBe('proven');
+			expect(applied.plan.warnings).toEqual(kept('"teams"."id"'));
+		});
+	});
+
+	describe('a stored plan whose creation another declaration made (#1998)', () => {
+		/** Plans or applies the schema module `body`, where `$S` is the test schema. */
+		async function applySource(schema: string, body: string, yes: boolean) {
+			const path = `${process.cwd()}/.unit1998-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`import { schema, ref } from '@dbsp/core';\nexport default ${body.replaceAll('$S', schema)};\n`,
+			);
+			const pool = await getTestPool();
+			return runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+				async () => yes,
+				(runId, options) => runApply(runId, options, pool),
+			);
+		}
+
+		async function replay(planA: {
+			readonly runId: string | null;
+			readonly planDigest: string | null;
+		}) {
+			return runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				await getTestPool(),
+			);
+		}
+
+		/** The constraints, sequences and their positions, tables, the rows of `t` and hstore of `schema`, its ledger events and the database's extension events. */
+		async function state(schema: string) {
+			const pool = await getTestPool();
+			const live = await pool.query(
+				`SELECT 'c ' || conname || ' ' || pg_get_constraintdef(oid) AS fact FROM pg_constraint
+				   WHERE connamespace = $1::text::regnamespace AND contype <> 'n'
+				 UNION ALL SELECT 's ' || sequencename || ' increment ' || increment_by || ' at ' || coalesce(last_value::text, 'start') FROM pg_sequences WHERE schemaname = $1::text
+				 UNION ALL SELECT 't ' || tablename FROM pg_tables WHERE schemaname = $1::text AND tablename NOT LIKE 'dbsp_%'
+				 UNION ALL SELECT 'e ' || extname || ' in ' || extnamespace::regnamespace FROM pg_extension WHERE extname = 'hstore'
+				 ORDER BY 1`,
+				[schema],
+			);
+			const events = await pool.query(
+				`SELECT count(*)::int AS events FROM ${quote(schema)}.dbsp_ledger_event`,
+			);
+			// An extension's ledger is the database's, not the schema's.
+			const ledger = await pool.query(
+				`SELECT to_regclass('dbsp_meta.dbsp_ledger_event') IS NOT NULL AS present`,
+			);
+			const databaseEvents = ledger.rows[0].present
+				? await pool.query(
+						`SELECT count(*)::int AS events FROM dbsp_meta.dbsp_ledger_event WHERE address_kind = 'extension'`,
+					)
+				: { rows: [{ events: 0 }] };
+			const rows = live.rows.some((row) => row.fact === 't t')
+				? (
+						await pool.query(
+							`SELECT to_jsonb(t)::text AS row FROM ${quote(schema)}.t ORDER BY 1`,
+						)
+					).rows.map((row) => row.row as string)
+				: [];
+			return {
+				live: live.rows.map((row) => row.fact as string),
+				rows,
+				events: events.rows[0].events as number,
+				databaseEvents: databaseEvents.rows[0].events as number,
+			};
+		}
+
+		const declaredOtherwise = (address: string) => ({
+			outcome: 'execution-failed',
+			result: {
+				outcome: 'execution-failed',
+				detail: expect.stringMatching(
+					new RegExp(
+						`^creation claim \\S+ refuses occupied live address ${address}: another declaration created it; this stored plan's declaration differs\\. Plan again: a new plan does nothing where the database already matches\\.$`,
+					),
+				),
+			},
+		});
+
+		const emp = `employees: { id: { type: 'integer', primaryKey: true }, code: 'text', kind: 'text', area: 'text' }`;
+		const dept = `departments: { a: { type: 'integer', primaryKey: true }, b: { type: 'integer', primaryKey: true } }, staff: { id: { type: 'integer', primaryKey: true }, a: { type: 'integer', nullable: true }, b: { type: 'integer', nullable: true } }`;
+		const fk = (options: string) =>
+			`schema({ ${dept} }, { staff: { foreignKeys: [ref('departments', { columns: ['a', 'b'], references: ['a', 'b'], name: 'staff_dept'${options} })] } })`;
+		const uq = (options: string) =>
+			`schema({ ${emp} }, { employees: { uniqueConstraints: [{ name: 'employees_code_kind', columns: ['code', 'kind']${options} }] } })`;
+		const table = (columns: string) => `schema({ ${emp}, t: { ${columns} } })`;
+		const sequence = (options: string) =>
+			`schema({ ${emp} }, {}, {}, { sequences: { s: { ${options} } } })`;
+		const extension = (schema: string) =>
+			`schema({ ${emp} }, {}, {}, { extensions: [{ name: 'hstore', schema: '${schema}' }] })`;
+
+		afterEach(async () => {
+			await (await getTestPool()).query(
+				'DROP EXTENSION IF EXISTS hstore, citext',
+			);
+		});
+
+		const ac1Rows = [
+			[
+				'AC1/unique-include',
+				'employees_code_kind',
+				`schema({ ${emp} })`,
+				uq(`, include: ['area']`),
+				uq(''),
+			],
+			[
+				'AC1/unique-nulls-not-distinct',
+				'employees_code_kind',
+				`schema({ ${emp} })`,
+				uq(', nullsNotDistinct: true'),
+				uq(''),
+			],
+			[
+				'AC1/unique-deferrable',
+				'employees_code_kind',
+				`schema({ ${emp} })`,
+				uq(', deferrable: true'),
+				uq(''),
+			],
+			[
+				'AC1/fk-match-full',
+				'staff_dept',
+				`schema({ ${dept} })`,
+				fk(`, match: 'FULL'`),
+				fk(''),
+			],
+			[
+				'AC1/fk-set-null-columns',
+				'staff_dept',
+				`schema({ ${dept} })`,
+				fk(`, onDelete: 'SET NULL', onDeleteColumns: ['b']`),
+				fk(`, onDelete: 'SET NULL'`),
+			],
+			[
+				'AC1/fk-cascade',
+				'staff_dept',
+				`schema({ ${dept} })`,
+				fk(`, onDelete: 'CASCADE'`),
+				fk(''),
+			],
+			[
+				'AC1/table-primary-key',
+				't',
+				`schema({ ${emp} })`,
+				table(`a: { type: 'integer', primaryKey: true }, b: 'integer'`),
+				table(`a: 'integer', b: { type: 'integer', primaryKey: true }`),
+			],
+			[
+				'AC1/table-inline-unique',
+				't',
+				`schema({ ${emp} })`,
+				table(
+					`id: { type: 'integer', primaryKey: true }, b: { type: 'text', unique: true }`,
+				),
+				table(`id: { type: 'integer', primaryKey: true }, b: 'text'`),
+			],
+			[
+				'AC1/column-inline-unique',
+				'x',
+				`schema({ ${emp} })`,
+				`schema({ employees: { id: { type: 'integer', primaryKey: true }, code: 'text', kind: 'text', area: 'text', x: { type: 'text', unique: true } } })`,
+				`schema({ employees: { id: { type: 'integer', primaryKey: true }, code: 'text', kind: 'text', area: 'text', x: 'text' } })`,
+			],
+			[
+				'AC1/sequence-increment',
+				's',
+				`schema({ ${emp} })`,
+				sequence('incrementBy: 5'),
+				sequence('incrementBy: 1'),
+			],
+			[
+				'AC1/extension-schema',
+				'hstore',
+				`schema({ ${emp} })`,
+				extension('public'),
+				extension('$S'),
+			],
+		] as const;
+
+		it.each(ac1Rows)(
+			'%s: refuses the replay and changes nothing',
+			async (_name, address, base, declarationA, declarationB) => {
+				const { schema } = await fixture();
+				expect((await applySource(schema, base, true)).outcome).toBe(
+					'completed',
+				);
+				const planA = await applySource(schema, declarationA, false);
+				expect(planA.outcome).toBe('confirmation-required');
+				expect((await applySource(schema, declarationB, true)).outcome).toBe(
+					'completed',
+				);
+				// Data the refusal must keep: a row of t, a position of s.
+				const pool = await getTestPool();
+				if (address === 't')
+					await pool.query(
+						`INSERT INTO ${quote(schema)}.t SELECT * FROM json_populate_record(NULL::${quote(schema)}.t, '{"id": 1, "a": 1, "b": 1}')`,
+					);
+				if (address === 's')
+					await pool.query(`SELECT nextval($1)`, [`${quote(schema)}.s`]);
+				const before = await state(schema);
+				if (address === 't') expect(before.rows).toHaveLength(1);
+
+				expect(await replay(planA)).toMatchObject(declaredOtherwise(address));
+				expect(await state(schema)).toEqual(before);
+			},
+		);
+
+		const modelModule = (enums: string) =>
+			[
+				"import { ModelIRImpl, schema } from '@dbsp/core';",
+				'const named = (items) => new Map(items.map((item) => [item.name, item]));',
+				`const tags = { name: 'tags', columns: [{ name: 'id', type: 'integer', nullable: false }], foreignKeys: [], indexes: [] };`,
+				`const model = new ModelIRImpl(named([tags]), new Map(), named(${enums}), undefined, undefined);`,
+				'export default { ...schema({}), model };',
+			].join('\n');
+		// A table whose partition configuration the second declaration changes.
+		const irModule = (fields: string) =>
+			[
+				"import { ModelIRImpl, schema } from '@dbsp/core';",
+				'const named = (items) => new Map(items.map((item) => [item.name, item]));',
+				`const parts = { name: 'parts', columns: [{ name: 'id', type: 'integer', nullable: false }], foreignKeys: [], indexes: [], ...${fields} };`,
+				'const model = new ModelIRImpl(named([parts]), new Map(), new Map(), undefined, undefined);',
+				'export default { ...schema({}), model };',
+			].join('\n');
+		const parentsAndKids = (kids: string) =>
+			`schema({ parents: { id: { type: 'integer', primaryKey: true } }${kids} })`;
+		// Each creation kind and conditional rendering of AC6: the declarations A
+		// of AC1 and the creations they leave out.
+		const sampleRows: readonly (readonly [string, string, string])[] = [
+			...ac1Rows.map(
+				([name, , base, declarationA]) => [name, base, declarationA] as const,
+			),
+			[
+				'AC6/enum-labels',
+				modelModule('[]'),
+				modelModule(`[{ name: 'mood', values: ['happy', 'sad'] }]`),
+			],
+			[
+				'AC6/table-with-automatic-index',
+				parentsAndKids(''),
+				parentsAndKids(
+					`, kids: { id: { type: 'integer', primaryKey: true }, parentId: ref('parents', { as: 'parent' }) }`,
+				),
+			],
+			[
+				'AC6/authored-index',
+				`schema({ ${emp} })`,
+				`schema({ ${emp} }, { employees: { indexes: [{ name: 'employees_code', columns: ['code'] }] } })`,
+			],
+			[
+				'AC6/check',
+				`schema({ ${emp} })`,
+				`schema({ ${emp} }, { employees: { checkConstraints: [{ name: 'employees_id_positive', expression: 'id > 0' }] } })`,
+			],
+			[
+				'AC6/standalone-primary-key',
+				table(`a: 'integer', b: 'integer'`),
+				table(`a: { type: 'integer', primaryKey: true }, b: 'integer'`),
+			],
+			[
+				'AC6/replacement-create',
+				irModule('{}'),
+				irModule(
+					`{ partition: { strategy: 'RANGE', columns: ['id'] }, replace: true }`,
+				),
+			],
+			[
+				'AC6/mixed',
+				`schema({ ${dept} })`,
+				`schema({ departments: { a: { type: 'integer', primaryKey: true }, b: { type: 'integer', primaryKey: true } }, staff: { id: { type: 'integer', primaryKey: true }, a: { type: 'integer', nullable: true }, b: { type: 'integer', nullable: true }, z: 'text' }, extra: { id: { type: 'integer', primaryKey: true } } }, { staff: { foreignKeys: [ref('departments', { columns: ['a', 'b'], references: ['a', 'b'], name: 'staff_dept' })] } }, {}, { extensions: [{ name: 'hstore', schema: '$S' }] })`,
+			],
+			[
+				'AC6/column-unique-addition',
+				table(`id: { type: 'integer', primaryKey: true }, b: 'text'`),
+				table(
+					`id: { type: 'integer', primaryKey: true }, b: { type: 'text', unique: true }`,
+				),
+			],
+		];
+
+		it('AC6/samples AC6/two-databases: plans each creation sample with the recorded digest, on two databases', async () => {
+			const pool = await getTestPool();
+			const otherDatabase = `dbsp_1998_${randomUUID().replaceAll('-', '')}`;
+			await pool.query(`CREATE DATABASE ${quote(otherDatabase)}`);
+			const otherUrl = new URL(process.env.DATABASE_URL!);
+			otherUrl.pathname = `/${otherDatabase}`;
+			const other = new pg.Pool({ connectionString: otherUrl.href, max: 2 });
+			const digests: Record<string, (readonly [string, unknown])[][]> = {};
+			try {
+				for (const [target, url] of [
+					[pool, process.env.DATABASE_URL!],
+					[other, otherUrl.href],
+				] as const) {
+					for (const [
+						index,
+						[name, base, declarationA],
+					] of sampleRows.entries()) {
+						// A fixed name, since the digest holds the schema: a schema left
+						// by an earlier run makes CREATE SCHEMA fail, rather than being
+						// dropped here.
+						const schema = `unit1998_sample_${index}`;
+						await target.query(`CREATE SCHEMA ${quote(schema)}`);
+						if (target === pool) schemas.push(schema);
+						await runPgReinitializePreflight({
+							pool: target,
+							schemas: [schema],
+							declarations: {
+								version: 1,
+								digest: `sample-${schema}`,
+								declarations: [],
+							},
+							writeAdoptionFile: async () => {},
+						});
+						const plan = async (body: string, yes: boolean) => {
+							const path = `${process.cwd()}/.unit1998-${randomUUID()}.mjs`;
+							schemaFiles.push(path);
+							await writeFile(
+								path,
+								body.startsWith('import ')
+									? body
+									: `import { schema, ref } from '@dbsp/core';\nexport default ${body.replaceAll('$S', schema)};\n`,
+							);
+							return runNoArgumentApply(
+								{ db: url, schemaFile: path, schema, yes },
+								async () => yes,
+								(runId, options) => runApply(runId, options, target),
+							);
+						};
+						expect((await plan(base, true)).outcome).toBe('completed');
+						const planA = await plan(declarationA, false);
+						const steps = await target.query(
+							`SELECT step->'address'->>'name' AS name, step->'creationDigest' AS digest FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE p.run_id = $1 AND step ? 'creationDigest' ORDER BY (step->>'order')::int`,
+							[planA.runId],
+						);
+						digests[name] = [
+							...(digests[name] ?? []),
+							steps.rows.map((row) => [row.name, row.digest] as const),
+						];
+						if (name === 'AC1/extension-schema' || name === 'AC6/mixed')
+							await target.query('DROP EXTENSION IF EXISTS hstore');
+					}
+				}
+			} finally {
+				await other.end();
+				// A closed connection leaves the server a moment later; a forced drop
+				// would kill it while its client ends and raise an unhandled error.
+				for (let attempt = 0; attempt < 100; attempt += 1) {
+					const { rows } = await pool.query(
+						'SELECT count(*)::int AS open FROM pg_catalog.pg_stat_activity WHERE datname = $1',
+						[otherDatabase],
+					);
+					if (rows[0].open === 0) break;
+					await new Promise((resolve) => setTimeout(resolve, 100));
+				}
+				await pool.query(`DROP DATABASE ${quote(otherDatabase)}`);
+			}
+			// Recorded with format 1: a change to one rendering without a format
+			// change fails here. Each row is planned on two databases.
+			const RECORDED_DIGESTS = {
+				'AC1/unique-include': [
+					[
+						[
+							'employees_code_kind',
+							{
+								format: 1,
+								digest:
+									'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+							},
+						],
+					],
+					[
+						[
+							'employees_code_kind',
+							{
+								format: 1,
+								digest:
+									'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+							},
+						],
+					],
+				],
+				'AC1/unique-nulls-not-distinct': [
+					[
+						[
+							'employees_code_kind',
+							{
+								format: 1,
+								digest:
+									'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+							},
+						],
+					],
+					[
+						[
+							'employees_code_kind',
+							{
+								format: 1,
+								digest:
+									'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+							},
+						],
+					],
+				],
+				'AC1/unique-deferrable': [
+					[
+						[
+							'employees_code_kind',
+							{
+								format: 1,
+								digest:
+									'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+							},
+						],
+					],
+					[
+						[
+							'employees_code_kind',
+							{
+								format: 1,
+								digest:
+									'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+							},
+						],
+					],
+				],
+				'AC1/fk-match-full': [
+					[
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+							},
+						],
+					],
+					[
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+							},
+						],
+					],
+				],
+				'AC1/fk-set-null-columns': [
+					[
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+							},
+						],
+					],
+					[
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+							},
+						],
+					],
+				],
+				'AC1/fk-cascade': [
+					[
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+							},
+						],
+					],
+					[
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+							},
+						],
+					],
+				],
+				'AC1/table-primary-key': [
+					[
+						[
+							't',
+							{
+								format: 1,
+								digest:
+									'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+							},
+						],
+					],
+					[
+						[
+							't',
+							{
+								format: 1,
+								digest:
+									'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+							},
+						],
+					],
+				],
+				'AC1/table-inline-unique': [
+					[
+						[
+							't',
+							{
+								format: 1,
+								digest:
+									'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+							},
+						],
+					],
+					[
+						[
+							't',
+							{
+								format: 1,
+								digest:
+									'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+							},
+						],
+					],
+				],
+				'AC1/column-inline-unique': [
+					[
+						[
+							'x',
+							{
+								format: 1,
+								digest:
+									'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+							},
+						],
+					],
+					[
+						[
+							'x',
+							{
+								format: 1,
+								digest:
+									'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+							},
+						],
+					],
+				],
+				'AC1/sequence-increment': [
+					[
+						[
+							's',
+							{
+								format: 1,
+								digest:
+									'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+							},
+						],
+					],
+					[
+						[
+							's',
+							{
+								format: 1,
+								digest:
+									'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+							},
+						],
+					],
+				],
+				'AC1/extension-schema': [
+					[
+						[
+							'hstore',
+							{
+								format: 1,
+								digest:
+									'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+							},
+						],
+					],
+					[
+						[
+							'hstore',
+							{
+								format: 1,
+								digest:
+									'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+							},
+						],
+					],
+				],
+				'AC6/enum-labels': [
+					[
+						[
+							'mood',
+							{
+								format: 1,
+								digest:
+									'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+							},
+						],
+					],
+					[
+						[
+							'mood',
+							{
+								format: 1,
+								digest:
+									'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+							},
+						],
+					],
+				],
+				'AC6/table-with-automatic-index': [
+					[
+						[
+							'kids',
+							{
+								format: 1,
+								digest:
+									'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+							},
+						],
+						[
+							'fk_kids_parentId',
+							{
+								format: 1,
+								digest:
+									'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+							},
+						],
+					],
+					[
+						[
+							'kids',
+							{
+								format: 1,
+								digest:
+									'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+							},
+						],
+						[
+							'fk_kids_parentId',
+							{
+								format: 1,
+								digest:
+									'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+							},
+						],
+					],
+				],
+				'AC6/authored-index': [
+					[
+						[
+							'employees_code',
+							{
+								format: 1,
+								digest:
+									'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+							},
+						],
+					],
+					[
+						[
+							'employees_code',
+							{
+								format: 1,
+								digest:
+									'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+							},
+						],
+					],
+				],
+				'AC6/check': [
+					[
+						[
+							'employees_id_positive',
+							{
+								format: 1,
+								digest:
+									'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+							},
+						],
+					],
+					[
+						[
+							'employees_id_positive',
+							{
+								format: 1,
+								digest:
+									'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+							},
+						],
+					],
+				],
+				'AC6/standalone-primary-key': [
+					[
+						[
+							'pk_t',
+							{
+								format: 1,
+								digest:
+									'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+							},
+						],
+					],
+					[
+						[
+							'pk_t',
+							{
+								format: 1,
+								digest:
+									'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+							},
+						],
+					],
+				],
+				'AC6/replacement-create': [
+					[
+						[
+							'parts',
+							{
+								format: 1,
+								digest:
+									'8b139f3c2a3a260b9e1dc713bb5feb331ab034293dc74a39ed8d8a7051622791',
+							},
+						],
+					],
+					[
+						[
+							'parts',
+							{
+								format: 1,
+								digest:
+									'8b139f3c2a3a260b9e1dc713bb5feb331ab034293dc74a39ed8d8a7051622791',
+							},
+						],
+					],
+				],
+				'AC6/mixed': [
+					[
+						[
+							'hstore',
+							{
+								format: 1,
+								digest:
+									'729ff5fa48281691b884aa0e774b5e552f929ebe6c5c6c4475f2bcc8359e233e',
+							},
+						],
+						[
+							'extra',
+							{
+								format: 1,
+								digest:
+									'8b60b1dda9abec48933bc8d376d05b2615f3ddae3a0b6a113d5b575d17e36282',
+							},
+						],
+						[
+							'z',
+							{
+								format: 1,
+								digest:
+									'81be0efecb26fe3c971099b83cf69134c060716cfe688c4fd2dae7399df3c7a0',
+							},
+						],
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'1ae01d42a19ee6898384eaecdbf53235d65521465feca1107632419f20c0f262',
+							},
+						],
+					],
+					[
+						[
+							'hstore',
+							{
+								format: 1,
+								digest:
+									'729ff5fa48281691b884aa0e774b5e552f929ebe6c5c6c4475f2bcc8359e233e',
+							},
+						],
+						[
+							'extra',
+							{
+								format: 1,
+								digest:
+									'8b60b1dda9abec48933bc8d376d05b2615f3ddae3a0b6a113d5b575d17e36282',
+							},
+						],
+						[
+							'z',
+							{
+								format: 1,
+								digest:
+									'81be0efecb26fe3c971099b83cf69134c060716cfe688c4fd2dae7399df3c7a0',
+							},
+						],
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'1ae01d42a19ee6898384eaecdbf53235d65521465feca1107632419f20c0f262',
+							},
+						],
+					],
+				],
+				'AC6/column-unique-addition': [
+					[
+						[
+							't_b_key',
+							{
+								format: 1,
+								digest:
+									'cef5a7fbc6adbd7af1d93038cd12df4dd30fc2e7f41a253639582b2050c871d6',
+							},
+						],
+					],
+					[
+						[
+							't_b_key',
+							{
+								format: 1,
+								digest:
+									'cef5a7fbc6adbd7af1d93038cd12df4dd30fc2e7f41a253639582b2050c871d6',
+							},
+						],
+					],
+				],
+			};
+			expect(digests).toEqual(RECORDED_DIGESTS);
+		});
+
+		it.each([
+			['AC2/unique', `schema({ ${emp} })`, uq('')],
+			['AC2/fk', `schema({ ${dept} })`, fk('')],
+			[
+				'AC2/table',
+				`schema({ ${emp} })`,
+				table(`id: { type: 'integer', primaryKey: true }, b: 'text'`),
+			],
+			['AC2/sequence', `schema({ ${emp} })`, sequence('incrementBy: 5')],
+			['AC2/extension', `schema({ ${emp} })`, extension('public')],
+		] as const)(
+			'%s: completes the replay of the same declaration without an entry',
+			async (_name, base, declaration) => {
+				// A also creates zz_later (an index, or a CHECK after a foreign key) after
+				// the shared creation; B does not, so the replay must go on after its
+				// skip to create it.
+				const later = `indexes: [{ name: 'zz_later', columns: ['id'] }]`;
+				const declarationA = declaration.includes('uniqueConstraints: [')
+					? declaration.replace(
+							'{ employees: { uniqueConstraints:',
+							`{ employees: { ${later}, uniqueConstraints:`,
+						)
+					: declaration.includes("name: 'staff_dept' })]")
+						? declaration.replace(
+								"name: 'staff_dept' })]",
+								"name: 'staff_dept' })], checkConstraints: [{ name: 'zz_later', expression: 'id > 0' }]",
+							)
+						: declaration.includes('}, {}, {}, {')
+							? declaration.replace(
+									'}, {}, {}, {',
+									`}, { employees: { ${later} } }, {}, {`,
+								)
+							: `${declaration.slice(0, -1)}, { employees: { ${later} } })`;
+				const { schema } = await fixture();
+				expect((await applySource(schema, base, true)).outcome).toBe(
+					'completed',
+				);
+				// B creates other objects first, so the shared creation has another
+				// step key in each plan.
+				const planA = await applySource(schema, declarationA, false);
+				expect(planA.outcome).toBe('confirmation-required');
+				const planB = await applySource(
+					schema,
+					declaration.includes('{ sequences: ') ||
+						declaration.includes('{ extensions: ')
+						? declaration
+								.replace('{ sequences: { ', '{ sequences: { aa: {}, ')
+								.replace(
+									'{ extensions: [',
+									"{ extensions: [{ name: 'citext', schema: 'public' }, ",
+								)
+						: declaration.replace(
+								'schema({ ',
+								"schema({ aa: { id: { type: 'integer', primaryKey: true } }, ab: { id: { type: 'integer', primaryKey: true } }, ",
+							),
+					true,
+				);
+				expect(planB.outcome).toBe('completed');
+				const keys = await (await getTestPool()).query(
+					`SELECT p.run_id = $1 AS a, step->>'stepKey' AS key, step->'address'->>'name' AS name
+					   FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step
+					  WHERE p.run_id IN ($1, $2) AND step ? 'creationDigest' AND step->'address'->>'name' NOT IN ('aa', 'ab', 'citext', 'zz_later')`,
+					[planA.runId, planB.runId],
+				);
+				expect(keys.rows).toHaveLength(2);
+				expect(keys.rows[0].name).toBe(keys.rows[1].name);
+				expect(keys.rows[0].key).not.toBe(keys.rows[1].key);
+				const order = await (await getTestPool()).query(
+					`SELECT step->'address'->>'name' AS name, (step->>'order')::int AS position
+					   FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step
+					  WHERE p.run_id = $1 AND step->'address'->>'name' IN ($2, 'zz_later')`,
+					[planA.runId, keys.rows[0].name],
+				);
+				const position = (name: string) =>
+					order.rows.find((row) => row.name === name)?.position;
+				expect(position('zz_later')).toBeGreaterThan(
+					position(keys.rows[0].name),
+				);
+				const laterPresent = async () =>
+					(
+						await (
+							await getTestPool()
+						).query(
+							`SELECT to_regclass($1) IS NOT NULL OR EXISTS (SELECT FROM pg_constraint WHERE conname = 'zz_later' AND connamespace = $2::regnamespace) AS present`,
+							[`${quote(schema)}.zz_later`, quote(schema)],
+						)
+					).rows[0].present;
+				expect(await laterPresent()).toBe(false);
+
+				expect(await replay(planA)).toEqual({
+					outcome: 'completed',
+					runId: planA.runId,
+					result: { outcome: 'completed' },
+				});
+				expect(await laterPresent()).toBe(true);
+			},
+		);
+
+		it('AC5/automatic-index: keeps an automatic index read automatic and an authored one authored, and replays both without an entry', async () => {
+			const { schema } = await fixture();
+			const kids = (extra: string) =>
+				`kids: { id: { type: 'integer', primaryKey: true }, b: 'text', parent_id: ${extra} }`;
+			const parents = `parents: { id: { type: 'integer', primaryKey: true } }`;
+			expect(
+				(
+					await applySource(
+						schema,
+						`schema({ ${parents}, ${kids(`'integer'`)} })`,
+						true,
+					)
+				).outcome,
+			).toBe('completed');
+			const declaration = `schema({ ${parents}, ${kids(`ref('parents')`)} }, { kids: { indexes: [{ name: 'kids_b', columns: ['b'] }] } })`;
+			const planA = await applySource(schema, declaration, false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await applySource(schema, declaration, true)).outcome).toBe(
+				'completed',
+			);
+			const intents = await (await getTestPool()).query(
+				`SELECT address_name AS name, declared FROM ${quote(schema)}.dbsp_ledger_event
+				  WHERE address_kind = 'index' AND event_kind = 'intent' ORDER BY address_name`,
+			);
+			expect(
+				intents.rows.map((row) => [
+					row.name,
+					row.declared?.declaration?.automaticForeignKeyIndex ?? null,
+					Object.keys(row.declared ?? {}).sort(),
+				]),
+			).toEqual([
+				[
+					'idx_kids_parent_id',
+					true,
+					['declaration', 'postconditionVersion', 'targetBinding'],
+				],
+				['kids_b', null, ['creationDigest', 'creationDigestFormat']],
+			]);
+
+			expect(await replay(planA)).toEqual({
+				outcome: 'completed',
+				runId: planA.runId,
+				result: { outcome: 'completed' },
+			});
+			// The planner's index reader keeps the automatic index automatic and the
+			// authored one, whose intent records a creation digest, authored.
+			const history = await lookupIndexHistory(
+				await getTestPool(),
+				schema,
+				undefined,
+				['kids'],
+			);
+			expect({
+				managed: [...history.managed].sort(),
+				authored: [...history.authored].sort(),
+			}).toEqual({
+				managed: ['["kids","idx_kids_parent_id"]', '["kids","kids_b"]'],
+				authored: ['["kids","kids_b"]'],
+			});
+		});
+
+		it('AC3/recreated-from-managed: compares a replay with the creation that re-created the object', async () => {
+			const { schema } = await fixture();
+			expect(
+				(await applySource(schema, `schema({ ${emp} })`, true)).outcome,
+			).toBe('completed');
+			const planA = await applySource(
+				schema,
+				sequence('incrementBy: 5'),
+				false,
+			);
+			// The first creation declares another increment: only the creation
+			// that re-created the object counts.
+			expect(
+				(await applySource(schema, sequence('incrementBy: 1'), true)).outcome,
+			).toBe('completed');
+			await (await getTestPool()).query(`DROP SEQUENCE ${quote(schema)}.s`);
+			expect(
+				(await applySource(schema, sequence('incrementBy: 5'), true)).outcome,
+			).toBe('completed');
+
+			expect(await replay(planA)).toEqual({
+				outcome: 'completed',
+				runId: planA.runId,
+				result: { outcome: 'completed' },
+			});
+		});
+
+		it('AC3/altered: keeps the catalogue answer over an altered object and names the skipped creation', async () => {
+			const { schema } = await fixture();
+			expect(
+				(await applySource(schema, `schema({ ${emp} })`, true)).outcome,
+			).toBe('completed');
+			const planA = await applySource(
+				schema,
+				sequence('incrementBy: 5'),
+				false,
+			);
+			expect(
+				(await applySource(schema, sequence('incrementBy: 5'), true)).outcome,
+			).toBe('completed');
+			expect(
+				(await applySource(schema, sequence('incrementBy: 7'), true)).outcome,
+			).toBe('completed');
+
+			expect(await replay(planA)).toEqual({
+				outcome: 'completed',
+				runId: planA.runId,
+				result: {
+					outcome: 'completed',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+					],
+				},
+			});
+		});
+
+		it('AC6/binding: records the stored step creation digest on its creation claim', async () => {
+			const { schema } = await fixture();
+			expect(
+				(await applySource(schema, `schema({ ${emp} })`, true)).outcome,
+			).toBe('completed');
+			const applied = await applySource(
+				schema,
+				sequence('incrementBy: 5'),
+				true,
+			);
+			expect(applied.outcome).toBe('completed');
+			const pool = await getTestPool();
+			const stored = await pool.query(
+				`SELECT plan -> 'steps' -> 0 -> 'creationDigest' AS digest
+				   FROM dbsp_meta.dbsp_transition_run_plan WHERE run_id = $1`,
+				[applied.runId],
+			);
+			const recorded = await pool.query(
+				`SELECT declared FROM ${quote(schema)}.dbsp_ledger_event
+				  WHERE address_kind = 'sequence' AND address_name = 's' AND event_kind = 'intent'`,
+			);
+			expect(stored.rows).toEqual([
+				{
+					digest: {
+						format: 1,
+						digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+					},
+				},
+			]);
+			expect(recorded.rows).toEqual([
+				{
+					declared: {
+						creationDigestFormat: stored.rows[0].digest.format,
+						creationDigest: stored.rows[0].digest.digest,
+					},
+				},
+			]);
+		});
+
+		it('AC8: refuses a sequence declared without a default another declaration set, then plans nothing for it', async () => {
+			const { schema } = await fixture();
+			expect(
+				(await applySource(schema, `schema({ ${emp} })`, true)).outcome,
+			).toBe('completed');
+			const planA = await applySource(schema, sequence(''), false);
+			expect(
+				(await applySource(schema, sequence('incrementBy: 1'), true)).outcome,
+			).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject(declaredOtherwise('s'));
+			const again = await applySource(schema, sequence(''), false);
+			expect(again).toMatchObject({
+				outcome: 'not-executable',
+				runId: null,
+				planDigest: null,
+				plan: { compareKind: 'no-drift', persisted: false },
+			});
+			// Nothing to run: no manifest step and no SQL.
+			expect(again.plan.plan?.steps ?? []).toEqual([]);
+			expect(again.plan.sql ?? '').toBe('');
+
+			// The command says the same: nothing to do, nothing stored, no SQL.
+			const path = `${process.cwd()}/.unit1998-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`import { schema, ref } from '@dbsp/core';\nexport default ${sequence('')};\n`,
+			);
+			const output = vi
+				.spyOn(console, 'log')
+				.mockImplementation(() => undefined);
+			const previousExitCode = process.exitCode;
+			try {
+				process.exitCode = undefined;
+				await applyCommand.parseAsync(
+					[
+						'--db',
+						process.env.DATABASE_URL!,
+						'--schema-file',
+						path,
+						'--schema',
+						schema,
+						'--format',
+						'json',
+					],
+					{ from: 'user' },
+				);
+				expect(output).toHaveBeenCalledTimes(1);
+				const document = JSON.parse(String(output.mock.calls[0]?.[0]));
+				expect(document).toMatchObject({
+					outcome: 'not-executable',
+					exitCode: 0,
+					plan: {
+						compareKind: 'no-drift',
+						proveKind: 'no-drift',
+						persisted: false,
+						runId: null,
+						planDigest: null,
+					},
+				});
+				expect(document).not.toHaveProperty('runId');
+				expect(document.plan.plan?.steps ?? []).toEqual([]);
+				expect(document.plan.sql).toBeUndefined();
+				expect(process.exitCode).toBe(0);
+			} finally {
+				output.mockRestore();
+				process.exitCode = previousExitCode;
+			}
+		});
+	});
 
 	describe('ledger writes for a run that is gone', () => {
 		const replacement = { targetContextDigest: 'replacement-context' };

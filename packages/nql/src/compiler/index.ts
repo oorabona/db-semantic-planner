@@ -57,7 +57,12 @@ import type {
 	QueryIntent,
 	SetOperationIntent,
 } from '@dbsp/types';
-import { NQL_INTERNAL_COMPILER_OPTIONS } from '@dbsp/types/internal';
+import {
+	issueValue,
+	NQL_INTERNAL_COMPILER_OPTIONS,
+	NQL_PROGRAM_STATEMENTS,
+	type NqlProgramStatements,
+} from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlMutationPipeline,
@@ -256,20 +261,6 @@ function addReadBindingReference(
 	}
 }
 
-function withoutLocalCteNames(
-	readBindingNames: ReadonlySet<string>,
-	ctes: readonly { readonly name: string }[],
-): ReadonlySet<string> {
-	if (ctes.length === 0) return readBindingNames;
-	const localCteNames = new Set(ctes.map((cte) => cte.name));
-	if (![...localCteNames].some((name) => readBindingNames.has(name))) {
-		return readBindingNames;
-	}
-	return new Set(
-		[...readBindingNames].filter((name) => !localCteNames.has(name)),
-	);
-}
-
 function collectQueryReadBindingReferences(
 	query: NqlQuery,
 	readBindingNames: ReadonlySet<string>,
@@ -284,20 +275,12 @@ function collectWithQueryReadBindingReferences(
 	readBindingNames: ReadonlySet<string>,
 	references: Set<string>,
 ): void {
-	const scopedReadBindingNames = withoutLocalCteNames(
-		readBindingNames,
-		withQuery.ctes,
-	);
 	for (const cte of withQuery.ctes) {
-		collectQueryReadBindingReferences(
-			cte.query,
-			scopedReadBindingNames,
-			references,
-		);
+		collectQueryReadBindingReferences(cte.query, readBindingNames, references);
 	}
 	collectQueryReadBindingReferences(
 		withQuery.query,
-		scopedReadBindingNames,
+		readBindingNames,
 		references,
 	);
 }
@@ -543,7 +526,9 @@ export class NqlCompiler {
 			pseudoColumnKeywords,
 			recursiveKeywords,
 			validator,
+			namedQueries: new Map(),
 			bindingOutputColumns: new Map(),
+			keptBinding: () => false,
 			bindingRelationFilters: new Map(),
 			params: {},
 			maxAnyItems: maxAnyItemsRaw ?? MAX_ANY_ITEMS,
@@ -573,7 +558,9 @@ export class NqlCompiler {
 			return this.compileProgram(program);
 		} finally {
 			this.ctx.params = {};
+			this.ctx.namedQueries = new Map();
 			this.ctx.bindingOutputColumns.clear();
+			this.ctx.keptBinding = () => false;
 			this.ctx.bindingRelationFilters.clear();
 			this.ctx.lastMutationReturningItems = undefined;
 			this.ctx.validator?.clearVirtualBindingTables();
@@ -607,9 +594,9 @@ export class NqlCompiler {
 
 		// Multi-statement: build bindings map, resolve references
 		const bindings = new Map<string, QueryIntent>();
+		this.ctx.namedQueries = bindings;
 		const bindingOutputSchemas = new Map<string, NqlBindingOutputSchema>();
 		const mutationBindings = new Map<string, MutationIntent>();
-		const materializedBindStatements = new Set<number>();
 		const seenBindNames = new Map<string, number>();
 		const nqlProgramSequence: NqlProgramSequenceStepWithDependencies[] = [];
 		const readBindingDefinitions = new Map<string, number>();
@@ -618,6 +605,8 @@ export class NqlCompiler {
 			ReadBindingSnapshotShape
 		>();
 		const snapshotReadBindings = new Set<string>();
+		this.ctx.keptBinding = (name) =>
+			mutationBindings.has(name) || snapshotReadBindings.has(name);
 		const definedBindingNames = new Set<string>();
 		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
@@ -629,9 +618,18 @@ export class NqlCompiler {
 		);
 		let lastMutationStatement = -1;
 		let lastResult: CompileResult = {};
+		let finalBindingDependencies: readonly string[] = [];
 
 		for (let i = 0; i < program.statements.length; i++) {
 			const stmt = program.statements[i]!;
+			for (const { name } of stmt.type === 'withQuery' ? stmt.ctes : []) {
+				const bound = seenBindNames.get(name);
+				if (bound !== undefined)
+					throw new NqlSemanticException(
+						NqlErrorCodes.SEM_DUPLICATE_BINDING,
+						`NQL name '${name}' is used by the bind of statement ${bound + 1} and by the with clause of statement ${i + 1}. Rename one of them, and every use of it: '| bind <other name>' or 'with <other name> as (...)'.`,
+					);
+			}
 			const bindName = extractBindName(stmt);
 			if (bindName) {
 				const previousStatement = seenBindNames.get(bindName);
@@ -740,7 +738,6 @@ export class NqlCompiler {
 								: 'addVirtualBindingTable'
 						](bindName, outputSchema.columns, outputSchema.relationFilters);
 					}
-					materializedBindStatements.add(i);
 					readBindingDefinitions.set(bindName, i);
 					definedBindingNames.add(bindName);
 					bindingDependencies.set(bindName, [...readBindingReferences]);
@@ -773,12 +770,22 @@ export class NqlCompiler {
 							outputSchema.relationFilters,
 						);
 					}
-					materializedBindStatements.add(i);
 					definedBindingNames.add(bindName);
 					bindingDependencies.set(bindName, []);
 				}
 				// Note: set operations cannot currently be bound as CTE sources
 				// Note: mutations without RETURNING cannot be bound (no output to reference)
+				if (
+					!definedBindingNames.has(bindName) &&
+					i < program.statements.length - 1
+				)
+					throw new Error(
+						`statement ${i + 1} of ${program.statements.length} binds '${bindName}' ${
+							lastResult.setOperation
+								? 'to a set operation, which later statements cannot read.'
+								: `but returns no rows. Add '| select <columns>' before '| bind ${bindName}'.`
+						}`,
+					);
 			}
 			const sequenceStep = programSequenceStepFromResult(
 				lastResult,
@@ -790,15 +797,7 @@ export class NqlCompiler {
 			if (sequenceStep !== undefined) {
 				nqlProgramSequence.push(sequenceStep);
 			}
-		}
-
-		for (let i = 0; i < program.statements.length - 1; i++) {
-			const bindName = extractBindName(program.statements[i]!);
-			if (bindName && !materializedBindStatements.has(i)) {
-				throw new Error(
-					`statement ${i + 1} of ${program.statements.length} binds '${bindName}' but produces no referenceable result — a mutation used as a binding must include a \`returning\` clause.`,
-				);
-			}
+			finalBindingDependencies = statementBindingDependencies;
 		}
 
 		const hasMutationBindings = mutationBindings.size > 0;
@@ -813,7 +812,7 @@ export class NqlCompiler {
 		const hasNqlProgramSequence =
 			taggedNqlProgramSequence.length === program.statements.length;
 		if (bindings.size > 0) {
-			return {
+			const compiled: CompileResult = {
 				...lastResult,
 				bindings,
 				...(hasBindingOutputSchemas && { bindingOutputSchemas }),
@@ -822,6 +821,16 @@ export class NqlCompiler {
 					nqlProgramSequence: taggedNqlProgramSequence,
 				}),
 			};
+			// The public sequence cannot hold a `with` or a set operation.
+			return hasMutationBindings &&
+				taggedNqlProgramSequence.length === program.statements.length - 1 &&
+				(lastResult.cteQuery !== undefined ||
+					lastResult.setOperation !== undefined)
+				? issueValue(compiled, NQL_PROGRAM_STATEMENTS, {
+						before: taggedNqlProgramSequence,
+						bindingDependencies: finalBindingDependencies,
+					} satisfies NqlProgramStatements)
+				: compiled;
 		}
 		return lastResult;
 	}
@@ -834,7 +843,7 @@ export class NqlCompiler {
 		openPhysicalStar = false,
 	): NqlBindingOutputSchema | undefined {
 		try {
-			const outputSchema = getQueryOutputSchema(
+			const projection = getQueryOutputSchema(
 				query,
 				this.ctx,
 				bindName,
@@ -845,6 +854,9 @@ export class NqlCompiler {
 				// typed schema instead of staying untypeable.
 				bindingOutputSchemas,
 			);
+			const outputSchema: NqlBindingOutputSchema = openPhysicalStar
+				? { ...projection, openPhysicalWildcard: true }
+				: projection;
 			bindingOutputSchemas.set(bindName, outputSchema);
 			this.ctx.bindingOutputColumns.set(
 				bindName,

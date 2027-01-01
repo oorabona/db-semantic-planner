@@ -65,6 +65,13 @@ export function markEngineCanonicalIndex(
 	return Object.freeze(index) as EngineCanonicalIndex;
 }
 
+/** The index under another name; its predicate keeps the provenance it had. */
+export function renamedIndex(index: IndexIR, name: string): IndexIR {
+	return isEngineCanonicalIndex(index)
+		? markEngineCanonicalIndex({ ...index, name })
+		: { ...index, name };
+}
+
 export function isEngineCanonicalIndex(
 	index: IndexIR | undefined,
 ): index is EngineCanonicalIndex {

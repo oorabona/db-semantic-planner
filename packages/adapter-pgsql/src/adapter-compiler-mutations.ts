@@ -52,6 +52,8 @@ import type {
 	OutputDescriptor,
 	PlanReport,
 	QueryIntent,
+	ResolvedExpression,
+	ResolvedRange,
 	UpdateIntent,
 	UpsertConflictAction,
 	UpsertConflictTarget,
@@ -62,7 +64,10 @@ import type {
 } from '@dbsp/types';
 import { isParamIntent, RangeAllocator } from '@dbsp/types';
 import type { Node, OnConflictClause } from '@pgsql/types';
-import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	type AdapterCompilerDeps,
+	includePlanningScope,
+} from './adapter-compiler-deps.js';
 import {
 	compileCteQueryEnvelope,
 	createPlanReportForQuery,
@@ -89,6 +94,7 @@ import {
 } from './column-array-null-guard.js';
 import { buildResultTargets, physicalResultRange } from './column-metadata.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
+import { POSTGRES_COMPILER_DIALECT } from './compiler-dialect.js';
 import {
 	inferPgArrayType,
 	parseRawExpression,
@@ -102,6 +108,7 @@ import {
 	catalogTypeFromDeclaration,
 	columnArrayTransport,
 	dbTypeCastTarget,
+	isDeclaredEnumType,
 	nonCommaDelimiterType,
 	normalizeIdentifierForComparison,
 	quoteTypeIdentifier,
@@ -336,12 +343,7 @@ function compileSourceQueryCte(
 			};
 		}
 	}
-	const issued = issuedReadPlan(
-		sourceQuery,
-		readDeps.bindingNames,
-		readDeps.scope,
-		undefined,
-	);
+	const issued = issuedReadPlan(sourceQuery, readDeps, undefined);
 	const sourcePlan =
 		'report' in issued
 			? issued.report
@@ -355,7 +357,10 @@ function compileSourceQueryCte(
 							defaultFilters: issued.filters,
 						}),
 					},
-					issuedBody ? { classifySource } : {},
+					{
+						...(issuedBody && { classifySource }),
+						...includePlanningScope(readDeps),
+					},
 				);
 	const source = compileSelectEnvelope(sourcePlan, options, readDeps);
 	return {
@@ -385,7 +390,13 @@ function compileMutationEnvelope(
 	returning?: readonly string[],
 	returningItems?: readonly MutationReturningItem[],
 ): ProjectionEnvelope {
-	const sql = deparseQuoted(ast);
+	const ctes = deps.mutationCtes;
+	const statement = ctes
+		? withLeadingCtes(shiftParameters(ast, ctes.parameters.length), ctes.nodes)
+		: ast;
+	const sql = (deps.compilerDialect ?? POSTGRES_COMPILER_DIALECT).render(
+		statement,
+	);
 	const starOutputs = returning?.includes('*')
 		? new Map(
 				(deps.model.getTable(rootTable)?.columns ?? []).map((column) => [
@@ -447,8 +458,10 @@ function compileMutationEnvelope(
 	});
 	return fromAstProjection({
 		sql,
-		parameters: state.parameters,
-		ast,
+		parameters: ctes
+			? [...ctes.parameters, ...state.parameters]
+			: state.parameters,
+		ast: statement,
 		rootTable,
 		model: deps.model,
 		targetRecords,
@@ -570,10 +583,16 @@ function mutationBinding(
 	deps: AdapterCompilerDeps,
 	table: string,
 	source?: WriteFromSource,
+	/**
+	 * `table` is the table the statement writes: PostgreSQL resolves the target
+	 * of INSERT, UPDATE and DELETE, and its name in the statement, to the table
+	 * even when a CTE of the WITH has that name.
+	 */
+	written = false,
 ) {
 	if (
 		source === undefined
-			? hasBindingName(deps.bindingNames, table) ||
+			? (!written && hasBindingName(deps.bindingNames, table)) ||
 				(deps.declaredNames !== undefined &&
 					deps.declaredNames.table(table) === undefined)
 			: source.kind !== 'declared'
@@ -626,12 +645,20 @@ function mutationContext(
 	deps: AdapterCompilerDeps,
 	rootTable: string,
 	maxRecursiveDepth: number,
+	written = true,
 ): CompilerContext {
-	const binding = mutationBinding(deps, rootTable);
+	const binding = mutationBinding(deps, rootTable, undefined, written);
 	return {
 		...deps,
 		rootTable,
-		scope: deps.scope ?? queryScope([binding]),
+		// The written table hides a source of its name from the statement's own
+		// ranges; a FROM in a subquery still reads that source.
+		scope:
+			deps.scope === undefined
+				? queryScope([binding])
+				: written && binding.kind === 'declared-table'
+					? withRanges(deps.scope, [binding])
+					: deps.scope,
 		statementRanges: StatementRanges.of([binding]),
 		...(deps.schemaName !== undefined && { schema: deps.schemaName }),
 		maxRecursiveDepth,
@@ -716,8 +743,11 @@ function getColumnTypes(
 				isKnownNativeArrayType(castTarget) &&
 				targetSchema === undefined &&
 				columnIR.originalDbTypeSchema === undefined &&
+				!isDeclaredEnumType(columnIR) &&
 				splitQualifiedIdentifier(splitDbType(renderedType).base) === null;
-			const describeAssignment = jsonArrayDisposition(columnIR) === 'describe';
+			const describeAssignment =
+				!deps.compilerDialect?.encodesAssignment?.(columnIR) &&
+				jsonArrayDisposition(columnIR) === 'describe';
 			result[physicalName] = {
 				logicalTable: tableName,
 				logicalColumn: col,
@@ -736,6 +766,7 @@ function getColumnTypes(
 				...(authored !== undefined &&
 					targetSchema !== undefined &&
 					columnIR.originalDbTypeSchema === undefined &&
+					!isDeclaredEnumType(columnIR) &&
 					splitDbType(authored).isArray &&
 					splitQualifiedIdentifier(splitDbType(authored).base) === null &&
 					!castTarget.startsWith('pg_catalog.') && {
@@ -848,6 +879,11 @@ function valueExpressionIntent(leaf: unknown): ExpressionIntent | undefined {
 	return undefined;
 }
 
+interface UpdateAssignmentCompiler {
+	validate(expression: ResolvedExpression, root: ResolvedRange): void;
+	lower(column: string, expression: Node, parameters: unknown[]): Node;
+}
+
 /**
  * The value preparer of one mutation statement (ADR 0011 delivery 4). Each
  * value goes through core's `coerceValue`; an expression value is resolved
@@ -862,10 +898,12 @@ function mutationValuePreparer(
 	deps: AdapterCompilerDeps,
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
+	assignments?: UpdateAssignmentCompiler,
 ): MutationValuePreparer {
 	const { write: writeJsonAssignment, validate: validateJsonAssignments } =
 		jsonAssignmentWriter(deps, table, operation);
 	let jsonArrayInValues = false;
+	let valueContext: CompilerContext | undefined;
 	const valueScope = () => {
 		const allocator = new RangeAllocator();
 		const root = allocator.bind(table, table);
@@ -929,14 +967,23 @@ function mutationValuePreparer(
 				...(position === 'VALUES' && { unreadableRoot: refuseRead }),
 			},
 		);
-		const ctx = {
+		assignments?.validate(resolved, root);
+		// One context for every cell: it depends on the statement only.
+		valueContext ??= {
 			...mutationContext(deps, table, MAX_DEPTH_LIMIT),
 			currentAlias: declaredMutationTable(deps, table),
 		};
+		const ctx = valueContext;
 		return issueValue(
 			{
 				[COMPILED_MUTATION_VALUE]: true,
-				compile: (state) => compileResolvedExpression(resolved, ctx, state),
+				compile(state) {
+					const expression = compileResolvedExpression(resolved, ctx, state);
+					return (
+						assignments?.lower(column, expression, state.parameters) ??
+						expression
+					);
+				},
 			} satisfies CompiledMutationValue,
 			COMPILED_MUTATION_VALUE,
 		);
@@ -1465,7 +1512,12 @@ export function compileInsertFrom(
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
 	const { bindingNames } = sourceDeps;
 
-	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
+	const ctx = mutationContext(
+		sourceDeps,
+		intent.source,
+		MAX_DEPTH_LIMIT,
+		false,
+	);
 	const state = createCompilerState();
 	const sourceBinding = mutationBinding(sourceDeps, intent.source, source);
 	const bindingColumns =
@@ -1562,7 +1614,7 @@ export function compileInsertFrom(
  * WHERE is, and return a compiler for it. Table reads within the condition
  * follow mutation policy. A builder nested in the WHERE keeps its own policy.
  */
-function resolvedMutationWhere(
+export function resolvedMutationWhere(
 	where: WhereIntent | undefined,
 	table: string,
 	deps: AdapterCompilerDeps,
@@ -1571,7 +1623,11 @@ function resolvedMutationWhere(
 	localWriteSource = false,
 ): ((ctx: CompilerContext, state: CompilerState) => Node) | undefined {
 	if (!where) return undefined;
-	const allocator = new RangeAllocator();
+	const classify = sourceClassifier(deps.bindingNames, deps.scope);
+	const allocator = new RangeAllocator(
+		[],
+		deps.mutationCtes ? classify : undefined,
+	);
 	const root = allocator.bind(
 		table,
 		table,
@@ -1594,7 +1650,7 @@ function resolvedMutationWhere(
 		deps.model,
 		0,
 		[],
-		sourceClassifier(deps.bindingNames, deps.scope),
+		classify,
 		localWriteSource ? root.id : undefined,
 	);
 	if (!resolved) {
@@ -1602,8 +1658,9 @@ function resolvedMutationWhere(
 			`Internal error: the mutation WHERE on '${table}' resolved to nothing.`,
 		);
 	}
-	return (ctx, state) =>
-		compileResolvedCondition(
+	deps.validateMutationWhere?.(resolved, root);
+	return (ctx, state) => {
+		const predicate = compileResolvedCondition(
 			resolved,
 			sourceProjection === undefined && !deps.deferWriteSourceTypes
 				? ctx
@@ -1622,6 +1679,14 @@ function resolvedMutationWhere(
 					},
 			state,
 		);
+		return (
+			ctx.compilerDialect?.lowerPredicateBody?.(
+				root,
+				predicate,
+				state.parameters,
+			) ?? predicate
+		);
+	};
 }
 
 function resolvedWriteSourceWhere(
@@ -1729,6 +1794,7 @@ export function compileUpdate(
 	intent: UpdateIntent,
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	assignments?: UpdateAssignmentCompiler,
 ): CompiledQuery {
 	const where = authorizedWhere(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
@@ -1745,7 +1811,12 @@ export function compileUpdate(
 	);
 	const whereCompiler = resolvedMutationWhere(where, intent.table, deps);
 
-	const prepare = mutationValuePreparer(deps, intent.table, 'update');
+	const prepare = mutationValuePreparer(
+		deps,
+		intent.table,
+		'update',
+		assignments,
+	);
 	const config: UpdateConfig = {
 		table: declaredMutationTable(deps, intent.table),
 		tableMetadata: declaredMutationTableMetadata(deps, intent.table),
@@ -1802,6 +1873,13 @@ export function compileBatchUpdate(
 	intent: BatchUpdateIntent,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	compileRange?: (
+		columns: readonly string[],
+		matches: readonly string[],
+		cells: readonly (readonly unknown[])[],
+		alias: string,
+		parameter: number,
+	) => { readonly rangeFunction: Node; readonly params: readonly unknown[] },
 ): CompiledQuery {
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
@@ -1863,6 +1941,18 @@ export function compileBatchUpdate(
 
 	const matchColumnSet = new Set(matchColumns);
 	const prepare = mutationValuePreparer(deps, intent.table, 'update');
+	const encode = deps.compilerDialect?.encodesAssignment;
+	const dialectEncoded =
+		compileRange && encode
+			? new Set(
+					deps.model
+						.getTable(intent.table)
+						?.columns.filter(
+							(column) => allColumns.includes(column.name) && encode(column),
+						)
+						.map(({ name }) => name),
+				)
+			: undefined;
 	const serializedArrays = new Map<number, Uint8Array>();
 	// Build the row-major values matrix: each cell is read once, checked, and
 	// that same value is transposed. A bare array in a json assignment column
@@ -1880,12 +1970,19 @@ export function compileBatchUpdate(
 							issuedValueMark(row, FLUENT_BATCH_ROW_IDENTITY) === true
 						? fluentBatchAssignment(read)
 						: read;
-			assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
-				unnestElementType(
-					declaredMutationColumn(deps, intent.table, col),
-					columnTypes,
-				),
-			);
+			if (
+				!(
+					Array.isArray(cell) &&
+					!matchColumnSet.has(col) &&
+					dialectEncoded?.has(col)
+				)
+			)
+				assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
+					unnestElementType(
+						declaredMutationColumn(deps, intent.table, col),
+						columnTypes,
+					),
+				);
 			if (
 				Array.isArray(read) &&
 				typeof cell === 'string' &&
@@ -1909,7 +2006,9 @@ export function compileBatchUpdate(
 		assertDistinctMatchKeys(allColumns, matchColumns, values);
 
 	// Transpose to column-major arrays
-	const columnArrays = transposeToColumnArrays(allColumns, values);
+	const columnArrays = compileRange
+		? []
+		: transposeToColumnArrays(allColumns, values);
 
 	// Build scalar SET entries from scalarSet
 	const scalarSet = intent.scalarSet
@@ -1945,6 +2044,20 @@ export function compileBatchUpdate(
 			declaredMutationColumn(deps, intent.table, column),
 		),
 		columnArrays,
+		...(compileRange && {
+			compileRange: (alias, state) => {
+				const { rangeFunction, params } = compileRange(
+					allColumns,
+					matchColumns,
+					values,
+					alias,
+					state.parameters.length + 1,
+				);
+				state.parameters.push(...params);
+				state.paramIndex = state.parameters.length;
+				return rangeFunction;
+			},
+		}),
 		...(serializedArrays.size > 0 && { serializedArrays }),
 		...(intent.duplicateMatchCheck === true && { duplicateMatchCheck: true }),
 		...(scalarSet && {
@@ -2384,7 +2497,12 @@ export function compileUpsertFrom(
 			: undefined;
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
 
-	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
+	const ctx = mutationContext(
+		sourceDeps,
+		intent.source,
+		MAX_DEPTH_LIMIT,
+		false,
+	);
 	const state = createCompilerState();
 	const sourceBinding = mutationBinding(sourceDeps, intent.source, source);
 	// The source CTE is a local source of the WHERE, as in its compile context.
@@ -2517,6 +2635,7 @@ function transposedJsonAssignments(
 		if (
 			columns.includes(column.name) &&
 			(column.type === 'json' || column.type === 'jsonb') &&
+			!deps.compilerDialect?.encodesAssignment?.(column) &&
 			jsonArrayDisposition(column) === 'describe'
 		) {
 			assignments ??= new Map();
@@ -2959,7 +3078,8 @@ function matchInputCell(
 	}
 }
 
-function declaresArrayForMatchInput(declared: string): boolean {
+/** Array type syntax and the known catalog array spellings. */
+export function declaresPostgresArray(declared: string): boolean {
 	const { base, isArray } = splitDbType(declared);
 	if (isArray) return true;
 	const qualified = splitQualifiedIdentifier(base);
@@ -3046,9 +3166,10 @@ function compileMatchInput(
 		const constraint = config.conflictTarget.constraint;
 		if (constraint !== undefined && !declared) {
 			const physicalTable =
-				deps.declaredNames?.physicalModel.model.getTable(tableName);
+				deps.declaredNames?.physicalModel?.model.getTable(tableName);
 			if (
-				constraint === physicalTable?.primaryKeyName ||
+				('constraint' in target &&
+					deps.declaredNames?.isPrimaryKey(table, target.constraint)) ||
 				constraint ===
 					physicalTable?.columns.find(
 						(column) => column.name === columnName(key.name),
@@ -3094,7 +3215,7 @@ function compileMatchInput(
 			refuse(
 				`cannot carry column '${column}': ${reason}; remove matchInput to keep it`,
 			);
-		if (declaresArrayForMatchInput(declared))
+		if (declaresPostgresArray(declared))
 			return rejectColumn('it is array-typed');
 		const delimiter = nonCommaDelimiterType(declared);
 		if (delimiter !== undefined)
@@ -3325,18 +3446,25 @@ export function prepareBatchSelect(
 	intent: SelectMutationIntent,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	checkCtePlan?: (report: PlanReport, name: string | undefined) => void,
+	cteRead?: {
+		readonly allowLimit: true;
+		readonly prepareProducer: (query: QueryIntent, name: string) => QueryIntent;
+	},
 ): PreparedBatchSelect {
 	const label = intent.type;
 	const fail = (text: string) => new InvalidOperationError(operation, text);
 	if (intent.ctes !== undefined)
-		return prepareCteSelect(operation, intent, options, deps);
+		return prepareCteSelect(
+			operation,
+			intent,
+			options,
+			deps,
+			checkCtePlan,
+			cteRead,
+		);
 	const readDeps = withIssuedReadDeps(intent.select, deps);
-	const issued = issuedReadPlan(
-		intent.select,
-		deps.bindingNames,
-		deps.scope,
-		deps.defaultFilters,
-	);
+	const issued = issuedReadPlan(intent.select, readDeps, deps.defaultFilters);
 	const report =
 		'report' in issued
 			? issued.report
@@ -3553,15 +3681,19 @@ export function prepareBatchSelect(
 /**
  * Check and compile a select-form intent that ends a `withCte` chain (#1212).
  * Its read is rooted at one of the chain's CTEs, lists exactly `columns`, in
- * order, and carries nothing else but a where; the checks run on the plan
- * that is compiled. The chain and the read are compiled as `WITH … SELECT`,
- * the INSERT's body.
+ * order. Typed chains admit a WHERE, and NQL sources also admit a LIMIT.
+ * The checks run on the plan that is compiled. The chain and the read are
+ * compiled as `WITH … SELECT`, the INSERT's body.
  */
 function prepareCteSelect(
 	operation: 'insert' | 'upsert',
 	intent: SelectMutationIntent,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	checkCtePlan:
+		| ((report: PlanReport, name: string | undefined) => void)
+		| undefined,
+	cteRead: Parameters<typeof prepareBatchSelect>[5],
 ): PreparedBatchSelect {
 	const label = intent.type;
 	const fail = (text: string) => new InvalidOperationError(operation, text);
@@ -3608,6 +3740,7 @@ function prepareCteSelect(
 			if (
 				typeof key === 'string' &&
 				!BATCH_SELECT_PROPERTIES.has(key) &&
+				!(cteRead?.allowLimit && key === 'limit') &&
 				presentProperty(Reflect.get(read, key))
 			)
 				throw fail(`${label} reads one CTE of its chain, with a where`);
@@ -3646,6 +3779,7 @@ function prepareCteSelect(
 		deps,
 		undefined,
 		(report, cteName) => {
+			checkCtePlan?.(report, cteName);
 			// The checks run on the plans that are compiled.
 			const read = report.executableIntent ?? report.intent;
 			if (cteName !== undefined) {
@@ -3661,6 +3795,7 @@ function prepareCteSelect(
 		assignments === undefined
 			? undefined
 			: { name: readSource, inputs: assignments },
+		cteRead?.prepareProducer,
 	);
 	if (!planned) throw fail(`${label} read was not planned`);
 	const ast = requireStatementAst(compiled, `the read of ${label}`);
@@ -3734,6 +3869,7 @@ function compileSelectMutation(
 	prepared: PreparedBatchSelect,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	lowerSource: ((ast: Node) => Node) | undefined,
 ): CompiledQuery {
 	const operation = intent.type === 'insert_select' ? 'insert' : 'upsert';
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
@@ -3816,7 +3952,7 @@ function compileSelectMutation(
 	const ast: Node = {
 		InsertStmt: {
 			...shifted.InsertStmt,
-			selectStmt: selectAst,
+			selectStmt: lowerSource?.(selectAst) ?? selectAst,
 		},
 	} as Node;
 	state.parameters.splice(0, 0, ...source.parameters);
@@ -3838,8 +3974,9 @@ export function compileInsertSelect(
 	prepared: PreparedBatchSelect,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	lowerSource?: (ast: Node) => Node,
 ): CompiledQuery {
-	return compileSelectMutation(intent, prepared, options, deps);
+	return compileSelectMutation(intent, prepared, options, deps, lowerSource);
 }
 
 /** Compile an upsert-select intent (Extracted body of PgAdapter.compileUpsertSelect()). */
@@ -3848,6 +3985,7 @@ export function compileUpsertSelect(
 	prepared: PreparedBatchSelect,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	lowerSource?: (ast: Node) => Node,
 ): CompiledQuery {
-	return compileSelectMutation(intent, prepared, options, deps);
+	return compileSelectMutation(intent, prepared, options, deps, lowerSource);
 }

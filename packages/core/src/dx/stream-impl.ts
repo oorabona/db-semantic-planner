@@ -8,8 +8,8 @@
  * @internal
  */
 
+import type { AdapterTypedStreamOptions } from '@dbsp/types';
 import {
-	type AdapterStreamOptions,
 	assertConnectionAvailable,
 	type CompiledQuery,
 	type Dump,
@@ -58,16 +58,18 @@ function hasRuntimeStreamSignalOption(
 
 function createAdapterStreamOptions(
 	options: StreamOptions | undefined,
-): AdapterStreamOptions | undefined {
+): AdapterTypedStreamOptions | undefined {
 	if (
 		options === undefined ||
 		(options.chunkSize === undefined &&
+			options.signal === undefined &&
 			!hasStreamTransactionBeginOptions(options))
 	) {
 		return undefined;
 	}
 	return {
 		...(options.chunkSize !== undefined && { chunkSize: options.chunkSize }),
+		...(options.signal !== undefined && { signal: options.signal }),
 		...(options.isolationLevel !== undefined && {
 			isolationLevel: options.isolationLevel,
 		}),
@@ -79,6 +81,37 @@ function createAdapterStreamOptions(
 			statementTimeoutMs: options.statementTimeoutMs,
 		}),
 	};
+}
+
+const STREAM_RETURNED = Symbol();
+
+function observeInitialization(
+	interruption:
+		| { signal: AbortSignal | undefined; closed: AbortSignal }
+		| undefined,
+	initialize: () => Promise<void>,
+): Promise<void> {
+	const initialization = initialize();
+	if (!interruption) return initialization;
+	const { signal, closed } = interruption;
+	let removeListener: (() => void) | undefined;
+	const interrupted = new Promise<void>((resolve, reject) => {
+		// A listener on the caller's signal can stop propagation on that signal.
+		const observed = signal ? AbortSignal.any([signal, closed]) : closed;
+		const onAbort = () => {
+			if (observed.reason === STREAM_RETURNED) resolve();
+			else reject(observed.reason);
+		};
+		if (observed.aborted) {
+			onAbort();
+			return;
+		}
+		observed.addEventListener('abort', onAbort, { once: true });
+		removeListener = () => observed.removeEventListener('abort', onAbort);
+	});
+	return Promise.race([initialization, interrupted]).finally(() =>
+		removeListener?.(),
+	);
 }
 
 /**
@@ -96,7 +129,9 @@ export function stream<TResult>(
 	const adapter = builder.getConfiguredAdapter();
 	const hasBeginOptions = hasStreamTransactionBeginOptions(options);
 	const hasSignalOption = hasRuntimeStreamSignalOption(options);
+	const handlesCancellation = adapter.validateStreamOptions !== undefined;
 	const adapterOptions = createAdapterStreamOptions(options);
+	const signal = adapterOptions?.signal;
 
 	// E17b: Fire beforeQuery hook with isStreaming=true (afterQuery does NOT fire for streams)
 	const hookStore = builder.ctx.hookStore;
@@ -119,6 +154,18 @@ export function stream<TResult>(
 	let capturedDump: Dump | null = null;
 	let adapterIterator: AsyncIterableIterator<TResult> | null = null;
 	let onStartCalled = false;
+	let returned = false;
+	let returnWon = false;
+	let closing: Promise<IteratorResult<TResult>> | undefined;
+	const closed = handlesCancellation ? new AbortController() : undefined;
+	const interruption = closed && { signal, closed: closed.signal };
+
+	function markReturned(): void {
+		if (returned) return;
+		returned = true;
+		returnWon = !signal?.aborted;
+		if (returnWon) closed?.abort(STREAM_RETURNED);
+	}
 	// The initialisation (beforeQuery hooks, planning, compilation) runs once:
 	// every next() awaits it, so a second next() neither skips nor repeats it,
 	// and its rejection is replayed by every next().
@@ -129,11 +176,12 @@ export function stream<TResult>(
 			return this;
 		},
 		async next() {
+			if (returned) return { done: true, value: undefined };
 			assertConnectionAvailable(adapter, 'stream()');
 			if (!supportsStreaming(adapter)) {
 				throw createUnsupportedStreamingError();
 			}
-			if (hasSignalOption) {
+			if (hasSignalOption && !handlesCancellation) {
 				throw new Error(
 					'stream() does not support signal; AbortSignal is only supported by transaction().',
 				);
@@ -149,7 +197,8 @@ export function stream<TResult>(
 
 			// E17b: Fire beforeQuery on first iteration (lazy), then compile with
 			// the hook-modified intent.
-			initialization ??= (async () => {
+			initialization ??= observeInitialization(interruption, async () => {
+				adapter.validateStreamOptions?.(adapterOptions);
 				if (hookStore && hasHooks(hookStore)) {
 					// Build raw intent (without defaultFilters) — hooks see raw intent
 					const rawIntent = builder.buildIntent(false);
@@ -171,6 +220,7 @@ export function stream<TResult>(
 						);
 						hookIntent = afterHookCtx.intent;
 					} catch (error) {
+						if (handlesCancellation && (returned || signal?.aborted)) return;
 						if (hookStore.onError.length > 0) {
 							// The onError callbacks run guarded too: a query they issue on
 							// the same ORM must not re-enter this stream's hooks.
@@ -187,6 +237,7 @@ export function stream<TResult>(
 						throw error;
 					}
 
+					if (returned || signal?.aborted) return;
 					// Apply defaultFilters AFTER hooks (INV-01: cannot be bypassed)
 					const intentAfterDefaults =
 						builder.applyDefaultFiltersToIntent(hookIntent);
@@ -241,11 +292,16 @@ export function stream<TResult>(
 						};
 					}
 				}
-			})();
+			});
 			await initialization;
+			if (returned) {
+				if (!returnWon) signal?.throwIfAborted();
+				return { done: true, value: undefined };
+			}
 
 			// Initialize adapter iterator lazily (compiledQuery is now set)
 			if (!adapterIterator) {
+				signal?.throwIfAborted();
 				// compiledQuery is guaranteed non-null: the initialisation awaited
 				// above has completed and set it.
 				adapterIterator = adapter.stream<TResult>(
@@ -261,15 +317,30 @@ export function stream<TResult>(
 				onStartCallback(capturedDump);
 			}
 
-			return adapterIterator.next();
+			if (returned && returnWon) return { done: true, value: undefined };
+			if (!handlesCancellation) return adapterIterator.next();
+			const result = await adapterIterator.next();
+			if (returned && returnWon) {
+				await closing;
+				return { done: true, value: undefined };
+			}
+			if ((!result.done || returned) && signal?.aborted) {
+				await adapterIterator.return?.();
+				throw signal.reason;
+			}
+			return result;
 		},
 		async return(value?: TResult) {
+			markReturned();
 			if (adapterIterator?.return) {
-				return adapterIterator.return(value);
+				const operation = adapterIterator.return(value);
+				if (handlesCancellation) closing ??= operation;
+				return operation;
 			}
 			return { done: true as const, value: undefined };
 		},
 		async throw(error?: unknown) {
+			markReturned();
 			// E17b: Fire onError for stream errors
 			if (
 				hookStore &&

@@ -5,7 +5,6 @@
  * and any UI consumer (Ink TUI, batch mode, tests, future GUI).
  */
 
-import type { LoadedSchema } from '../../utils/schema-loader.js';
 import type {
 	AliasingMode,
 	DialectMode,
@@ -13,6 +12,7 @@ import type {
 	IncludeStrategyMode,
 	QueryMode,
 	QueryResult,
+	ReplConfig,
 } from '../types.js';
 
 /**
@@ -80,14 +80,6 @@ export interface EngineState {
 /**
  * Configuration for creating a ReplEngine.
  */
-export interface EngineConfig {
-	schema: LoadedSchema;
-	schemaPath: string;
-	databaseUrl?: string;
-	initialSchemaName?: string;
-	initialParseMode?: boolean;
-	initialExecMode?: boolean;
-	dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
-}
+export type EngineConfig = ReplConfig;
 
 export type EngineEventHandler = (event: EngineEvent) => void;

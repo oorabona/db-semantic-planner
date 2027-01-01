@@ -199,7 +199,7 @@ export interface ColumnIR {
 	/** Whether NULL is allowed */
 	readonly nullable: boolean;
 
-	/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. */
+	/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. `{ sequence: string }` is the next value of a sequence of the model. */
 	readonly default?: unknown;
 
 	/**
@@ -242,7 +242,8 @@ export interface ColumnIR {
 	 * Scope of `originalDbTypeSchema` for custom database types.
 	 *
 	 * - `target`: type belongs to the managed/model schema and can be retargeted
-	 *   at SQL emission.
+	 *   at SQL emission. Without `originalDbTypeSchema`, it is a declared enum of
+	 *   the schema that the model is created in.
 	 * - `absolute`: type belongs to an external/shared schema and always emits
 	 *   against `originalDbTypeSchema`.
 	 */
@@ -461,6 +462,10 @@ export interface PartitionIR {
 export interface TableCatalogIR {
 	/** Schema the table was read from. */
 	readonly schema: string;
+	/** What the relation is: a view or a foreign table is read as a table without being one; absent when not read. */
+	readonly relation?: 'table' | 'view' | 'foreign-table';
+	/** Whether the relation inherits from another one, as a partition or through `INHERITS`; absent when not read. */
+	readonly inherits?: boolean;
 	/** Whether the table is partitioned, by columns or by expressions. */
 	readonly partitioned: boolean;
 	/** Tables this one is a partition of, from its parent to the root. */
@@ -710,6 +715,43 @@ export interface AmbiguityCheckResult {
 // ModelIR Interface
 // ============================================================================
 
+/** An item of a table that uses objects of the schema that was read. */
+export type SchemaUse = {
+	readonly table: string;
+	/** The objects, as the database describes them. They are only for messages. */
+	readonly objects: readonly string[];
+} & (
+	| { /** The column whose default uses them. */ readonly default: string }
+	| { /** The column whose type is one of them. */ readonly type: string }
+	| { /** The CHECK constraint that uses them. */ readonly check: string }
+	| { /** The index that uses them. */ readonly index: string }
+);
+
+/** What a model that was read from a database still takes from its schema. */
+export interface SchemaBinding {
+	/** The schema that was read. */
+	readonly schema: string;
+	readonly uses: readonly SchemaUse[];
+}
+
+/** What the database says that a default is. It is about that SQL only. */
+export type ColumnDefaultFact =
+	/** Exactly this label of the enum of the column. */
+	| { readonly sql: string; readonly label: string }
+	/** Exactly the next value of this sequence, by its database name. */
+	| {
+			readonly sql: string;
+			readonly sequence: string;
+			/** Its schema, when it is not the one that was read. */
+			readonly schema?: string;
+	  };
+
+/** The facts of the defaults of a model, by table and by column. */
+export type ColumnDefaultFacts = ReadonlyMap<
+	string,
+	ReadonlyMap<string, ColumnDefaultFact>
+>;
+
 /**
  * Complete model intermediate representation
  */
@@ -734,6 +776,13 @@ export interface ModelIR {
 
 	/** Sequence definitions */
 	readonly sequences?: ReadonlyMap<string, SequenceIR>;
+
+	/**
+	 * The items that still use an object of the schema that the model was read
+	 * from. An adapter refuses to create or change another schema from the model
+	 * while the list names an item that the model has.
+	 */
+	readonly boundTo?: SchemaBinding;
 
 	// --- Helper Methods ---
 

@@ -3,7 +3,7 @@
  * include, a CASE test and outerRef() find one of them from the name the caller
  * wrote.
  */
-import type { ResolvedRange } from '@dbsp/types';
+import type { ResolvedJoin, ResolvedRange } from '@dbsp/types';
 import {
 	ambiguousQualifierMessage,
 	severalBranchesMessage,
@@ -17,6 +17,23 @@ export interface RelationRange {
 	readonly range: ResolvedRange;
 	/** The relation path from the root of the query. */
 	readonly path: string;
+}
+
+export function followedByJoins(
+	joined: readonly Pick<ResolvedJoin, 'range' | 'sourceRange' | 'path'>[],
+): RelationRange[] {
+	return joined.flatMap(({ range, sourceRange, path }) =>
+		path
+			? [
+					{
+						source: sourceRange,
+						relation: path.logicalSegments.at(-1)!,
+						range,
+						path: path.logicalSegments.join('.'),
+					},
+				]
+			: [],
+	);
 }
 
 export interface TypedPath {
@@ -46,12 +63,44 @@ function bySource(entries: readonly RelationRange[]): Joined {
 	for (const { source, relation, range } of entries) {
 		const from = index.get(source.id) ?? { source, relations: new Map() };
 		index.set(source.id, from);
-		from.relations.set(relation, [
-			...(from.relations.get(relation) ?? []),
-			range,
-		]);
+		const ranges = from.relations.get(relation);
+		if (ranges) ranges.push(range);
+		else from.relations.set(relation, [range]);
 	}
 	return index;
+}
+
+/** The joined row that a resolved relation path reaches from its actual source. */
+export function joinedPathRange(
+	joins: readonly RelationRange[],
+	source: ResolvedRange,
+	segments: readonly string[],
+	subject: string,
+): ResolvedRange | undefined {
+	const joined = bySource(joins);
+	let ranges: readonly ResolvedRange[] = [source];
+	for (const name of segments)
+		ranges = ranges.flatMap(
+			({ id }) => joined.get(id)?.relations.get(name) ?? [],
+		);
+	return onePathRange(segments.join('.'), subject, ranges);
+}
+
+function onePathRange(
+	path: string,
+	subject: string,
+	ranges: readonly ResolvedRange[],
+): ResolvedRange | undefined {
+	if (ranges.length < 2) return ranges[0];
+	const named = ranges.find(({ alias }) => alias === path);
+	if (named) return named;
+	throw new Error(
+		ambiguousQualifierMessage(
+			subject,
+			path,
+			ranges.map(({ alias }) => alias),
+		),
+	);
 }
 
 /** The ranges that `relation` joins from any range of `table`. */
@@ -90,11 +139,11 @@ export class RelationRanges {
 		) => string | undefined,
 	) {
 		this.joined = bySource(joined);
-		for (const { path, range } of joined)
-			this.joinedByPath.set(path, [
-				...(this.joinedByPath.get(path) ?? []),
-				range,
-			]);
+		for (const { path, range } of joined) {
+			const ranges = this.joinedByPath.get(path);
+			if (ranges) ranges.push(range);
+			else this.joinedByPath.set(path, [range]);
+		}
 		this.pathOf = new Map(included.map(({ range, path }) => [range.id, path]));
 		this.byPath = new Map(included.map(({ range, path }) => [path, range]));
 		// Two includes may follow one relation from one range: the first answers.
@@ -133,16 +182,7 @@ export class RelationRanges {
 			...(included ? [included] : []),
 			...(this.joinedByPath.get(path) ?? []),
 		];
-		if (ranges.length < 2) return ranges[0];
-		const named = ranges.find(({ alias }) => alias === path);
-		if (named) return named;
-		throw new Error(
-			ambiguousQualifierMessage(
-				subject,
-				path,
-				ranges.map(({ alias }) => alias),
-			),
-		);
+		return onePathRange(path, subject, ranges);
 	}
 
 	/** The longest leading relation path in a name, and the column after it. */
@@ -220,6 +260,48 @@ export class RelationRanges {
 				this.root.alias === relation,
 			),
 		);
+	}
+
+	/**
+	 * The range that a condition of the query reads for the first relation of a
+	 * typed path, or none: the condition then tests the relation. A join of its
+	 * target table with a written `on` answers first when the caller gave it the
+	 * name of the relation; no other range answers for its name.
+	 */
+	readBy(
+		{ relation, table, label }: TypedPath,
+		visible: readonly ResolvedRange[],
+		/** A CASE test reads the relation under any alias, or as an include. */
+		anyAlias: boolean,
+	): ResolvedRange | undefined {
+		const target = this.targetOf(table, relation);
+		const written = this.written.find(
+			(range) =>
+				range.alias === relation &&
+				range.table === target &&
+				range.source === 'declared',
+		);
+		if (written) return written;
+		const starts =
+			this.root.table === table
+				? [this.root]
+				: visible.filter((range) => range.table === table);
+		const following = (joined: Joined) =>
+			starts.flatMap(({ id }) => joined.get(id)?.relations.get(relation) ?? []);
+		const joins = following(this.joined);
+		const followed = anyAlias ? [...following(this.included), ...joins] : joins;
+		const named = followed.find(({ alias }) => alias === relation);
+		if (named) return named;
+		const ranges = anyAlias || relation === target ? followed : [];
+		if (ranges.length > 1)
+			throw new Error(
+				ambiguousQualifierMessage(
+					`${label} qualifier`,
+					relation,
+					ranges.map(({ alias }) => alias),
+				),
+			);
+		return ranges[0];
 	}
 
 	/** Without an include, the relation of a `.join()`, or a join that has its name. */

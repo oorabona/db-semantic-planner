@@ -22,6 +22,7 @@ export type WhereCompilerCtx = {
 	readonly model?: ModelIR;
 	/** Dialect capabilities for adapter-layer SQL surface gates */
 	readonly dialectCapabilities?: DialectCapabilities;
+	readonly compilerDialect?: CompilerContext['compilerDialect'];
 	/** Schema name for table qualification */
 	readonly schemaName?: string;
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;

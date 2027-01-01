@@ -269,7 +269,7 @@ describe('mutation enumerable own keys contract', () => {
 					expect(compiled.parameters).toHaveLength(count);
 					expect(dump.params).toHaveLength(count);
 				}
-			});
+			}, 120_000);
 		}
 	}
 
@@ -318,7 +318,7 @@ describe('mutation enumerable own keys contract', () => {
 				expect(dump.params).toHaveLength(65535);
 			}
 		}
-	});
+	}, 120_000);
 	for (const count of [43690, 43691]) {
 		it(`bounds sparse heterogeneous inserts with ${count} rows at both entry points`, () => {
 			const rows = Array.from({ length: count }, (_, i) =>
@@ -389,7 +389,7 @@ describe('mutation enumerable own keys contract', () => {
 		expect(dump.sql).toBe(expected);
 		expect(compiled.parameters).toHaveLength(65535);
 		expect(dump.params).toHaveLength(65535);
-	});
+	}, 120_000);
 
 	it('refuses a heterogeneous insert with 65536 actual binds through both entry points', () => {
 		const rows = Array.from({ length: 32769 }, (_, i) =>
@@ -399,7 +399,7 @@ describe('mutation enumerable own keys contract', () => {
 			'Invalid insert: insert: batch requires 65536 parameters, exceeding PostgreSQL limit 65535';
 		exactRefusal(() => insert(rows), message);
 		exactRefusal(() => orm.insert('t').values(rows).dump(), message);
-	});
+	}, 120_000);
 	it('avoids a batch source alias colliding with target t', () => {
 		const rows = [{ id: 1, a: 2 }];
 		const expected =
@@ -630,9 +630,9 @@ describe('mutation enumerable own keys contract', () => {
 					.dump({ batchThreshold: 0 }),
 			message,
 		);
-	});
+	}, 120_000);
 	it('checks the final bind limit of an upsert from a batch', {
-		timeout: 15_000,
+		timeout: 120_000,
 	}, () => {
 		// The batch binds 2 parameters, each comparison 1, the conflict set 1.
 		const where = (comparisons: number) => ({

@@ -186,6 +186,9 @@ export function createConditionCompiler(
 			...(ctx.dialectCapabilities !== undefined && {
 				dialectCapabilities: ctx.dialectCapabilities,
 			}),
+			...(ctx.compilerDialect !== undefined && {
+				compilerDialect: ctx.compilerDialect,
+			}),
 			...(ctx.scope !== undefined && { scope: ctx.scope }),
 			...(ctx.currentBinding !== undefined && {
 				currentBinding: ctx.currentBinding,

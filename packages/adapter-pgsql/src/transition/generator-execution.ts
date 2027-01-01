@@ -19,6 +19,7 @@ import type {
 	LedgerClaimKind,
 	LedgerHome,
 	LedgerPayload,
+	ManagedStepCreationDigest,
 	NormalizedManagedStep,
 	TableIR,
 } from '@dbsp/types';
@@ -30,12 +31,19 @@ import type {
 import { ledgerAddressKey } from '@dbsp/types/internal';
 import type { Pool, PoolClient } from 'pg';
 import {
+	isStandaloneAutomaticForeignKeyIndex,
+	pgCreationRecord,
+	recordedPgCreationDigest,
+} from '../ddl/creation-digest.js';
+import {
 	readGeneratedPostcondition,
 	readGeneratedPostconditionReadBack,
 } from '../ddl/generated-postcondition-reader.js';
 import {
 	type GeneratedPostconditionSession,
+	isStructuralMismatchFailure,
 	withGeneratedPostconditionSession,
+	withPinnedGeneratedPostconditionSession,
 } from '../ddl/generated-postcondition-verifier.js';
 import {
 	comparePgDeclaredAdoptionSchema,
@@ -57,6 +65,7 @@ import {
 	beginPgOutcome,
 	commitPgOutcome,
 	executePgAdmittedOperation,
+	objectLabel,
 	PgCommitAcknowledgementAmbiguousError,
 	type PgLockedRun,
 	type PgOutcomeCheckpointObserver,
@@ -65,7 +74,10 @@ import {
 } from './outcome-protocol.js';
 import { executePgPersistedTableReaddress } from './readdress.js';
 import { readPgLedgerScopeCurrency } from './reinitialize-preflight.js';
-import { readPgRemovalEffectsClosure } from './removal-containment.js';
+import {
+	readPgPartitionRemovalRefusal,
+	readPgRemovalEffectsClosure,
+} from './removal-containment.js';
 
 type GeneratorExecutionExecutor = Pool | Pick<PoolClient, 'query' | 'release'>;
 
@@ -145,23 +157,43 @@ function matchesReviewedReplacementSelector(
 	);
 }
 
-export type GeneratorExecutionResult =
+type DestructiveRefusal = {
+	/** The exact live authority that remained withheld at admission. */
+	readonly withheldAuthority: string;
+	/** The object that the refusal names, when it names one. */
+	readonly address?: LedgerAddress;
+	/** `managed` when the ledger records that dbsp manages the object, else `unknown`. */
+	readonly state?: 'managed' | 'unknown';
+};
+
+export type GeneratorExecutionResult = (
 	| { readonly outcome: 'completed' }
 	| {
 			readonly outcome: 'partially-applied';
 			readonly detail: string;
 			readonly completedStepKeys: readonly string[];
 			readonly notStartedStepKeys: readonly string[];
+			/**
+			 * The authority that refused the destructive step that stopped the run. The
+			 * removal of an index in a transaction gives its reason in `detail` only.
+			 */
+			readonly refusal?: DestructiveRefusal;
 	  }
 	| { readonly outcome: 'selection-incomplete'; readonly detail: string }
-	| { readonly outcome: 'adoption-refused'; readonly detail: string }
+	| {
+			readonly outcome: 'adoption-refused';
+			readonly detail: string;
+			/** The object whose adoption was refused. */
+			readonly refusal?: { readonly address: LedgerAddress };
+	  }
 	| { readonly outcome: 'readdress-unsupported'; readonly detail: string }
 	| { readonly outcome: 'readdress-refused'; readonly detail: string }
 	| {
 			readonly outcome: 'destructive-authority-refused';
 			readonly detail: string;
-			/** The exact live authority that remained withheld at admission. */
-			readonly refusal?: { readonly withheldAuthority: string };
+			/** The step that was refused, when the steps before it had nothing to do. */
+			readonly refusedStepKey?: string | undefined;
+			readonly refusal?: DestructiveRefusal;
 	  }
 	| { readonly outcome: 'prior-step-events-refusal'; readonly detail: string }
 	| {
@@ -170,7 +202,11 @@ export type GeneratorExecutionResult =
 			readonly detail: string;
 	  }
 	| { readonly outcome: 'transport-ambiguous'; readonly detail: string }
-	| { readonly outcome: 'execution-failed'; readonly detail: string };
+	| { readonly outcome: 'execution-failed'; readonly detail: string }
+) & {
+	/** The replayed creations skipped without comparing their intent, when there are any. */
+	readonly unverified?: readonly CreationUnverifiedEntry[];
+};
 
 function validateAtomicCreationGroup(
 	manifest: ValidatedManagedStepManifest,
@@ -306,7 +342,10 @@ function withheldDestructiveAuthority(
 function withheldDestructiveAuthorityFromReason(
 	reason: string,
 ): string | undefined {
-	if (reason.includes('operator acceptance'))
+	if (
+		reason.includes('operator acceptance') ||
+		reason.includes('destructive approval outside its trust root')
+	)
 		return 'destructive operator acceptance authority';
 	if (reason.includes('ledger lineage'))
 		return 'destructive ledger lineage authority';
@@ -359,32 +398,140 @@ async function managed(
 	);
 }
 
+/** Why a skipped replayed creation was not compared with the creation recorded at its address. */
+export type CreationUnverifiedReason =
+	| 'record-without-digest'
+	| 'plan-without-digest'
+	| 'format-differs';
+
+/** A replayed creation step that was skipped without comparing its intent. */
+export interface CreationUnverifiedEntry {
+	readonly stepKey: string;
+	readonly reason: CreationUnverifiedReason;
+}
+
+type CreationReplay =
+	| {
+			readonly kind: 'applied';
+			readonly unverified?: CreationUnverifiedReason;
+	  }
+	| { readonly kind: 'divergent'; readonly declarationDiffers?: true }
+	| { readonly kind: 'unproven' };
+
+/**
+ * The creation digest recorded by the claim the address's terminal event
+ * closes. Only an `observed` or `resolved` closure of an `intent` whose
+ * payload is exactly `{ creationDigestFormat, creationDigest }` gives one;
+ * anything after the creation (an alteration, an adoption, a re-addressing)
+ * is the terminal and gives none.
+ */
+function recordedCreationDigest(
+	events: readonly LedgerChainMember[],
+	terminal: LedgerChainMember,
+): ManagedStepCreationDigest | undefined {
+	if (
+		(terminal.eventKind !== 'observed' && terminal.eventKind !== 'resolved') ||
+		terminal.rootClaimId === undefined
+	)
+		return undefined;
+	const intents = events.filter(
+		(event) =>
+			event.eventKind === 'intent' &&
+			event.rootClaimId === terminal.rootClaimId,
+	);
+	if (intents.length !== 1) return undefined;
+	return recordedPgCreationDigest(intents[0]?.declared);
+}
+
 /**
  * A generator document is re-evaluated against live state on every delivery.
  * Once a creation claim has already reached its managed terminal state, its
  * address being present is evidence of that earlier delivery, not permission to
- * send its fixed bundle again. An unmanaged occupant still follows the normal
- * vacancy refusal path.
+ * send its fixed bundle again. The replay first requires the identity the
+ * ledger recorded at its terminal event. It then compares the step's creation
+ * digest with the one recorded by the claim that terminal event closes: a
+ * different digest in the same format is `divergent` (another declaration
+ * created the object); an equal one goes on. When the two cannot be compared
+ * (either side has none, or their formats differ), the step goes on and, if it
+ * is skipped, says why. Last, the facts this step's postcondition reads are
+ * checked; a kind whose postcondition reads only its identity is accepted on
+ * that identity. A structural mismatch is `divergent`. A `divergent` step
+ * refuses the address before opening a claim, so the ledger keeps the identity
+ * of the object in place. A proof that fails for another reason, such as a
+ * default its scratch copy cannot take, reports that error. Any other occupant
+ * is `unproven` and follows the vacancy refusal.
  */
 async function alreadyAppliedCreation(
 	executor: LedgerQueryable,
 	address: LedgerAddress,
-): Promise<boolean> {
+	step: NormalizedManagedStep,
+	prove: <T>(
+		work: (session: GeneratedPostconditionSession) => Promise<T>,
+	) => Promise<T>,
+): Promise<CreationReplay> {
 	const live = await readPgCatalogueIdentity(executor, address);
-	if (!live?.catalogueIdentity) return false;
+	if (!live?.catalogueIdentity) return { kind: 'unproven' };
 	const chain = await readPgLedgerAddressChain(
 		executor,
 		home(address),
 		address,
 	);
 	const projection = projectLedgerChain(chain);
-	const recorded = chain.terminalMember?.catalogueIdentity;
-	return (
-		projection.kind === 'projected-ledger-chain' &&
-		projection.stableState === 'managed' &&
-		recorded !== undefined &&
-		isDeepStrictEqual(recorded, live.catalogueIdentity)
-	);
+	const terminal = chain.terminalMember;
+	if (
+		projection.kind !== 'projected-ledger-chain' ||
+		projection.stableState !== 'managed' ||
+		terminal?.catalogueIdentity === undefined ||
+		!isDeepStrictEqual(terminal.catalogueIdentity, live.catalogueIdentity)
+	)
+		return { kind: 'unproven' };
+	// A standalone automatic foreign key index records no digest: its
+	// catalogue check alone decides, without an entry.
+	const automatic = isStandaloneAutomaticForeignKeyIndex(step);
+	const recorded = automatic
+		? undefined
+		: recordedCreationDigest(chain.events, terminal);
+	const planned = step.creationDigest;
+	const unverified: CreationUnverifiedReason | undefined = automatic
+		? undefined
+		: recorded === undefined
+			? 'record-without-digest'
+			: planned === undefined
+				? 'plan-without-digest'
+				: recorded.format !== planned.format
+					? 'format-differs'
+					: undefined;
+	if (
+		!automatic &&
+		unverified === undefined &&
+		recorded?.digest !== planned?.digest
+	)
+		return { kind: 'divergent', declarationDiffers: true };
+	try {
+		await prove((session) =>
+			readGeneratedPostcondition(session, step, address),
+		);
+		return unverified === undefined
+			? { kind: 'applied' }
+			: { kind: 'applied', unverified };
+	} catch (error) {
+		if (isStructuralMismatchFailure(error)) return { kind: 'divergent' };
+		throw error;
+	}
+}
+
+function occupiedRefusal(claimId: string, address: LedgerAddress): string {
+	return `creation claim ${claimId} refuses occupied live address ${address.name}`;
+}
+
+function replayRefusal(
+	claimId: string,
+	address: LedgerAddress,
+	replay: { readonly declarationDiffers?: true },
+): string {
+	return replay.declarationDiffers
+		? `${occupiedRefusal(claimId, address)}: another declaration created it; this stored plan's declaration differs. Plan again: a new plan does nothing where the database already matches.`
+		: occupiedRefusal(claimId, address);
 }
 
 function observed(address: LedgerAddress): LedgerPayload {
@@ -514,66 +661,124 @@ async function removalContainment(
 }
 
 /**
+ * A refusal of an object dbsp cannot show it manages: name it and say why. The
+ * change is left to a migration written and reviewed by hand, since a bare
+ * statement would skip the checks the plan makes.
+ */
+function unownedObjectDetail(
+	address: LedgerAddress,
+	removal: boolean,
+	reasons: readonly string[],
+): string {
+	return `${objectLabel(address)} cannot be ${removal ? 'removed' : 'changed'}: dbsp cannot show that it manages it (${reasons.join('; ')}). Write and review a migration for it by hand`;
+}
+
+/**
+ * Whether the closure reading under the lock differs from the one before it.
+ * An undecidable reading keeps only its first cause, so a change behind that
+ * cause is not seen.
+ */
+function closureMoved(
+	before: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+	locked: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+): boolean {
+	if (
+		before?.kind === 'all-contained-or-managed' &&
+		locked?.kind === 'all-contained-or-managed'
+	)
+		return before.closureDigest !== locked.closureDigest;
+	return !isDeepStrictEqual(unordered(before), unordered(locked));
+}
+
+/** A reading whose effects are compared as a set, not in row order. */
+function unordered(
+	closure: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+): unknown {
+	return closure?.kind === 'reaches-unmanaged'
+		? {
+				...closure,
+				effects: closure.effects.map((effect) => JSON.stringify(effect)).sort(),
+			}
+		: closure;
+}
+
+/**
  * Executes the in-memory, just-presented generator material.  It never reads
  * a generator run back by id: that persisted row remains review-only.
  */
-export async function executeGeneratorPlan(input: {
-	/**
-	 * A pg pool or checked-out PoolClient. A connected standalone pg.Client is
-	 * deliberately unsupported: although session-pinned, it has no release(),
-	 * and the pool/client distinction must not try to connect it again.
-	 */
-	readonly pool: GeneratorExecutionExecutor;
-	/** Bound by apply after validating the persisted durable manifest. */
-	readonly manifest?: ValidatedManagedStepManifest;
-	/** @deprecated Compatibility shim for direct fixtures; it is validated before use. */
-	readonly plan?: { readonly steps: readonly unknown[] };
-	readonly planDigest: string;
-	readonly schema: string;
-	/** The plan's casing; the fallback adoption check names the recorded (logical) shape with it. */
-	readonly dbCasing?: DbCasing;
-	/** Preserve scopes and trust roots until admission; never reduce to classes. */
-	readonly approval?: ScopedApprovalSet;
-	/** Durable witness minted while apply holds this run's journal lock. */
-	readonly run: PgLockedRun;
-	/** Appends the run-to-attempt mapping before any ledger claim may be opened. */
-	readonly recordAttempt: (executionId: string) => Promise<void>;
-	/** Test-only admitted-path observation; absent from every CLI invocation. */
-	readonly observer?: PgOutcomeCheckpointObserver;
-	/** Contiguous fresh-object steps that must commit as one PostgreSQL transaction. */
-	readonly atomicCreationGroup?: readonly string[];
-	/**
-	 * Converge supplies its lock-holding canonical comparison here.  The
-	 * callback receives both the preflight executor and the executor inside the
-	 * admitted outcome transaction, so adoption never escapes that session.
-	 * `catalogRead` is given only while the steps are checked together, before
-	 * any claim opens. Without it a table comparison must read the catalogue
-	 * again.
-	 */
-	readonly verifyDeclaredAdoptionShape?: (
-		executor: TransitionJournalQueryable,
-		step: NormalizedManagedStep,
-		catalogRead?: PgAdoptionCatalogRead,
-	) => Promise<boolean>;
-	/**
-	 * Converge's transactional index operations. When present, an index
-	 * adoption step and an index removal step each run as one transaction:
-	 * claim, checks, DDL, read-back and terminal commit or roll back together.
-	 */
-	readonly indexOperations?: PgGeneratorIndexOperations;
-	/** The configured settings each generated creation is interpreted under. */
-	readonly generatedDdlSettings?: PgGeneratedDdlSettings;
-	/** Include unexecuted late work after an earlier adoption committed. */
-	readonly reportAdoptionPartial?: true;
-	readonly adoptionPositionProof?: 'if-complete' | 'required';
-	readonly verifyAdoptionController?: (
-		executor: TransitionJournalQueryable,
-	) => Promise<boolean>;
-	/** @deprecated Compatibility shim for old direct fixtures. */
-	readonly accepts?: readonly string[];
-	readonly replaces?: readonly string[];
-	readonly runId: string;
-}): Promise<GeneratorExecutionResult> {
+export async function executeGeneratorPlan(
+	input: Parameters<typeof executeGeneratorPlanSteps>[0],
+): Promise<GeneratorExecutionResult> {
+	const unverified: CreationUnverifiedEntry[] = [];
+	const result = await executeGeneratorPlanSteps(input, unverified);
+	return unverified.length === 0 ? result : { ...result, unverified };
+}
+
+/**
+ * The steps of {@link executeGeneratorPlan}. A replayed creation it skips
+ * without comparing its intent is added to `unverified`; an atomic creation
+ * group adds its entries only once it commits.
+ */
+async function executeGeneratorPlanSteps(
+	input: {
+		/**
+		 * A pg pool or checked-out PoolClient. A connected standalone pg.Client is
+		 * deliberately unsupported: although session-pinned, it has no release(),
+		 * and the pool/client distinction must not try to connect it again.
+		 */
+		readonly pool: GeneratorExecutionExecutor;
+		/** Bound by apply after validating the persisted durable manifest. */
+		readonly manifest?: ValidatedManagedStepManifest;
+		/** @deprecated Compatibility shim for direct fixtures; it is validated before use. */
+		readonly plan?: { readonly steps: readonly unknown[] };
+		readonly planDigest: string;
+		readonly schema: string;
+		/** The plan's casing; the fallback adoption check names the recorded (logical) shape with it. */
+		readonly dbCasing?: DbCasing;
+		/** Preserve scopes and trust roots until admission; never reduce to classes. */
+		readonly approval?: ScopedApprovalSet;
+		/** Durable witness minted while apply holds this run's journal lock. */
+		readonly run: PgLockedRun;
+		/** Appends the run-to-attempt mapping before any ledger claim may be opened. */
+		readonly recordAttempt: (executionId: string) => Promise<void>;
+		/** Test-only admitted-path observation; absent from every CLI invocation. */
+		readonly observer?: PgOutcomeCheckpointObserver;
+		/** Contiguous fresh-object steps that must commit as one PostgreSQL transaction. */
+		readonly atomicCreationGroup?: readonly string[];
+		/**
+		 * Converge supplies its lock-holding canonical comparison here.  The
+		 * callback receives both the preflight executor and the executor inside the
+		 * admitted outcome transaction, so adoption never escapes that session.
+		 * `catalogRead` is given only while the steps are checked together, before
+		 * any claim opens. Without it a table comparison must read the catalogue
+		 * again.
+		 */
+		readonly verifyDeclaredAdoptionShape?: (
+			executor: TransitionJournalQueryable,
+			step: NormalizedManagedStep,
+			catalogRead?: PgAdoptionCatalogRead,
+		) => Promise<boolean>;
+		/**
+		 * Converge's transactional index operations. When present, an index
+		 * adoption step and an index removal step each run as one transaction:
+		 * claim, checks, DDL, read-back and terminal commit or roll back together.
+		 */
+		readonly indexOperations?: PgGeneratorIndexOperations;
+		/** The configured settings each generated creation is interpreted under. */
+		readonly generatedDdlSettings?: PgGeneratedDdlSettings;
+		/** Include unexecuted late work after an earlier adoption committed. */
+		readonly reportAdoptionPartial?: true;
+		readonly adoptionPositionProof?: 'if-complete' | 'required';
+		readonly verifyAdoptionController?: (
+			executor: TransitionJournalQueryable,
+		) => Promise<boolean>;
+		/** @deprecated Compatibility shim for old direct fixtures. */
+		readonly accepts?: readonly string[];
+		readonly replaces?: readonly string[];
+		readonly runId: string;
+	},
+	unverified: CreationUnverifiedEntry[],
+): Promise<GeneratorExecutionResult> {
 	const validation = input.manifest
 		? { ok: true as const, manifest: input.manifest }
 		: validateNormalizedManagedStepManifest(
@@ -594,19 +799,42 @@ export async function executeGeneratorPlan(input: {
 		approvals: (input.accepts ?? []).map((value) => ({ class: value })),
 	};
 	const completedStepKeys: string[] = [];
-	let destructiveRefusal: { readonly withheldAuthority: string } | undefined;
+	/** Completed steps that had nothing to do in this run. */
+	let unchangedSteps = 0;
+	let destructiveRefusal: DestructiveRefusal | undefined;
 	let destructiveClosureReplanRequired = false;
+	let unownedRefusal: string | undefined;
+	const partiallyApplied = (detail: string) => ({
+		outcome: 'partially-applied' as const,
+		detail,
+		completedStepKeys,
+		notStartedStepKeys: managedSteps(manifest)
+			.filter((step) => !completedStepKeys.includes(step.stepKey))
+			.map((step) => step.stepKey),
+	});
 	const partial = (detail: string): GeneratorExecutionResult =>
 		completedStepKeys.length === 0
 			? { outcome: 'execution-failed', detail }
-			: {
-					outcome: 'partially-applied',
-					detail,
-					completedStepKeys,
-					notStartedStepKeys: managedSteps(manifest)
-						.filter((step) => !completedStepKeys.includes(step.stepKey))
-						.map((step) => step.stepKey),
-				};
+			: partiallyApplied(detail);
+	// What this run did before a refusal stays done, so the result names it.
+	const refusedStep = (
+		detail: string,
+		refusal: DestructiveRefusal | undefined,
+	): GeneratorExecutionResult => {
+		const stopped = partiallyApplied(detail);
+		return {
+			...(completedStepKeys.length === unchangedSteps
+				? {
+						outcome: 'destructive-authority-refused',
+						detail,
+						...(unchangedSteps === 0
+							? {}
+							: { refusedStepKey: stopped.notStartedStepKeys[0] }),
+					}
+				: stopped),
+			...(refusal === undefined ? {} : { refusal }),
+		};
+	};
 	const buildCreationOutcome = (
 		step: NormalizedManagedStep,
 		address: LedgerAddress,
@@ -634,7 +862,11 @@ export async function executeGeneratorPlan(input: {
 			claimKind: step.claimKind,
 			statementBundle: step.statementBundle,
 			requiresVacancy: step.requiresVacancy,
-			...(automatic ? { declared } : {}),
+			...(automatic
+				? { declared }
+				: step.creationDigest === undefined
+					? {}
+					: { declared: pgCreationRecord(step.creationDigest) }),
 		};
 		return {
 			request: {
@@ -685,7 +917,7 @@ export async function executeGeneratorPlan(input: {
 					(await readPgCatalogueIdentity(executor, address))
 						? {
 								kind: 'occupied' as const,
-								reason: `creation claim ${claim.claimId} refuses occupied live address ${address.name}`,
+								reason: occupiedRefusal(claim.claimId, address),
 							}
 						: { kind: 'vacant' as const },
 			},
@@ -695,12 +927,16 @@ export async function executeGeneratorPlan(input: {
 		steps: readonly NormalizedManagedStep[],
 		executionId: string,
 	): Promise<
-		| { readonly kind: 'committed' }
+		| {
+				readonly kind: 'committed';
+				readonly unverified: readonly CreationUnverifiedEntry[];
+		  }
 		| { readonly kind: 'failed'; readonly detail: string }
 		| { readonly kind: 'ambiguous'; readonly detail: string }
 	> =>
 		withPgOutcomeSession(input.pool, async (session) => {
 			let transactionOpen = false;
+			const groupUnverified: CreationUnverifiedEntry[] = [];
 			const fail = async (detail: string) => {
 				if (transactionOpen) await rollbackPgOutcomeGroup(session);
 				return { kind: 'failed' as const, detail };
@@ -718,11 +954,30 @@ export async function executeGeneratorPlan(input: {
 						return fail(
 							`managed step ${step.stepKey} has no planned claim key`,
 						);
-					if (
-						step.requiresVacancy &&
-						(await alreadyAppliedCreation(session, address))
-					)
-						continue;
+					if (step.requiresVacancy) {
+						const replay = await alreadyAppliedCreation(
+							session,
+							address,
+							step,
+							(work) => withPinnedGeneratedPostconditionSession(session, work),
+						);
+						if (replay.kind === 'applied') {
+							if (replay.unverified !== undefined)
+								groupUnverified.push({
+									stepKey: step.stepKey,
+									reason: replay.unverified,
+								});
+							continue;
+						}
+						if (replay.kind === 'divergent')
+							return fail(
+								replayRefusal(
+									outcomeClaimId(executionId, plannedClaimKey, address),
+									address,
+									replay,
+								),
+							);
+					}
 					const { request } = buildCreationOutcome(
 						step,
 						address,
@@ -750,7 +1005,7 @@ export async function executeGeneratorPlan(input: {
 				try {
 					await commitPgOutcome(session, input.observer);
 					transactionOpen = false;
-					return { kind: 'committed' as const };
+					return { kind: 'committed' as const, unverified: groupUnverified };
 				} catch (error) {
 					transactionOpen = false;
 					if (error instanceof PgCommitAcknowledgementAmbiguousError)
@@ -1120,6 +1375,7 @@ export async function executeGeneratorPlan(input: {
 					recomputedPlanDigest: input.planDigest,
 					operation: {
 						kind: 'single-outcome',
+						requireDestructiveApproval: true,
 						request: {
 							plan: {
 								claimId,
@@ -1246,6 +1502,9 @@ export async function executeGeneratorPlan(input: {
 				return {
 					outcome: 'adoption-refused',
 					detail: `declared adoption for ${step.address?.name ?? step.stepKey} refuses live shape mismatch`,
+					...(step.address === undefined
+						? {}
+						: { refusal: { address: step.address } }),
 				};
 			const lifecycle = step.lifecycle;
 			if (
@@ -1286,6 +1545,7 @@ export async function executeGeneratorPlan(input: {
 				return {
 					outcome: 'adoption-refused',
 					detail: `sequence adoption step ${step.stepKey} has a non-canonical declared sequence`,
+					refusal: { address },
 				};
 			const preflight = await preflightPgDeclaredAdoption({
 				executor: input.pool,
@@ -1312,20 +1572,37 @@ export async function executeGeneratorPlan(input: {
 			});
 			if (preflight.outcome !== 'ready' && preflight.outcome !== 'no-op')
 				return preflight.outcome === 'adoption-refused'
-					? { outcome: 'adoption-refused', detail: preflight.detail }
+					? {
+							outcome: 'adoption-refused',
+							detail: preflight.detail,
+							refusal: { address },
+						}
 					: { outcome: 'execution-failed', detail: preflight.detail };
 		}
-		const replacementSelectors = steps
-			.filter((step) => step.selection?.kind === 'replacement')
+		const replacementSteps = steps.filter(
+			(step) => step.selection?.kind === 'replacement',
+		);
+		const replacementSelectors = replacementSteps
 			.map((step) => step.selection?.selector)
 			.filter((selector): selector is string => selector !== undefined);
-		if (replacementSelectors.length > 0 && !input.replaces?.length)
+		if (replacementSelectors.length > 0 && !input.replaces?.length) {
+			const address = replacementSteps[0]?.address;
+			// The refusal stands whether or not the ledger can be read.
+			const isManaged =
+				address !== undefined &&
+				(await managed(input.pool, address).catch(() => false));
 			return {
 				outcome: 'destructive-authority-refused',
 				detail:
 					'replacement requires a named --replace selector from the reviewed plan',
-				refusal: { withheldAuthority: 'destructive declaration authority' },
+				refusal: {
+					withheldAuthority: 'destructive declaration authority',
+					...(address === undefined
+						? {}
+						: { address, state: isManaged ? 'managed' : 'unknown' }),
+				},
 			};
+		}
 		for (const selector of input.replaces ?? [])
 			if (
 				!replacementSelectors.some((reviewed) =>
@@ -1350,6 +1627,38 @@ export async function executeGeneratorPlan(input: {
 				detail:
 					'replacement selection does not cover every reviewed replacement',
 			};
+		const removedTables = (from: number) =>
+			steps.slice(from).flatMap((step) => {
+				const address = step.address ?? step.closure?.root;
+				return step.classification === 'removal' && address?.kind === 'table'
+					? [address]
+					: [];
+			});
+		const partitionRefusal = (
+			executor: LedgerQueryable,
+			tables: readonly LedgerAddress[],
+			removals: readonly LedgerAddress[],
+		) =>
+			readPgPartitionRemovalRefusal({
+				executor,
+				tables,
+				removals,
+				isManaged: (candidate) => managed(executor, candidate),
+			});
+		const refusedPartition = await partitionRefusal(
+			input.pool,
+			removedTables(0),
+			removedTables(0),
+		);
+		if (refusedPartition !== undefined)
+			return {
+				outcome: 'destructive-authority-refused',
+				detail: refusedPartition.detail,
+				refusal: {
+					withheldAuthority: refusedPartition.withheldAuthority,
+					address: refusedPartition.address,
+				},
+			};
 		for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
 			const step = steps[stepIndex]!;
 			if (
@@ -1364,6 +1673,7 @@ export async function executeGeneratorPlan(input: {
 				if (group.kind === 'ambiguous')
 					return { outcome: 'transport-ambiguous', detail: group.detail };
 				if (group.kind === 'failed') return partial(group.detail);
+				unverified.push(...group.unverified);
 				completedStepKeys.push(...atomicCreationGroup);
 				stepIndex += atomicCreationGroup.length - 1;
 				continue;
@@ -1433,6 +1743,7 @@ export async function executeGeneratorPlan(input: {
 					...(input.observer === undefined ? {} : { observer: input.observer }),
 				});
 				if (adopted.outcome === 'completed' || adopted.outcome === 'no-op') {
+					if (adopted.outcome === 'no-op') unchangedSteps += 1;
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
@@ -1441,7 +1752,11 @@ export async function executeGeneratorPlan(input: {
 				if (input.reportAdoptionPartial && completedStepKeys.length > 0)
 					return partial(adopted.detail);
 				if (adopted.outcome === 'adoption-refused')
-					return { outcome: 'adoption-refused', detail: adopted.detail };
+					return {
+						outcome: 'adoption-refused',
+						detail: adopted.detail,
+						refusal: { address },
+					};
 				return { outcome: 'execution-failed', detail: adopted.detail };
 			}
 			if (step.lifecycle?.kind === 'index-adoption') {
@@ -1458,7 +1773,13 @@ export async function executeGeneratorPlan(input: {
 				if (adopted.kind === 'ambiguous')
 					return { outcome: 'transport-ambiguous', detail: adopted.detail };
 				if (adopted.kind === 'refused' && completedStepKeys.length === 0)
-					return { outcome: 'adoption-refused', detail: adopted.detail };
+					return {
+						outcome: 'adoption-refused',
+						detail: adopted.detail,
+						...(step.address === undefined
+							? {}
+							: { refusal: { address: step.address } }),
+					};
 				return partial(adopted.detail);
 			}
 			if (step.lifecycle?.kind === 'readdress') {
@@ -1475,6 +1796,7 @@ export async function executeGeneratorPlan(input: {
 					...(input.observer === undefined ? {} : { observer: input.observer }),
 				});
 				if (result.outcome === 'completed' || result.outcome === 'no-op') {
+					if (result.outcome === 'no-op') unchangedSteps += 1;
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
@@ -1486,6 +1808,7 @@ export async function executeGeneratorPlan(input: {
 					detail: `adoption step ${step.stepKey} was not dispatched as an adoption`,
 				};
 			if (step.statementBundle.statements.length === 0) {
+				unchangedSteps += 1;
 				completedStepKeys.push(step.stepKey);
 				continue;
 			}
@@ -1501,13 +1824,34 @@ export async function executeGeneratorPlan(input: {
 					outcome: 'execution-failed',
 					detail: `managed step ${step.stepKey} has no planned claim key`,
 				};
-			if (
-				step.classification === 'non-destructive' &&
-				step.requiresVacancy &&
-				(await alreadyAppliedCreation(input.pool, address))
-			) {
-				completedStepKeys.push(step.stepKey);
-				continue;
+			if (step.classification === 'non-destructive' && step.requiresVacancy) {
+				const replay = await alreadyAppliedCreation(
+					input.pool,
+					address,
+					step,
+					(work) =>
+						withPgOutcomeSession(input.pool, (session) =>
+							withPinnedGeneratedPostconditionSession(session, work),
+						),
+				);
+				if (replay.kind === 'applied') {
+					if (replay.unverified !== undefined)
+						unverified.push({
+							stepKey: step.stepKey,
+							reason: replay.unverified,
+						});
+					unchangedSteps += 1;
+					completedStepKeys.push(step.stepKey);
+					continue;
+				}
+				if (replay.kind === 'divergent')
+					return partial(
+						replayRefusal(
+							outcomeClaimId(executionId, plannedClaimKey, address),
+							address,
+							replay,
+						),
+					);
 			}
 			if (step.classification === 'non-destructive') {
 				const { request } = buildCreationOutcome(
@@ -1647,6 +1991,7 @@ export async function executeGeneratorPlan(input: {
 					reservation: childReservation,
 				});
 			}
+			let attachedPartition: Awaited<ReturnType<typeof partitionRefusal>>;
 			const admitRequest = {
 				plan: claim,
 				reservations: [baseReservation],
@@ -1663,20 +2008,32 @@ export async function executeGeneratorPlan(input: {
 						planDigest: input.planDigest,
 						approval,
 					});
+					if (step.classification === 'removal' && address.kind === 'table')
+						attachedPartition = await partitionRefusal(
+							executor,
+							[address],
+							// Its partitions are gone by now: only a later step can name one.
+							removedTables(stepIndex),
+						);
 					if (
 						step.classification === 'removal' &&
 						(containment?.kind !== 'all-contained-or-managed' ||
 							lockedAuthority.containment?.kind !==
 								'all-contained-or-managed' ||
 							containment.closureDigest !==
-								lockedAuthority.containment.closureDigest)
+								lockedAuthority.containment.closureDigest ||
+							attachedPartition !== undefined)
 					) {
-						destructiveClosureReplanRequired = true;
+						// The advice says the two closure readings of this step differ.
+						destructiveClosureReplanRequired = closureMoved(
+							containment,
+							lockedAuthority.containment,
+						);
 						const decision = decideDestructiveDecision(
 							{ kind: 'removal', address },
 							{ ...lockedAuthority.evidence, containment: 'undecidable' },
 						);
-						if (decision.kind === 'destructive-decision-refused')
+						if (decision.kind === 'destructive-decision-refused') {
 							destructiveRefusal = {
 								withheldAuthority:
 									withheldDestructiveAuthority({
@@ -1684,6 +2041,20 @@ export async function executeGeneratorPlan(input: {
 										containment: 'undecidable',
 									}) ?? 'destructive containment authority',
 							};
+							if (
+								attachedPartition === undefined &&
+								lockedAuthority.evidence.ownership !== 'managed-by-me' &&
+								lockedAuthority.evidence.operatorAcceptance ===
+									'destructive-plan-accepted'
+							) {
+								unownedRefusal = unownedObjectDetail(
+									address,
+									true,
+									decision.reasons,
+								);
+								destructiveRefusal = { ...destructiveRefusal, address };
+							}
+						}
 						return decision;
 					}
 					const decision = decideDestructiveDecision(
@@ -1700,12 +2071,25 @@ export async function executeGeneratorPlan(input: {
 						},
 						lockedAuthority.evidence,
 					);
-					if (decision.kind === 'destructive-decision-refused')
+					if (decision.kind === 'destructive-decision-refused') {
 						destructiveRefusal = {
 							withheldAuthority:
 								withheldDestructiveAuthority(lockedAuthority.evidence) ??
 								'destructive authority',
 						};
+						if (
+							lockedAuthority.evidence.ownership !== 'managed-by-me' &&
+							lockedAuthority.evidence.operatorAcceptance ===
+								'destructive-plan-accepted'
+						) {
+							unownedRefusal = unownedObjectDetail(
+								address,
+								step.classification === 'removal',
+								decision.reasons,
+							);
+							destructiveRefusal = { ...destructiveRefusal, address };
+						}
+					}
 					return decision;
 				},
 				...(input.observer === undefined ? {} : { observer: input.observer }),
@@ -1891,23 +2275,26 @@ export async function executeGeneratorPlan(input: {
 				return partial(
 					`destructive claim ${claim.claimId} remains pending after executing: ${executed.reason}`,
 				);
-			if (executed.kind !== 'executed-destructive-outcome')
-				return {
-					outcome: 'destructive-authority-refused',
-					detail: destructiveClosureReplanRequired
-						? `${executed.reason}; destructive closure changed under lock; replan required`
-						: executed.reason,
-					...(destructiveRefusal === undefined &&
-					withheldDestructiveAuthorityFromReason(executed.reason) === undefined
-						? {}
-						: {
-								refusal: destructiveRefusal ?? {
-									withheldAuthority:
-										withheldDestructiveAuthorityFromReason(executed.reason) ??
-										'destructive authority',
-								},
-							}),
-				};
+			if (attachedPartition !== undefined)
+				return refusedStep(attachedPartition.detail, {
+					withheldAuthority: attachedPartition.withheldAuthority,
+					address: attachedPartition.address,
+				});
+			if (executed.kind !== 'executed-destructive-outcome') {
+				const withheldAuthority = withheldDestructiveAuthorityFromReason(
+					executed.reason,
+				);
+				return refusedStep(
+					unownedRefusal ??
+						(destructiveClosureReplanRequired
+							? `${executed.reason}; destructive closure changed under lock; replan required`
+							: executed.reason),
+					destructiveRefusal ??
+						(withheldAuthority === undefined
+							? undefined
+							: { withheldAuthority }),
+				);
+			}
 			completedStepKeys.push(step.stepKey);
 		}
 		return { outcome: 'completed' };

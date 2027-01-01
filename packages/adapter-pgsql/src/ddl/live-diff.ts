@@ -22,9 +22,12 @@ import {
 	type CheckConstraintCanonicalizationWarning,
 	canonicalizeExpressionSurfaces,
 	type ExpressionCanonicalizationWarning,
+	errorMessage,
 	fallbackToRawExpressionComparison,
 	isExpressionCanonicalizationInfrastructureUnavailableError,
+	namedOnTable,
 	PlannedSchemaStagingError,
+	quotedInText,
 } from '../expression-canonicalizer.js';
 import { groupsAreOff } from '../expression-groups.js';
 import { isEngineCanonicalIndex } from '../expression-provenance.js';
@@ -33,7 +36,10 @@ import type {
 	IntrospectionOptions,
 	SchemaScopeOptions,
 } from '../introspection.js';
-import { pgLiveForeignKeyFacts } from '../introspection.js';
+import {
+	informationSchemaModelOf,
+	pgLiveForeignKeyFacts,
+} from '../introspection.js';
 import { createPgAdapter, type PgAdapter } from '../pgsql-adapter.js';
 import {
 	observedPgIndexes,
@@ -47,13 +53,18 @@ import {
 	PgPhysicalModelInputError,
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
-import { observedPgConstraints } from '../physical-model/observed-constraints.js';
+import {
+	observedPgConstraints,
+	observedPgKeyOptions,
+} from '../physical-model/observed-constraints.js';
+import { assertModelTarget } from '../schema-binding.js';
 import {
 	declaredSequenceNamesFromInventory,
 	LegacySequenceNameError,
 } from '../sequence-name.js';
 import { pgLedgerEventTable } from '../transition/chain-reader.js';
 import { escapeDiagnosticText } from '../validate.js';
+import { pgIndexHasDefinitionInRolledBackScope } from './index-definition-proof.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import {
 	annotatePartialIndexNameConflicts,
@@ -62,6 +73,8 @@ import {
 	compareSchemata,
 	type EnumColumnTransition,
 	ExpressionCanonicalizationUnavailableError,
+	indexComparisonKey,
+	indexReplacementKey,
 	managedSchemaDiff,
 	misplacedExtensionDetails,
 	needsDataMigration,
@@ -136,6 +149,12 @@ export interface ComparePgDeclaredAdoptionSchemaInput {
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 	/** Shares one catalogue read with the other comparisons given this object. */
 	readonly catalogRead?: PgAdoptionCatalogRead;
+	/**
+	 * Compare with what information_schema shows the role: without the columns it holds
+	 * no privilege on, and with the key members key_column_usage gives of a key whose
+	 * constraint table_constraints shows.
+	 */
+	readonly informationSchemaView?: true;
 }
 
 /**
@@ -559,9 +578,19 @@ async function compareDeclaredAdoptionSchema(
 		options?: IntrospectionOptions,
 	): Promise<IntrospectedModelIR> => {
 		const shared = input.catalogRead;
-		if (shared === undefined) return adapter.introspect(options);
-		shared.introspected ??= adapter.introspect(options);
-		return shared.introspected;
+		let read: Promise<IntrospectedModelIR>;
+		if (shared === undefined)
+			read = adapter.introspect({ ...options, allColumns: true });
+		else {
+			shared.introspected ??= adapter.introspect({
+				...options,
+				allColumns: true,
+			});
+			read = shared.introspected;
+		}
+		return input.informationSchemaView === true
+			? read.then(informationSchemaModelOf)
+			: read;
 	};
 	const declarationScopedAdapter = new Proxy(adapter, {
 		get(target, property, receiver) {
@@ -671,14 +700,14 @@ export class NonConvergentSchemaDiffError extends Error {
 		public readonly desiredExpressionHash: string,
 		public readonly databaseExpressionHash: string,
 	) {
-		const surfaceKind =
-			surface.kind === 'column_default' ? 'column default' : 'CHECK constraint';
-		const identityField =
-			surface.kind === 'column_default' ? 'column' : 'constraint';
+		const named =
+			surface.kind === 'column_default'
+				? namedOnTable('the default of column', surface.column, surface.table)
+				: namedOnTable('CHECK constraint', surface.constraint, surface.table);
 		super(
-			`Non-convergent ${surfaceKind} diff: the same expression drift was reported after applying the previous diff. ` +
+			`Non-convergent diff for ${named}: the same expression drift was reported after applying the previous diff. ` +
 				`Desired expression SHA-256: ${desiredExpressionHash}. ` +
-				`Database expression SHA-256: ${databaseExpressionHash}. Inspect the table and ${identityField} fields for the identity.`,
+				`Database expression SHA-256: ${databaseExpressionHash}.`,
 		);
 		this.name = 'NonConvergentSchemaDiffError';
 	}
@@ -690,6 +719,15 @@ export interface AddedEnumValue {
 	readonly value: string;
 }
 
+function namedEnumValues(values: readonly AddedEnumValue[]): string {
+	return values
+		.map(
+			({ enumName, value }) =>
+				`${quotedInText(value)} of enum ${quotedInText(enumName)}`,
+		)
+		.join(', ');
+}
+
 export class CheckConstraintNewEnumValueError extends Error {
 	constructor(
 		public readonly table: string,
@@ -697,13 +735,12 @@ export class CheckConstraintNewEnumValueError extends Error {
 		public readonly addedEnumValues: readonly AddedEnumValue[],
 	) {
 		super(
-			'PostgreSQL could not canonicalise one CHECK constraint, ' +
-				`and this migration also adds ${addedEnumValues.length} enum value(s). PostgreSQL ` +
+			`PostgreSQL could not canonicalise ${namedOnTable('CHECK constraint', constraint, table)}, ` +
+				`and this migration also adds enum values: ${namedEnumValues(addedEnumValues)}. PostgreSQL ` +
 				'cannot use an enum value in the transaction that adds it, and dbsp applies ' +
 				'each migration in one transaction, so this schema change cannot be proven ' +
 				'applicable. Apply the enum change on its own first, then apply the ' +
-				'dependent schema change. Inspect addedEnumValues for candidate labels.' +
-				' Inspect the table and constraint fields for the affected CHECK.',
+				'dependent schema change.',
 		);
 		this.name = 'CheckConstraintNewEnumValueError';
 	}
@@ -714,14 +751,26 @@ export class PartialIndexPredicateNewEnumValueError extends Error {
 	constructor(public readonly addedEnumValues: readonly AddedEnumValue[]) {
 		super(
 			'PostgreSQL could not canonicalise at least one partial-index predicate, ' +
-				`and this migration also adds ${addedEnumValues.length} enum value(s). PostgreSQL ` +
+				`and this migration also adds enum values: ${namedEnumValues(addedEnumValues)}. PostgreSQL ` +
 				'cannot use an enum value in the transaction that adds it, and dbsp applies ' +
 				'each migration in one transaction, so this schema change cannot be proven ' +
 				'applicable. Apply the enum change on its own first, then apply the ' +
-				'dependent index migration. Inspect addedEnumValues for candidate labels.',
+				'dependent index migration.',
 		);
 		this.name = 'PartialIndexPredicateNewEnumValueError';
 	}
+}
+
+function namedPredicate(predicate: {
+	readonly side: 'desired' | 'database';
+	readonly table: string;
+	readonly index: string;
+}): string {
+	return namedOnTable(
+		`the ${predicate.side === 'desired' ? 'declared' : 'live'} predicate of index`,
+		predicate.index,
+		predicate.table,
+	);
 }
 
 /** #454: Predicate canonicalization is not implemented for indexes with expression keys. */
@@ -734,7 +783,8 @@ export class ExpressionKeyedIndexPredicateCanonicalizationUnsupportedError exten
 		}[],
 	) {
 		super(
-			'Partial-index predicates on indexes with expression keys cannot be canonicalized. Use a column-keyed partial index instead.',
+			'Partial-index predicates on indexes with expression keys cannot be canonicalized: ' +
+				`${predicates.map(namedPredicate).join(', ')}. Use a column-keyed partial index instead.`,
 		);
 		this.name = 'ExpressionKeyedIndexPredicateCanonicalizationUnsupportedError';
 	}
@@ -761,12 +811,6 @@ export class RawIndexPredicateFallbackError extends Error {
 	}
 }
 
-function errorMessage(error: unknown): string {
-	return escapeDiagnosticText(
-		error instanceof Error ? error.message : String(error),
-	);
-}
-
 export class IndexPredicateCanonicalizationError extends Error {
 	constructor(
 		public readonly rejectedPredicates: readonly {
@@ -781,13 +825,23 @@ export class IndexPredicateCanonicalizationError extends Error {
 		 */
 		public readonly addedEnumValues: readonly AddedEnumValue[] = [],
 	) {
+		// The predicate of a live index is not read once a declared one is refused.
+		const refused = rejectedPredicates.filter(({ side }) => side === 'desired');
 		super(
-			`PostgreSQL rejected ${rejectedPredicates.length} partial-index predicate(s); ` +
+			`PostgreSQL rejected ${refused.length} partial-index predicate(s); ` +
 				'no migration was emitted. If the predicate uses a function from an extension added by this migration, add that extension in a separate migration before the predicate. ' +
-				'Inspect rejectedPredicates for identities and causes.' +
+				`Rejected: ${refused
+					.map(
+						(rejected) =>
+							namedPredicate(rejected) +
+							(rejected.reason === undefined
+								? ''
+								: ` (${errorMessage(rejected.reason)})`),
+					)
+					.join(', ')}.` +
 				(addedEnumValues.length === 0
 					? ''
-					: ' Inspect addedEnumValues for same-migration enum candidate labels.'),
+					: ` This migration also adds enum values: ${namedEnumValues(addedEnumValues)}.`),
 		);
 		this.name = 'IndexPredicateCanonicalizationError';
 	}
@@ -859,6 +913,7 @@ async function compareLiveSchema(
 ): Promise<SchemaDiff> {
 	if (typeof options?.schema !== 'string' || options.schema.length === 0)
 		throw new PgPhysicalModelInputError('schema');
+	assertModelTarget(desired, options.schema);
 	const physicalDesired =
 		options?.physicalIndexModel ??
 		(options?.dbCasing === undefined
@@ -1005,6 +1060,14 @@ async function compareLiveSchema(
 			);
 		}
 	}
+	const provenIndexNames = useCanonicalizer
+		? await proveRespelledIndexes(
+				adapter,
+				desiredForCompare,
+				dbModelForCompare,
+				options.schema,
+			)
+		: undefined;
 	let diff: SchemaDiff;
 	try {
 		// A live comparison: every live foreign key it examines needs its catalogue facts.
@@ -1021,6 +1084,8 @@ async function compareLiveSchema(
 				observedPgConstraints(rawDatabaseModel)?.unique ?? [],
 			desiredUniqueConstraints:
 				observedPgConstraints(desiredModel)?.unique ?? [],
+			liveKeyOptions: observedPgKeyOptions(rawDatabaseModel),
+			desiredKeyOptions: observedPgKeyOptions(desiredModel),
 			...(options?.skipExistingFkIndexCreates === undefined
 				? {}
 				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),
@@ -1041,6 +1106,7 @@ async function compareLiveSchema(
 						retiredLookupAuthorship: indexHistory.authored,
 					}),
 			...(managedIndexNames === undefined ? {} : { managedIndexNames }),
+			...(provenIndexNames === undefined ? {} : { provenIndexNames }),
 			...(physicalDesired === undefined
 				? {}
 				: { physicalIndexModel: physicalDesired }),
@@ -1254,6 +1320,84 @@ function assertStrictIndexPredicateCanonicalization(
 			),
 		);
 	}
+}
+
+/**
+ * Address keys of the live indexes that have the definition of the declared
+ * index of the same name, though the two are written differently: PostgreSQL
+ * stores an expression with its casts and its own spacing, and leaves out a
+ * default operator class. PostgreSQL builds the declared index on a temporary
+ * copy of the table and the two definitions are compared. An index it cannot
+ * build there, or that differs, is left to the comparison.
+ */
+async function proveRespelledIndexes(
+	adapter: PgAdapter,
+	desired: ModelIR,
+	database: ModelIR,
+	schema: string,
+): Promise<ReadonlySet<string>> {
+	const candidates = [...desired.tables].flatMap(([table, declared]) => {
+		const live = new Map(
+			database.tables.get(table)?.indexes.map((index) => [index.name, index]),
+		);
+		return declared.indexes.flatMap((expected) => {
+			if (
+				!expected.expressions?.length &&
+				Object.keys(expected.opclass ?? {}).length === 0
+			)
+				return [];
+			const name = indexReplacementKey(table, expected);
+			const found = live.get(name);
+			return found === undefined ||
+				indexComparisonKey(found) === indexComparisonKey(expected)
+				? []
+				: [{ table, name, expected }];
+		});
+	});
+	const proven = new Set<string>();
+	if (candidates.length === 0) return proven;
+	await adapter.withScratchScope(async (scratch) => {
+		// Neither a read-only transaction nor a standby accepts a temporary table.
+		const [session] = await scratch.executeRaw<{ temporary: boolean }>(
+			"SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AND pg_catalog.current_setting('transaction_read_only') = 'off' AS temporary",
+		);
+		if (session?.temporary !== true) return;
+		for (const { table, name, expected } of candidates)
+			try {
+				const same = await scratch.withScratchScope(async (scope) => {
+					const refused: unknown[] = [];
+					const answer = await pgIndexHasDefinitionInRolledBackScope(
+						{
+							query: async (sql, parameters) => {
+								try {
+									return {
+										rows: await scope.executeRaw<Record<string, unknown>>(
+											sql,
+											parameters,
+										),
+									};
+								} catch (error) {
+									refused.push(error);
+									throw error;
+								}
+							},
+						},
+						{ schema, table, name, expected },
+					);
+					// A scope that PostgreSQL left failed ends with the error that did it.
+					if (refused.length > 0) throw refused[0];
+					return answer;
+				});
+				if (same) proven.add(pgIndexAddressKey(table, name));
+			} catch (error) {
+				// PostgreSQL refused the definition or the copy of the table: nothing
+				// is proven. Any other failure says nothing about the index.
+				const code = (error as { readonly code?: unknown } | null)?.code;
+				if (typeof code !== 'string' || !/^(?:0A|22|42)/.test(code))
+					throw error;
+			}
+	});
+	return proven;
 }
 
 async function canonicalizeLiveExpressions(
@@ -1719,6 +1863,7 @@ function hasEmittedPredicateBearingCreateIndex(
 				change.kind !== 'alter_foreign_key' &&
 				change.kind !== 'add_foreign_key' &&
 				!needsDataMigration(change) &&
+				change.kind !== 'policy_roles_undeclared' &&
 				change.meta?.protectedIndexRemoval !== true &&
 				change.meta?.unsafePartitionIndexCreation !== true &&
 				change.meta?.lookupDependentColumnRemoval === undefined &&
@@ -1762,7 +1907,7 @@ function formatEnumName(enumDef: EnumIR): string {
 function toIntrospectionOptions(
 	options: ComparePgDatabaseSchemaOptions,
 ): IntrospectionOptions {
-	return { schema: options.schema };
+	return { schema: options.schema, allColumns: true };
 }
 
 function supportsDDLCheckConstraints(

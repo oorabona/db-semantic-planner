@@ -1665,15 +1665,12 @@ export interface QueryBuilder<
 	/**
 	 * Execute the query and stream results row by row.
 	 *
-	 * Requires PostgreSQL with pg-cursor installed.
+	 * Requires an adapter and connection that support streaming.
 	 * Breaking out of the loop early releases the connection.
 	 *
-	 * Requires `db` to be configured in createOrm() options.
-	 *
-	 * @param options - Stream options (chunkSize, onStart callback)
+	 * @param options - Stream options, validated by the adapter
 	 * @returns AsyncIterableIterator for row-by-row iteration
-	 * @throws {ExecutionError} If db is not configured
-	 * @throws {MissingDependencyError} If pg-cursor not installed
+	 * @throws {ExecutionError} If the adapter declares that no connection is available
 	 * @throws {UnsupportedOperationError} If streaming not supported by dialect
 	 *
 	 * @example

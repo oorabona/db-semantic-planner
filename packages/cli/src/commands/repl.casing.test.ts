@@ -105,4 +105,14 @@ describe('repl command casing wiring', () => {
 			expect.objectContaining({ dbCasing: 'snake_case' }),
 		);
 	});
+
+	it('passes --exec to the interactive REPL path', async () => {
+		await replCommand.parseAsync(['--schema', 'dbsp.schema.ts', '--exec'], {
+			from: 'user',
+		});
+
+		expect(mockStartRepl).toHaveBeenCalledWith(
+			expect.objectContaining({ initialExecMode: true }),
+		);
+	});
 });

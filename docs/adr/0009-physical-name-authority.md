@@ -53,9 +53,10 @@ sequence names are whatever PostgreSQL holds, and PostgreSQL already keeps them 
 The model checks every claim in its PostgreSQL namespace when it is built: `pg_class` and `pg_type` (row types and
 implicit array types included) per effective schema, and columns, constraints and policies per table. A collision
 refuses the model with `PgPhysicalNameCollisionError`, naming the namespace, the physical name and both logical origins,
-unless one of the names is the predicted name of a primary key or of a column `UNIQUE`.
+unless one of the names is the predicted name of a primary key or of a column `UNIQUE`. The name that a schema declares
+for a primary key is not a prediction.
 
-The name of a primary key or of an unnamed column `UNIQUE` is a prediction, not a fact about an existing database: the
+The name of an unnamed primary key or of an unnamed column `UNIQUE` is a prediction, not a fact about an existing database: the
 real one can differ, and another object can have the predicted name (#1881). A collision with such a name is kept with the
 model, and refused by what creates the constraint: DDL generation, and a comparison that creates its table, adds the
 primary key or makes the column unique. An added `UNIQUE` column is not refused: PostgreSQL chooses a name that is free at

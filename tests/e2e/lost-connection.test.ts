@@ -118,6 +118,9 @@ describe('a connection lost while dbsp holds it', () => {
 		['transaction, stream', [lostKilled, killed]],
 		['transaction, stream, early break', [lostKilled, killed]],
 		['transaction, running fetch', [killed]],
+		['transaction, stream with a limit', [lostKilled, killed]],
+		['transaction, stream with a limit, early break', [lostKilled, killed]],
+		['transaction, running fetch with a limit', [killed]],
 		['pinned, introspection', [killed]],
 		[
 			'advisory lock',
@@ -188,7 +191,7 @@ describe('a connection lost while dbsp holds it', () => {
 		['REPL at the prompt', null],
 		[
 			'REPL transaction, next statement',
-			'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command',
+			'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command. The transaction is lost: no statement runs before .rollback.',
 		],
 	])(
 		'goes on: %s',

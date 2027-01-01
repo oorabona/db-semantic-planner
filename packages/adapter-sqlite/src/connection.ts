@@ -1,0 +1,761 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type { TransactionBeginOptions, TransactionOptions } from '@dbsp/types';
+import { registerSqliteReadFunctions } from './dialect.js';
+import { directSqlitePort, type SqlitePort } from './driver.js';
+import {
+	readDriverError,
+	SqliteConnectionCleanupError,
+} from './driver-errors.js';
+import { endedTransactionMessage, SqliteNative } from './native.js';
+import type { SqliteStreamRequest } from './native-stream.js';
+import {
+	decodeSqliteRows,
+	type SqliteReadProjection,
+	sqliteResultColumnNames,
+} from './read.js';
+import { SqliteMigrateRefusalError } from './schema/migration-types.js';
+import {
+	forgetSqliteWriteSavepoints,
+	type SqliteStatement,
+	type SqliteStatementResult,
+} from './statement.js';
+
+class Queue {
+	private tail = Promise.resolve();
+	pending = 0;
+
+	add<T>(work: () => T | Promise<T>): Promise<T> {
+		this.pending += 1;
+		const result = this.tail.then(work);
+		const finish = () => {
+			this.pending -= 1;
+		};
+		this.tail = result.then(finish, finish);
+		return result;
+	}
+
+	drain(): Promise<void> {
+		return this.tail;
+	}
+}
+
+interface TransactionRoot {
+	readonly readOnly: boolean;
+	failure?: Error;
+	nextSavepoint: number;
+}
+
+export interface SqliteStreamLifetime {
+	readonly stopped: boolean;
+	readonly finished: Promise<void>;
+	admit(): void;
+	ready(): void;
+	stop(reason: Error): void;
+}
+
+export class SqliteScope {
+	readonly queue = new Queue();
+	open = true;
+
+	constructor(
+		readonly root: TransactionRoot,
+		readonly parent?: SqliteScope,
+	) {}
+
+	hasOpenScope(): boolean {
+		for (
+			let scope: SqliteScope | undefined = this;
+			scope;
+			scope = scope.parent
+		) {
+			if (scope.open) return true;
+		}
+		return false;
+	}
+}
+
+export class SqliteMigrationCommitted extends AggregateError {}
+
+const connections = new WeakMap<
+	DatabaseSync,
+	{ readonly connection: SqliteConnection; readonly encoding: StatementSync }
+>();
+const rawTransactionEnded =
+	'Transaction control through raw SQL inside a scope dbsp is managing is unsupported. ' +
+	'The raw statement ended this SQLite transaction, and the data is already whatever your statement made it. ' +
+	'Use transaction() to manage the ORM transaction and its savepoints.';
+const rawRootTransaction =
+	'SQLite rolled back the transaction opened by raw SQL. Use transaction() to manage SQLite transactions.';
+const activeScopes = new AsyncLocalStorage<
+	ReadonlyMap<SqliteConnection, SqliteScope>
+>();
+
+function transactionSettings(
+	options: TransactionOptions | undefined,
+	nested: boolean,
+) {
+	const readOnly = options?.readOnly === true;
+	for (const [name, value] of Object.entries(options ?? {})) {
+		if (value === undefined || name === 'isolationLevel') continue;
+		if (!nested && name === 'readOnly' && typeof value === 'boolean') continue;
+		if (!nested && !readOnly && name === 'lockTimeoutMs') continue;
+		throw new Error(
+			`SQLite cannot use transaction option "${name}" in this transaction.`,
+		);
+	}
+	const lockTimeoutMs =
+		options?.lockTimeoutMs === undefined ? 0 : options.lockTimeoutMs;
+	if (
+		!Number.isInteger(lockTimeoutMs) ||
+		lockTimeoutMs < 0 ||
+		lockTimeoutMs > 2147483647
+	) {
+		throw new RangeError(
+			'SQLite lockTimeoutMs must be a nonnegative 32-bit integer.',
+		);
+	}
+	return { readOnly, lockTimeoutMs };
+}
+
+export function borrowSqliteConnection(
+	database: DatabaseSync,
+): SqliteConnection {
+	const cached = connections.get(database);
+	if (cached) {
+		try {
+			// The native handle finalizes its statements when the caller closes it.
+			void cached.encoding.sourceSQL;
+			cached.connection.assertLendable();
+			return cached.connection;
+		} catch (error) {
+			if (
+				!(error instanceof Error) ||
+				!('code' in error) ||
+				error.code !== 'ERR_INVALID_STATE' ||
+				error.message !== 'statement has been finalized'
+			)
+				throw error;
+			cached.connection.retireBorrow();
+			connections.delete(database);
+			forgetSqliteWriteSavepoints(database);
+		}
+	}
+	const encoding = database.prepare('PRAGMA encoding');
+	if (Array.isArray(encoding.get())) {
+		throw new Error(
+			'Use returnArrays: false before lending this SQLite connection.',
+		);
+	}
+	const native = new SqliteNative(database, false);
+	const connection = new SqliteConnection(directSqlitePort(native), native);
+	connection.assertLendable();
+	registerSqliteReadFunctions(database);
+	connections.set(database, { connection, encoding });
+	return connection;
+}
+
+export class SqliteConnection {
+	private readonly queue = new Queue();
+	private readonly streams = new Map<
+		SqliteStreamLifetime,
+		SqliteScope | undefined
+	>();
+	private streaming = false;
+	private unusable?: Error;
+	private rebuilding = false;
+	private closing?: Promise<void>;
+
+	constructor(
+		readonly port: SqlitePort,
+		private readonly borrowed?: SqliteNative,
+	) {}
+
+	assertUsable(): void {
+		if (this.port.failure) throw this.port.failure;
+		if (this.unusable) throw this.unusable;
+	}
+
+	assertLendable(): void {
+		this.assertUsable();
+		if (
+			this.borrowed &&
+			!this.rebuilding &&
+			this.borrowed.getFlag('foreign_keys') !== 1
+		)
+			throw new Error(
+				'Run PRAGMA foreign_keys = ON before lending this SQLite connection.',
+			);
+	}
+
+	retireBorrow(): void {
+		this.unusable ??= new Error(
+			'This borrowed SQLite connection was closed. Use the adapter for the reopened database.',
+		);
+	}
+
+	assertReadStreamScope(scope: SqliteScope | undefined): void {
+		this.assertUsable();
+		if (scope) {
+			if (!scope.open)
+				throw (
+					scope.root.failure ?? new Error('This SQLite transaction has ended.')
+				);
+			if (activeScopes.getStore()?.get(this) !== scope)
+				throw new Error('Use the current SQLite transaction callback’s tx.');
+		}
+	}
+
+	private admission(scope: SqliteScope | undefined): Queue {
+		this.assertReadStreamScope(scope);
+		if (!scope) {
+			this.checkRootWaiting();
+			if (this.closing)
+				throw new Error('This SQLite adapter is closing or closed.');
+		}
+		if (this.streaming)
+			throw new Error(
+				'Finish or close the active SQLite stream before using this connection.',
+			);
+		return scope?.queue ?? this.queue;
+	}
+
+	private checkRootWaiting(): void {
+		const context = activeScopes.getStore();
+		if (context?.get(this)?.hasOpenScope())
+			throw new Error(
+				'Use the SQLite transaction callback’s tx for this connection.',
+			);
+		if (
+			this.queue.pending &&
+			context &&
+			[...context.values()].some((item) => item.hasOpenScope())
+		) {
+			throw new Error(
+				'Finish the current SQLite transaction before waiting for another connection.',
+			);
+		}
+	}
+
+	close(): Promise<void> {
+		try {
+			this.checkRootWaiting();
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		if (!this.closing) {
+			for (const stream of this.streams.keys())
+				stream.stop(new Error('This SQLite adapter is closing or closed.'));
+			this.closing = this.port.close(this.queue.drain());
+		}
+		return this.closing;
+	}
+
+	private ended(root: TransactionRoot): never {
+		root.failure ??= new Error(endedTransactionMessage);
+		throw root.failure;
+	}
+
+	private async checkTransaction(root: TransactionRoot): Promise<void> {
+		if (root.failure) throw root.failure;
+		if (!(await this.port.call('isTransaction'))) this.ended(root);
+	}
+
+	private schedule<T>(
+		scope: SqliteScope | undefined,
+		work: () => T | Promise<T>,
+	): Promise<T> {
+		const queue = this.admission(scope);
+		return this.port.hold(
+			queue.add(() => {
+				this.assertUsable();
+				return work();
+			}),
+		);
+	}
+
+	async execute<T>(
+		scope: SqliteScope | undefined,
+		statement: () => T | Promise<T>,
+	): Promise<T> {
+		return this.schedule(scope, async () => {
+			if (scope) await this.checkTransaction(scope.root);
+			else await this.port.call('checkRoot');
+			return statement();
+		});
+	}
+
+	async runReadStream(
+		scope: SqliteScope | undefined,
+		request: SqliteStreamRequest,
+		options: TransactionBeginOptions | undefined,
+		lockTable: string | undefined,
+		lifetime: SqliteStreamLifetime,
+	): Promise<void> {
+		const settings = transactionSettings(options, scope !== undefined);
+		const queue = this.admission(scope);
+		this.streams.set(lifetime, scope);
+		const run = async (active: SqliteScope | undefined) => {
+			if (lifetime.stopped) return lifetime.finished;
+			const root = active?.root;
+			try {
+				if (root) await this.checkTransaction(root);
+				if (lockTable !== undefined && root) {
+					if (root.readOnly)
+						throw new Error(
+							'Use a writable SQLite transaction for forUpdate().',
+						);
+					await this.port.call('checkLockTable', lockTable);
+				}
+				if (lifetime.stopped) return lifetime.finished;
+				await this.port.call('openReadStream', root !== undefined, request);
+			} catch (error) {
+				if (error instanceof SqliteConnectionCleanupError) {
+					const unusable = this.markUnusable(error.errors);
+					if (root) root.failure = unusable;
+					throw unusable;
+				}
+				if (lifetime.stopped && !this.unusable && !this.port.failure)
+					return lifetime.finished;
+				throw error;
+			}
+			lifetime.ready();
+			// The held promise belongs to this queue entry, so idle worker exit releases it.
+			const failure = await this.port.hold(lifetime.finished).then(
+				() => undefined,
+				(error: unknown) => ({ error }),
+			);
+			if (this.port.failure) throw this.port.failure;
+			try {
+				await this.port.call('closeReadStream');
+			} catch (cleanup) {
+				if (this.port.failure) throw this.port.failure;
+				const unusable = this.markUnusable(
+					failure ? [failure.error, cleanup] : [cleanup],
+				);
+				if (root) root.failure = unusable;
+				throw unusable;
+			}
+			if (failure) throw failure.error;
+		};
+		try {
+			await this.port.hold(
+				queue.add(async () => {
+					if (lifetime.stopped) return;
+					this.assertUsable();
+					lifetime.admit();
+					this.streaming = true;
+					let transactionStarted = false;
+					try {
+						if (scope || (options === undefined && lockTable === undefined))
+							await run(scope);
+						else
+							await this.rootTransaction(
+								settings,
+								(active) => {
+									transactionStarted = true;
+									return run(active);
+								},
+								lockTable !== undefined,
+								() => {
+									if (lifetime.stopped)
+										throw new Error(
+											'SQLite stream closed before acquiring a transaction.',
+										);
+								},
+							);
+					} catch (error) {
+						if (
+							transactionStarted ||
+							!lifetime.stopped ||
+							this.unusable ||
+							this.port.failure
+						)
+							throw error;
+					} finally {
+						this.streaming = false;
+					}
+				}),
+			);
+		} finally {
+			this.streams.delete(lifetime);
+		}
+	}
+
+	async runStatement<T>(
+		scope: SqliteScope | undefined,
+		request: SqliteStatement,
+		options?: {
+			readonly atomicWrite?: true;
+			readonly bindingColumns?: readonly string[];
+			readonly captureEmptyResultColumns?: true;
+			readonly lockTable?: string;
+			readonly projection?: SqliteReadProjection;
+		},
+	): Promise<SqliteStatementResult<T>> {
+		const lockTable = options?.lockTable;
+		const statement = async (root: TransactionRoot | undefined) => {
+			if (root?.failure) throw root.failure;
+			if (lockTable !== undefined && root) {
+				await this.checkTransaction(root);
+				if (root.readOnly)
+					throw new Error('Use a writable SQLite transaction for forUpdate().');
+				await this.port.call('checkLockTable', lockTable);
+			}
+			const outcome = await this.port.call(
+				'statement',
+				root !== undefined,
+				request,
+			);
+			if ('kind' in outcome) {
+				if (root) this.ended(root);
+				throw new Error(endedTransactionMessage);
+			}
+			const failure = 'failure' in outcome ? outcome.failure : undefined;
+			const cause =
+				failure &&
+				('wire' in failure ? readDriverError(failure.wire) : failure.local);
+			if (cause instanceof SqliteConnectionCleanupError) {
+				const unusable = this.markUnusable(cause.errors);
+				if (root) root.failure = unusable;
+				throw unusable;
+			}
+			if (request.kind === 'raw') {
+				if (root && !outcome.inTransaction) {
+					root.failure = new Error(rawTransactionEnded, failure && { cause });
+					throw root.failure;
+				}
+				if (!root && outcome.inTransaction) {
+					try {
+						await this.port.call('execInTransaction', 'ROLLBACK');
+					} catch (cleanup) {
+						if (this.port.failure) throw this.port.failure;
+						throw this.markUnusable(failure ? [cause, cleanup] : [cleanup]);
+					}
+					throw new Error(rawRootTransaction, failure && { cause });
+				}
+			}
+			if (root && !outcome.inTransaction) {
+				root.failure ??= new Error(
+					endedTransactionMessage,
+					failure && { cause },
+				);
+				if (!failure) throw root.failure;
+			}
+			if ('failure' in outcome) throw cause;
+			const { result } = outcome;
+			if (result.kind === 'count') return { rows: [], rowCount: result.count };
+			if (result.kind === 'rows') {
+				const rows = this.borrowed
+					? result.rows
+					: result.rows.map((row) => Object.assign(Object.create(null), row));
+				return { rows: rows as T[], rowCount: rows.length };
+			}
+			if (result.kind === 'described-raw') {
+				const { columns, rows: columnValues } = result;
+				return {
+					rows: columnValues.map((row) =>
+						Object.fromEntries(
+							columns.map((name, index) => [name, row[index]]),
+						),
+					) as T[],
+					rowCount: columnValues.length,
+					columns,
+					columnValues,
+				};
+			}
+			if (
+				(request.kind !== 'compiled' && request.kind !== 'mixed-insert') ||
+				!options?.projection
+			)
+				throw new Error('SQLite returned rows without a projection.');
+			const rows = decodeSqliteRows<T>(
+				result.data,
+				options.projection,
+				options.bindingColumns,
+			);
+			return {
+				rows,
+				rowCount: rows.length,
+				...(options.captureEmptyResultColumns &&
+					rows.length === 0 && {
+						columns: sqliteResultColumnNames(
+							result.data.columns,
+							options.projection,
+						),
+					}),
+			};
+		};
+		if (options?.atomicWrite)
+			return this.transaction(scope, undefined, (current) =>
+				statement(current.root),
+			);
+		if (scope || lockTable === undefined)
+			return this.schedule(scope, () => statement(scope?.root));
+		return this.schedule(undefined, () =>
+			this.rootTransaction(
+				{ readOnly: false, lockTimeoutMs: 0 },
+				(current) => statement(current.root),
+				true,
+			),
+		);
+	}
+
+	async transaction<T>(
+		parent: SqliteScope | undefined,
+		options: TransactionOptions | undefined,
+		callback: (scope: SqliteScope) => Promise<T>,
+	): Promise<T> {
+		const settings = transactionSettings(options, parent !== undefined);
+		return this.schedule(parent, () =>
+			parent
+				? this.savepoint(parent, callback)
+				: this.rootTransaction(settings, callback),
+		);
+	}
+
+	async migrationWriter<T>(
+		lockTimeoutMs: number,
+		callback: (
+			scope: SqliteScope,
+			rebuild: boolean,
+		) => Promise<{ result: T } | { switchMode: true }>,
+	): Promise<T> {
+		// The callback and each native call already fail with the worker.
+		// Let finalization report a commit that SQLite acknowledged before a later failure.
+		return this.admission(undefined).add(async () => {
+			this.assertUsable();
+			const deadline = performance.now() + lockTimeoutMs;
+			const switchMode = Symbol();
+			let rebuild = false;
+			for (let attempt = 0; ; attempt++) {
+				const wait =
+					attempt === 0
+						? lockTimeoutMs
+						: Math.max(0, Math.floor(deadline - performance.now()));
+				const run = async (scope: SqliteScope) => {
+					const outcome = await callback(scope, rebuild);
+					if ('switchMode' in outcome) throw switchMode;
+					return outcome.result;
+				};
+				try {
+					return await (rebuild
+						? this.rebuildWriter(wait, run)
+						: this.rootTransaction(
+								{ readOnly: false, lockTimeoutMs: wait },
+								run,
+							));
+				} catch (error) {
+					if (error !== switchMode) throw error;
+				}
+				if (attempt >= 2 && performance.now() >= deadline)
+					throw new Error(
+						`SQLite migration could not select a stable writer mode within lockTimeoutMs (${lockTimeoutMs}).`,
+					);
+				rebuild = !rebuild;
+			}
+		});
+	}
+
+	private async rebuildWriter<T>(
+		lockTimeoutMs: number,
+		callback: (scope: SqliteScope) => Promise<T>,
+	): Promise<T> {
+		await this.port.call('checkRoot');
+		this.assertLendable();
+		const previous = {
+			foreign_keys: await this.port.call('getFlag', 'foreign_keys'),
+			legacy_alter_table: await this.port.call('getFlag', 'legacy_alter_table'),
+			recursive_triggers: await this.port.call('getFlag', 'recursive_triggers'),
+		} as const;
+		if (previous.foreign_keys !== 1)
+			throw new SqliteMigrateRefusalError(
+				'unsafe-connection',
+				'Run SQLite migrations with foreign keys enabled.',
+			);
+		this.rebuilding = true;
+		let outcome: { result: T } | { error: unknown };
+		try {
+			await this.port.call('setFlag', 'foreign_keys', 0);
+			await this.port.call('setFlag', 'legacy_alter_table', 1);
+			outcome = {
+				result: await this.rootTransaction(
+					{ readOnly: false, lockTimeoutMs },
+					callback,
+				),
+			};
+		} catch (error) {
+			outcome = { error };
+		}
+		const failures: unknown[] = [];
+		for (const pragma of Object.keys(previous) as (keyof typeof previous)[]) {
+			if (this.port.failure) break;
+			try {
+				await this.port.call('setFlag', pragma, previous[pragma]);
+			} catch (error) {
+				failures.push(error);
+			}
+		}
+		this.rebuilding = false;
+		if (this.port.failure) {
+			if ('error' in outcome) throw this.port.failure;
+			if (!failures.includes(this.port.failure))
+				failures.push(this.port.failure);
+		}
+		if (failures.length > 0) {
+			if ('error' in outcome)
+				throw this.markUnusable([outcome.error, ...failures]);
+			this.markUnusable(failures);
+			throw new SqliteMigrationCommitted(
+				failures,
+				`SQLite migration committed and connection settings could not be restored. ${this.recoveryAdvice()}`,
+			);
+		}
+		if ('error' in outcome) throw outcome.error;
+		return outcome.result;
+	}
+
+	private async runScope<T>(
+		root: TransactionRoot,
+		callback: (scope: SqliteScope) => Promise<T>,
+		parent?: SqliteScope,
+	): Promise<T> {
+		const scope = new SqliteScope(root, parent);
+		const context = new Map(activeScopes.getStore());
+		context.set(this, scope);
+		let value: T;
+		let pending: boolean;
+		try {
+			value = await this.port.hold(
+				activeScopes.run(context, () => callback(scope)),
+			);
+			pending = scope.queue.pending > 0;
+		} finally {
+			scope.open = false;
+			for (const [stream, admittedScope] of this.streams)
+				if (admittedScope === scope)
+					stream.stop(new Error('This SQLite transaction has ended.'));
+			await scope.queue.drain();
+		}
+		if (pending) {
+			if (root.failure) throw root.failure;
+			throw new Error(
+				'Await SQLite transaction work before returning from its callback.',
+			);
+		}
+		return value;
+	}
+
+	private markUnusable(errors: unknown[]): AggregateError {
+		const failure = new AggregateError(
+			errors,
+			`SQLite transaction cleanup failed. ${this.recoveryAdvice()}`,
+		);
+		this.unusable = failure;
+		return failure;
+	}
+
+	private recoveryAdvice(): string {
+		return this.borrowed
+			? 'Close this connection and create a new DatabaseSync and adapter.'
+			: 'Close this adapter and create a new one.';
+	}
+
+	private async rootTransaction<T>(
+		settings: { readOnly: boolean; lockTimeoutMs: number },
+		callback: (scope: SqliteScope) => Promise<T>,
+		requiresWritableHandle = false,
+		beforeBegin?: () => void,
+	): Promise<T> {
+		this.assertUsable();
+		await this.port.call('checkRoot');
+		if (
+			requiresWritableHandle &&
+			(await this.port.call('getFlag', 'query_only')) === 1
+		)
+			throw new Error('Use a writable SQLite connection for forUpdate().');
+		const cleanupFailures: unknown[] = [];
+		let outcome: { result: T } | { error: unknown };
+		let queryOnly: 0 | 1 | undefined;
+		try {
+			beforeBegin?.();
+			if (settings.readOnly) {
+				queryOnly = await this.port.call('getFlag', 'query_only');
+				beforeBegin?.();
+				await this.port.call('exec', 'PRAGMA query_only = ON');
+				await this.port.call('exec', 'BEGIN');
+			} else {
+				await this.port.call('beginWriter', settings.lockTimeoutMs);
+			}
+			const root: TransactionRoot = {
+				readOnly: settings.readOnly,
+				nextSavepoint: 0,
+			};
+			const result = await this.runScope(root, callback);
+			if (root.failure) throw root.failure;
+			if (!(await this.port.call('commit'))) this.ended(root);
+			outcome = { result };
+		} catch (error) {
+			if (this.port.failure) throw this.port.failure;
+			outcome = {
+				error:
+					error instanceof SqliteConnectionCleanupError
+						? this.markUnusable(error.errors)
+						: error,
+			};
+			try {
+				await this.port.call('execInTransaction', 'ROLLBACK');
+			} catch (cleanupError) {
+				cleanupFailures.push(cleanupError);
+			}
+		}
+		try {
+			if (queryOnly !== undefined)
+				await this.port.call('exec', `PRAGMA query_only = ${queryOnly}`);
+		} catch (error) {
+			cleanupFailures.push(error);
+		}
+		if (cleanupFailures.length > 0) {
+			throw this.markUnusable(
+				'error' in outcome
+					? [outcome.error, ...cleanupFailures]
+					: cleanupFailures,
+			);
+		}
+		if ('error' in outcome) throw outcome.error;
+		return outcome.result;
+	}
+
+	private async savepoint<T>(
+		parent: SqliteScope,
+		callback: (scope: SqliteScope) => Promise<T>,
+	): Promise<T> {
+		const { root } = parent;
+		if (root.failure) throw root.failure;
+		const name = `dbsp_${++root.nextSavepoint}`;
+		if (!(await this.port.call('execInTransaction', `SAVEPOINT ${name}`)))
+			this.ended(root);
+		try {
+			const result = await this.runScope(root, callback, parent);
+			if (root.failure) throw root.failure;
+			if (!(await this.port.call('execInTransaction', `RELEASE ${name}`)))
+				this.ended(root);
+			return result;
+		} catch (error) {
+			if (this.port.failure) throw this.port.failure;
+			try {
+				await this.port.call(
+					'execInTransaction',
+					`ROLLBACK TO ${name}; RELEASE ${name}`,
+				);
+			} catch (cleanupError) {
+				root.failure = new AggregateError(
+					[error, cleanupError],
+					'SQLite savepoint cleanup failed.',
+				);
+				throw root.failure;
+			}
+			throw error;
+		}
+	}
+}
