@@ -78,7 +78,8 @@ views label NQL program SQL and parameters from the compiler as a preview.
 
 Use `.quit` or Ctrl-C to leave. While a statement runs, the first Ctrl-C discards
 queued input and waits for the statement; during a `.dump` or a `.load`, it stops
-the transfer and closes the session. A second Ctrl-C restores the
+the transfer and closes the session, but lets the last copy of a `.dump` into its
+target end. A second Ctrl-C restores the
 terminal and ends the process. Reopen the database to check the outcome before
 retrying a write that had no result. SQLite runs each supported NQL program in
 the adapter's own transaction. Use `.dump` and `.load` to write a table to a CSV

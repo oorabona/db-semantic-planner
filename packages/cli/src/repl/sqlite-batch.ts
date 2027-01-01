@@ -1,4 +1,5 @@
-import { type BigIntStats, statSync } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { createRequire, findPackageJSON } from 'node:module';
 import { basename, dirname } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -26,6 +27,7 @@ import {
 } from './sqlite-presentation.js';
 import {
 	FileFailure,
+	failureOf,
 	firstFailure,
 	isInvalidOperation,
 	TransferFailure,
@@ -100,9 +102,15 @@ function message(error: unknown): string {
 /** The files that SQLite can open beside a database, after its name. */
 const AUXILIARY_SUFFIXES = ['-wal', '-shm', '-journal'];
 
-/** The identity of a file, or of the one that a link leads to. */
-function identify(path: string): BigIntStats | undefined {
-	return statSync(path, { bigint: true, throwIfNoEntry: false });
+/** The identity of a file, or of the one that a link leads to, if it is there. */
+async function identify(path: string): Promise<BigIntStats | undefined> {
+	try {
+		return await stat(path, { bigint: true });
+	} catch (error) {
+		const { code } = error as NodeJS.ErrnoException;
+		if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+		throw error;
+	}
 }
 
 function isSame(one: BigIntStats | undefined, other: BigIntStats | undefined) {
@@ -113,27 +121,26 @@ function isSame(one: BigIntStats | undefined, other: BigIntStats | undefined) {
  * Refuse a path that is a file of an open database, or that would become one.
  * Nothing is opened: closing such a file cancels the locks of SQLite.
  */
-function refuseDatabaseFile(
+async function refuseDatabaseFile(
 	path: string,
 	file: string,
 	databases: readonly string[],
-): void {
+): Promise<void> {
 	let target: BigIntStats | undefined;
 	let folder: BigIntStats | undefined;
 	try {
-		target = identify(path);
-		folder = identify(dirname(path));
-	} catch {
-		// The open that follows cannot reach this path either, and says why.
-		return;
+		target = await identify(path);
+		folder = await identify(dirname(path));
+	} catch (error) {
+		throw failureOf(file, error);
 	}
 	for (const database of databases) {
 		const own = [database, ...AUXILIARY_SUFFIXES.map((end) => database + end)];
 		let identities: (BigIntStats | undefined)[];
 		let databaseFolder: BigIntStats | undefined;
 		try {
-			identities = own.map(identify);
-			databaseFolder = identify(dirname(database));
+			identities = await Promise.all(own.map(identify));
+			databaseFolder = await identify(dirname(database));
 			if (!identities[0]) throw new Error('the file is not there');
 		} catch (cause) {
 			throw new FileFailure(
@@ -169,8 +176,13 @@ export async function openSqliteSession(
 		file && mode === 'batch' ? driver.openSqliteDatabase(file.uri) : undefined;
 	let worker: SqliteSessionAdapter | undefined;
 	let closing = false;
+	let closed: Promise<void> | undefined;
 	const transfers = new Set<Promise<unknown>>();
-	async function close(): Promise<void> {
+	function close(): Promise<void> {
+		closed ??= endSession();
+		return closed;
+	}
+	async function endSession(): Promise<void> {
 		closing = true;
 		try {
 			if (worker) await worker.close();
@@ -199,8 +211,15 @@ export async function openSqliteSession(
 			first instanceof FileFailure ||
 			(!answered && (isInvalidOperation(first) || columnsRefused));
 		const closedFirst = closing && !stopped && !answered;
+		const recovery: unknown =
+			error instanceof AggregateError ? error.errors[1] : undefined;
+		const reason = sqliteErrorMessage(first);
 		return new TransferFailure(
-			closedFirst ? 'The connection is closed' : sqliteErrorMessage(first),
+			closedFirst
+				? 'The connection is closed'
+				: recovery === undefined
+					? reason
+					: `${reason}\nSQLite could not recover from it: ${sqliteErrorMessage(recovery)}. Open another session.`,
 			first,
 			{
 				byDatabase: !stopped && !closedFirst,
@@ -262,12 +281,14 @@ export async function openSqliteSession(
 						.catch((error) => {
 							throw transferFailure(error);
 						});
-					refuseDatabaseFile(
+					await refuseDatabaseFile(
 						path,
 						file,
 						// A temporary database and one in memory have no file.
 						rows.flatMap((row) => row.file || []),
 					);
+					// The session can have been closed meanwhile.
+					session.assertOpen();
 				},
 			};
 			return {

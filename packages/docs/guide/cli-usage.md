@@ -493,7 +493,8 @@ same rules for paths and temporary files. The differences:
   adapter.
 - **The files of the database.** Both commands refuse a path that leads to a file of a database that the session has open,
   attached ones included: the database, its `-wal`, `-shm` and `-journal`, also through a link. They refuse a new file
-  with one of these names beside the database too, in upper or lower case.
+  with one of these names beside the database too, in any letter case (`MAIN.DB-WAL` beside `main.db`), also where the
+  file system tells upper and lower case apart.
 - **A refused record.** The message has the record and, when it is known, the column. Records are counted after the header:
 
   ```text
@@ -503,10 +504,12 @@ same rules for paths and temporary files. The differences:
   ```
 
 - **`db.success`** is `false` when SQLite or a record stops the transfer, such as when another connection holds the writer. It
-  has no value when dbsp stopped it before (an option, the header, the kind of table), or a file.
+  has no value when dbsp (an option, the header, the kind of table) or a file stopped it before SQLite confirmed it. When
+  the export is confirmed and the copy into the target fails, it is `true`.
 - **No transaction of the session.** SQLite has no `.begin` here: each `.load` inserts all the rows or none, and commits. To
   check a file, load it into a copy of the database.
-- **Ctrl-C** in the terminal closes the session and stops the transfer. A `.load` leaves no row of the file, unless its
+- **Ctrl-C** in the terminal closes the session and stops the transfer. When the copy of a `.dump` into its target has
+  begun, it ends as usual before the process does; if it fails, the path of the temporary file is shown. A `.load` leaves no row of the file, unless its
   commit had begun: look at the table. When the message says that SQLite did not confirm the load, look at the table too.
 
 ## Published internal adapter export

@@ -61,7 +61,7 @@ function isMissing(error: unknown): boolean {
 }
 
 /** Report an error of the file system under the path of the user. */
-function failureOf(file: string, error: unknown): FileFailure {
+export function failureOf(file: string, error: unknown): FileFailure {
 	return new FileFailure(`${fileError(error)}, '${file}'`, { cause: error });
 }
 
