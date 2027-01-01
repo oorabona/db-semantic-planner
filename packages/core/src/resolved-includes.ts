@@ -43,7 +43,11 @@ import { relationJoinHops } from './dx/relation-join-path.js';
 import { RAW_SUBQUERY_WHERE } from './dx/symbols.js';
 import { isBoundPayload } from './intent-payload.js';
 import { containsOriginRefs } from './path-ref-scan.js';
-import { type RelationRange, RelationRanges } from './relation-ranges.js';
+import {
+	followedByJoins,
+	type RelationRange,
+	RelationRanges,
+} from './relation-ranges.js';
 import {
 	type HavingAggregate,
 	type OriginFrame,
@@ -392,6 +396,11 @@ export function resolveReportIncludes(
 	options: {
 		defaultFilters?: Readonly<Record<string, WhereIntent>>;
 		skipRootDefaultFilter?: boolean;
+		/**
+		 * The root is a binding, whose name may be that of any table. The decisions
+		 * hold its relations, with the keys under the names that the binding gives.
+		 */
+		rootIsBinding?: boolean;
 		whereReservedNames?: readonly string[];
 		defaultPk?: string;
 		deriveFk?: (table: string, pk: string) => string;
@@ -421,7 +430,10 @@ export function resolveReportIncludes(
 		new Map(
 			decisions
 				.filter((d) => d.type === 'include-strategy')
-				.map((d) => [d.context.intentPath!, d.choice]),
+				.map((d) => [
+					d.context.intentPath!,
+					d.context.includeEquivalentTo ?? d.choice,
+				]),
 		),
 	);
 	const nested = options.nested;
@@ -557,6 +569,12 @@ export function resolveReportIncludes(
 			};
 		});
 	};
+	const targetOf = (table: string, relation: string): string | undefined =>
+		model?.getRelation(`${table}.${relation}`)?.target;
+	const joinsSoFar: Pick<
+		ResolvedJoin,
+		'kind' | 'range' | 'sourceRange' | 'path'
+	>[] = [];
 	const joins: ResolvedJoin[] = (intent.joins ?? []).flatMap(
 		(join, intentIndex) => {
 			const hops =
@@ -577,6 +595,18 @@ export function resolveReportIncludes(
 				);
 				allocator.reserve(range.alias);
 				visibleJoinRanges.push(range);
+				const kind =
+					join.relation !== undefined
+						? 'relation'
+						: join.batchValues
+							? 'values'
+							: 'table';
+				joinsSoFar.push({
+					kind,
+					range,
+					sourceRange,
+					...(hop.path && { path: hop.path }),
+				});
 				const defaultFilter = join.batchValues
 					? undefined
 					: resolveScanDefaultFilter(options.defaultFilters, range, model);
@@ -596,17 +626,22 @@ export function resolveReportIncludes(
 							: 'Subquery in JOIN ON condition is not supported.',
 						firstJoinByQualifier,
 						intentIndex,
+						joinedSoFar: () =>
+							new RelationRanges(
+								rootRange,
+								[],
+								followedByJoins(joinsSoFar),
+								joinsSoFar
+									.filter((joined) => joined.kind === 'table')
+									.map((joined) => joined.range),
+								targetOf,
+							),
 					},
 				);
 				const resolvedJoin: ResolvedJoin = {
 					intentPath: `join[${intentIndex}]`,
 					intentIndex,
-					kind:
-						join.relation !== undefined
-							? 'relation'
-							: join.batchValues
-								? 'values'
-								: 'table',
+					kind,
 					type: join.type,
 					range,
 					sourceRange,
@@ -664,7 +699,9 @@ export function resolveReportIncludes(
 			const context = decision?.context;
 			const name = context?.relation ?? include.via ?? include.relation;
 			const relation =
-				model && findDeclaredRelation(model, sourceRange.table, name);
+				model && !(options.rootIsBinding && sourceRange === rootRange)
+					? findDeclaredRelation(model, sourceRange.table, name)
+					: undefined;
 			const targetTable = relation?.target ?? context?.target;
 			if (!targetTable)
 				throw new Error(`Include ${intentPath} has no resolved target`);
@@ -742,8 +779,12 @@ export function resolveReportIncludes(
 							]
 						: declaredPath.hops,
 			};
-			const strategy = (decision?.choice ??
+			const strategy = (context?.includeEquivalentTo ??
+				decision?.choice ??
 				(include.join ? 'join' : undefined)) as ResolvedIncludeNode['strategy'];
+			const executionStrategy = context?.includeEquivalentTo
+				? (decision?.choice as ResolvedIncludeNode['strategy'])
+				: undefined;
 			if (!strategy)
 				throw new Error(
 					`Include ${intentPath} has no resolved include-strategy decision`,
@@ -806,7 +847,9 @@ export function resolveReportIncludes(
 							: strategy === 'lateral'
 								? `${targetTable}_inner_${aliasIndex}`
 								: name,
-					strategy === 'join' ? 'query' : intentPath,
+					strategy === 'join' || executionStrategy === 'join'
+						? 'query'
+						: intentPath,
 				);
 			const outputRange =
 				rangesByPath.get(relationPath)?.output ??
@@ -856,6 +899,7 @@ export function resolveReportIncludes(
 						? 'one'
 						: 'many',
 				strategy,
+				...(executionStrategy && { executionStrategy }),
 				...(decision?.joinType && { joinType: decision.joinType }),
 				...(include.join && !decision && { joinType: include.join }),
 				outputMode: flat ? 'flat' : 'nested',
@@ -920,20 +964,9 @@ export function resolveReportIncludes(
 	const relations = new RelationRanges(
 		rootRange,
 		includedRelations.filter(({ range }) => includeIds.has(range.id)),
-		joins.flatMap(({ range, sourceRange, path }) =>
-			path
-				? [
-						{
-							source: sourceRange,
-							relation: path.logicalSegments.at(-1)!,
-							range,
-							path: path.logicalSegments.join('.'),
-						},
-					]
-				: [],
-		),
+		followedByJoins(joins),
 		joins.filter(({ kind }) => kind === 'table').map(({ range }) => range),
-		(table, relation) => model?.getRelation(`${table}.${relation}`)?.target,
+		targetOf,
 	);
 	/** The range of an include, then its sources up to the root. */
 	const lineOf = (node: ResolvedIncludeNode): readonly ResolvedRange[] => {

@@ -20213,6 +20213,484 @@ describe('PostgreSQL schema migration', () => {
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
+		describe('an index declared in another form than the stored one (#1276)', () => {
+			const keyed = (
+				index: Omit<TableIR['indexes'][number], 'name'>,
+				codeType = 'text',
+			): TableIR => ({
+				name: 'keyed',
+				columns: [
+					intColumn('id'),
+					{ ...textColumn('code', true), originalDbType: codeType },
+					intColumn('group_id', true),
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [{ name: 'keyed_index', ...index }],
+			});
+			const lower = { columns: [], expressions: ['lower(code)'] };
+
+			it.each([
+				[
+					'an implicit cast',
+					{ columns: ['group_id'], expressions: ['lower(code)'] },
+					'varchar',
+				],
+				[
+					'a column among the expressions',
+					{ columns: [], expressions: ['lower(code)', 'group_id'] },
+				],
+				[
+					'a column before the expression',
+					{ columns: [], expressions: ['group_id', 'lower(code)'] },
+				],
+				[
+					'the default operator class',
+					{ columns: ['group_id'], opclass: { group_id: 'int4_ops' } },
+				],
+				[
+					'a collation',
+					{ columns: [], expressions: ['lower(code) COLLATE "C"'] },
+				],
+				['a sort order', { columns: [], expressions: ['lower(code) DESC'] }],
+				['other spacing', { columns: [], expressions: ['lower( code )'] }],
+				['a bracket', { columns: [], expressions: ['(ARRAY[code, code])'] }],
+				[
+					'a quoted parenthesis',
+					{ columns: [], expressions: ["(code || '(')", 'lower(code)'] },
+				],
+				[
+					'an IN list',
+					{
+						columns: [],
+						expressions: ["(code IN ('a','b'))"],
+					},
+					'varchar',
+				],
+			] as [string, Omit<TableIR['indexes'][number], 'name'>, string?][])(
+				'%s: the next calls find no drift',
+				async (_name, index, codeType) => {
+					const table = keyed(index, codeType);
+					const target = await managedTables([table]);
+					const pool = await getTestPool();
+					const before = await liveIndexOid(target, 'keyed_index');
+					expect(before).not.toBeNull();
+					await expect(
+						migratePgInternal(pool, model([table]), {
+							schema: target,
+							mode: 'check',
+						}),
+					).resolves.toEqual({ kind: 'no-drift' });
+					await expect(
+						migratePgInternal(pool, model([table]), { schema: target }),
+					).resolves.toEqual({ kind: 'no-drift', applied: [] });
+					await expect(liveIndexOid(target, 'keyed_index')).resolves.toBe(
+						before,
+					);
+				},
+			);
+
+			it.each([
+				['another expression', { columns: [], expressions: ['upper(code)'] }],
+				['another sort order', { ...lower, expressions: ['lower(code) DESC'] }],
+				[
+					'another collation',
+					{ ...lower, expressions: ['lower(code) COLLATE "C"'] },
+				],
+				['uniqueness', { ...lower, unique: true }],
+				[
+					'another operator class',
+					{ ...lower, expressions: ['lower(code) text_pattern_ops'] },
+				],
+				[
+					'a column that is not there',
+					{ ...lower, expressions: ['lower(gone)'] },
+				],
+			] as [string, Omit<TableIR['indexes'][number], 'name'>][])(
+				'%s is still a difference',
+				async (_name, index) => {
+					const target = await managedTables([keyed(lower)]);
+					const pool = await getTestPool();
+					await expect(
+						migratePgInternal(pool, model([keyed(index)]), {
+							schema: target,
+							mode: 'check',
+						}),
+					).rejects.toMatchObject({ refusal: 'unsupported-change' });
+				},
+			);
+
+			it.each(['indisvalid', 'indisready'])(
+				'one with %s off is paired and gets the REINDEX repair',
+				async (flag) => {
+					const table = keyed({ columns: [], expressions: ['lower( code )'] });
+					const target = await managedTables([table]);
+					await (await getTestPool()).query(
+						`UPDATE pg_catalog.pg_index SET ${flag} = false WHERE indexrelid = pg_catalog.to_regclass($1)`,
+						[`"${target}"."keyed_index"`],
+					);
+					const error = await refusalOf(
+						migratePgInternal(await getTestPool(), model([table]), {
+							schema: target,
+							mode: 'check',
+						}),
+					);
+					expect(error.detail).toContain(
+						`converge refuses invalid index "keyed_index" on "keyed"`,
+					);
+					expect(error.detail).toContain(
+						`run REINDEX INDEX "${target}"."keyed_index"`,
+					);
+				},
+			);
+
+			it('an invalid one with another definition gets no REINDEX repair', async () => {
+				const target = await managedTables([keyed(lower)]);
+				await invalidate(target, 'keyed_index');
+				const error = await refusalOf(
+					migratePgInternal(
+						await getTestPool(),
+						model([keyed({ columns: [], expressions: ['upper( code )'] })]),
+						{ schema: target, mode: 'check' },
+					),
+				);
+				expect(error.refusal).toBe('unsupported-change');
+				expect(error.detail).not.toContain('REINDEX');
+			});
+
+			it.each([
+				['a missing column', 'upper(gone)'],
+				['a value that is not of its type', "(code || 'x'::integer::text)"],
+				['a function that is not immutable', '(code || now()::text)'],
+			])(
+				'an index PostgreSQL cannot build hides neither itself nor the next one: %s',
+				async (_name, refused) => {
+					const table = keyed({ columns: [], expressions: ['lower( code )'] });
+					const indexes = (first: string) => ({
+						...table,
+						indexes: [
+							{ name: 'a_index', columns: [], expressions: [first] },
+							...table.indexes,
+						],
+					});
+					const target = await managedTables([indexes('upper(code)')]);
+					await expect(
+						migratePgInternal(await getTestPool(), model([indexes(refused)]), {
+							schema: target,
+							mode: 'check',
+						}),
+					).rejects.toMatchObject({
+						refusal: 'unsupported-change',
+						changes: [{ kind: 'create_index', index: 'a_index' }],
+					});
+				},
+			);
+
+			describe('compared without converge', () => {
+				type Index = Omit<TableIR['indexes'][number], 'name'>;
+				/** The changes and pairs found, and the temporary copies asked for. */
+				async function compared(
+					live: string,
+					index: Index,
+					options: Record<string, unknown> = {},
+					{
+						before = '',
+						cancel = false,
+						change = (table: TableIR): TableIR => table,
+					} = {},
+				) {
+					const target = await indexSchema();
+					const pool = await getTestPool();
+					await pool.query(
+						`CREATE TABLE "${target}".keyed (id integer PRIMARY KEY, code text, group_id integer)`,
+					);
+					await pool.query(live.replace(' ON keyed', ` ON "${target}".keyed`));
+					const client = await pool.connect();
+					const copies: string[] = [];
+					try {
+						await client.query('BEGIN');
+						if (before) await client.query(before);
+						const query = client.query.bind(client) as (
+							...args: unknown[]
+						) => unknown;
+						client.query = ((...args: unknown[]) => {
+							const sql =
+								typeof args[0] === 'string'
+									? args[0]
+									: (args[0] as { text: string }).text;
+							if (/CREATE TEMP TABLE "dbsp_index_proof/.test(sql))
+								copies.push(sql.slice(sql.indexOf('(LIKE')));
+							if (cancel && /CREATE INDEX "dbsp_index_proof/.test(sql))
+								return Promise.reject(
+									Object.assign(new Error('canceling statement'), {
+										code: '57014',
+									}),
+								);
+							return query(...args);
+						}) as typeof client.query;
+						const diff = await comparePgDatabaseSchema(
+							createPgAdapter(client, { borrowedClient: true }),
+							model([change(keyed(index))]),
+							{ schema: target, ...options },
+						);
+						const left = await query(
+							"SELECT 1 FROM pg_catalog.pg_class WHERE relname LIKE 'dbsp_index_proof%' AND relnamespace = pg_catalog.pg_my_temp_schema()",
+						);
+						const kept = await query(
+							"SELECT pg_catalog.to_regclass('pg_temp.of_the_caller') IS NOT NULL AS kept",
+						);
+						return {
+							kinds: diff.changes.map((change) => change.kind).sort(),
+							kept: (kept as { rows: { kept: boolean }[] }).rows[0]?.kept,
+							pairs: diff.matches?.indexes.map((pair) => [
+								pair.declared.columns,
+								pair.declared.expressions,
+								pair.live.columns,
+							]),
+							copies: copies.map((copy) => copy.replace(target, 'S')),
+							left: (left as { rows: unknown[] }).rows,
+						};
+					} finally {
+						delete (client as { query?: unknown }).query;
+						await client.query('ROLLBACK');
+						client.release();
+					}
+				}
+				const changed = ['create_index', 'drop_index'];
+				const oneCopy = [
+					'(LIKE "S"."keyed" INCLUDING DEFAULTS INCLUDING IDENTITY)',
+				];
+				const spaced = { columns: [], expressions: ['lower( code )'] };
+				const stored = 'CREATE INDEX keyed_index ON keyed (lower(code))';
+
+				it('builds on one temporary copy, removes it, and keeps the declaration in the pair', async () => {
+					await expect(
+						compared(
+							'CREATE INDEX keyed_index ON keyed (lower(code), group_id)',
+							{ columns: [], expressions: ['lower(code)', 'group_id'] },
+							{},
+							{ before: 'CREATE TEMP TABLE of_the_caller ()' },
+						),
+					).resolves.toEqual({
+						kinds: [],
+						kept: true,
+						pairs: [[[], ['lower(code)', 'group_id'], ['group_id']]],
+						copies: oneCopy,
+						left: [],
+					});
+				});
+
+				it.each([
+					[
+						'the texts are equal',
+						'CREATE INDEX keyed_index ON keyed (lower(code), group_id)',
+						{ columns: ['group_id'], expressions: ['lower(code)'] },
+						[],
+					],
+					[
+						'the texts are equal, with a predicate',
+						"CREATE INDEX keyed_index ON keyed (lower(code), group_id) WHERE (code <> 'x'::text)",
+						{
+							columns: ['group_id'],
+							expressions: ['lower(code)'],
+							where: "(code <> 'x'::text)",
+						},
+						[],
+					],
+					[
+						'the index has no expression and no operator class',
+						'CREATE INDEX keyed_index ON keyed (code)',
+						{ columns: ['code'], unique: true, opclass: {} },
+						changed,
+					],
+					[
+						'no live index has the name',
+						'CREATE INDEX other_index ON keyed (upper(code))',
+						spaced,
+						changed,
+					],
+				] as [string, string, Index, string[]][])(
+					'makes no copy when %s',
+					async (_name, live, index, kinds) => {
+						await expect(compared(live, index)).resolves.toMatchObject({
+							kinds,
+							copies: [],
+						});
+					},
+				);
+
+				it.each([
+					[
+						'canonicalizeExpressions: false',
+						{ canonicalizeExpressions: false },
+						'',
+					],
+					['a read-only transaction', {}, 'SET TRANSACTION READ ONLY'],
+				])('compares the texts with %s', async (_name, options, before) => {
+					await expect(
+						compared(stored, spaced, options, { before }),
+					).resolves.toMatchObject({ kinds: changed, copies: [] });
+				});
+
+				it.each([
+					[
+						'the type of its column',
+						'code',
+						'type',
+						{ originalDbType: 'varchar' },
+					],
+					[
+						'the type of another column',
+						'group_id',
+						'type',
+						{ type: 'bigint', originalDbType: 'bigint' },
+					],
+					[
+						'the collation of its column',
+						'code',
+						'collation',
+						{ collation: 'C' },
+					],
+				] as [string, string, string, Partial<TableIR['columns'][number]>][])(
+					'compares the texts when %s changes too',
+					async (_name, column, kind, facts) => {
+						await expect(
+							compared(
+								stored,
+								spaced,
+								{},
+								{
+									change: (table) => ({
+										...table,
+										columns: table.columns.map((item) =>
+											item.name === column ? { ...item, ...facts } : item,
+										),
+									}),
+								},
+							),
+						).resolves.toMatchObject({
+							kinds: [`alter_column_${kind}`, ...changed],
+						});
+					},
+				);
+
+				it.each([
+					[
+						'names its table',
+						stored,
+						{ columns: [], expressions: ['lower(keyed.code)'] },
+					],
+					[
+						'uses a feature its method does not have',
+						'CREATE INDEX keyed_index ON keyed (code, group_id)',
+						{
+							columns: ['code', 'group_id'],
+							method: 'hash',
+							opclass: { code: 'text_ops' },
+						},
+					],
+				] as [string, string, Index][])(
+					'compares the texts when the index %s',
+					async (_name, live, index) => {
+						await expect(compared(live, index)).resolves.toMatchObject({
+							kinds: changed,
+							copies: oneCopy,
+						});
+					},
+				);
+
+				it('throws a cancellation instead of comparing the texts', async () => {
+					await expect(
+						compared(stored, spaced, {}, { cancel: true }),
+					).rejects.toMatchObject({ code: '57014' });
+				});
+
+				it('keeps the refusal of a partial index with an expression that differs', async () => {
+					await expect(
+						compared(
+							"CREATE INDEX keyed_index ON keyed (lower(code)) WHERE code <> 'x'",
+							{ ...spaced, where: "code <> 'y'" },
+						),
+					).rejects.toMatchObject({
+						name: 'ExpressionKeyedIndexPredicateCanonicalizationUnsupportedError',
+					});
+				});
+
+				it('still refuses an index expression in strict mode', async () => {
+					await expect(
+						compared(stored, spaced, {
+							requireExpressionCanonicalization: true,
+						}),
+					).rejects.toMatchObject({
+						name: 'ExpressionCanonicalizationUnavailableError',
+					});
+				});
+
+				it.each([
+					[
+						'an expression and a predicate',
+						"CREATE INDEX keyed_index ON keyed (lower(code)) WHERE code <> 'x'",
+						{ ...spaced, where: "code <> 'x'" },
+					],
+					[
+						'an operator class and a predicate with a backslash',
+						"CREATE INDEX keyed_index ON keyed (group_id) WHERE code ~ E'\\\\d+'",
+						{
+							columns: ['group_id'],
+							opclass: { group_id: 'int4_ops' },
+							where: "code ~ E'\\\\d+'",
+						},
+					],
+				] as [string, string, Index][])(
+					'pairs %s',
+					async (_name, live, index) => {
+						await expect(compared(live, index)).resolves.toMatchObject({
+							kinds: [],
+							copies: oneCopy,
+						});
+					},
+				);
+
+				it.each([
+					['the method', 'USING hash (code)', {}],
+					['an included column', '(code) INCLUDE (id)', {}],
+					['a storage parameter', '(code) WITH (fillfactor = 70)', {}],
+					[
+						'the predicate',
+						'(code) WHERE group_id > 1',
+						{ where: 'group_id > 2' },
+					],
+					['NULLS NOT DISTINCT', '(code) NULLS NOT DISTINCT', { unique: true }],
+				] as [string, string, Partial<Index>][])(
+					'tells %s apart',
+					async (_name, definition, facts) => {
+						await expect(
+							compared(
+								`CREATE ${facts.unique ? 'UNIQUE ' : ''}INDEX keyed_index ON keyed ${definition}`,
+								{ columns: ['code'], opclass: { code: 'text_ops' }, ...facts },
+							),
+						).resolves.toMatchObject({ kinds: changed, copies: oneCopy });
+					},
+				);
+			});
+
+			it('another order of the keys is still a difference', async () => {
+				const target = await managedTables([
+					keyed({ columns: [], expressions: ['lower(code)', 'group_id'] }),
+				]);
+				const pool = await getTestPool();
+				await expect(
+					migratePgInternal(
+						pool,
+						model([
+							keyed({ columns: [], expressions: ['group_id', 'lower(code)'] }),
+						]),
+						{ schema: target, mode: 'check' },
+					),
+				).rejects.toMatchObject({ refusal: 'unsupported-change' });
+			});
+		});
+
 		it('B9 / paired by structure: names the live index the comparison paired with another declared name', async () => {
 			const target = await managedTables([parentTable()]);
 			const pool = await getTestPool();

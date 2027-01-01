@@ -89,7 +89,7 @@ An expression there is refused with a `NotYetSupportedError` (#1072), and so is 
 `some()` / `every()` / `none()` callback parameter (#1052). `null` and `sql()` are refused with an
 `InvalidOperationError`.
 
-> **Note:** `firstValue()` and `lastValue()` are not yet exposed as helpers. Use `fn('first_value', exprRef('col'))` via [Expression Primitives](./expression-primitives) for those functions. (`ref` from `@dbsp/core` is the schema FK helper and is not valid in expression position — use `exprRef` instead. `op()` is a binary operator and requires three arguments — it cannot be used for function calls.)
+`first_value` and `last_value` require an `OVER` clause. The window builders in this guide do not expose those functions.
 
 ---
 
@@ -207,7 +207,7 @@ For the first row in each partition, `LAG` returns `NULL`. Filter post-query or 
 
 ## Pattern: pagination via `rowNumber()`
 
-An alternative to `OFFSET` pagination that avoids the "skipped rows on concurrent insert" problem:
+Use row numbers to select a range of positions in a named query. Each query assigns positions within its own snapshot. An insert or delete before the page boundary between queries can repeat or skip a row.
 
 ```typescript
 import { schema, createOrm, rowNumber } from '@dbsp/core';

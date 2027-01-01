@@ -55,7 +55,6 @@ import {
 	coalesceExpr,
 	countStar,
 	emptyJsonArrayNode,
-	eqExpr,
 	funcCall,
 	innerJoin,
 	integerNode,
@@ -89,6 +88,12 @@ import {
 	guardArrayFamilyBranchValue,
 	guardInferredArrayValue,
 } from './column-array-null-guard.js';
+import {
+	type CompilerDialect,
+	type CursorOrder,
+	type CursorTransport,
+	POSTGRES_COMPILER_DIALECT,
+} from './compiler-dialect.js';
 import { compileCondition } from './condition-compiler.js';
 import {
 	canonicalDbTypeParts,
@@ -102,7 +107,6 @@ import {
 } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import { declaredColumnName } from './declared-name-resolver.js';
-import { deparseQuoted } from './deparse.js';
 import { assertDialectCapability } from './dialect-capabilities.js';
 import {
 	compileExpressionIntent,
@@ -607,17 +611,6 @@ function nestedIncludeSlots(
 	}));
 }
 
-type CursorOrder = {
-	slot: CursorReadSlot;
-	column: Node;
-	sortColumn: Node;
-	transport: Node;
-	asc: boolean;
-	nullsFirst: boolean;
-	nullable: boolean;
-	keepsDistinctness: boolean;
-};
-
 function columnAddress(node: Node | undefined): readonly string[] {
 	const fields = (node as { ColumnRef?: { fields?: Node[] } } | undefined)
 		?.ColumnRef?.fields;
@@ -635,13 +628,7 @@ function sameColumn(left: Node | undefined, right: Node): boolean {
 function cursorTransport(
 	column: Node,
 	declaration: ColumnIR,
-):
-	| {
-			node: Node;
-			encoding: CursorReadSlot['encoding'];
-			keepsDistinctness?: true;
-	  }
-	| undefined {
+): CursorTransport | undefined {
 	// A declared enum can share its name with a built-in type.
 	if (isDeclaredEnumType(declaration)) return undefined;
 	const physical = renderColumnDbType(declaration);
@@ -748,12 +735,69 @@ function hasWindow(value: unknown): boolean {
 	);
 }
 
-function cursorSeek(
+export function compileCursorSeek(
 	keys: readonly CursorOrder[],
 	boundary: NonNullable<CursorRead['boundary']>,
-	bind: (value: Exclude<CursorRead['boundary'], null>[string]) => Node,
+	bind: (
+		value: Exclude<CursorRead['boundary'], null>[string],
+		key: CursorOrder,
+	) => Node,
+	{
+		comparison = (operator, { column }, right) =>
+			binaryExpr(operator, column, right),
+		hasNativeComparison = () => true,
+		plannerBound = 'scalar',
+	}: {
+		readonly comparison?: (
+			operator: '=' | '>' | '<',
+			key: CursorOrder,
+			right: Node,
+		) => Node;
+		readonly hasNativeComparison?: (key: CursorOrder) => boolean;
+		readonly plannerBound?: 'scalar' | 'leading';
+	} = {},
 ): Node {
-	const terms = keys.map(({ slot, column, asc, nullsFirst, nullable }) => {
+	const ascending = keys[0]?.asc;
+	let rowSeek: Node | undefined;
+	let rowBindings: Node[] | undefined;
+	if (
+		keys.length > 1 &&
+		keys.every(
+			(key) =>
+				key.asc === ascending &&
+				!key.nullable &&
+				Object.hasOwn(boundary, key.slot.key) &&
+				boundary[key.slot.key] !== null &&
+				hasNativeComparison(key),
+		)
+	) {
+		rowBindings = keys.map((key) => bind(boundary[key.slot.key]!, key));
+		rowSeek = binaryExpr(
+			ascending ? '>' : '<',
+			{
+				RowExpr: {
+					args: keys.map(({ column }) => column),
+					row_format: 'COERCE_IMPLICIT_CAST',
+				},
+			},
+			{
+				RowExpr: {
+					args: rowBindings,
+					row_format: 'COERCE_IMPLICIT_CAST',
+				},
+			},
+		);
+		if (plannerBound === 'leading') {
+			// Put the row term first so SQLite can use the full composite range.
+			return andExpr(
+				rowSeek,
+				binaryExpr(ascending ? '>=' : '<=', keys[0]!.column, rowBindings[0]!),
+			);
+		}
+	}
+
+	const terms = keys.map((key, index) => {
+		const { slot, column, asc, nullsFirst, nullable } = key;
 		if (!Object.hasOwn(boundary, slot.key)) {
 			throw new InvalidOperationError(
 				'cursorPaginate',
@@ -768,10 +812,10 @@ function cursorSeek(
 				: undefined;
 			return { equal: isNull, later };
 		}
-		const param = bind(value);
-		const compare = binaryExpr(asc ? '>' : '<', column, param);
+		const param = rowBindings?.[index] ?? bind(value, key);
+		const compare = comparison(asc ? '>' : '<', key, param);
 		return {
-			equal: eqExpr(column, param),
+			equal: comparison('=', key, param),
 			later: !nullsFirst && nullable ? orExpr(compare, isNull) : compare,
 		};
 	});
@@ -782,7 +826,8 @@ function cursorSeek(
 			seek === undefined ? undefined : andExpr(equal, seek);
 		seek = later && tied ? orExpr(later, tied) : (later ?? tied);
 	}
-	return seek ?? booleanConstNode(false);
+	const scalarSeek = seek ?? booleanConstNode(false);
+	return rowSeek ? andExpr(rowSeek, scalarSeek) : scalarSeek;
 }
 
 // ============================================================================
@@ -824,6 +869,7 @@ function maxParamRefNumber(value: unknown): number {
 const CURSOR_PAGE = queryLocal('__dbsp_page');
 
 export interface CompilerOptions {
+	readonly compilerDialect?: CompilerDialect;
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly dbCasing?: import('@dbsp/types').DbCasing;
 	readonly schema?: string;
@@ -843,6 +889,7 @@ export interface CompilerOptions {
 }
 
 export class PlanCompiler {
+	private readonly compilerDialect: CompilerDialect;
 	private readonly declaredNames: DeclaredNameResolver | undefined;
 	private readonly dbCasing: import('@dbsp/types').DbCasing;
 	private readonly schema: string | undefined;
@@ -916,6 +963,7 @@ export class PlanCompiler {
 	private targetRecordByNode = new WeakMap<object, CompiledTargetRecord>();
 
 	constructor(options: CompilerOptions = {}) {
+		this.compilerDialect = options.compilerDialect ?? POSTGRES_COMPILER_DIALECT;
 		this.declaredNames = options.declaredNames;
 		this.dbCasing = options.dbCasing ?? 'preserve';
 		this.schema = options.schema ?? undefined;
@@ -1083,7 +1131,10 @@ export class PlanCompiler {
 			this.defaultPk,
 			this.deriveFk,
 		);
-		if (handlerDecision.strategy === 'json_agg') {
+		if (
+			handlerDecision.strategy === 'json_agg' &&
+			!this.compilerDialect.includeJson
+		) {
 			assertDialectCapability(
 				this.dialectCapabilities,
 				'supportsJsonAgg',
@@ -1174,6 +1225,7 @@ export class PlanCompiler {
 
 		const ctx = {
 			...this.handlerCtx(),
+			compilerDialect: this.compilerDialect,
 			currentAlias: sourceAlias,
 		} as HandlerCompilerContext;
 
@@ -1230,6 +1282,14 @@ export class PlanCompiler {
 	 * Compile a simplified plan report to SQL
 	 */
 	compile(plan: SimplifiedPlanReport): CompiledResult {
+		const result = this.compileAst(plan);
+		return {
+			sql: this.compilerDialect.render(result.ast, this.state.parameters),
+			...result,
+		};
+	}
+
+	compileAst(plan: SimplifiedPlanReport): Omit<CompiledResult, 'sql'> {
 		this.state = {
 			parameters: [],
 			paramIndex: 0,
@@ -1261,10 +1321,7 @@ export class PlanCompiler {
 			ast = this.wrapSelectInCount(ast);
 		}
 
-		const sql = deparseQuoted(ast);
-
 		return {
-			sql,
 			parameters: this.state.parameters,
 			ast,
 			targetRecords:
@@ -1323,6 +1380,7 @@ export class PlanCompiler {
 			...(this.declaredNames !== undefined && {
 				declaredNames: this.declaredNames,
 			}),
+			compilerDialect: this.compilerDialect,
 			rootTable: plan.rootTable,
 			dbCasing: this.dbCasing,
 			...(plan.enclosingRanges && {
@@ -1461,8 +1519,19 @@ export class PlanCompiler {
 		return schema === undefined ? undefined : queryLocal(schema);
 	}
 
-	private allocateBindingRelationAlias(): string {
-		return `rc_${this.bindingRelationColumnSubqueryIndex++}`;
+	private allocateBindingRelationAlias(plan: SimplifiedPlanReport): string {
+		let alias = `rc_${this.bindingRelationColumnSubqueryIndex++}`;
+		const fold = this.compilerDialect.foldIdentifier;
+		if (fold) {
+			const root = fold(plan.rootTable);
+			while (
+				root === alias ||
+				root === `__${alias}` ||
+				root.startsWith(`${alias}_h`)
+			)
+				alias = `rc_${this.bindingRelationColumnSubqueryIndex++}`;
+		}
+		return alias;
 	}
 
 	private buildCorrelatedRelationRefs(
@@ -1475,7 +1544,7 @@ export class PlanCompiler {
 		/** The ranges of the body, extended by each further join. */
 		bodyRanges: RelationBinding[];
 	} {
-		const relatedAlias = this.allocateBindingRelationAlias();
+		const relatedAlias = this.allocateBindingRelationAlias(plan);
 		const target = resolveRelationTarget(
 			queryLocal(fields.targetTable),
 			this.createHandlerContext(plan),
@@ -1566,18 +1635,23 @@ export class PlanCompiler {
 				`Recursive NQL binding relation columns require a dialect with supportsRecursiveCTE; current dialect (${dialectCapabilities.name}) declared it unsupported.`,
 			);
 		}
-		assertDialectCapability(
-			dialectCapabilities,
-			'supportsJsonAgg',
-			'JSON aggregation for NQL binding relation columns is',
+		const bindingScalar = Boolean(
+			this.compilerDialect.recursiveIncludeCycle &&
+				this.compilerDialect.includeJson,
 		);
+		if (!bindingScalar)
+			assertDialectCapability(
+				dialectCapabilities,
+				'supportsJsonAgg',
+				'JSON aggregation for NQL binding relation columns is',
+			);
 		const seedColumn = fields.sourceColumn[0];
 		if (!seedColumn) {
 			throw new Error(
 				`NQL binding recursive relation-column proof for '${plan.rootTable}' is missing its projected seed column.`,
 			);
 		}
-		const relatedAlias = this.allocateBindingRelationAlias();
+		const relatedAlias = this.allocateBindingRelationAlias(plan);
 		return buildRecursiveScalarSubquery({
 			cteAlias: `__${relatedAlias}`,
 			table: fields.targetTable,
@@ -1589,6 +1663,9 @@ export class PlanCompiler {
 			maxDepth: recursive.maxDepth,
 			selectColumn: fields.selectedColumn!,
 			ctx: this.createHandlerContext(plan, plan.rootTable),
+			...(bindingScalar && {
+				bindingScalar: true,
+			}),
 		});
 	}
 
@@ -1781,7 +1858,7 @@ export class PlanCompiler {
 				this.bindingRelationName(fields),
 			);
 			const junctionAlias = hasCompleteManyToManyProof
-				? this.allocateBindingRelationAlias()
+				? this.allocateBindingRelationAlias(plan)
 				: undefined;
 			const junctionTable = hasCompleteManyToManyProof
 				? resolveDeclaredIdentifier(this.declaredNames, this.dbCasing, {
@@ -1789,9 +1866,13 @@ export class PlanCompiler {
 						table: fields.through!,
 					})
 				: undefined;
-			const junctionSchema = hasCompleteManyToManyProof
-				? this.schemaForRangeVar(plan, fields.through!)
-				: undefined;
+			// The junction is written by its physical name: a binding of its name
+			// in the model alone does not stand in its place.
+			const junctionSchema =
+				junctionTable === undefined
+					? undefined
+					: (this.schemaForRangeVar(plan, fields.through!) ??
+						this.schemaForRangeVar(plan, identifierText(junctionTable)));
 			if (hasCompleteManyToManyProof) {
 				const throughTarget = resolveRelationTarget(
 					queryLocal(fields.through!),
@@ -2784,6 +2865,11 @@ export class PlanCompiler {
 				if (decision.type === 'selectRelationColumn') {
 					const trusted = getTrustedNqlRelationFilterFields(decision);
 					if (trusted?.selectedColumn !== undefined) {
+						if (decision.alias)
+							this.compilerDialect.recordBindingRelationColumn?.(
+								decision.alias,
+								trusted,
+							);
 						const node = this.compileBindingRelationColumnSubquery(
 							trusted,
 							plan,
@@ -2795,7 +2881,10 @@ export class PlanCompiler {
 								...(decision.alias ? { name: decision.alias } : {}),
 							},
 						};
-						if (trusted.cardinality === 'many')
+						if (
+							trusted.cardinality === 'many' &&
+							!(trusted.recursive && this.compilerDialect.recursiveIncludeCycle)
+						)
 							this.relatedListTargets.add(target);
 						targetList.push(target);
 						break;
@@ -3199,6 +3288,7 @@ export class PlanCompiler {
 				predicate.condition,
 				{
 					...this.handlerCtx(),
+					compilerDialect: this.compilerDialect,
 					currentAlias: this.selectWhereQualifier(plan),
 				},
 				this.state,
@@ -3307,13 +3397,15 @@ export class PlanCompiler {
 		plan: SimplifiedPlanReport,
 	): Node | undefined {
 		if (decision.expressionIntent) {
+			const expression = decision.expressionIntent as ExpressionIntent;
+			if (
+				plan.countWrap &&
+				this.compilerDialect.omitCountSortExpression?.(expression)
+			)
+				return;
 			const exprCtx = this.createHandlerContext(plan, plan.rootTable);
 			const exprState = this.createHandlerState();
-			const exprNode = compileExpressionIntent(
-				decision.expressionIntent as ExpressionIntent,
-				exprCtx,
-				exprState,
-			);
+			const exprNode = compileExpressionIntent(expression, exprCtx, exprState);
 			// parameters are shared by reference; only sync paramIndex
 			this.state.paramIndex = exprState.paramIndex;
 			return sortBy(
@@ -3369,7 +3461,15 @@ export class PlanCompiler {
 	 * Mirrors GROUP BY relation-alias resolution while preserving unqualified
 	 * DISTINCT ON columns as unqualified references.
 	 */
-	private compileDistinctOnColumn(column: string): Node {
+	private compileDistinctOnColumn(
+		column: string,
+		targets: readonly Node[],
+	): Node {
+		const alias = this.compilerDialect.compileDistinctOnAlias?.(
+			column,
+			targets,
+		);
+		if (alias) return alias;
 		return column.includes('.')
 			? this.compileFieldRef(column, undefined)
 			: expressionUnqualifiedColumnRef(column, this.handlerCtx());
@@ -3414,7 +3514,7 @@ export class PlanCompiler {
 		}
 
 		// Row-level locking (E15: FOR UPDATE/SHARE/etc.)
-		if (plan.lock) {
+		if (plan.lock && this.compilerDialect.emitRowLocks !== false) {
 			assertDialectCapability(
 				this.dialectCapabilities,
 				'supportsRowLevelLocks',
@@ -3505,10 +3605,7 @@ export class PlanCompiler {
 	}
 
 	/** Resolve a bare emitted column against the declared ranges of this SELECT. */
-	private unqualifiedCursorSource(
-		name: string,
-		plan: SimplifiedPlanReport,
-	): Node | undefined {
+	private unqualifiedCursorSource(name: string): Node | undefined {
 		if (this.rawJoins.length > 0) return undefined;
 		let source: Node | undefined;
 		for (const { binding } of this.statementScope().ranges.ranges) {
@@ -3540,13 +3637,12 @@ export class PlanCompiler {
 	private matchesCursorColumn(
 		projection: Node | undefined,
 		column: Node,
-		plan: SimplifiedPlanReport,
 	): boolean {
 		if (sameColumn(projection, column)) return true;
 		const selection = columnAddress(projection);
 		return (
 			selection.length === 1 &&
-			sameColumn(this.unqualifiedCursorSource(selection[0]!, plan), column)
+			sameColumn(this.unqualifiedCursorSource(selection[0]!), column)
 		);
 	}
 
@@ -3575,6 +3671,13 @@ export class PlanCompiler {
 			| undefined;
 		const actualOrder = sort?.SortBy?.node;
 		const actualAddress = columnAddress(actualOrder);
+		const dialectCursor = this.compilerDialect.cursor;
+		if (
+			dialectCursor &&
+			actualAddress.length !== 1 &&
+			actualAddress.length !== 2
+		)
+			return invalidKey('Cursor pagination requires a source column order');
 		const orderLabel =
 			actualAddress.length === 1 ? actualAddress[0] : undefined;
 		const projections =
@@ -3585,7 +3688,7 @@ export class PlanCompiler {
 								.ResTarget,
 					)
 				: [];
-		if (orderLabel !== undefined) {
+		if (orderLabel !== undefined && !dialectCursor) {
 			const labelBytes = Buffer.byteLength(orderLabel, 'utf8');
 			// A partial UTF-8 character can leave at most three bytes unused.
 			// Check only possible collisions, without computing a shortened label.
@@ -3602,8 +3705,8 @@ export class PlanCompiler {
 			}
 		}
 		const bareSource =
-			actualAddress.length === 1
-				? this.unqualifiedCursorSource(actualAddress[0]!, plan)
+			!dialectCursor && actualAddress.length === 1
+				? this.unqualifiedCursorSource(actualAddress[0]!)
 				: undefined;
 		// A direct expression uses the reference already resolved by the
 		// expression compiler, including the emitted alias of a joined table.
@@ -3626,8 +3729,8 @@ export class PlanCompiler {
 			return invalidKey(`Cannot resolve ordered source '${field}'`);
 		}
 
-		let sortColumn = column;
-		if (!sameColumn(actualOrder, column)) {
+		let sortColumn = dialectCursor ? actualOrder! : column;
+		if (!dialectCursor && !sameColumn(actualOrder, column)) {
 			const [label] = actualAddress;
 			const aliases = projections.filter(
 				(target) =>
@@ -3639,7 +3742,7 @@ export class PlanCompiler {
 			);
 			const sourceOrder =
 				aliases.length === 1
-					? this.matchesCursorColumn(aliases[0]?.val, column, plan)
+					? this.matchesCursorColumn(aliases[0]?.val, column)
 					: aliases.length === 0 &&
 						sameColumn(bareSource, column) &&
 						noUnknownLabels;
@@ -3666,8 +3769,14 @@ export class PlanCompiler {
 			undefined,
 			columnName,
 		);
-		const declaration = producer?.producerColumn;
-		const transport = declaration && cursorTransport(column, declaration);
+		const declaration =
+			producer?.producerColumn ??
+			dialectCursor?.localDeclaration?.(range, columnName);
+		const transport =
+			declaration &&
+			(dialectCursor
+				? dialectCursor.transport(column, declaration)
+				: cursorTransport(column, declaration));
 		if (!declaration || !transport)
 			return invalidKey(`No exact cursor transport for '${field}'`);
 		const forwardAsc = decision.direction !== 'DESC';
@@ -3680,6 +3789,7 @@ export class PlanCompiler {
 			column,
 			sortColumn,
 			transport: transport.node,
+			declaration,
 			keepsDistinctness: transport.keepsDistinctness === true,
 			asc: backward ? !forwardAsc : forwardAsc,
 			nullsFirst: backward ? !forwardNullsFirst : forwardNullsFirst,
@@ -3730,12 +3840,14 @@ export class PlanCompiler {
 		}
 		if (
 			distinct === true &&
-			(targets.some(
-				(target) =>
-					columnAddress(
-						(target as { ResTarget?: { val?: Node } }).ResTarget?.val,
-					).length === 0,
-			) ||
+			((this.compilerDialect.cursor
+				? hasWindow(targets)
+				: targets.some(
+						(target) =>
+							columnAddress(
+								(target as { ResTarget?: { val?: Node } }).ResTarget?.val,
+							).length === 0,
+					)) ||
 				keys.some(
 					({ column, keepsDistinctness }) =>
 						!keepsDistinctness ||
@@ -3746,7 +3858,7 @@ export class PlanCompiler {
 							return address.at(-1) === '*'
 								? address.length === 1 ||
 										address[0] === columnAddress(column)[0]
-								: this.matchesCursorColumn(projection, column, plan);
+								: this.matchesCursorColumn(projection, column);
 						}),
 				))
 		) {
@@ -3754,6 +3866,14 @@ export class PlanCompiler {
 				'cursorPaginate',
 				'Cannot prove that the cursor keys preserve DISTINCT',
 			);
+		}
+		const order = (entries: readonly CursorOrder[]) =>
+			entries.map(({ sortColumn, asc, nullsFirst }) =>
+				sortBy(sortColumn, asc ? 'ASC' : 'DESC', nullsFirst ? 'FIRST' : 'LAST'),
+			);
+		if (this.compilerDialect.cursor) {
+			this.compilerDialect.cursor.recordOrder(keys);
+			return { order: order(keys), seek: undefined, overWindow: false };
 		}
 
 		// PostgreSQL evaluates windows after WHERE. The seek must therefore apply
@@ -3778,16 +3898,20 @@ export class PlanCompiler {
 		this.cursorSlots = keys.map(({ slot }) => slot);
 		return {
 			overWindow,
-			order: keys.map(({ sortColumn, asc, nullsFirst }) =>
-				sortBy(sortColumn, asc ? 'ASC' : 'DESC', nullsFirst ? 'FIRST' : 'LAST'),
-			),
+			order: order(keys),
 			seek:
 				read.boundary === null
 					? undefined
-					: cursorSeek(keys, read.boundary, (value) => {
-							this.state.parameters.push(value);
-							return createParamRef(++this.state.paramIndex);
-						}),
+					: compileCursorSeek(
+							keys,
+							read.boundary,
+							(value) => {
+								this.state.parameters.push(value);
+								return createParamRef(++this.state.paramIndex);
+							},
+							// Keep the scalar branches usable for pruning and remote filters.
+							{ plannerBound: 'scalar' },
+						),
 		};
 	}
 
@@ -3800,6 +3924,60 @@ export class PlanCompiler {
 			if (!this.relatedListTargets.has(target)) continue;
 			const { ResTarget } = target as { ResTarget: { val: Node } };
 			ResTarget.val = typeCast(ResTarget.val, 'pg_catalog.jsonb');
+		}
+	}
+
+	/**
+	 * A relation of a binding is read through the binding's column that keys
+	 * it. Under a group by, PostgreSQL refuses that column unless it is
+	 * grouped, and a binding has no key that decides it; the reader did not
+	 * write it, so the refusal names it (#2178).
+	 */
+	private refuseUngroupedBindingRelations(
+		plan: SimplifiedPlanReport,
+		decisions: readonly PlanDecision[],
+		groupBy: readonly Node[],
+	): void {
+		if (groupBy.length === 0 || !this.isNqlBindingRoot(plan)) return;
+		for (const decision of decisions) {
+			let relation: string | undefined;
+			let columns: readonly string[] = [];
+			if (decision.type === 'selectRelationColumn') {
+				const trusted = getTrustedNqlRelationFilterFields(decision);
+				if (trusted?.selectedColumn === undefined) continue;
+				relation = Array.isArray(trusted.relation)
+					? trusted.relation[0]
+					: (trusted.relation as string);
+				columns = trusted.sourceColumn;
+			} else if (
+				decision.type === 'includeStrategy' &&
+				decision.choice !== 'join' &&
+				decision.sourceTable === plan.rootTable
+			) {
+				// A join reads the key in its ON clause, not in a subquery.
+				relation = decision.relationName;
+				const key = decision.sourceColumn ?? [];
+				columns = typeof key === 'string' ? [key] : key;
+			} else continue;
+			for (const column of columns) {
+				// The correlation reads this exact column of the binding's range.
+				const grouped = groupBy.some((group) => {
+					const address = columnAddress(group);
+					return (
+						address.length === 2 &&
+						address[0] === plan.rootTable &&
+						address[1] === column
+					);
+				});
+				if (grouped) continue;
+				// A group by reads a dot as a path, so a dotted name needs a new one.
+				const advice = column.includes('.')
+					? 'Bind it under a name without a dot, and add that name to the group by.'
+					: `Add ${/^[A-Za-z_][A-Za-z0-9_]*$/.test(column) ? column : `"${column.replaceAll('"', '""')}"`} to the group by.`;
+				throw new Error(
+					`'${relation}' of the binding '${plan.rootTable}' is read by '${column}', which is not in the group by. ${advice}`,
+				);
+			}
 		}
 	}
 
@@ -3945,7 +4123,7 @@ export class PlanCompiler {
 				case 'distinctOn':
 					if (decision.columns && decision.columns.length > 0) {
 						distinct = decision.columns.map((col) =>
-							this.compileDistinctOnColumn(col as string),
+							this.compileDistinctOnColumn(col as string, targetList),
 						);
 					}
 					break;
@@ -3953,6 +4131,7 @@ export class PlanCompiler {
 		}
 
 		flushRootWhere();
+		this.refuseUngroupedBindingRelations(plan, decisions, groupBy);
 		if (distinct === true) this.compareRelatedLists(targetList);
 
 		const having = plan.rawHaving

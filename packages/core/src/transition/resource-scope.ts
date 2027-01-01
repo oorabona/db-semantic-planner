@@ -31,6 +31,9 @@ export function resourceIsWithin(
 	) {
 		return false;
 	}
+	if (resource.parent && resourceIsWithin(resource.parent, parent)) {
+		return true;
+	}
 	if (parent.kind === 'database') {
 		return true;
 	}

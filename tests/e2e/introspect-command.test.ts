@@ -15,6 +15,7 @@ import {
 	generateMigrationSQL,
 	readPgLedgerAddressChain,
 } from '@dbsp/adapter-pgsql';
+import { managedSchemaDiff } from '@dbsp/adapter-pgsql/internal';
 import {
 	createOrm,
 	eq,
@@ -25,7 +26,7 @@ import {
 	schema,
 } from '@dbsp/core';
 import { projectLedgerChain, readForeignKeyName } from '@dbsp/core/internal';
-import type { IntrospectionResult, ModelIR } from '@dbsp/types';
+import type { IntrospectionResult, ModelIR, TableIR } from '@dbsp/types';
 import type { IntrospectionOptions } from '@dbsp/types/internal';
 import { Client, Pool } from 'pg';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -33,6 +34,7 @@ import { generateCommand } from '../../packages/cli/src/commands/generate.js';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
 import { verifyCommand } from '../../packages/cli/src/commands/verify.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
+import { verifyFromDiff } from '../../packages/cli/src/verifier.js';
 import {
 	RELATION_META,
 	RELATION_PATH,
@@ -83,31 +85,31 @@ afterEach(async () => {
 		await rm(directory, { recursive: true, force: true });
 });
 
-describe('dbsp introspect', { concurrent: false }, () => {
-	async function exportCatalog(source: string, casing = 'preserve') {
-		const url = process.env.DATABASE_URL;
-		if (!url) throw new Error('DATABASE_URL is required for CLI E2E');
-		const directory = await mkdtemp(
-			join(repositoryRoot, '.dbsp-introspect-command-'),
-		);
-		directories.push(directory);
-		const output = join(directory, 'dbsp.schema.ts');
-		await introspectCommand.parseAsync(
-			[
-				'--db',
-				url,
-				'--schema-name',
-				source,
-				'--db-casing',
-				casing,
-				'--out',
-				output,
-			],
-			{ from: 'user' },
-		);
-		return { ...(await loadSchema(output)), output };
-	}
+async function exportCatalog(source: string, casing = 'preserve') {
+	const url = process.env.DATABASE_URL;
+	if (!url) throw new Error('DATABASE_URL is required for CLI E2E');
+	const directory = await mkdtemp(
+		join(repositoryRoot, '.dbsp-introspect-command-'),
+	);
+	directories.push(directory);
+	const output = join(directory, 'dbsp.schema.ts');
+	await introspectCommand.parseAsync(
+		[
+			'--db',
+			url,
+			'--schema-name',
+			source,
+			'--db-casing',
+			casing,
+			'--out',
+			output,
+		],
+		{ from: 'user' },
+	);
+	return { ...(await loadSchema(output)), output };
+}
 
+describe('dbsp introspect', { concurrent: false }, () => {
 	async function typecheckExport(output: string, consumer: string) {
 		const path = join(output, '../consumer.ts');
 		await writeFile(
@@ -2155,19 +2157,6 @@ void dbSchema.tables.parents.child;
 
 	it.each([
 		[
-			'the declared PK',
-			'id integer PRIMARY KEY',
-			'pk_child',
-			'primary key child',
-		],
-		['the PK inferred from id', 'id integer', 'pk_child', 'primary key child'],
-		[
-			'the PK inferred from a foreign key',
-			'badge integer',
-			'pk_child',
-			'primary key child',
-		],
-		[
 			'the declared UNIQUE',
 			'id integer PRIMARY KEY',
 			'child_code_key',
@@ -2364,9 +2353,9 @@ void dbSchema.tables.parents.child;
 					kind: 'constraint',
 					schema: target,
 					table: 'both',
-					name: 'pk_both',
+					name: 'both_pkey',
 				},
-				physical: 'pk_both',
+				physical: 'both_pkey',
 			},
 		]);
 		for (const statement of generateDDL(model)) await pool.query(statement);
@@ -3103,7 +3092,7 @@ void dbSchema.tables.parents.child;
 				).toEqual([
 					'idx_user_accounts_account_id',
 					'idx_user_accounts_user_id',
-					'pk_user_accounts',
+					'user_accounts_pkey',
 				]);
 			}
 		});
@@ -3290,39 +3279,33 @@ void dbSchema.tables.parents.child;
 			for (const spy of spies) expect(spy).not.toHaveBeenCalled();
 		});
 
-		it('leaves out a UNIQUE constraint named like the computed primary key', async () => {
+		it('keeps a UNIQUE constraint with the name dbsp computes for a primary key', async () => {
 			const { adapter, read, connect, source } = await database(`
 				CREATE TABLE $S.employees (id integer CONSTRAINT employees_pkey PRIMARY KEY, area integer, code integer,
 					CONSTRAINT pk_employees UNIQUE (area, code));
 				INSERT INTO $S.employees VALUES (1, 2, 3);`);
-			const warning =
-				'UNIQUE constraint "pk_employees" on table "employees" is left out of the schema: dbsp computes the same name for the primary key. A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.';
 			const result = await read();
-			expect(result.warnings).toEqual([warning]);
-			const exported = await introspectInto(source, []);
-			expect(exported.result.stdout).toContain(warning);
-			for (const { model } of [result, await loadSchema(exported.output)])
+			expect(result.warnings).toBeUndefined();
+			const exported = await loadSchema(
+				(await introspectInto(source, [])).output,
+			);
+			for (const { model } of [result, exported]) {
 				expect(await connect(model).select('employees').all()).toEqual([
 					{ id: 1, area: 2, code: 3 },
 				]);
-			const diff = await comparePgDatabaseSchema(
-				adapter,
-				createPgPhysicalModel({
-					mode: 'logical',
-					model: result.model,
-					schema: source,
-				}),
-				{ ignoreUnmanagedExtensions: true },
-			);
-			expect(generateMigrationSQL(diff)).toEqual([
-				`ALTER TABLE "${source}"."employees" DROP CONSTRAINT IF EXISTS "pk_employees";`,
-			]);
+				const diff = await comparePgDatabaseSchema(
+					adapter,
+					createPgPhysicalModel({ mode: 'logical', model, schema: source }),
+					{ ignoreUnmanagedExtensions: true },
+				);
+				expect(generateMigrationSQL(diff)).toEqual([]);
+			}
 		});
 
 		it('gives DDL that fails when a foreign key needs a UNIQUE constraint left out', async () => {
 			const { pool, read } = await database(`
-				CREATE TABLE $S.offices (id integer CONSTRAINT offices_pkey PRIMARY KEY, area integer, code integer,
-					CONSTRAINT pk_offices UNIQUE (area, code));
+				CREATE TABLE $S.offices (id integer PRIMARY KEY, area integer, code integer CONSTRAINT one_code UNIQUE,
+					CONSTRAINT offices_code_key UNIQUE (area, code));
 				CREATE TABLE $S.desks (id integer PRIMARY KEY, area integer, code integer,
 					FOREIGN KEY (area, code) REFERENCES $S.offices (area, code));`);
 			const result = await read();
@@ -3350,18 +3333,17 @@ void dbSchema.tables.parents.child;
 			const { constraints, warnings } = await read();
 			expect(
 				constraints?.UserAccounts?.uniqueConstraints?.map(({ name }) => name),
-			).toEqual(['pk_UserAccounts']);
+			).toEqual(['pk_UserAccounts', 'pk_user_accounts']);
 			expect(
 				warnings
 					?.filter((text) => text.startsWith('UNIQUE'))
 					.map((text) => text.slice(0, text.indexOf('. A comparison'))),
 			).toEqual([
-				'UNIQUE constraint "pk_user_accounts" on table "UserAccounts" is left out of the schema: dbsp computes the same name for the primary key',
 				'UNIQUE constraint "user_accounts_area_code_key" on table "UserAccounts" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "areaCode"',
 			]);
 		});
 
-		it('leaves out a foreign key with a column that the role cannot read', async () => {
+		it('keeps in the file a foreign key with a column that the role cannot select, and leaves it out of getSchemaFromDb', async () => {
 			const { source } = await database(`
 				CREATE TABLE $S.areas (region integer, area integer, name text, PRIMARY KEY (region, area));
 				CREATE TABLE $S.sites (id integer PRIMARY KEY, region integer, area integer, name text,
@@ -3374,9 +3356,9 @@ void dbSchema.tables.parents.child;
 				'(id, region, name) ON sites',
 				'(id, region, area) ON visits',
 			]);
-			const left = [
-				'Foreign key "site_area" on table "sites" is left out of the schema: column "area" of table "sites" was not read. The role of the connection needs a privilege on it.',
-				'Foreign key "pk_visits" on table "visits" is left out of the schema: column "area" of table "areas" was not read. The role of the connection needs a privilege on it.',
+			const unselectable = [
+				'Table "areas" has columns this role cannot select: "area"',
+				'Table "sites" has columns this role cannot select: "area"',
 			];
 			const reader = new Pool({ connectionString: url });
 			try {
@@ -3384,7 +3366,17 @@ void dbSchema.tables.parents.child;
 				const { model, warnings } = await getSchemaFromDb(adapter, {
 					schema: source,
 				});
-				expect(warnings).toEqual(expect.arrayContaining(left));
+				// A model that runs queries names only the columns information_schema
+				// shows the role, and no key it does not show whole.
+				expect(warnings).toEqual([
+					'Table "areas" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "sites" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "visits" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Foreign key "site_area" on table "sites" is left out of the schema: column "area" of table "sites" was not read. The role of the connection needs a privilege on it.',
+					'Foreign key "pk_visits" on table "visits" is left out of the schema: column "area" of table "areas" was not read. The role of the connection needs a privilege on it.',
+					'Table "sites" has the primary key ("id") in this schema. The export read no primary key.',
+					'Table "visits" has the primary key ("id") in this schema. The export read no primary key.',
+				]);
 				expect(relations(model)).toEqual([]);
 				for (const table of ['sites', 'visits'])
 					expect(model.getTable(table)?.foreignKeys).toEqual([]);
@@ -3399,11 +3391,20 @@ void dbSchema.tables.parents.child;
 				await reader.end();
 			}
 			const exported = await introspectInto(source, [], url);
-			for (const text of left) expect(exported.result.stdout).toContain(text);
-			expect(relations((await loadSchema(exported.output)).model)).toEqual([]);
+			// The key of visits is visits_pkey: a foreign key can have the other name.
+			expect(exported.result.status).toBe(0);
+			expect(exported.written).toContain("name: 'pk_visits'");
+			for (const text of unselectable)
+				expect(exported.result.stdout).toContain(text);
+			expect(relations((await loadSchema(exported.output)).model)).toEqual([
+				'areas.region_sites',
+				'areas.region_visits',
+				'sites.region_ref',
+				'visits.region_ref',
+			]);
 		});
 
-		it('takes no other column for one that the role cannot read', async () => {
+		it('keeps in the file a foreign key on its own column when the role cannot select it', async () => {
 			const { source } = await database(
 				`
 				CREATE TABLE $S.areas (id integer PRIMARY KEY);
@@ -3415,15 +3416,21 @@ void dbSchema.tables.parents.child;
 				'(id) ON areas',
 				'(id, "areaId") ON sites',
 			]);
-			const left =
-				'Foreign key "site_area" on table "sites" is left out of the schema: column "area_id" of table "sites" was not read. The role of the connection needs a privilege on it.';
+			const unselectable =
+				'Table "sites" has columns this role cannot select: "area_id"';
 			const reader = new Pool({ connectionString: url });
 			try {
 				const { model, warnings } = await getSchemaFromDb(
 					createPgAdapter(reader, { schemaName: source }),
 					{ schema: source },
 				);
-				expect(warnings).toContain(left);
+				expect(warnings).toEqual([
+					'Table "areas" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "sites" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Foreign key "site_area" on table "sites" is left out of the schema: column "area_id" of table "sites" was not read. The role of the connection needs a privilege on it.',
+					'Table "areas" has the primary key ("id") in this schema. The export read no primary key.',
+					'Table "sites" has the primary key ("id") in this schema. The export read no primary key.',
+				]);
 				expect(relations(model)).toEqual([]);
 			} finally {
 				await reader.end();
@@ -3433,8 +3440,230 @@ void dbSchema.tables.parents.child;
 				['--db-casing', 'preserve'],
 				url,
 			);
-			expect(exported.result.stdout).toContain(left);
-			expect(relations((await loadSchema(exported.output)).model)).toEqual([]);
+			expect(exported.result.stdout).toContain(unselectable);
+			expect(relations((await loadSchema(exported.output)).model)).toEqual([
+				'areas.area_sites',
+				'sites.area',
+			]);
+		});
+
+		it('includes a relation without the columns of its table that the role cannot select (#1740)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.authors (id integer PRIMARY KEY, name text, note text);
+				CREATE TABLE $S.posts (id integer PRIMARY KEY, author_id integer REFERENCES $S.authors, title text);
+				INSERT INTO $S.authors VALUES (1, 'Ada', 'private');
+				INSERT INTO $S.posts VALUES (10, 1, 'First');`);
+			const url = await readerOf(source, [
+				'(id, name) ON authors',
+				'(id, author_id, title) ON posts',
+			]);
+			const reader = new Pool({ connectionString: url });
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model } = await getSchemaFromDb(adapter, { schema: source });
+				expect(
+					await createOrm({ model, adapter })
+						.withSchema(source)
+						.select('posts')
+						.columns(['id'])
+						.include('author')
+						.all(),
+				).toEqual([{ id: 10, author: { id: 1, name: 'Ada' } }]);
+			} finally {
+				await reader.end();
+			}
+		});
+
+		it('gives every row of an include when the role sees part of a composite key (#2162)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.employees (id integer PRIMARY KEY, name text);
+				CREATE TABLE $S.assignments (employee_id integer REFERENCES $S.employees,
+					project_id integer, note text, PRIMARY KEY (employee_id, project_id));
+				INSERT INTO $S.employees VALUES (1, 'Ada');
+				INSERT INTO $S.assignments VALUES (1, 10, 'a'), (1, 20, 'b'), (1, 30, 'c');`);
+			const url = await readerOf(source, [
+				' ON employees',
+				'(employee_id, note) ON assignments',
+			]);
+			const pool = await getTestPool();
+			await pool.query(
+				`GRANT INSERT (employee_id) ON "${source}".assignments TO "${source}_reader"`,
+			);
+			const reader = new Pool({ connectionString: url });
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model, warnings, definition, constraints, extras } =
+					await getSchemaFromDb(adapter, { schema: source });
+				// No option says that the tables have no key, or gives a part of it.
+				expect(constraints).toBeUndefined();
+				const rebuilt = schema(definition, constraints, undefined, extras);
+				for (const read of [model, rebuilt.model])
+					expect(
+						await createOrm({ model: read, adapter })
+							.withSchema(source)
+							.select('employees')
+							.include('employee_assignments')
+							.all(),
+					).toEqual([
+						{
+							id: 1,
+							name: 'Ada',
+							employee_assignments: [
+								{ employee_id: 1, note: 'a' },
+								{ employee_id: 1, note: 'b' },
+								{ employee_id: 1, note: 'c' },
+							],
+						},
+					]);
+				expect(warnings).toEqual([
+					'Table "assignments" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "employees" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "assignments" has the primary key ("employee_id") in this schema. The export read no primary key.',
+					'Table "employees" has the primary key ("id") in this schema. The export read no primary key.',
+				]);
+			} finally {
+				await reader.end();
+			}
+		});
+
+		it('leaves out a foreign key whose target key the role does not see (#2167)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.dept (code text PRIMARY KEY, name text);
+				CREATE TABLE $S.badge (dept_code text REFERENCES $S.dept (code), label text);
+				INSERT INTO $S.dept VALUES ('ops', 'Operations');
+				INSERT INTO $S.badge VALUES ('ops', 'b1');`);
+			const url = await readerOf(source, [' ON dept', ' ON badge']);
+			const reader = new Pool({ connectionString: url });
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model, warnings } = await getSchemaFromDb(adapter, {
+					schema: source,
+				});
+				expect(model.getTable('badge')?.foreignKeys).toEqual([]);
+				expect(
+					await createOrm({ model, adapter })
+						.withSchema(source)
+						.select('badge')
+						.all(),
+				).toEqual([{ dept_code: 'ops', label: 'b1' }]);
+				expect(warnings).toEqual([
+					'Table "badge" has no primary key',
+					'Table "dept" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Foreign key "badge_dept_code_fkey" on table "badge" is left out of the schema: table "dept" has no primary key or unique constraint on ("code") that this role can read.',
+				]);
+			} finally {
+				await reader.end();
+			}
+		});
+
+		it.each([
+			{
+				title: 'three tables',
+				sql: `
+				CREATE TABLE $S.dept (code text PRIMARY KEY);
+				CREATE TABLE $S.badge (dept_code text PRIMARY KEY REFERENCES $S.dept (code));
+				CREATE TABLE $S.tag (badge_code text REFERENCES $S.badge (dept_code));`,
+				grants: [' ON dept', ' ON badge', ' ON tag'],
+				warnings: [
+					'Table "badge" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "dept" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "tag" has no primary key',
+					'Foreign key "badge_dept_code_fkey" on table "badge" is left out of the schema: table "dept" has no primary key or unique constraint on ("code") that this role can read.',
+					'Foreign key "tag_badge_code_fkey" on table "tag" is left out of the schema: table "badge" has no primary key or unique constraint on ("dept_code") that this role can read.',
+				],
+			},
+			{
+				title: 'four tables',
+				sql: `
+				CREATE TABLE $S.dept (code text PRIMARY KEY);
+				CREATE TABLE $S.badge (dept_code text PRIMARY KEY REFERENCES $S.dept (code));
+				CREATE TABLE $S.tag (badge_code text PRIMARY KEY REFERENCES $S.badge (dept_code));
+				CREATE TABLE $S.pin (tag_code text REFERENCES $S.tag (badge_code));`,
+				grants: [' ON dept', ' ON badge', ' ON tag', ' ON pin'],
+				warnings: [
+					'Table "badge" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "dept" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "pin" has no primary key',
+					'Table "tag" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Foreign key "badge_dept_code_fkey" on table "badge" is left out of the schema: table "dept" has no primary key or unique constraint on ("code") that this role can read.',
+					'Foreign key "pin_tag_code_fkey" on table "pin" is left out of the schema: table "tag" has no primary key or unique constraint on ("badge_code") that this role can read.',
+					'Foreign key "tag_badge_code_fkey" on table "tag" is left out of the schema: table "badge" has no primary key or unique constraint on ("dept_code") that this role can read.',
+				],
+			},
+		])(
+			'leaves out each foreign key of a chain of $title whose key rests on the one before (#2167)',
+			async ({ sql, grants, warnings }) => {
+				const { source } = await database(sql);
+				const reader = new Pool({
+					connectionString: await readerOf(source, grants),
+				});
+				try {
+					const adapter = createPgAdapter(reader, { schemaName: source });
+					const read = await getSchemaFromDb(adapter, { schema: source });
+					expect(
+						[...read.model.tables.values()].flatMap(
+							(table) => table.foreignKeys,
+						),
+					).toEqual([]);
+					expect(read.warnings).toEqual(warnings);
+				} finally {
+					await reader.end();
+				}
+			},
+		);
+
+		it.each([
+			{
+				title:
+					'keeps a foreign key whose target has a unique index of its column',
+				index: 'CREATE UNIQUE INDEX dept_code_key ON $S.dept (code)',
+				foreignKeys: 1,
+			},
+			{
+				title:
+					'leaves out a foreign key whose target index also holds an expression',
+				index:
+					'CREATE UNIQUE INDEX dept_code_key ON $S.dept (code, lower(name))',
+				foreignKeys: 0,
+			},
+		])('$title (#2167)', async ({ index, foreignKeys }) => {
+			const { source } = await database(`
+				CREATE TABLE $S.dept (code text PRIMARY KEY, name text);
+				${index};
+				CREATE TABLE $S.badge (dept_code text REFERENCES $S.dept (code), label text);`);
+			const reader = new Pool({
+				connectionString: await readerOf(source, [' ON dept', ' ON badge']),
+			});
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model } = await getSchemaFromDb(adapter, { schema: source });
+				expect(model.getTable('badge')?.foreignKeys).toHaveLength(foreignKeys);
+			} finally {
+				await reader.end();
+			}
+		});
+
+		it('keeps in the file of dbsp introspect each foreign key that the role does not see a target key for (#2167)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.dept (code text PRIMARY KEY);
+				CREATE TABLE $S.badge (dept_code text PRIMARY KEY REFERENCES $S.dept (code));
+				CREATE TABLE $S.tag (badge_code text REFERENCES $S.badge (dept_code));`);
+			const url = await readerOf(source, [' ON dept', ' ON badge', ' ON tag']);
+			const { result, output } = await introspectInto(source, [], url);
+			expect(result.status).toBe(0);
+			const { dbSchema } = await import(pathToFileURL(output).href);
+			expect(
+				[...dbSchema.model.tables.values()].map(
+					({ name, foreignKeys }: TableIR) => [
+						name,
+						foreignKeys.map(({ references }) => references),
+					],
+				),
+			).toEqual([
+				['badge', [{ table: 'dept', columns: ['code'] }]],
+				['dept', []],
+				['tag', [{ table: 'badge', columns: ['deptCode'] }]],
+			]);
 		});
 
 		it('names a table and a sequence that the casing does not give back', async () => {
@@ -3755,6 +3984,12 @@ void dbSchema.tables.parents.child;
 					kind: 'undeclared_temporal_foreign_key',
 					table: 'bookings',
 					details: expect.stringContaining('stay\nfk'),
+				},
+				{
+					kind: 'key_option_mismatch',
+					table: 'rooms',
+					details:
+						'The database has WITHOUT OVERLAPS on the primary key "rooms_pkey" of "rooms", which the schema does not declare',
 				},
 			]);
 			expect(generateMigrationSQL(diff, { includeDestructive: true })).toEqual(
@@ -4567,6 +4802,83 @@ void dbSchema.tables.parents.child;
 			return fixture;
 		}
 
+		it('compares every column in verify when the role can select only some of them (#1740)', async () => {
+			const fixture = await managed();
+			const role = `${fixture.schema}_partial`;
+			await fixture.pool.query(`
+				CREATE ROLE "${role}" LOGIN PASSWORD 'reader';
+				GRANT USAGE ON SCHEMA "${fixture.schema}" TO "${role}";
+				GRANT SELECT (id) ON "${fixture.schema}".employees TO "${role}";
+				GRANT USAGE ON SCHEMA dbsp_meta TO "${role}";
+				GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO "${role}";
+			`);
+			onTestFinished(async () => {
+				await fixture.pool.query(
+					`DROP OWNED BY "${role}"; DROP ROLE "${role}"`,
+				);
+			});
+			const url = new URL(fixture.databaseUrl);
+			url.username = role;
+			url.password = 'reader';
+			// The declaration the owner applied: the role cannot select area, code or note.
+			const { status, stdout } = await run(
+				{ ...fixture, databaseUrl: url.toString() },
+				'verify',
+				employees(''),
+				'--json',
+			);
+			expect({ status, issues: JSON.parse(stdout).issues }).toEqual({
+				status: 0,
+				issues: [],
+			});
+		});
+
+		it('warns in verify about the options of a key, which plan and apply ignore (#2165)', async () => {
+			const fixture = await managed();
+			const planned = await run(fixture, 'plan', employees(''));
+			const key = async () =>
+				(
+					await fixture.pool.query(
+						`SELECT oid, condeferrable FROM pg_constraint WHERE conrelid = '"${fixture.schema}".employees'::regclass AND contype = 'p'`,
+					)
+				).rows;
+			await fixture.pool.query(
+				`ALTER TABLE "${fixture.schema}".employees DROP CONSTRAINT pk_employees, ADD CONSTRAINT pk_employees PRIMARY KEY (id) DEFERRABLE`,
+			);
+			const before = await key();
+			expect(before).toMatchObject([{ condeferrable: true }]);
+			const verified = await run(fixture, 'verify', employees(''), '--json');
+			expect([verified.status, JSON.parse(verified.stdout).issues]).toEqual([
+				0,
+				[
+					{
+						severity: 'warning',
+						type: 'key_option_mismatch',
+						table: 'employees',
+						message:
+							'The database has DEFERRABLE on the primary key "pk_employees" of "employees", which the schema does not declare',
+					},
+				],
+			]);
+			expect(await run(fixture, 'plan', employees(''))).toEqual(planned);
+			const applied = await run(fixture, 'apply', employees(''));
+			expect([applied.status, applied.output]).toEqual([
+				0,
+				expect.not.stringContaining('pk_employees'),
+			]);
+			// Another change is applied, and the key stays the same object.
+			const more = await run(fixture, 'apply', employees(constraint()));
+			expect([more.status, more.output]).toEqual([
+				0,
+				expect.stringContaining('completed'),
+			]);
+			const { rows } = await fixture.pool.query(
+				`SELECT 1 FROM pg_constraint WHERE conrelid = '"${fixture.schema}".employees'::regclass AND conname = 'employees_pair'`,
+			);
+			expect(rows).toHaveLength(1);
+			expect(await key()).toEqual(before);
+		}, 120_000);
+
 		it('reports a missing and a different constraint as errors of verify', async () => {
 			const fixture = await managed();
 			const issues = async (source: string) => {
@@ -5274,7 +5586,7 @@ void dbSchema.tables.parents.child;
 				const isPair = ({ address }: { address: { name: string } }) =>
 					address.name === 'employees_pair';
 				const primaryKey = reference.declarations.find(
-					({ address }) => address.name === 'pk_employees',
+					({ address }) => address.name === 'employees_pkey',
 				);
 				expect(satisfied.declarations.filter(isPair)).toEqual([
 					{
@@ -5574,6 +5886,285 @@ void dbSchema.tables.parents.child;
 			},
 		);
 
+		it('reports the options of a key that a schema cannot declare, and leaves the key (#2165)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.plain (id integer PRIMARY KEY, code text UNIQUE);
+				CREATE TABLE $S.keyed (id integer CONSTRAINT k_id PRIMARY KEY DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE $S.covered (id integer, extra integer, CONSTRAINT c_id PRIMARY KEY (id) INCLUDE (extra));
+				CREATE TABLE $S.badges (id integer PRIMARY KEY, code integer CONSTRAINT b_code UNIQUE DEFERRABLE);
+				CREATE TABLE $S.twice (id integer PRIMARY KEY, code integer CONSTRAINT t_plain UNIQUE);
+				ALTER TABLE $S.twice ADD CONSTRAINT t_later UNIQUE (code) DEFERRABLE;
+				CREATE TABLE $S.nulls (id integer PRIMARY KEY, code integer, note text, CONSTRAINT n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note, id));`);
+			const { adapter, declaration } = await declared(source);
+			const said = [
+				'The database has DEFERRABLE on the UNIQUE constraint "b_code" of "badges", which the schema does not declare',
+				'The database has INCLUDE ("extra") on the primary key "c_id" of "covered", which the schema does not declare',
+				'The database has INCLUDE ("note", "id"), NULLS NOT DISTINCT on the UNIQUE constraint "n_code" of "nulls", which the schema does not declare',
+				'The database has DEFERRABLE on the UNIQUE constraint "t_later" of "twice", which the schema does not declare',
+				'The database has DEFERRABLE INITIALLY DEFERRED on the primary key "k_id" of "keyed", which the schema does not declare',
+			];
+			const target = physical(declaration, source, 'preserve');
+			const diff = await comparePgDatabaseSchema(adapter, target, {
+				ignoreUnmanagedExtensions: true,
+			});
+			expect(
+				diff.changes
+					.map(({ kind, details }) => ({ kind, details }))
+					.sort((left, right) => (left.details < right.details ? -1 : 1)),
+			).toEqual(
+				[...said]
+					.sort()
+					.map((details) => ({ kind: 'key_option_mismatch', details })),
+			);
+			expect(generateMigrationSQL(diff)).toEqual([]);
+			expect(generateDownSQL(diff)).toEqual([]);
+			expect(managedSchemaDiff(diff).changes).toEqual([]);
+			// The model of introspect() has these options.
+			const observed = await adapter.introspect({ schema: source });
+			expect(await changes(observed, source)).toEqual([]);
+			const pool = await getTestPool();
+			await pool.query(`
+				ALTER TABLE "${source}".badges DROP CONSTRAINT b_code, ADD CONSTRAINT b_code UNIQUE (code);
+				ALTER TABLE "${source}".keyed RENAME CONSTRAINT k_id TO renamed;
+				ALTER TABLE "${source}".nulls DROP CONSTRAINT n_code, ADD CONSTRAINT n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (id);
+				ALTER TABLE "${source}".covered DROP CONSTRAINT c_id`);
+			const nullsOptions = [
+				'The database has INCLUDE ("id"), NULLS NOT DISTINCT on the UNIQUE constraint "n_code" of "nulls", which the schema does not declare',
+				'The schema has INCLUDE ("note", "id"), NULLS NOT DISTINCT on the UNIQUE constraint "n_code" of "nulls", which the database does not have',
+			];
+			const later = [
+				'The schema has DEFERRABLE on the UNIQUE constraint "b_code" of "badges", which the database does not have',
+				'Add primary key (id)',
+				...nullsOptions,
+			];
+			expect((await changes(observed, source)).sort()).toEqual(
+				[...later].sort(),
+			);
+			const offline = compareSchemata(
+				physical(observed, source, 'preserve'),
+				physical(
+					await adapter.introspect({ schema: source }),
+					source,
+					'preserve',
+				),
+			);
+			expect(offline.changes.map(({ details }) => details).sort()).toEqual(
+				[...later].sort(),
+			);
+			const result = verifyFromDiff(diff, [], []);
+			expect(result.valid).toBe(true);
+			expect(
+				result.issues.map(({ severity, type }) => [severity, type]),
+			).toEqual(said.map(() => ['warning', 'key_option_mismatch']));
+		});
+
+		it('restores a removed key with its options (#2171)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.nulls (ref integer, code integer, note text, CONSTRAINT n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note, ref) DEFERRABLE);
+				CREATE TABLE $S.keyed (ref integer, area integer, extra integer, CONSTRAINT k_id PRIMARY KEY (ref, area) INCLUDE (extra) DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE $S.replaced (ref integer CONSTRAINT r_id PRIMARY KEY DEFERRABLE, code integer NOT NULL);
+				CREATE TABLE $S.ordinary (ref integer CONSTRAINT o_id PRIMARY KEY, code integer CONSTRAINT o_code UNIQUE);
+				CREATE TABLE $S.lost (ref integer CONSTRAINT l_id PRIMARY KEY, code integer, gone integer, CONSTRAINT l_code UNIQUE (code) INCLUDE (gone));
+				CREATE TABLE $S.keyless (ref integer, gone integer, CONSTRAINT kl_id PRIMARY KEY (ref) INCLUDE (gone));
+				CREATE TABLE $S.rooms (room int4range, held daterange, CONSTRAINT t_id PRIMARY KEY (room, held WITHOUT OVERLAPS));
+				CREATE TABLE $S.two (ref integer CONSTRAINT w_id PRIMARY KEY, code integer, "select" integer, gone integer, more integer, CONSTRAINT w_code UNIQUE (code) INCLUDE ("select") DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE $S.several (ref integer, kept integer, gone integer, more integer, CONSTRAINT s_id PRIMARY KEY (ref) INCLUDE (gone, kept, more))`);
+			const pool = await getTestPool();
+			const adapter = createPgAdapter(pool, { schemaName: source });
+			const nullable = { type: 'integer', nullable: true } as const;
+			const model = schema({
+				nulls: {
+					ref: nullable,
+					code: nullable,
+					note: { type: 'text', nullable: true },
+				},
+				keyed: { ref: 'integer', area: 'integer', extra: nullable },
+				replaced: {
+					ref: 'integer',
+					code: { type: 'integer', primaryKey: true },
+				},
+				ordinary: { ref: 'integer', code: nullable },
+				lost: { ref: { type: 'integer', primaryKey: true }, code: nullable },
+				keyless: { ref: 'integer' },
+				rooms: {
+					room: { type: 'string', dbType: 'int4range' },
+					held: { type: 'string', dbType: 'daterange' },
+				},
+				two: { ref: 'integer', code: nullable, select: nullable },
+				several: { ref: 'integer', kept: nullable },
+			}).model;
+			const keys = async () =>
+				(
+					await pool.query<{ key: string }>(
+						`SELECT conname || ' ' || pg_get_constraintdef(oid) AS key FROM pg_constraint
+						 WHERE connamespace = $1::regnamespace AND contype IN ('p', 'u') ORDER BY conname`,
+						[`"${source}"`],
+					)
+				).rows.map(({ key }) => key);
+			const before = await keys();
+			const diff = await comparePgDatabaseSchema(
+				adapter,
+				createPgPhysicalModel({ mode: 'logical', model, schema: source }),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			const options = { includeDestructive: true };
+			const down = generateDownSQL(diff, options);
+			expect(down.filter((line) => line.startsWith('--')).sort()).toEqual([
+				'-- WARNING: Cannot reverse alter_column_unique "lost"."l_code" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_column "keyless"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "lost"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "several"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "several"."more" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "two"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "two"."more" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_primary_key "keyless"."kl_id" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_primary_key "several"."s_id" -- this migration also removes "gone", "more"',
+			]);
+			for (const statement of generateMigrationSQL(diff, options))
+				await pool.query(statement);
+			expect(await keys()).toEqual([
+				'l_id PRIMARY KEY (ref)',
+				'pk_replaced PRIMARY KEY (code)',
+			]);
+			for (const statement of down) await pool.query(statement);
+			expect(await keys()).toEqual(
+				before.filter((key) => !/^(l_code|kl_id|s_id) /.test(key)),
+			);
+			expect(before).toEqual([
+				'k_id PRIMARY KEY (ref, area) INCLUDE (extra) DEFERRABLE INITIALLY DEFERRED',
+				'kl_id PRIMARY KEY (ref) INCLUDE (gone)',
+				'l_code UNIQUE (code) INCLUDE (gone)',
+				'l_id PRIMARY KEY (ref)',
+				'n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note, ref) DEFERRABLE',
+				'o_code UNIQUE (code)',
+				'o_id PRIMARY KEY (ref)',
+				'r_id PRIMARY KEY (ref) DEFERRABLE',
+				's_id PRIMARY KEY (ref) INCLUDE (gone, kept, more)',
+				't_id PRIMARY KEY (room, held WITHOUT OVERLAPS)',
+				'w_code UNIQUE (code) INCLUDE ("select") DEFERRABLE INITIALLY DEFERRED',
+				'w_id PRIMARY KEY (ref)',
+			]);
+		});
+
+		it('does not give a partition back a key on a column that its parent lost (#2171)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.parent (ref integer, code integer, gone integer, CONSTRAINT p_id PRIMARY KEY (ref) INCLUDE (gone)) PARTITION BY RANGE (ref);
+				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10);
+				ALTER TABLE $S.part ADD CONSTRAINT part_one UNIQUE (code) INCLUDE (gone), ADD CONSTRAINT part_two UNIQUE (code, ref) INCLUDE (gone);
+				CREATE TABLE $S.other (code integer, gone integer, note text, CONSTRAINT other_one UNIQUE (code) INCLUDE (note, gone), CONSTRAINT other_two UNIQUE (code, note) INCLUDE (gone))`);
+			const adapter = createPgAdapter(await getTestPool(), {
+				schemaName: source,
+			});
+			const live = await adapter.introspect({ schema: source });
+			const tables = new Map(
+				[...live.tables].map(([name, { primaryKey: _key, ...table }]) => [
+					name,
+					{
+						...table,
+						columns: table.columns.flatMap(({ unique: _unique, ...column }) =>
+							column.name === 'gone' && name !== 'other' ? [] : [column],
+						),
+					},
+				]),
+			);
+			const diff = await comparePgDatabaseSchema(
+				adapter,
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: new ModelIRImpl(tables, new Map()),
+					schema: source,
+				}),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			const down = generateDownSQL(diff, { includeDestructive: true });
+			expect([...down].sort()).toEqual([
+				'-- WARNING: Cannot reverse alter_column_unique "part"."part_one" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_column "parent"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_primary_key "parent"."p_id" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_primary_key "part"."part_pkey" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_unique_constraint "part"."part_two" -- this migration also removes "gone"',
+				`ALTER TABLE "${source}"."other" ADD CONSTRAINT "other_one" UNIQUE ("code") INCLUDE ("note", "gone");`,
+				`ALTER TABLE "${source}"."other" ADD CONSTRAINT "other_two" UNIQUE ("code", "note") INCLUDE ("gone");`,
+			]);
+		});
+
+		it.each(
+			(['on', 'off'] as const).flatMap((read) =>
+				(['on', 'off'] as const).map((write) => ({ read, write })),
+			),
+		)(
+			'keeps a default whose text holds SQL tokens, standard_conforming_strings $read then $write (#2092)',
+			async ({ read, write }) => {
+				const source = await database(`
+					CREATE TABLE $S.notes (
+						id integer PRIMARY KEY,
+						slash text DEFAULT 'C:\\temp',
+						quoted text DEFAULT 'it''s \\ here',
+						semi text DEFAULT 'a; b',
+						dash text DEFAULT 'a -- b',
+						comment text DEFAULT 'a /* b */',
+						dollar text DEFAULT '$$',
+						called text DEFAULT concat('a;', 'b'),
+						two text DEFAULT concat('C:\\in', 'D:\\out'),
+						CONSTRAINT notes_slash CHECK (slash <> 'x\\y')
+					)`);
+				const connect = (setting: string) => {
+					const pool = new Pool({
+						connectionString: process.env.DATABASE_URL,
+						max: 1,
+						options: `-c standard_conforming_strings=${setting}`,
+					});
+					onTestFinished(() => pool.end());
+					return pool;
+				};
+				const exported = await getSchemaFromDb(
+					createPgAdapter(connect(read), { schemaName: source }),
+					{ schema: source },
+				);
+				expect(exported.warnings ?? []).toEqual([]);
+				const { model } = schema(
+					exported.definition,
+					exported.constraints,
+					undefined,
+					exported.extras,
+				);
+				expect(await changes(model, source)).toEqual([]);
+				const statements = schemaStatements(
+					generateDDL(physical(model, source, 'preserve')),
+				);
+				const target = connect(write);
+				await target.query(
+					`DROP SCHEMA "${source}" CASCADE; CREATE SCHEMA "${source}"`,
+				);
+				for (const statement of statements) await target.query(statement);
+				expect(
+					(await target.query('SHOW standard_conforming_strings')).rows,
+				).toEqual([{ standard_conforming_strings: write }]);
+				const pool = await getTestPool();
+				await pool.query(`INSERT INTO "${source}".notes (id) VALUES (1)`);
+				expect(
+					(await pool.query(`SELECT * FROM "${source}".notes`)).rows,
+				).toEqual([
+					{
+						id: 1,
+						slash: 'C:\\temp',
+						quoted: "it's \\ here",
+						semi: 'a; b',
+						dash: 'a -- b',
+						comment: 'a /* b */',
+						dollar: '$$',
+						called: 'a;b',
+						two: 'C:\\inD:\\out',
+					},
+				]);
+				await expect(
+					pool.query(
+						`INSERT INTO "${source}".notes (id, slash) VALUES (2, 'x\\y')`,
+					),
+				).rejects.toMatchObject({ constraint: 'notes_slash' });
+			},
+		);
+
 		it('writes no dbType for a type that the DDL gives without it', async () => {
 			const source = await database(
 				'CREATE TABLE $S.notes (id integer PRIMARY KEY, body text NOT NULL, ref uuid NOT NULL, data jsonb NOT NULL)',
@@ -5615,6 +6206,10 @@ void dbSchema.tables.parents.child;
 				"\t\tref: 'uuid' /* from: uuid */,",
 				"\t\tdata: 'jsonb' /* from: jsonb */,",
 				'\t}',
+				'}, {',
+				'\tnotes: {',
+				"\t\tprimaryKey: { name: 'notes_pkey' }",
+				'\t}',
 				'});',
 				'',
 				'export default dbSchema;',
@@ -5639,7 +6234,9 @@ void dbSchema.tables.parents.child;
 			expect(read.definition).toEqual({
 				notes: { id: { type: 'integer', primaryKey: true }, body: 'string' },
 			});
-			expect(read.constraints).toBeUndefined();
+			expect(read.constraints).toEqual({
+				notes: { primaryKey: { name: 'notes_pkey' } },
+			});
 		});
 
 		it.each(['file', 'declaration'] as const)(
@@ -5657,29 +6254,16 @@ void dbSchema.tables.parents.child;
 					CREATE TABLE $S.uses (id integer PRIMARY KEY, word_id text DEFAULT 'a\\b' REFERENCES $S.words)`);
 				const before = await columnsOf(source);
 				const result = await declared(source);
-				expect(
-					result.read.warnings?.filter((text) => text.includes('default')),
-				).toEqual([
-					`Column "other_code" of table "nodes" has a default that is left out of the schema, because the DDL emitter rejected it: Unsafe SQL expression in column default: contains forbidden characters (;, --, /*, */, "$$" (dollar-quoted strings), \\). Value: "'a\\b'::character varying". A comparison with this schema proposes to remove it.`,
-					`Column "word_id" of table "uses" has a default that is left out of the schema, because the DDL emitter rejected it: Unsafe SQL expression in column default: contains forbidden characters (;, --, /*, */, "$$" (dollar-quoted strings), \\). Value: "'a\\b'::text". A comparison with this schema proposes to remove it.`,
-				]);
-				expect(await changes(result[route], source)).toEqual([
-					`Change default of "other_code" from 'a\\b'::character varying to none`,
-					`Change default of "word_id" from 'a\\b'::text to none`,
-				]);
+				expect(result.read.warnings ?? []).toEqual([]);
+				expect(await changes(result[route], source)).toEqual([]);
 				expect(
 					result.read.model
 						.getTable('uses')
 						?.columns.find(({ name }) => name === 'word_id')?.default,
-				).toEqual({ sql: "'a\\b'::text" });
+				).toEqual({ sql: "E'a\\\\b'::text" });
 				const pool = await copy(result[route], source);
-				expect(await columnsOf(source)).toEqual(
-					before.map((column) =>
-						['nodes.other_code', 'uses.word_id'].includes(column.name)
-							? { ...column, value: null }
-							: column,
-					),
-				);
+				expect(await columnsOf(source)).toEqual(before);
+				await pool.query(`INSERT INTO "${source}".areas VALUES ('a\\b')`);
 				await pool.query(
 					`INSERT INTO "${source}".nodes (id, up_id) VALUES (0, NULL), (1, NULL), (2, 1)`,
 				);
@@ -5917,7 +6501,7 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
-		it('leaves out a CHECK on a column that the role cannot read', async () => {
+		it('keeps in the file a CHECK on a column that the role cannot select, and leaves it out of the constraints of getSchemaFromDb', async () => {
 			const source = await database(`
 				CREATE TABLE $S.items (id integer PRIMARY KEY, n integer, secret integer,
 					CONSTRAINT c_n CHECK (n > 0), CONSTRAINT c_secret CHECK (secret > n),
@@ -5927,15 +6511,26 @@ void dbSchema.tables.parents.child;
 			try {
 				const command = await introspectInto(source, [], url);
 				expect(command.result.status).toBe(0);
-				for (const name of ['c_row', 'c_secret'])
-					expect(command.result.stdout).toContain(
-						`CHECK constraint "${name}" on table "items" is left out of the schema: column "secret" was not read`,
-					);
-				expect(command.written).toContain("name: 'c_n'");
+				expect(command.result.stdout).toContain(
+					'Table "items" has columns this role cannot select: "secret"',
+				);
+				expect(command.result.stdout).not.toContain(
+					'is left out of the schema',
+				);
+				for (const name of ['c_n', 'c_secret', 'c_row'])
+					expect(command.written).toContain(`name: '${name}'`);
 				expect(
 					(await loadSchema(command.output)).model.getTable('items')
 						?.checkConstraints,
-				).toEqual([{ name: 'c_n', expression: 'CHECK ((n > 0))' }]);
+				).toEqual([
+					{ name: 'c_n', expression: 'CHECK ((n > 0))' },
+					{
+						name: 'c_row',
+						expression:
+							"CHECK (((to_jsonb(items.*) ->> 'secret'::text) <> '7'::text))",
+					},
+					{ name: 'c_secret', expression: 'CHECK ((secret > n))' },
+				]);
 				const read = await getSchemaFromDb(
 					createPgAdapter(reader, { schemaName: source }),
 					{ schema: source },
@@ -6104,7 +6699,9 @@ void dbSchema.tables.parents.child;
 				'Column "rate" of table "notes" has type "\\"rate--old\\"", which the schema does not declare because the DDL emitter ',
 				'CHECK constraint "c_id" on table "notes" is left out of the schema: the DDL emitter ',
 			]);
-			expect(read.constraints).toBeUndefined();
+			expect(read.constraints).toEqual({
+				notes: { primaryKey: { name: 'notes_pkey' } },
+			});
 			await copy(file, source);
 			expect((await columnsOf(source)).map(({ type }) => type)).toEqual([
 				'integer',
@@ -6203,7 +6800,7 @@ void dbSchema.tables.parents.child;
 				return answer.stdout.trim();
 			};
 			const table = (name: string, area: string) =>
-				`CREATE TABLE "copy"."${name}" (\n  "id" INTEGER NOT NULL,\n  "${area}" INTEGER NOT NULL,\n  "area_code" INTEGER,\n  CONSTRAINT "pk_${name}" PRIMARY KEY ("id")\n);`;
+				`CREATE TABLE "copy"."${name}" (\n  "id" INTEGER NOT NULL,\n  "${area}" INTEGER NOT NULL,\n  "area_code" INTEGER,\n  CONSTRAINT "Employees_pkey" PRIMARY KEY ("id")\n);`;
 			expect(generate()).toBe(table('Employees', 'areaCode'));
 			expect(generate('--casing', 'none')).toBe(generate());
 			// The option wins over the file: both columns become area_code.
@@ -7162,7 +7759,14 @@ saved | select moods`.all(),
 					default: 'roleNo',
 					objects: [`function ${source}.f()`],
 				};
-				expect(read.extras?.boundTo?.uses).toEqual([use]);
+				const child = {
+					table: 'children',
+					default: 'parentCode',
+					objects: [`function ${source}.t(text)`],
+				};
+				expect(read.extras?.boundTo?.uses).toEqual(
+					name === 'EmployeeRoles' ? [use, child] : [child, use],
+				);
 				expect(
 					read.model.boundTo?.uses.map((item) => [item.table, item.objects]),
 				).toEqual(
@@ -7190,10 +7794,11 @@ saved | select moods`.all(),
 				).toThrow(
 					`- default of column "role_no" of table "employee_roles": function ${source}.f()`,
 				);
-				const { [table]: roles, ...others } = read.definition as Record<
-					string,
-					object
-				>;
+				const {
+					[table]: roles,
+					children: _child,
+					...others
+				} = read.definition as Record<string, object>;
 				const { roleNo: _, ...kept } = roles as Record<string, object>;
 				const without = schema(
 					{ ...others, [table]: kept } as never,
@@ -7260,7 +7865,7 @@ saved | select moods`.all(),
 						`SELECT relname::text AS name FROM pg_class WHERE relkind = 'i' AND relnamespace = '"${target}"'::regnamespace ORDER BY 1`,
 					)
 				).map(({ name }) => name),
-			).toEqual(['i_mood', 'i_own', 'i_sad', 'pk_items']);
+			).toEqual(['i_mood', 'i_own', 'i_sad', 'items_pkey']);
 		});
 
 		it('gives a role without rights on the objects the same list', async () => {
@@ -7381,9 +7986,9 @@ saved | select moods`.all(),
 						'For each item',
 					].join('\n'),
 				);
-			expect(() => generateDDL(physical(model, source, 'preserve'))).toThrow(
-				'Unsafe SQL expression in ddl-generator default',
-			);
+			expect(
+				generateDDL(physical(model, source, 'preserve')).join('\n'),
+			).toContain(`DEFAULT E'a\\\\b'::${source}.mood`);
 		});
 	});
 
@@ -7480,7 +8085,7 @@ saved | select moods`.all(),
 				statement.startsWith(`CREATE TABLE "${target}"."serial_child"`),
 			),
 		).toEqual([
-			`CREATE TABLE "${target}"."serial_child" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  "wide_id" BIGSERIAL,\n  "narrow_id" SERIAL,\n  CONSTRAINT "pk_serial_child" PRIMARY KEY ("id")\n);`,
+			`CREATE TABLE "${target}"."serial_child" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  "wide_id" BIGSERIAL,\n  "narrow_id" SERIAL,\n  CONSTRAINT "serial_child_pkey" PRIMARY KEY ("id")\n);`,
 		]);
 		expect(ddl).toContain(
 			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "serial_child_id_fkey" FOREIGN KEY ("id") REFERENCES "${target}"."authors" ("id") ON DELETE CASCADE ON UPDATE RESTRICT;`,
@@ -7525,6 +8130,804 @@ saved | select moods`.all(),
 				sequence: `${target}.serial_child_narrow_id_seq`,
 			},
 		]);
+	});
+
+	describe('the primary key that was read (#1933, #1742)', () => {
+		async function database(sql: string) {
+			const source = await emptySchema();
+			await run(source, sql);
+			return source;
+		}
+
+		async function run(source: string, sql: string) {
+			return (await getTestPool()).query(sql.replaceAll('$S', `"${source}"`));
+		}
+
+		/** The primary keys of a schema: table, constraint and ordered columns. */
+		async function keysOf(source: string) {
+			const { rows } = await (await getTestPool()).query(
+				`SELECT relation.relname::text AS table, con.conname::text AS name,
+				        (SELECT string_agg(a.attname::text, ',' ORDER BY k.n)
+				           FROM unnest(con.conkey) WITH ORDINALITY k(attnum, n)
+				           JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum) AS columns
+				   FROM pg_constraint con JOIN pg_class relation ON relation.oid = con.conrelid
+				  WHERE con.contype = 'p' AND con.connamespace = $1::regnamespace
+				  ORDER BY relation.relname`,
+				[`"${source}"`],
+			);
+			return rows.map(
+				({ table, name, columns }) => `${table}: ${name} (${columns})`,
+			);
+		}
+
+		type Read = {
+			readonly model: ModelIR;
+			readonly dbCasing?: 'preserve' | 'snake_case' | 'camelCase';
+		};
+
+		const physicalOf = ({ model, dbCasing }: Read, target: string) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema: target,
+				dbCasing: dbCasing ?? 'preserve',
+			});
+
+		async function copyOf(read: Read) {
+			const target = await emptySchema();
+			await (await getTestPool()).query(
+				schemaStatements(generateDDL(physicalOf(read, target))).join('\n'),
+			);
+			return target;
+		}
+
+		/** What the comparison of a schema with a database would run. */
+		async function changesOf(read: Read, source: string) {
+			return generateMigrationSQL(
+				await comparePgDatabaseSchema(
+					await createPgsqlAdapterForSchema(source),
+					physicalOf(read, source),
+					{ ignoreUnmanagedExtensions: true },
+				),
+			);
+		}
+
+		/** The three forms of an export: the file, the declaration and the model. */
+		async function exportsOf(source: string) {
+			const { result, output, written } = await introspectInto(source);
+			expect(result.status).toBe(0);
+			const library = await getSchemaFromDb(
+				await createPgsqlAdapterForSchema(source),
+				{ schema: source },
+			);
+			const { definition, constraints, extras } = library;
+			return {
+				written,
+				file: await loadSchema(output),
+				declaration: {
+					...schema(definition, constraints, undefined, extras),
+					dbCasing: 'snake_case' as const,
+				},
+				library: { ...library, dbCasing: 'snake_case' as const },
+			};
+		}
+
+		const OFFICE = `
+			CREATE TABLE $S.dept (id integer PRIMARY KEY, name text);
+			CREATE TABLE $S.badge (dept_id integer REFERENCES $S.dept (id) ON DELETE SET NULL, label text);
+			CREATE TABLE $S.assignments (employee_id integer, project_id integer, starts_on date,
+				CONSTRAINT who_when PRIMARY KEY (starts_on, employee_id, project_id));
+			CREATE TABLE $S.measures (id integer, value integer);
+			CREATE TABLE $S.tallies (total integer);
+			CREATE TABLE $S.links (left_id integer REFERENCES $S.dept (id), right_id integer REFERENCES $S.dept (id));
+			CREATE VIEW $S.open_dept AS SELECT id, name FROM $S.dept;`;
+		const OFFICE_KEYS = [
+			'assignments: who_when (starts_on,employee_id,project_id)',
+			'dept: dept_pkey (id)',
+		];
+
+		it('gives a copy the keys of the source: columns, order, name, or none', async () => {
+			const source = await database(OFFICE);
+			expect(await keysOf(source)).toEqual(OFFICE_KEYS);
+			const { written, file, declaration, library } = await exportsOf(source);
+			for (const read of [file, declaration, library]) {
+				const copy = await copyOf(read);
+				expect(await keysOf(copy)).toEqual(OFFICE_KEYS);
+				expect(
+					(
+						await run(
+							copy,
+							`SELECT relname::text AS name FROM pg_class
+							  WHERE relnamespace = '$S'::regnamespace AND relkind = 'r' ORDER BY 1`,
+						)
+					).rows.map(({ name }) => name),
+				).toEqual([
+					'assignments',
+					'badge',
+					'dept',
+					'links',
+					'measures',
+					'open_dept',
+					'tallies',
+				]);
+				await run(
+					copy,
+					`INSERT INTO $S.dept VALUES (1, 'a');
+					INSERT INTO $S.badge VALUES (1, 'x'), (1, 'y');
+					DELETE FROM $S.dept`,
+				);
+				expect((await run(copy, 'SELECT * FROM $S.badge')).rows).toEqual([
+					{ dept_id: null, label: 'x' },
+					{ dept_id: null, label: 'y' },
+				]);
+			}
+			expect(
+				written.slice(
+					written.indexOf('}, {'),
+					written.indexOf('export default'),
+				),
+			).toBe(`}, {
+	assignments: {
+		primaryKey: { columns: ['startsOn', 'employeeId', 'projectId'], name: 'who_when' }
+	},
+
+	badge: {
+		primaryKey: false
+	},
+
+	dept: {
+		primaryKey: { name: 'dept_pkey' }
+	},
+
+	links: {
+		primaryKey: false
+	},
+
+	measures: {
+		primaryKey: false
+	},
+
+	openDept: {
+		primaryKey: false
+	}
+});
+
+`);
+			expect(library.warnings).toEqual([
+				'Table "badge" has no primary key',
+				'Table "links" has no primary key',
+				'Table "measures" has no primary key',
+				'Table "open_dept" has no primary key',
+				'Table "tallies" has no primary key',
+				'"open_dept" is a view. A copy has an ordinary table.',
+			]);
+		});
+
+		it('proposes no change of a key to the source', async () => {
+			const source = await database(OFFICE);
+			const { file, declaration, library } = await exportsOf(source);
+			// Without an invented key, the foreign keys have no index.
+			for (const read of [file, declaration, library])
+				expect([...(await changesOf(read, source))].sort()).toEqual([
+					`CREATE INDEX "idx_badge_dept_id" ON "${source}"."badge" ("dept_id");`,
+					`CREATE INDEX "idx_links_left_id" ON "${source}"."links" ("left_id");`,
+					`CREATE INDEX "idx_links_right_id" ON "${source}"."links" ("right_id");`,
+				]);
+			const { output } = await introspectInto(source);
+			const verified = executeCli(dirname(output), [
+				'verify',
+				'--db',
+				process.env.DATABASE_URL as string,
+				'--schema',
+				output,
+				'--schema-name',
+				source,
+				'--json',
+			]);
+			expect(
+				(
+					JSON.parse(verified.stdout) as { issues: { message: string }[] }
+				).issues.map(({ message }) => message),
+			).toEqual([
+				'Create automatic foreign-key index idx_badge_dept_id on (dept_id)',
+				'Create automatic foreign-key index idx_links_left_id on (left_id)',
+				'Create automatic foreign-key index idx_links_right_id on (right_id)',
+			]);
+		});
+
+		it('gives a file written before the option the same keys as before', async () => {
+			const directory = await mkdtemp(
+				join(repositoryRoot, '.dbsp-introspect-command-'),
+			);
+			directories.push(directory);
+			const file = join(directory, 'dbsp.schema.ts');
+			await writeFile(
+				file,
+				`import { ref, schema } from '@dbsp/core';
+
+const db = schema({
+	assignments: {
+		employeeId: { type: 'integer', primaryKey: true },
+		projectId: { type: 'integer', primaryKey: true },
+		startsOn: { type: 'date', primaryKey: true }
+	},
+
+	badge: {
+		deptId: ref('dept', { as: 'dept', inverse: 'badge', nullable: true, type: 'integer', onDelete: 'SET NULL', name: 'badge_dept_id_fkey' }),
+		label: { type: 'text', nullable: true }
+	},
+
+	dept: {
+		id: { type: 'integer', primaryKey: true },
+		name: { type: 'text', nullable: true }
+	},
+
+	openDept: {
+		id: { type: 'integer', nullable: true },
+		name: { type: 'text', nullable: true }
+	}
+});
+
+export default db;
+
+export const dbCasing = 'snake_case' as const;
+`,
+			);
+			const generated = executeCli(directory, [
+				'generate',
+				'ddl',
+				'--schema',
+				file,
+				'--schema-name',
+				'copy',
+			]);
+			expect(generated.status).toBe(0);
+			const read = await loadSchema(file);
+			const statements = [
+				'CREATE TABLE "copy"."assignments" (\n  "employee_id" INTEGER NOT NULL,\n  "project_id" INTEGER NOT NULL,\n  "starts_on" DATE NOT NULL,\n  CONSTRAINT "pk_assignments" PRIMARY KEY ("employee_id", "project_id", "starts_on")\n);',
+				'CREATE TABLE "copy"."badge" (\n  "dept_id" INTEGER,\n  "label" TEXT,\n  CONSTRAINT "pk_badge" PRIMARY KEY ("dept_id")\n);',
+				'CREATE TABLE "copy"."dept" (\n  "id" INTEGER NOT NULL,\n  "name" TEXT,\n  CONSTRAINT "pk_dept" PRIMARY KEY ("id")\n);',
+				'CREATE TABLE "copy"."open_dept" (\n  "id" INTEGER,\n  "name" TEXT,\n  CONSTRAINT "pk_open_dept" PRIMARY KEY ("id")\n);',
+				'ALTER TABLE "copy"."badge" ADD CONSTRAINT "badge_dept_id_fkey" FOREIGN KEY ("dept_id") REFERENCES "copy"."dept" ("id") ON DELETE SET NULL;',
+			];
+			expect(generateDDL(physicalOf(read, 'copy'))).toEqual(statements);
+			expect(generated.stdout.trim()).toBe(statements.join('\n\n'));
+			const copy = await copyOf(read);
+			expect(await keysOf(copy)).toEqual([
+				'assignments: pk_assignments (employee_id,project_id,starts_on)',
+				'badge: pk_badge (dept_id)',
+				'dept: pk_dept (id)',
+				'open_dept: pk_open_dept (id)',
+			]);
+
+			// The export of today removes the invented keys of that copy, as a removal.
+			const { file: today } = await exportsOf(await database(OFFICE));
+			const diff = await comparePgDatabaseSchema(
+				await createPgsqlAdapterForSchema(copy),
+				physicalOf(today, copy),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			expect(
+				diff.changes
+					.filter(({ kind }) => kind === 'drop_primary_key')
+					.map(({ table, destructive }) => [table, destructive]),
+			).toEqual([
+				['assignments', true],
+				['badge', true],
+				['open_dept', true],
+			]);
+		});
+
+		it.each([
+			['a CHECK constraint', 'CONSTRAINT pk_notes CHECK (area > 0)', ''],
+			['a UNIQUE constraint', 'CONSTRAINT pk_notes UNIQUE (area, code)', ''],
+			[
+				'a foreign key',
+				'CONSTRAINT pk_notes FOREIGN KEY (area) REFERENCES $S.areas (id)',
+				'',
+			],
+			['a sequence', 'CHECK (area > 1)', 'CREATE SEQUENCE $S.pk_notes;'],
+		])(
+			'exports %s with the name dbsp computes for a key',
+			async (_kind, constraint, other) => {
+				const named = async (schemaName: string) =>
+					(
+						await run(
+							schemaName,
+							`SELECT conname::text AS name, conrelid::regclass::text || ' ' || pg_get_constraintdef(oid) AS definition FROM pg_constraint
+						  WHERE connamespace = '$S'::regnamespace AND contype <> 'n' AND conname IN ('pk_notes', 'notes_pkey')
+						  UNION ALL
+						 SELECT relname::text, relkind::text FROM pg_class
+						  WHERE relnamespace = '$S'::regnamespace AND relkind = 'S'
+						  ORDER BY 1`,
+						)
+					).rows.map((row) => ({
+						...row,
+						definition: row.definition.replaceAll(`${schemaName}.`, ''),
+					}));
+				const source = await database(`
+				CREATE TABLE $S.areas (id integer PRIMARY KEY);
+				${other}
+				CREATE TABLE $S.notes (id integer PRIMARY KEY, area integer, code integer, ${constraint});`);
+				const objects = await named(source);
+				expect(objects.map(({ name }) => name)).toEqual([
+					'notes_pkey',
+					'pk_notes',
+				]);
+				const { file, declaration, library } = await exportsOf(source);
+				for (const read of [file, declaration, library])
+					expect(await named(await copyOf(read))).toEqual(objects);
+			},
+		);
+
+		it.each([
+			[
+				'a UNIQUE constraint',
+				'CONSTRAINT pk_notes UNIQUE (id, code)',
+				'UNIQUE (id, code)',
+			],
+			[
+				'a foreign key',
+				'CONSTRAINT pk_notes FOREIGN KEY (code) REFERENCES $S.areas (id)',
+				'FOREIGN KEY (code) REFERENCES $S.areas(id)',
+			],
+		])(
+			'exports %s with that name on a table without a key',
+			async (_kind, constraint, definition) => {
+				const source = await database(`
+				CREATE TABLE $S.areas (id integer PRIMARY KEY);
+				CREATE TABLE $S.notes (id integer, code integer, ${constraint});`);
+				const { file, declaration, library } = await exportsOf(source);
+				for (const read of [file, declaration, library]) {
+					const copy = await copyOf(read);
+					expect(await keysOf(copy)).toEqual(['areas: areas_pkey (id)']);
+					expect(
+						(
+							await run(
+								copy,
+								`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
+							  WHERE conrelid = '$S.notes'::regclass AND conname = 'pk_notes'`,
+							)
+						).rows,
+					).toEqual([{ definition: definition.replaceAll('$S', copy) }]);
+				}
+			},
+		);
+
+		it('keeps a name that needs quotes, and an upsert on it changes the row', async () => {
+			const source = await emptySchema();
+			const name = `Key "of" 'Notes'\n`;
+			const notes = schema(
+				{
+					dailyNotes: {
+						noteId: { type: 'integer', primaryKey: true },
+						label: 'text',
+					},
+				},
+				{ dailyNotes: { primaryKey: { name } } },
+			);
+			const read = { ...notes, dbCasing: 'snake_case' as const };
+			await run(source, generateDDL(physicalOf(read, source)).join('\n'));
+			expect(await keysOf(source)).toEqual([`daily_notes: ${name} (note_id)`]);
+			expect(await changesOf(read, source)).toEqual([]);
+
+			const orm = createOrm({
+				schema: notes,
+				adapter: createPgAdapter(await getTestPool(), {
+					schemaName: source,
+					dbCasing: 'snake_case',
+				}),
+			});
+			const upsert = (label: string) =>
+				orm
+					.upsert('dailyNotes')
+					.values({ noteId: 1, label })
+					.onConflictConstraint(name)
+					.doUpdate({ label });
+			expect(upsert('a').dump().sql).toBe(
+				`INSERT INTO ${source}.daily_notes (note_id, label) VALUES ($1, $2) ON CONFLICT ON CONSTRAINT "Key ""of"" 'Notes'\n" DO UPDATE SET label = $3`,
+			);
+			for (const label of ['a', 'b']) await upsert(label).execute();
+			expect(await orm.select('dailyNotes').all()).toEqual([
+				{ noteId: 1, label: 'b' },
+			]);
+
+			const { file, library } = await exportsOf(source);
+			for (const exported of [file, library])
+				expect(await keysOf(await copyOf(exported))).toEqual([
+					`daily_notes: ${name} (note_id)`,
+				]);
+		});
+
+		it('says that a table has no key only when the database says so, whatever the role', async () => {
+			const source = await database(`
+				CREATE TABLE $S.dept (id integer PRIMARY KEY, name text);
+				CREATE TABLE $S.badge (dept_id integer REFERENCES $S.dept (id), label text);
+				CREATE TABLE $S.visits (area integer, day date, note text, CONSTRAINT who_when PRIMARY KEY (day, area));
+				CREATE TABLE $S.hidden (id integer, secret integer, CONSTRAINT hidden_key PRIMARY KEY (secret, id));`);
+			const url = await readerOf(source, [
+				' ON dept',
+				' ON badge',
+				'(area, note) ON visits',
+				'(id) ON hidden',
+			]);
+			const file = {
+				badge: undefined,
+				dept: ['id', 'dept_pkey'],
+				hidden: [['secret', 'id'], 'hidden_key'],
+				visits: [['day', 'area'], 'who_when'],
+			};
+			const exported = await introspectInto(source, [], url);
+			expect(exported.result.status).toBe(0);
+			const { model } = await loadSchema(exported.output);
+			for (const [name, key] of Object.entries(file)) {
+				const table = model.getTable(name);
+				expect(table?.name).toBe(name);
+				expect(
+					table?.primaryKey && [table.primaryKey, table.primaryKeyName],
+				).toEqual(key);
+			}
+			const reader = new Pool({ connectionString: url });
+			try {
+				const read = await getSchemaFromDb(
+					createPgAdapter(reader, { schemaName: source }),
+					{ schema: source },
+				);
+				expect(read.constraints).toEqual({ badge: { primaryKey: false } });
+				expect(read.model).toHaveProperty('unreadPrimaryKeys', [
+					'dept',
+					'hidden',
+					'visits',
+				]);
+				for (const name of Object.keys(file)) {
+					const table = read.model.getTable(name);
+					expect(table?.name).toBe(name);
+					expect(table?.primaryKey).toBeUndefined();
+				}
+			} finally {
+				await reader.end();
+			}
+		});
+
+		it.each([
+			[
+				'a CHECK constraint',
+				{ checkConstraints: [{ name: 'pk_notes', expression: 'code > 0' }] },
+				'Add CHECK constraint "pk_notes" CHECK ((code > 0))',
+			],
+			[
+				'a UNIQUE constraint',
+				{
+					uniqueConstraints: [{ name: 'pk_notes', columns: ['code', 'area'] }],
+				},
+				'Add UNIQUE constraint "pk_notes": UNIQUE ("code", "area")',
+			],
+			[
+				'an index of another table',
+				{},
+				'Create index on (area)',
+				{ places: { indexes: [{ name: 'pk_notes', columns: ['area'] }] } },
+			],
+			[
+				'a sequence',
+				{},
+				'Create sequence "pk_notes"',
+				{},
+				{ sequences: { pk_notes: {} } },
+			],
+			[
+				'the UNIQUE constraint of a column',
+				{},
+				'Change unique of "code" from false to true',
+				{},
+				{},
+				'notes_code_key',
+				{ code: { type: 'integer', unique: true } },
+			],
+			[
+				'a foreign key without a declared name',
+				{},
+				'Add FK (code) → notes(id)',
+				{},
+				{},
+				'fk_notes_code',
+				{
+					code: ref('notes', {
+						nullable: false,
+						roles: { parent: 'origin', children: 'copies' },
+					}),
+				},
+			],
+		] as [string, object, string, object?, object?, string?, object?][])(
+			'refuses to add %s under the name that a key keeps in the database',
+			async (_kind, options, change, others = {}, extras = {}, kept = 'pk_notes', columns = {}) => {
+				const source = await database(`
+					CREATE TABLE $S.places (code integer, area integer, CONSTRAINT places_pkey PRIMARY KEY (code, area));
+					CREATE TABLE $S.notes (id integer CONSTRAINT ${kept} PRIMARY KEY, code integer NOT NULL, area integer NOT NULL);`);
+				const declared = schema(
+					{
+						places: {
+							code: { type: 'integer', primaryKey: true },
+							area: { type: 'integer', primaryKey: true },
+						},
+						notes: {
+							id: { type: 'integer', primaryKey: true },
+							code: 'integer',
+							area: 'integer',
+							...columns,
+						},
+					} as never,
+					{
+						...others,
+						notes: { primaryKey: { name: 'notes_pkey' }, ...options },
+					} as never,
+					undefined,
+					extras as never,
+				);
+				await expect(changesOf(declared, source)).rejects.toThrow(
+					`${change}: the primary key of table notes has the name ${kept} in the database. A comparison does not rename a key: rename its constraint in the database first, then compare again.`,
+				);
+				await run(
+					source,
+					`ALTER TABLE $S.notes RENAME CONSTRAINT ${kept} TO notes_pkey`,
+				);
+				await run(source, (await changesOf(declared, source)).join('\n'));
+				expect(await changesOf(declared, source)).toEqual([]);
+			},
+		);
+
+		it('adds a CHECK constraint with the name of the key of another table', async () => {
+			const source = await database(`
+				CREATE TABLE $S.notes (id integer CONSTRAINT pk_notes PRIMARY KEY);
+				CREATE TABLE $S.places (id integer CONSTRAINT places_pkey PRIMARY KEY);`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const declared = schema(
+				{ notes: { id }, places: { id } },
+				{
+					notes: { primaryKey: { name: 'notes_pkey' } },
+					places: {
+						checkConstraints: [{ name: 'pk_notes', expression: 'id > 0' }],
+					},
+				},
+			);
+			await run(source, (await changesOf(declared, source)).join('\n'));
+			expect(
+				(
+					await run(
+						source,
+						`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
+						  WHERE conrelid = '$S.places'::regclass AND conname = 'pk_notes'`,
+					)
+				).rows,
+			).toEqual([{ definition: 'CHECK ((id > 0))' }]);
+			expect(await changesOf(declared, source)).toEqual([]);
+		});
+
+		it('refuses the name of a key that stays because removals are left out', async () => {
+			const source = await database(
+				'CREATE TABLE $S.notes (id integer CONSTRAINT pk_notes PRIMARY KEY, code integer NOT NULL)',
+			);
+			const declared = schema(
+				{ notes: { id: 'integer', code: 'integer' } },
+				{
+					notes: {
+						primaryKey: false,
+						checkConstraints: [{ name: 'pk_notes', expression: 'code > 0' }],
+					},
+				},
+			);
+			const diff = await comparePgDatabaseSchema(
+				await createPgsqlAdapterForSchema(source),
+				physicalOf(declared, source),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			expect(() =>
+				generateMigrationSQL(diff, { includeDestructive: false }),
+			).toThrow(
+				'the primary key of table notes has the name pk_notes in the database. Its removal is destructive and is left out of this SQL: include the destructive changes, or give one of the two another name.',
+			);
+			await run(source, generateMigrationSQL(diff).join('\n'));
+			expect(await changesOf(declared, source)).toEqual([]);
+		});
+
+		it('refuses a key or a table under the name of a key that stays', async () => {
+			const source = await database(`
+				CREATE TABLE $S.notes (id integer CONSTRAINT taken PRIMARY KEY);
+				CREATE TABLE $S.places (id integer NOT NULL);
+				CREATE TABLE $S.old (id integer CONSTRAINT leaving PRIMARY KEY);`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			for (const declared of [
+				schema(
+					{ notes: { id }, places: { id } },
+					{ places: { primaryKey: { name: 'taken' } } },
+				),
+				schema(
+					{ notes: { id }, places: { id: 'integer' }, fresh: { id } },
+					{
+						places: { primaryKey: false },
+						fresh: { primaryKey: { name: 'taken' } },
+					},
+				),
+				// The name of the table is free after the change, the one of its key is not.
+				schema(
+					{
+						notes: { id },
+						places: { id: 'integer' },
+						old: { id: 'integer' },
+						leaving: { id },
+					},
+					{
+						places: { primaryKey: false },
+						old: { primaryKey: false },
+						leaving: { primaryKey: { name: 'taken' } },
+					},
+				),
+				schema(
+					{ notes: { id }, places: { id: 'integer' }, taken: { id } },
+					{ places: { primaryKey: false } },
+				),
+			])
+				await expect(changesOf(declared, source)).rejects.toThrow(
+					'the primary key of table notes has the name taken in the database',
+				);
+		});
+
+		it('compares the order of a key and not its name', async () => {
+			const source = await database(
+				'CREATE TABLE $S.visits (a integer, b integer, CONSTRAINT live PRIMARY KEY (b, a))',
+			);
+			const visits = (columns: string[]) =>
+				schema(
+					{
+						visits: {
+							a: { type: 'integer', primaryKey: true },
+							b: { type: 'integer', primaryKey: true },
+						},
+					},
+					{ visits: { primaryKey: { columns, name: 'declared' } } },
+				);
+			expect(await changesOf(visits(['b', 'a']), source)).toEqual([]);
+			const changes = await changesOf(visits(['a', 'b']), source);
+			expect(changes).toEqual([
+				`ALTER TABLE "${source}"."visits" DROP CONSTRAINT IF EXISTS "live";`,
+				`ALTER TABLE "${source}"."visits" ADD CONSTRAINT "declared" PRIMARY KEY ("a", "b");`,
+			]);
+			await run(source, changes.join('\n'));
+			expect(await keysOf(source)).toEqual(['visits: declared (a,b)']);
+
+			// A foreign key that uses the key stops the change before any write.
+			await run(
+				source,
+				'CREATE TABLE $S.photos (a integer, b integer, FOREIGN KEY (a, b) REFERENCES $S.visits (a, b))',
+			);
+			await expect(changesOf(visits(['b', 'a']), source)).rejects.toThrow(
+				'Refusing to remove or replace primary key on "visits" ("a", "b"): foreign key "photos"("a", "b") may depend on it.',
+			);
+			expect(await keysOf(source)).toEqual(['visits: declared (a,b)']);
+		});
+
+		it('keeps one row for each parent when the key is a foreign key', async () => {
+			const source = await database(`
+				CREATE TABLE $S.parent (id integer PRIMARY KEY);
+				CREATE TABLE $S.shared (parent_id integer CONSTRAINT one_each PRIMARY KEY REFERENCES $S.parent (id));`);
+			const { file, declaration, library } = await exportsOf(source);
+			for (const read of [file, declaration, library]) {
+				expect(
+					read.model.getRelationsFrom('parent').map(({ type }) => type),
+				).toEqual(['hasOne']);
+				expect(await keysOf(await copyOf(read))).toEqual([
+					'parent: parent_pkey (id)',
+					'shared: one_each (parent_id)',
+				]);
+			}
+		});
+
+		it('exports the order of a key with a column that JavaScript puts first', async () => {
+			const source = await database(
+				'CREATE TABLE $S.odd (b integer, "0" integer, PRIMARY KEY (b, "0"))',
+			);
+			const { file, declaration, library } = await exportsOf(source);
+			for (const { model } of [file, declaration, library])
+				expect(model.getTable('odd')?.primaryKey).toEqual(['b', '0']);
+		});
+
+		it('resolves an upsert on the name an introspected key has (#1969)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.employees (id integer PRIMARY KEY, label text);
+				INSERT INTO $S.employees VALUES (1, 'a');`);
+			const adapter = await createPgsqlAdapterForSchema(source);
+			const model = await adapter.introspect({ schema: source });
+			const upsert = async (on: string, constraint: string) =>
+				createOrm({ model, adapter: await createPgsqlAdapterForSchema(on) })
+					.upsert('employees')
+					.values({ id: 1, label: 'b' })
+					.onConflictConstraint(constraint)
+					.doUpdate({ label: 'b' })
+					.execute();
+			await upsert(source, 'employees_pkey');
+			expect((await run(source, 'SELECT * FROM $S.employees')).rows).toEqual([
+				{ id: 1, label: 'b' },
+			]);
+			await expect(upsert(source, 'pk_employees')).rejects.toMatchObject({
+				message: expect.stringContaining(
+					'constraint "pk_employees" for table "employees" does not exist',
+				),
+				code: '42704',
+			});
+			await expect(upsert(source, 'other')).rejects.toThrow(
+				"constraint 'employees.other' is absent from the physical model",
+			);
+
+			const older = await database(`
+				CREATE TABLE $S.employees (id integer CONSTRAINT pk_employees PRIMARY KEY, label text);
+				INSERT INTO $S.employees VALUES (1, 'a');`);
+			await upsert(older, 'pk_employees');
+			expect((await run(older, 'SELECT * FROM $S.employees')).rows).toEqual([
+				{ id: 1, label: 'b' },
+			]);
+		});
+
+		it('reads an upsert on pk_<table> as one on the UNIQUE constraint of that name', async () => {
+			const source = await database(`
+				CREATE TABLE $S.staff_badges (id integer PRIMARY KEY, area integer, code integer, label text,
+					CONSTRAINT "pk_staffBadges" UNIQUE (area, code));
+				INSERT INTO $S.staff_badges VALUES (1, 2, 3, 'a');`);
+			const { library } = await exportsOf(source);
+			await createOrm({
+				schema: library,
+				adapter: await createPgsqlAdapterForSchema(source),
+			})
+				.upsert('staffBadges')
+				.values({ id: 9, area: 2, code: 3, label: 'b' })
+				.onConflictConstraint('pk_staffBadges')
+				.doUpdate({ label: 'b' })
+				.execute();
+			expect((await run(source, 'SELECT * FROM $S.staff_badges')).rows).toEqual(
+				[{ id: 1, area: 2, code: 3, label: 'b' }],
+			);
+		});
+
+		it('follows the referenced column in a tree, whatever the order of the key', async () => {
+			const source = await database(`
+				CREATE TABLE $S.nodes (tenant_id integer, code integer UNIQUE, parent_code integer REFERENCES $S.nodes (code),
+					PRIMARY KEY (tenant_id, code));
+				INSERT INTO $S.nodes VALUES (7, 1, NULL), (7, 2, 1), (7, 3, 2);`);
+			const nodes = (columns?: string[]) =>
+				schema(
+					{
+						nodes: {
+							tenant_id: { type: 'integer', primaryKey: true },
+							code: { type: 'integer', primaryKey: true, unique: true },
+							parent_code: ref('nodes', {
+								references: ['code'],
+								type: 'integer',
+								nullable: true,
+								roles: { parent: 'up', children: 'down' },
+							}),
+						},
+					},
+					columns && { nodes: { primaryKey: { columns } } },
+				);
+			for (const declared of [
+				nodes(),
+				nodes(['tenant_id', 'code']),
+				nodes(['code', 'tenant_id']),
+			]) {
+				expect(
+					declared.model
+						.getTable('nodes')
+						?.pseudoColumns?.map(({ targetColumn }) => targetColumn),
+				).toEqual(['code']);
+				const orm = createOrm({
+					schema: declared,
+					adapter: await createPgsqlAdapterForSchema(source),
+				});
+				expect(
+					await orm.nql`nodes | where code = 3 | select code, parent_code | bind n
+n | select code, ascendant.code as above`.all(),
+				).toEqual([{ code: 3, above: [2, 1] }]);
+			}
+		});
 	});
 
 	describe('what a declaration cannot say (#1786)', () => {
@@ -7590,6 +8993,29 @@ saved | select moods`.all(),
 			return library;
 		}
 
+		/**
+		 * The warnings of each view for a role that cannot read every column: the
+		 * library gives the columns the role may use, the command every column.
+		 */
+		async function views(
+			source: string,
+			options: { tables?: string[] } = {},
+			url: string,
+		) {
+			const library = (await read(source, options, url)).warnings ?? [];
+			const { result, written } = await introspectInto(
+				source,
+				options.tables ? ['--include', list(options.tables)] : [],
+				url,
+			);
+			expect(result.status).toBe(0);
+			const command = printedIn(result.stdout);
+			expect(listedIn(written)).toEqual(
+				command.map((line) => line.replaceAll('*/', '*\\/')),
+			);
+			return { library, command };
+		}
+
 		const printedIn = (stdout: string) =>
 			stdout
 				.split('\n')
@@ -7603,6 +9029,10 @@ saved | select moods`.all(),
 				.map((line) => line.slice(' * - '.length));
 
 		const noKey = (table: string) => `Table "${table}" has no primary key`;
+		const cutKey = (table: string) =>
+			`Table "${table}" has a primary key that this role cannot read whole, so the schema gives it none`;
+		const hidden = (table: string, columns: string) =>
+			`Table "${table}" has columns this role cannot select: ${columns}`;
 
 		it('names each fact once, in one order, and keeps the declarations', async () => {
 			const source = await database(UNSAID_FACTS_SQL);
@@ -7617,9 +9047,9 @@ saved | select moods`.all(),
 			).toBe(UNSAID_FACTS_DECLARATIONS.replaceAll('$S', source));
 
 			const { model } = await loadSchema(output);
-			expect(model.getTable('keyRefs')?.primaryKey).toEqual(['x', 'y']);
-			expect(model.getTable('keyOrder')?.primaryKey).toEqual(['a', 'b']);
-			expect(model.getTable('keyId')?.primaryKey).toBe('id');
+			expect(model.getTable('keyRefs')?.primaryKey).toBeUndefined();
+			expect(model.getTable('keyOrder')?.primaryKey).toEqual(['b', 'a']);
+			expect(model.getTable('keyId')?.primaryKey).toBeUndefined();
 		});
 
 		it('says nothing when the adapter does not read these facts', async () => {
@@ -7658,14 +9088,14 @@ saved | select moods`.all(),
 						}),
 					),
 				);
-			const table = (id: string) =>
-				`CREATE TABLE "${source}"."notes" (\n  "id" ${id},\n  CONSTRAINT "pk_notes" PRIMARY KEY ("id")\n);`;
+			const table = (id: string, key: string) =>
+				`CREATE TABLE "${source}"."notes" (\n  "id" ${id},\n  CONSTRAINT "${key}" PRIMARY KEY ("id")\n);`;
 			expect(ddl(model)).toEqual([
-				table('INT4 NOT NULL'),
+				table('INT4 NOT NULL', 'notes_pkey'),
 				`ALTER TABLE "${source}"."notes" ENABLE ROW LEVEL SECURITY;`,
 			]);
 			expect(ddl(schema(definition).model)).toEqual([
-				table('INTEGER NOT NULL'),
+				table('INTEGER NOT NULL', 'pk_notes'),
 			]);
 		});
 
@@ -7716,7 +9146,6 @@ saved | select moods`.all(),
 				noKey('listing'),
 				'Table "items" has the trigger "t_checked". A copy does not have it.',
 				'View "listing" has the rule "r_listing". A copy does not have it.',
-				'View "listing" has the primary key ("id") in this schema. The export read no primary key.',
 				'"listing" is a view. A copy has an ordinary table.',
 				'View "nothing" has the trigger "t_nothing". A copy does not have it.',
 				'"nothing" is a view. A copy does not have it.',
@@ -7802,10 +9231,31 @@ saved | select moods`.all(),
 				CREATE TYPE $S.no_label AS ENUM ();
 				CREATE TABLE $S.items (n integer NOT NULL, hidden $S.no_label[]);`);
 			const url = await readerOf(source, ['(n) ON items']);
-			expect(await warnings(source, {}, url)).toEqual([
-				noKey('items'),
-				'Enum "no_label" has no labels. A copy does not have it.',
-			]);
+			// The command reads the column, so its type is one the file needs.
+			expect(await views(source, {}, url)).toEqual({
+				library: [
+					noKey('items'),
+					'Enum "no_label" has no labels. A copy does not have it.',
+				],
+				command: [
+					noKey('items'),
+					hidden('items', '"hidden"'),
+					`Type "${source}.no_label" is not created by the DDL of this schema: it must exist before the tables that use it.`,
+				],
+			});
+		});
+
+		it('names a generated column that the role cannot select (#1740)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.computed (n integer NOT NULL,
+					g integer GENERATED ALWAYS AS (n * 2) STORED);`);
+			const url = await readerOf(source, ['(n) ON computed']);
+			const generated =
+				'Table "computed" has the generated column "g". A copy has an ordinary column.';
+			expect(await views(source, {}, url)).toEqual({
+				library: [noKey('computed'), generated],
+				command: [noKey('computed'), hidden('computed', '"g"'), generated],
+			});
 		});
 
 		it('names a sequence by the tables that the role can see', async () => {
@@ -7818,38 +9268,37 @@ saved | select moods`.all(),
 			const used = [
 				'A copy does not have the sequence "numbers", which belongs to a column of a table that was not read. A default that takes its numbers from it needs it.',
 			];
-			expect(await warnings(source, {}, url)).toEqual([
-				noKey('items'),
-				noKey('other'),
-				...used,
-			]);
-			expect(await warnings(source, { tables: ['other'] }, url)).toEqual([
-				noKey('other'),
-			]);
+			// A role with SELECT alone does not see the keys, which the command reads.
+			expect(await views(source, {}, url)).toEqual({
+				library: [cutKey('items'), cutKey('other'), ...used],
+				command: used,
+			});
+			expect(await views(source, { tables: ['other'] }, url)).toEqual({
+				library: [cutKey('other')],
+				command: [],
+			});
 			// The owner is read, and the table that uses the sequence is not.
 			const reader = `"${source}_reader"`;
 			await run(
 				source,
 				`REVOKE SELECT ON $S.items FROM ${reader}; GRANT SELECT ON $S.owner TO ${reader}`,
 			);
-			expect(await warnings(source, { tables: ['items'] }, url)).toEqual([]);
+			expect(await views(source, { tables: ['items'] }, url)).toEqual({
+				library: [],
+				command: [],
+			});
 		});
 
-		it('names the sequence of a default that is left out', async () => {
+		it('names the sequence of a default when the export has no copy of it', async () => {
 			const source = await database(`
 				CREATE TABLE $S.target (n integer PRIMARY KEY);
 				CREATE TABLE $S.owner (n integer PRIMARY KEY);
 				CREATE SEQUENCE $S.numbers OWNED BY $S.owner.n;
 				CREATE TABLE $S.items (n integer PRIMARY KEY, target_n integer NOT NULL
 					DEFAULT (nextval('$S.numbers') + length('a\\b')) REFERENCES $S.target);`);
-			const said = await warnings(source, { tables: ['items', 'target'] });
-			expect(said).toHaveLength(2);
-			expect(said[0]).toContain(
-				'Column "target_n" of table "items" has a default that is left out of the schema',
-			);
-			expect(said[1]).toBe(
+			expect(await warnings(source, { tables: ['items', 'target'] })).toEqual([
 				'A copy does not have the sequence "numbers", which belongs to column "n" of table "owner". A default that takes its numbers from it needs it.',
-			);
+			]);
 		});
 
 		it('names the order of the index of an EXCLUDE constraint', async () => {
@@ -7871,18 +9320,6 @@ saved | select moods`.all(),
 			]);
 		});
 
-		it('names the order of a key with a column that JavaScript puts first', async () => {
-			const source = await database(
-				'CREATE TABLE $S.items (b integer, "0" integer, PRIMARY KEY (b, "0"))',
-			);
-			const said = [
-				'Table "items" has the primary key ("0", "b") in this schema. The export read the primary key ("b", "0").',
-			];
-			expect(await warnings(source)).toEqual(said);
-			const { model } = await loadSchema((await introspectInto(source)).output);
-			expect(model.getTable('items')?.primaryKey).toEqual(['0', 'b']);
-		});
-
 		it('names an index for the order or the collation of any of its columns', async () => {
 			const source = await database(`
 				CREATE TABLE $S.items (n integer PRIMARY KEY, a text NOT NULL, b text NOT NULL);
@@ -7897,15 +9334,6 @@ saved | select moods`.all(),
 			).toEqual([
 				'Table "items" has the indexes "i_collation", "i_first", "i_second", each with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
 				'Table "parts" has the index "i_parts" with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
-			]);
-		});
-
-		it('names the order of a key by the names of the database', async () => {
-			const source = await database(
-				'CREATE TABLE $S.items (z_key integer, a_key integer, PRIMARY KEY (a_key, z_key))',
-			);
-			expect(await warnings(source)).toEqual([
-				'Table "items" has the primary key ("z_key", "a_key") in this schema. The export read the primary key ("a_key", "z_key").',
 			]);
 		});
 
@@ -8349,12 +9777,23 @@ saved | select moods`.all(),
 				noKey('open'),
 				'Table "active" has the trigger "t_active". A copy does not have it.',
 			];
-			expect(await warnings(source, {}, url)).toEqual([noKey('open')]);
+			expect(await views(source, {}, url)).toEqual({
+				library: [noKey('open')],
+				command: [noKey('open')],
+			});
 			const grant = (right: string) =>
 				run(source, `GRANT ${right} TO "${source}_reader"`);
 			for (const right of ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) {
 				await grant(`${right} (n) ON $S.active`);
-				expect(await warnings(source, {}, url)).toEqual(trigger);
+				const [active, ...rest] = trigger;
+				expect(await views(source, {}, url)).toEqual({
+					library: trigger,
+					command: [
+						active,
+						hidden('active', right === 'SELECT' ? '"secret"' : '"n", "secret"'),
+						...rest,
+					],
+				});
 				await run(
 					source,
 					`REVOKE ${right} (n) ON $S.active FROM "${source}_reader"`,
@@ -8362,11 +9801,15 @@ saved | select moods`.all(),
 				expect((await read(source, {}, url)).warnings).toEqual([noKey('open')]);
 			}
 			await grant('SELECT ON $S.active, $S.mat, $S.nothing');
-			expect(await warnings(source, {}, url)).toEqual([
+			const both = [
 				...trigger,
 				'"mat" is a materialized view. A copy does not have it.',
 				'"nothing" is a view. A copy does not have it.',
-			]);
+			];
+			expect(await views(source, {}, url)).toEqual({
+				library: both,
+				command: both,
+			});
 			// The owner of a table that has no other right on it.
 			await run(
 				source,
@@ -8374,7 +9817,12 @@ saved | select moods`.all(),
 				ALTER TABLE $S.active OWNER TO "${source}_reader";
 				REVOKE ALL ON $S.active FROM "${source}_reader"`,
 			);
-			expect(await warnings(source, {}, url)).toEqual(trigger);
+			// The owner sees every column, and selects none of them.
+			const [active, ...rest] = trigger;
+			expect(await views(source, {}, url)).toEqual({
+				library: trigger,
+				command: [active, hidden('active', '"n", "secret"'), ...rest],
+			});
 		});
 
 		it('gives a comment to its own column', async () => {
@@ -8712,7 +10160,194 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 		}
 	});
 
-	it('re-emits introspected SERIAL and BIGSERIAL with independent owned sequences', async () => {
+	it.each([
+		[
+			'smallserial',
+			'int2',
+			'items_n_seq',
+			'ALTER SEQUENCE items_n_seq INCREMENT 5',
+		],
+		[
+			'smallserial',
+			'int2',
+			'items_n_seq',
+			'ALTER SEQUENCE items_n_seq MAXVALUE 100',
+		],
+		[
+			'smallserial',
+			'int2',
+			'numbers',
+			'ALTER SEQUENCE items_n_seq RENAME TO numbers',
+		],
+		['smallserial', 'int2', 'items_n_seq', ''],
+		['serial2', 'int2', 'items_n_seq', ''],
+		['serial4', 'int4', 'items_n_seq', ''],
+		['bigserial', 'int8', 'items_n_seq', ''],
+	])(
+		'compares a %s with a declared %s and the nextval of %s (#2087), after "%s"',
+		async (serial, dbType, sequence, change) => {
+			const live = 'dbsp_serial_live';
+			const other = 'dbsp_serial_other';
+			await createSchema(live);
+			await createSchema(other);
+			try {
+				const pool = await getTestPool();
+				await pool.query(
+					`CREATE SEQUENCE ${other}.unrelated; SET search_path = ${live}; CREATE TABLE items (n ${serial} CONSTRAINT pk_items PRIMARY KEY, m ${serial}); ${change}; RESET search_path`,
+				);
+				type Adapter = Awaited<ReturnType<typeof createPgsqlAdapterForSchema>>;
+				const changesOf = async (
+					adapter: Adapter,
+					model: ModelIR,
+					canonicalizeExpressions = true,
+				) =>
+					(
+						await comparePgDatabaseSchema(
+							adapter,
+							createPgPhysicalModel({ mode: 'logical', model, schema: live }),
+							{ ignoreUnmanagedExtensions: true, canonicalizeExpressions },
+						)
+					).changes.map(({ kind, column }) => `${kind} ${column}`);
+				const nextval = (name: string) => ({
+					sql: `nextval('${name}'::regclass)`,
+				});
+				const m = { dbType, default: nextval(`${live}.items_m_seq`) };
+				const changesFor = (
+					adapter: Adapter,
+					n: object,
+					ofM: object = m,
+					canonicalize = true,
+				) =>
+					changesOf(
+						adapter,
+						schema({
+							items: {
+								n: { type: 'integer', primaryKey: true, ...n },
+								m: { type: 'integer', ...ofM },
+							},
+						}).model,
+						canonicalize,
+					);
+				const outside = await createPgsqlAdapterForSchema(live);
+				expect(
+					await changesFor(outside, { dbType: serial }, { dbType: serial }),
+				).toEqual([]);
+				// The file of an export says the same as the database.
+				expect(
+					await changesOf(outside, (await exportCatalog(live)).model),
+				).toEqual([]);
+				// Only a sequence that SERIAL makes again can be left out of the model.
+				const { model } = await getSchemaFromDb(outside, { schema: live });
+				const column = model.getTable('items')?.columns[0];
+				expect(column?.autoIncrement).toBe(true);
+				expect(column?.default).toEqual(
+					change === '' ? undefined : nextval(`${live}.${sequence}`),
+				);
+				const same = { dbType, default: nextval(`${live}.${sequence}`) };
+				expect(await changesFor(outside, same, m, false)).toEqual([]);
+				// PostgreSQL leaves out the schema of a sequence that the session sees.
+				const inside = new Pool({
+					connectionString: process.env.DATABASE_URL,
+					options: `-c search_path=${live}`,
+				});
+				try {
+					for (const adapter of [
+						outside,
+						createPgAdapter(inside, { schemaName: live }),
+					]) {
+						expect(await changesFor(adapter, same)).toEqual([]);
+						for (const sql of [
+							`nextval('${other}.unrelated'::regclass)`,
+							`${same.default.sql} + 1`,
+						])
+							expect(
+								await changesFor(adapter, { dbType, default: { sql } }),
+							).toEqual(['alter_column_auto_increment n']);
+					}
+				} finally {
+					await inside.end();
+				}
+			} finally {
+				await dropSchema(live);
+				await dropSchema(other);
+			}
+		},
+	);
+
+	it('compares the width of a generated column with the type that the DDL writes (#2087)', async () => {
+		const live = 'dbsp_serial_width';
+		await createSchema(live);
+		try {
+			await (await getTestPool()).query(
+				`CREATE TABLE ${live}.items (id int4 CONSTRAINT pk_items PRIMARY KEY, small smallserial, regular serial)`,
+			);
+			const adapter = await createPgsqlAdapterForSchema(live);
+			const changesFor = async (columns: object) =>
+				(
+					await comparePgDatabaseSchema(
+						adapter,
+						createPgPhysicalModel({
+							mode: 'logical',
+							model: schema({
+								items: {
+									id: { type: 'integer', primaryKey: true },
+									small: {
+										type: 'integer',
+										dbType: 'int2',
+										autoIncrement: true,
+									},
+									regular: { type: 'integer', autoIncrement: true },
+									...columns,
+								},
+							}).model,
+							schema: live,
+						}),
+						{ ignoreUnmanagedExtensions: true },
+					)
+				).changes.map(({ details }) => details);
+			const kept = (name: string) => ({
+				default: { sql: `nextval('${live}.items_${name}_seq'::regclass)` },
+			});
+			for (const dbType of ['int2', 'pg_catalog.int2', '"int2"'])
+				for (const generated of [{ autoIncrement: true }, kept('small')])
+					expect(
+						await changesFor({
+							small: { type: 'integer', dbType, ...generated },
+						}),
+					).toEqual([]);
+			expect(
+				await changesFor({ small: { type: 'integer', autoIncrement: true } }),
+			).toEqual([
+				'Retype generated auto-increment for "small"',
+				'Change type of "small" from smallint to integer',
+			]);
+			expect(
+				await changesFor({
+					regular: {
+						type: 'integer',
+						dbType: 'int2',
+						...kept('regular'),
+					},
+				}),
+			).toEqual([
+				'Retype generated auto-increment for "regular"',
+				'Change type of "regular" from int4 to int2',
+			]);
+			// SERIAL makes the column NOT NULL: the two parts disagree.
+			expect(
+				await changesFor({
+					regular: { type: 'integer', dbType: 'serial', nullable: true },
+				}),
+			).toEqual([
+				'Disable generated auto-increment for "regular"',
+				'Change nullable of "regular" from false to true',
+			]);
+		} finally {
+			await dropSchema(live);
+		}
+	});
+
+	it('re-emits introspected SERIAL, BIGSERIAL and SMALLSERIAL (#2087) with independent owned sequences', async () => {
 		const source = 'dbsp_serial_source';
 		const target = 'dbsp_serial_target';
 		await createSchema(source);
@@ -8720,7 +10355,7 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 		try {
 			const pool = await getTestPool();
 			await pool.query(
-				'CREATE TABLE dbsp_serial_source.widgets (id SERIAL PRIMARY KEY, counter BIGSERIAL)',
+				'CREATE TABLE dbsp_serial_source.widgets (id SERIAL PRIMARY KEY, counter BIGSERIAL, small SMALLSERIAL)',
 			);
 			await pool.query('INSERT INTO dbsp_serial_source.widgets DEFAULT VALUES');
 			const adapter = await createPgsqlAdapterForSchema(target);
@@ -8728,7 +10363,9 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 			expect(introspected.model.getTable('widgets')?.columns).toEqual([
 				expect.objectContaining({ name: 'id', autoIncrement: true }),
 				expect.objectContaining({ name: 'counter', autoIncrement: true }),
+				expect.objectContaining({ name: 'small', autoIncrement: true }),
 			]);
+			expect(introspected.warnings).toBeUndefined();
 			const desired = createPgPhysicalModel({
 				mode: 'logical',
 				model: introspected.model,
@@ -8736,32 +10373,33 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 			});
 			const statements = generateDDL(desired);
 			expect(schemaStatements(statements)).toEqual([
-				'CREATE TABLE "dbsp_serial_target"."widgets" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  CONSTRAINT "pk_widgets" PRIMARY KEY ("id")\n);',
+				'CREATE TABLE "dbsp_serial_target"."widgets" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  "small" SMALLSERIAL,\n  CONSTRAINT "widgets_pkey" PRIMARY KEY ("id")\n);',
 			]);
 			for (const statement of statements) await pool.query(statement);
 			const owned = await pool.query(
-				"SELECT pg_get_serial_sequence('dbsp_serial_target.widgets', 'id') AS id, pg_get_serial_sequence('dbsp_serial_target.widgets', 'counter') AS counter",
+				"SELECT pg_get_serial_sequence('dbsp_serial_target.widgets', 'id') AS id, pg_get_serial_sequence('dbsp_serial_target.widgets', 'counter') AS counter, pg_get_serial_sequence('dbsp_serial_target.widgets', 'small') AS small",
 			);
 			expect(owned.rows).toEqual([
 				{
 					id: 'dbsp_serial_target.widgets_id_seq',
 					counter: 'dbsp_serial_target.widgets_counter_seq',
+					small: 'dbsp_serial_target.widgets_small_seq',
 				},
 			]);
 			expect(
 				(
 					await pool.query(
-						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter',
+						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter, small',
 					)
 				).rows,
-			).toEqual([{ id: 1, counter: '1' }]);
+			).toEqual([{ id: 1, counter: '1', small: 1 }]);
 			expect(
 				(
 					await pool.query(
-						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter',
+						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter, small',
 					)
 				).rows,
-			).toEqual([{ id: 2, counter: '2' }]);
+			).toEqual([{ id: 2, counter: '2', small: 2 }]);
 			expect(
 				(
 					await comparePgDatabaseSchema(adapter, desired, {

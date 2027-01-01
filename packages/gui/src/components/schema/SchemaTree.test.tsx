@@ -120,6 +120,7 @@ describe('SchemaTree', () => {
 
 		render(<SchemaTree />);
 		expect(screen.getByText('Sidecar failed to start')).toBeDefined();
+		expect(screen.getByText('Binary not found')).toBeDefined();
 	});
 
 	it('shows sidecar booting when status is spawning', () => {

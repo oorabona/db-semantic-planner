@@ -13,11 +13,17 @@
  * - kysely: Removed legacy Kysely generator
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { DbCasing, DialectCapabilities } from '@dbsp/types';
 import { Command } from 'commander';
 import { loadSchema, loadSchemaFromCwd } from '../utils/schema-loader.js';
+import { writeSqliteOutput } from '../utils/sqlite-database.js';
+import {
+	loadSqliteDriver,
+	requireMainSchema,
+	requireSqliteCasing,
+} from '../utils/sqlite-schema.js';
 
 export type GenerateCasingOption = 'snake' | 'camel' | 'none';
 
@@ -42,7 +48,7 @@ export const generateCommand = new Command('generate')
 	)
 	.option(
 		'--casing <type>',
-		'Column naming: snake | camel | none (default: the dbCasing that the schema file exports, else snake)',
+		'Column naming: snake | camel | none (SQLite uses none, PostgreSQL defaults to the schema export or snake)',
 	)
 	.action(
 		async (
@@ -70,6 +76,21 @@ export const generateCommand = new Command('generate')
 				}
 				if (target !== 'ddl') {
 					throw new Error(`Unknown target: ${target}. Available targets: ddl`);
+				}
+				const dialect = options.dialect ?? 'postgresql';
+				if (dialect === 'sqlite') {
+					requireMainSchema(options.schemaName);
+					if (
+						options.drop !== undefined ||
+						options.postgresqlVersion !== undefined
+					)
+						throw new Error(
+							'SQLite DDL generation does not accept --drop or --postgresql-version.',
+						);
+					if (options.casing !== undefined && options.casing !== 'none')
+						throw new Error(
+							'SQLite DDL generation accepts only --casing none.',
+						);
 				}
 
 				let targetDialectCapabilities: DialectCapabilities | undefined;
@@ -104,86 +125,61 @@ export const generateCommand = new Command('generate')
 
 				// For DDL without --output, we output to stdout so use stderr for info
 				const outputPath = options.out ?? options.output;
-				const useStdout = target === 'ddl' && !outputPath;
-				const log = useStdout ? console.error : console.log;
+				const log = outputPath ? console.log : console.error;
 
 				log(`📄 Loaded schema from: ${schemaPath}`);
 
-				// Validate dialect option
-				const dialect = options.dialect ?? 'postgresql';
+				if (dialect === 'sqlite') {
+					requireSqliteCasing(
+						mapCasingToDbCasing(options.casing) ?? schema.dbCasing,
+					);
+					const sqlite = await loadSqliteDriver();
+					outputDdl(
+						sqlite.generateDDL(schema.model, { schema: 'main' }),
+						schema.tableNames.length,
+						'none',
+						options,
+						schemaPath,
+					);
+					return;
+				}
+
 				if (!isDialectSupported(dialect)) {
 					console.error(
-						`⚠️  Warning: Only 'postgresql' dialect is currently supported. Using postgresql.`,
+						`⚠️  Warning: ${JSON.stringify(dialect)} is unsupported. Using postgresql.`,
 					);
 				}
 
-				// Generate based on target
-				switch (target) {
-					case 'ddl': {
-						// Determine casing: explicit option > schema export > dialect default.
-						const dbCasing =
-							mapCasingToDbCasing(options.casing) ??
-							schema.dbCasing ??
-							('snake_case' as const);
-						const casingLabel = formatGenerateCasingLabel(dbCasing);
-
-						// Import adapter from adapter-pgsql (compile-only, no DB connection needed)
-						const { createPgPhysicalModel, createPgCompileOnlyAdapter } =
-							await import('@dbsp/adapter-pgsql');
-
-						const adapter = createPgCompileOnlyAdapter({
-							dbCasing,
-							...(options.schemaName ? { schemaName: options.schemaName } : {}),
-						});
-
-						{
-							// ARCH-005: Use schema.model directly (already ModelIR)
-							const physical = createPgPhysicalModel({
-								mode: 'logical',
-								model: schema.model,
-								schema: options.schemaName ?? 'public',
-								dbCasing,
-							});
-							const ddlStatements = adapter.generateDDL(physical, {
-								...(options.drop !== undefined && {
-									includeDropStatements: options.drop,
-								}),
-								...(targetDialectCapabilities !== undefined && {
-									dialectCapabilities: targetDialectCapabilities,
-								}),
-							});
-
-							const ddlContent = ddlStatements.join('\n\n');
-							const outputPath = options.out ?? options.output;
-
-							if (outputPath) {
-								// Write to file if --output is specified
-								const outPath = outputPath.endsWith('.sql')
-									? resolve(process.cwd(), outputPath)
-									: resolve(process.cwd(), outputPath, 'schema.sql');
-
-								mkdirSync(dirname(outPath), { recursive: true });
-								writeFileSync(outPath, ddlContent, 'utf-8');
-
-								console.log(`✅ Generated DDL: ${outPath}`);
-								console.log(`   Tables: ${schema.tableNames.length}`);
-								console.log(`   Statements: ${ddlStatements.length}`);
-								console.log(`   Casing: ${casingLabel}`);
-								if (options.drop) {
-									console.log(`   Includes DROP statements`);
-								}
-								if (options.schemaName) {
-									console.log(`   Schema: ${options.schemaName}`);
-								}
-							} else {
-								// Output DDL to stdout (for piping)
-								// Info messages (schema loaded) went to stderr
-								console.log(ddlContent);
-							}
-						}
-						break;
-					}
-				}
+				const dbCasing =
+					mapCasingToDbCasing(options.casing) ??
+					schema.dbCasing ??
+					'snake_case';
+				const { createPgPhysicalModel, createPgCompileOnlyAdapter } =
+					await import('@dbsp/adapter-pgsql');
+				const adapter = createPgCompileOnlyAdapter({
+					dbCasing,
+					...(options.schemaName ? { schemaName: options.schemaName } : {}),
+				});
+				const physical = createPgPhysicalModel({
+					mode: 'logical',
+					model: schema.model,
+					schema: options.schemaName ?? 'public',
+					dbCasing,
+				});
+				const ddl = adapter.generateDDL(physical, {
+					...(options.drop !== undefined && {
+						includeDropStatements: options.drop,
+					}),
+					...(targetDialectCapabilities !== undefined && {
+						dialectCapabilities: targetDialectCapabilities,
+					}),
+				});
+				outputDdl(
+					ddl,
+					schema.tableNames.length,
+					formatGenerateCasingLabel(dbCasing),
+					options,
+				);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				console.error(`❌ ${message}`);
@@ -192,8 +188,53 @@ export const generateCommand = new Command('generate')
 		},
 	);
 
-export function isDialectSupported(dialect: string): dialect is 'postgresql' {
-	return dialect === 'postgresql';
+function outputDdl(
+	statements: readonly string[],
+	tableCount: number,
+	casing: GenerateCasingOption,
+	options: {
+		out?: string;
+		output?: string;
+		drop?: boolean;
+		schemaName?: string;
+	},
+	sqliteSchemaPath?: string,
+): void {
+	const content = statements.join('\n\n');
+	const output = options.out ?? options.output;
+	if (!output) {
+		console.log(content);
+		return;
+	}
+	let outPath: string;
+	if (sqliteSchemaPath === undefined) {
+		outPath = output.endsWith('.sql')
+			? resolve(process.cwd(), output)
+			: resolve(process.cwd(), output, 'schema.sql');
+		mkdirSync(dirname(outPath), { recursive: true });
+		writeFileSync(outPath, content, 'utf-8');
+	} else {
+		const filename = output.endsWith('.sql') ? output : `${output}/schema.sql`;
+		const inputPath = resolve(sqliteSchemaPath);
+		outPath = writeSqliteOutput(filename, content, {
+			path: inputPath,
+			identity: statSync(inputPath, { bigint: true }),
+			message:
+				'The DDL output refers to the input schema. Choose a different --out file.',
+		});
+	}
+	console.log(`✅ Generated DDL: ${outPath}`);
+	console.log(`   Tables: ${tableCount}`);
+	console.log(`   Statements: ${statements.length}`);
+	console.log(`   Casing: ${casing}`);
+	if (options.drop) console.log('   Includes DROP statements');
+	if (options.schemaName) console.log(`   Schema: ${options.schemaName}`);
+}
+
+export function isDialectSupported(
+	dialect: string,
+): dialect is 'postgresql' | 'sqlite' {
+	return dialect === 'postgresql' || dialect === 'sqlite';
 }
 
 export function mapCasingToDbCasing(

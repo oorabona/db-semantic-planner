@@ -558,16 +558,13 @@ describe('NQL Compiler - ORDER BY Clauses', () => {
 		expect(query.orderBy![1]!.direction).toBe('desc');
 	});
 
-	it('compiles order by with expression (regression: bug 4)', () => {
-		const result = compileNql('products | order by price * qty desc');
-		const query = result.query!;
-
-		expect(query.orderBy).toHaveLength(1);
-		const orderBy = query.orderBy![0] as OrderByIntent;
-		// Expression should be compiled to SQL string, not empty
-		expect(orderBy.field).toBeTruthy();
-		expect(orderBy.field).toContain('*'); // contains the multiplication
-		expect(orderBy.direction).toBe('desc');
+	it('refuses an expression in order by by naming it (#2009)', () => {
+		expect(() => compileNql('products | order by price * qty desc')).toThrow(
+			expect.objectContaining({
+				message:
+					"Compile error: order by takes a column, and 'price * qty' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+			}),
+		);
 	});
 });
 
@@ -913,16 +910,17 @@ describe('NQL Compiler - Bug Fixes', () => {
 		expect(select.type).toBe('expressions');
 		expect(select.columns.length).toBe(1);
 
-		const col = select.columns[0]!;
-		expect(col.kind).toBe('aggregate');
-		if (col.kind === 'aggregate') {
-			expect(col.function).toBe('sum');
-			// field should be the SQL expression "(price * qty)", not "*"
-			expect(col.field).not.toBe('*');
-			expect(col.field).toContain('price');
-			expect(col.field).toContain('qty');
-			expect(col.field).toContain('*'); // multiplication operator
-		}
+		// The aggregate is a function of the expression, not of a column (#2009).
+		expect(select.columns).toEqual([
+			{
+				kind: 'function',
+				name: 'sum',
+				args: [
+					{ kind: 'arithmetic', left: 'price', operator: '*', right: 'qty' },
+				],
+				as: 'total_value',
+			},
+		]);
 	});
 
 	it('keeps count() as COUNT(*)', () => {

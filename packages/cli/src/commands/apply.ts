@@ -51,7 +51,11 @@ import type {
 import { ledgerAddressKey, REFUSAL_VOCABULARY } from '@dbsp/types/internal';
 import { Command } from 'commander';
 import type { Pool } from 'pg';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+	SqliteLedgerSelectionError,
+} from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import { printedError } from '../utils/printed-error.js';
 import {
@@ -931,6 +935,24 @@ type ApplyHumanResult =
 			readonly refusal?: PreAppendRefusal | RecordedPlanRefusal;
 	  };
 
+/** The keys are those the printed plan gives to its statements. */
+function stepLines(
+	result:
+		| ApplyResult
+		| Extract<
+				GeneratorExecutionResult,
+				{ readonly outcome: 'partially-applied' }
+		  >,
+): string[] {
+	if (!('completedStepKeys' in result)) return [];
+	const stepKeys = (keys: readonly string[]) =>
+		keys.map(escapeDiagnosticText).join(', ') || 'none';
+	return [
+		`completed: ${stepKeys(result.completedStepKeys)}`,
+		`not started: ${stepKeys(result.notStartedStepKeys)}`,
+	];
+}
+
 export function formatApplyHuman(result: ApplyHumanResult): string {
 	const unverified =
 		'result' in result && !('assessment' in result.result)
@@ -950,9 +972,19 @@ function formatApplyOutcomeHuman(result: ApplyHumanResult): string {
 	if (result.refusal) {
 		if ('address' in result.refusal)
 			return [
-				formatPreAppendRefusalHuman(line, result.refusal),
+				formatPreAppendRefusalHuman(
+					[
+						line,
+						...('result' in result && result.outcome === 'partially-applied'
+							? stepLines(result.result)
+							: []),
+					].join('\n'),
+					result.refusal,
+				),
 				...('result' in result &&
-				result.outcome === 'destructive-authority-refused' &&
+				(result.outcome === 'destructive-authority-refused' ||
+					result.outcome === 'adoption-refused' ||
+					result.outcome === 'partially-applied') &&
 				'detail' in result.result
 					? [`detail: ${escapeDiagnosticText(String(result.result.detail))}`]
 					: []),
@@ -1019,6 +1051,11 @@ function formatGeneratorExecutionHuman(
 				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 		case 'partially-applied':
+			return [
+				line,
+				...stepLines(execution),
+				`detail: ${escapeDiagnosticText(execution.detail)}`,
+			].join('\n');
 		case 'selection-incomplete':
 		case 'adoption-refused':
 		case 'readdress-unsupported':
@@ -1094,13 +1131,19 @@ function isGeneratorPlan(plan: unknown): plan is GeneratorDurablePlan {
 }
 
 /** Every mapped command refusal needs a real plan address; never invent one. */
-function firstPlanAddress(plan: unknown): LedgerAddress | undefined {
+function firstPlanAddress(
+	plan: unknown,
+	fromStepKey?: string,
+): LedgerAddress | undefined {
 	if (plan === null || typeof plan !== 'object' || !('steps' in plan))
 		return undefined;
 	const steps = (plan as { readonly steps?: unknown }).steps;
 	if (!Array.isArray(steps)) return undefined;
+	let reached = fromStepKey === undefined;
 	for (const step of steps) {
 		if (step === null || typeof step !== 'object') continue;
+		reached ||= step.stepKey === fromStepKey;
+		if (!reached) continue;
 		const candidate = step as {
 			readonly managedClaim?: { readonly address?: LedgerAddress };
 			readonly address?: LedgerAddress;
@@ -1119,8 +1162,9 @@ function applyPreAppendRefusal(
 	outcome: ApplyOutcome,
 	plan: unknown,
 	result?: ApplyResult,
+	refused?: LedgerAddress,
 ): PreAppendRefusal | undefined {
-	const address = firstPlanAddress(plan);
+	const address = refused ?? firstPlanAddress(plan);
 	if (!address) return undefined;
 	if (outcome === 'transactional-only-refusal')
 		return preAppendRefusalFor('ERR-01', { address, state: 'unknown' });
@@ -1178,6 +1222,7 @@ export async function runNoArgumentApply(
 	execute: typeof runApply = runApply,
 	present: ApplyPlanPresenter = () => undefined,
 ): Promise<NoArgumentApplyResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	if (!options.schemaFile)
 		throw new Error('no-argument apply requires --schema-file <path>');
 	const plan = await runPlan({
@@ -1518,12 +1563,29 @@ async function runApplyInternal(
 			if (locked.kind === 'busy') result = { outcome: 'run-busy', runId };
 			else {
 				const execution = locked.value;
+				// A removal refused after other steps is the same refusal.
+				const stoppedByRefusal =
+					execution.outcome === 'partially-applied' &&
+					execution.refusal !== undefined;
 				const defaultRefusal = applyPreAppendRefusal(
-					execution.outcome as ApplyOutcome,
+					stoppedByRefusal
+						? 'destructive-authority-refused'
+						: (execution.outcome as ApplyOutcome),
 					persisted.plan,
+					undefined,
+					('refusal' in execution ? execution.refusal?.address : undefined) ??
+						firstPlanAddress(
+							persisted.plan,
+							stoppedByRefusal
+								? execution.notStartedStepKeys[0]
+								: execution.outcome === 'destructive-authority-refused'
+									? execution.refusedStepKey
+									: undefined,
+						),
 				);
 				const withheldAuthority =
-					execution.outcome === 'destructive-authority-refused'
+					execution.outcome === 'destructive-authority-refused' ||
+					stoppedByRefusal
 						? (execution.refusal?.withheldAuthority ??
 							(execution.detail.includes('operator acceptance')
 								? 'destructive operator acceptance authority'
@@ -1531,20 +1593,24 @@ async function runApplyInternal(
 									? 'destructive ledger lineage authority'
 									: undefined))
 						: undefined;
+				const recordedState =
+					execution.outcome === 'destructive-authority-refused'
+						? execution.refusal?.state
+						: undefined;
 				const preAppendRefusal =
 					defaultRefusal === undefined || withheldAuthority === undefined
 						? defaultRefusal
 						: {
 								...defaultRefusal,
-								...(execution.outcome === 'destructive-authority-refused' &&
-								execution.refusal?.address !== undefined
-									? { address: execution.refusal.address }
-									: {}),
 								refusal: {
 									...defaultRefusal.refusal,
 									withheldAuthority,
-									...(withheldAuthority === 'destructive ownership authority'
-										? { state: 'unknown' as const }
+									// Neither refusal rests on a recorded management of the object.
+									...(withheldAuthority === 'destructive ownership authority' ||
+									withheldAuthority === 'destructive declaration authority'
+										? {
+												state: recordedState ?? ('unknown' as const),
+											}
 										: {}),
 								},
 							};
@@ -1651,6 +1717,7 @@ export async function runApply(
 	options: ApplyOptions,
 	pool?: Pool,
 ): Promise<ApplyCommandResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	return runApplyInternal(runId, options, pool);
 }
 
@@ -1757,11 +1824,15 @@ export const applyCommand = new Command('apply')
 					readonly runId: string;
 					readonly error: string;
 			  };
+		let sqliteRefusal: string | undefined;
 		try {
+			requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 			result = options.planDigest
 				? await runApply(runId, options)
 				: { outcome: 'plan-digest-required', runId };
 		} catch (error) {
+			if (error instanceof SqliteLedgerSelectionError)
+				sqliteRefusal = error.message;
 			result = {
 				outcome:
 					error instanceof SyntaxError ? 'policy-invalid' : 'apply-failed',
@@ -1778,6 +1849,7 @@ export const applyCommand = new Command('apply')
 		const exitCode = exitCodeForApplyOutcome(result.outcome);
 		const document = { ...result, exitCode };
 		if (options.format === 'json') printCliJson(document);
+		else if (sqliteRefusal !== undefined) console.error(sqliteRefusal);
 		else console.log(formatApplyHuman(result));
 		process.exitCode = exitCode;
 	})

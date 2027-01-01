@@ -431,7 +431,7 @@ class FakeEnumValueLiveDiffClient implements FakeQueryableClient {
 			};
 		}
 
-		if (normalized.includes('FROM information_schema.table_constraints')) {
+		if (normalized.includes("pk.contype = 'p'")) {
 			return {
 				rows: [{ table_name: 'jobs', column_name: 'id' }],
 				rowCount: 1,
@@ -643,7 +643,10 @@ describe('comparePgDatabaseSchema', () => {
 				})
 			).changes,
 		).toEqual([]);
-		expect(introspect).toHaveBeenCalledWith({ schema: 'public' });
+		expect(introspect).toHaveBeenCalledWith({
+			schema: 'public',
+			allColumns: true,
+		});
 	});
 
 	it('refuses a live comparison whose examined foreign keys lack catalogue facts', async () => {

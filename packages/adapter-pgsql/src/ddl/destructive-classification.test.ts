@@ -59,6 +59,7 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	extension_schema_mismatch: 'refuses',
 	policy_roles_undeclared: 'refuses',
 	unique_constraint_mismatch: 'refuses',
+	key_option_mismatch: 'refuses',
 };
 
 describe('generated mutation destructive classification', () => {

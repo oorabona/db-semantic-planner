@@ -438,6 +438,7 @@ matrixDescribe(matrixSuiteName, () => {
 							// Another table also uses the sequence of `id`.
 							['orders', 'id', null, true],
 							['orders', 'big', 'orders_big_seq', true],
+							['orders', 'small', 'orders_small_seq', true],
 						],
 						// The default of the partition uses the sequence of its parent.
 						others: [
@@ -446,19 +447,47 @@ matrixDescribe(matrixSuiteName, () => {
 							['remote', 'n', 'remote_n_seq', true],
 						],
 					};
-					for (const [as, path, count, owned, empty] of [
-						[undefined, target, 34, [...serial.orders, ...serial.others], true],
+					const every = (
+						rows: readonly { table_name: string; column_name: string | null }[],
+					) =>
+						rows
+							.filter(({ column_name }) => column_name !== null)
+							.map(
+								({ table_name, column_name }) => `${table_name}.${column_name}`,
+							);
+					// The owner revoked its own privileges: it sees every column of
+					// `orders` and may select none. The reader holds one privilege on
+					// each of four columns and may select one of them.
+					const readerSelects = [
+						'orders.id',
+						'seen_orders.id',
+						'seen_orders.mood',
+						'seen_orders.amount',
+					];
+					// The columns of `orders` as its owner is shown them: the reader's
+					// read has every one of them, as the commands describe the table.
+					let ordersColumns: string[] = [];
+					for (const [as, path, count, owned, empty, chosen] of [
+						[
+							undefined,
+							target,
+							34,
+							[...serial.orders, ...serial.others],
+							true,
+							undefined,
+						],
 						[
 							undefined,
 							'pg_catalog',
 							34,
 							[...serial.orders, ...serial.others],
 							true,
+							undefined,
 						],
-						['owner', target, 25, serial.orders, false],
-						['member', target, 25, serial.orders, false],
-						['outsider', target, 0, [], false],
-						['reader', target, 7, serial.orders, false],
+						['owner', target, 25, serial.orders, false, []],
+						['member', target, 25, serial.orders, false, []],
+						['outsider', target, 0, [], false, []],
+						['reader', target, 7, serial.orders, false, readerSelects],
 					] as const) {
 						const label = `${as ?? 'creator'} with ${path}`;
 						await client.query(
@@ -471,6 +500,8 @@ matrixDescribe(matrixSuiteName, () => {
 							[target],
 						);
 						expect(shown.rows, label).toHaveLength(count);
+						const selectable = chosen ?? every(shown.rows);
+						if (as === 'owner') ordersColumns = every(shown.rows);
 						const answers: pg.QueryResult[] = [];
 						const watched = new Proxy(client, {
 							get(of, key) {
@@ -505,6 +536,9 @@ matrixDescribe(matrixSuiteName, () => {
 						expect(wire(read.fields), label).toEqual([
 							...wire(shown.fields),
 							...sequences.map(([name, type]) => [name, type, -1]),
+							['selectable', 16, -1],
+							['visible', 16, -1],
+							['conforming_strings', 25, -1],
 						]);
 						const withoutSequence = {
 							is_generated_sequence_default: false,
@@ -536,7 +570,41 @@ matrixDescribe(matrixSuiteName, () => {
 								table_name: 'no_columns',
 								...withoutSequence,
 							});
-						expect(read.rows, label).toEqual(expected);
+						// The read has every column of a table the role may use; the
+						// rows it marks visible are the ones the view shows.
+						const flagged = read.rows.map(
+							({ selectable, visible, conforming_strings, ...row }) => ({
+								row,
+								selectable,
+								visible,
+								conforming_strings,
+							}),
+						);
+						for (const { conforming_strings } of flagged)
+							expect(conforming_strings, label).toBe('on');
+						expect(every(read.rows), label).toEqual(
+							as === 'reader'
+								? [...ordersColumns, ...readerSelects.slice(1)]
+								: every(shown.rows),
+						);
+						for (const { row, selectable, visible } of flagged)
+							if (row.column_name !== null)
+								expect([typeof selectable, typeof visible], label).toEqual([
+									'boolean',
+									'boolean',
+								]);
+						expect(
+							flagged
+								.filter(({ visible }) => visible !== false)
+								.map(({ row }) => row),
+							label,
+						).toEqual(expected);
+						expect(
+							flagged
+								.filter(({ selectable }) => selectable === true)
+								.map(({ row }) => `${row.table_name}.${row.column_name}`),
+							label,
+						).toEqual(selectable);
 					}
 				} finally {
 					await client.query('ROLLBACK');
@@ -1016,6 +1084,7 @@ matrixDescribe(matrixSuiteName, () => {
 				});
 				expect(read.constraints).toEqual({
 					notes: {
+						primaryKey: { name: 'notes_pkey' },
 						checkConstraints: [
 							{ name: 'notes_f', expression: `(called >= ${source}.f())` },
 							{ name: 'notes_id', expression: '(id > 0)' },
@@ -1057,6 +1126,91 @@ matrixDescribe(matrixSuiteName, () => {
 					'CHECK constraint "notes_later" on table "notes" is NOT VALID in the database, which a schema cannot declare. A comparison with this schema proposes to validate it.',
 				]);
 			} finally {
+				await dropOwnedMatrixSchema(owned);
+			}
+		},
+	);
+	matrixProof(
+		'gives a copy the primary keys that were read, on each version',
+		async () => {
+			const pool = livePool();
+			const source = newMatrixSchemaName();
+			const target = newMatrixSchemaName();
+			const owned = await createOwnedMatrixSchema(pool, source);
+			const copy = await createOwnedMatrixSchema(pool, target);
+			const directTarget = newMatrixSchemaName();
+			const direct = await createOwnedMatrixSchema(pool, directTarget);
+			const keysOf = async (name: string) =>
+				(
+					await pool.query(
+						`SELECT conrelid::regclass::text AS table, conname::text AS name,
+						        pg_get_constraintdef(oid) AS definition
+						   FROM pg_constraint
+						  WHERE contype = 'p' AND connamespace = $1::regnamespace
+						  ORDER BY conname`,
+						[name],
+					)
+				).rows.map((row) => ({
+					...row,
+					table: row.table.replace(`${name}.`, ''),
+				}));
+			try {
+				await pool.query(`
+					CREATE TABLE ${source}.dept (id integer PRIMARY KEY);
+					CREATE TABLE ${source}.badge (dept_id integer REFERENCES ${source}.dept (id));
+					CREATE TABLE ${source}.assignments (employee_id integer, starts_on date,
+						CONSTRAINT who_when PRIMARY KEY (starts_on, employee_id));
+					CREATE TABLE ${source}.measures (id integer);`);
+				const read = await getSchemaFromDb(createPgAdapter(pool), {
+					schema: source,
+				});
+				const rebuilt = defineSchema(
+					read.definition,
+					read.constraints,
+					undefined,
+					read.extras,
+				);
+				for (const [model, schemaName] of [
+					[rebuilt.model, target],
+					[read.model, directTarget],
+				] as const)
+					await pool.query(
+						generateDDL(
+							createPgPhysicalModel({
+								mode: 'logical',
+								model,
+								schema: schemaName,
+								dbCasing: 'snake_case',
+							}),
+						).join('\n'),
+					);
+				for (const name of [target, directTarget])
+					expect(
+						(
+							await pool.query(
+								'SELECT tablename::text AS name FROM pg_tables WHERE schemaname = $1 ORDER BY 1',
+								[name],
+							)
+						).rows.map((row) => row.name),
+					).toEqual(['assignments', 'badge', 'dept', 'measures']);
+				const keys = [
+					{
+						table: 'dept',
+						name: 'dept_pkey',
+						definition: 'PRIMARY KEY (id)',
+					},
+					{
+						table: 'assignments',
+						name: 'who_when',
+						definition: 'PRIMARY KEY (starts_on, employee_id)',
+					},
+				];
+				expect(await keysOf(source)).toEqual(keys);
+				expect(await keysOf(target)).toEqual(keys);
+				expect(await keysOf(directTarget)).toEqual(keys);
+			} finally {
+				await dropOwnedMatrixSchema(copy);
+				await dropOwnedMatrixSchema(direct);
 				await dropOwnedMatrixSchema(owned);
 			}
 		},

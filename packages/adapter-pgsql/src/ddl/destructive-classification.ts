@@ -73,6 +73,7 @@ export function classifyGeneratedMutation(
 		kind === 'enum_value_order' ||
 		kind === 'extension_schema_mismatch' ||
 		kind === 'unique_constraint_mismatch' ||
+		kind === 'key_option_mismatch' ||
 		kind === 'policy_roles_undeclared'
 	)
 		throw new Error(

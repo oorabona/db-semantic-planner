@@ -60,8 +60,10 @@ import {
 import {
 	BRAND,
 	CALLBACK_SCOPE,
+	COLUMN_META,
 	NON_SUBQUERY_BUILDER_BRAND,
 	SELECT_BUILDER_BRAND,
+	TABLE_META,
 } from './symbols.js';
 import { type ColumnRef, isColumnRef } from './table-ref.js';
 import type { ExpressionSpec } from './types.js';
@@ -254,6 +256,37 @@ function refuse(helper: string, kind: string): never {
 	);
 }
 
+function checkDirectColumnRef(
+	leaf: ColumnRef<string, string, unknown>,
+	position: string,
+	read: ReadProperty,
+): void {
+	if (read(leaf, CALLBACK_SCOPE) !== undefined)
+		throw new NotYetSupportedError(
+			'a callback-scoped ColumnRef',
+			position,
+			1052,
+		);
+	if (isRelationPathColumn(leaf, read))
+		throw new NotYetSupportedError(
+			'a relation-reached ColumnRef',
+			position,
+			1052,
+		);
+}
+
+/** Read the two identifiers of an issued scalar column without building a path. */
+export function directColumnReference(
+	leaf: unknown,
+	helper: string,
+): { table: string; column: string } {
+	assertCompatibleValue(leaf, helper);
+	if (!isColumnRef(leaf))
+		throw new InvalidOperationError(helper, 'Use a direct ColumnRef.');
+	checkDirectColumnRef(leaf, EXPRESSION_ARGUMENT, Reflect.get);
+	return { table: leaf[TABLE_META], column: leaf[COLUMN_META] };
+}
+
 /**
  * Coerce one scalar leaf in reference position (ADR 0011).
  *
@@ -311,18 +344,7 @@ export function coerceReference(
 			query: read(leaf, 'intent') as QueryIntent,
 		} satisfies SubqueryExpressionIntent;
 	if (isColumnRef(leaf)) {
-		if (read(leaf, CALLBACK_SCOPE) !== undefined)
-			throw new NotYetSupportedError(
-				'a callback-scoped ColumnRef',
-				position,
-				1052,
-			);
-		if (isRelationPathColumn(leaf, read))
-			throw new NotYetSupportedError(
-				'a relation-reached ColumnRef',
-				position,
-				1052,
-			);
+		checkDirectColumnRef(leaf, position, read);
 		return {
 			kind: 'ref',
 			column: getColumnName(leaf, read),

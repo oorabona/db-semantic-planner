@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { MonocartCoverageProvider, MonocartReporter, default as monocart } from '@oorabona/vitest-monocart-coverage';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
-const measured = /^packages\/(types|nql|core|adapter-pgsql)\/(src|dist)\/.+\.[jt]s$/;
+const measured = /^packages\/(types|nql|core|adapter-pgsql|adapter-sqlite)\/(src|dist)\/.+\.[jt]s$/;
 
 // Shards of the E2E suite run on separate machines; each writes its own directory.
 function e2eRun() {

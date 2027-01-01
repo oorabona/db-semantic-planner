@@ -27,7 +27,7 @@ const canDetectProxy = Function.prototype.toString
 	.call(isProxy)
 	.includes('[native code]');
 
-function isPlainDocument(value: object): boolean {
+export function isPlainDocument(value: object): boolean {
 	if (!canDetectProxy || isProxy(value) || Array.isArray(value)) return false;
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype === null || prototype === Object.prototype) return true;

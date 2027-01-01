@@ -1668,7 +1668,7 @@ describe('canonicalizeCheckConstraints', () => {
 		expect(
 			client.queries.map((q) => normalizeCanonicalizationSql(q.sql)),
 		).toContain(
-			'ALTER TABLE "_dbsp_check_canon_0" ALTER COLUMN "state" TYPE INTEGER',
+			'ALTER TABLE "_dbsp_check_canon_0" ALTER COLUMN "state" TYPE INTEGER USING NULL',
 		);
 	});
 
@@ -2123,9 +2123,7 @@ describe('canonicalizeCheckConstraints', () => {
 			),
 		).rejects.toMatchObject({
 			name: ColumnDefaultCanonicalizationError.name,
-			message: expect.stringContaining(
-				'Could not canonicalize one column default',
-			),
+			message: `Could not canonicalize the default of column "state" on table "jobs" with PostgreSQL. Reason: operational ${code}`,
 		});
 		expect(onWarning).not.toHaveBeenCalled();
 	});
@@ -2556,7 +2554,7 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 		).toContain('(LIKE "public"."jobs") ON COMMIT DROP');
 		expect(client.statements).toContainEqual(
 			expect.stringMatching(
-				/ALTER COLUMN "value" TYPE VARCHAR\(255\) COLLATE "nondeterministic_icu"$/u,
+				/ALTER COLUMN "value" TYPE VARCHAR\(255\) COLLATE "nondeterministic_icu" USING NULL$/u,
 			),
 		);
 	});
@@ -3564,7 +3562,9 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 			adapter.withScratchScope((scratch) =>
 				canonicalizeExpressionSurfaces(scratch, desired, dbModel),
 			),
-		).rejects.toThrow('Could not canonicalize one column default');
+		).rejects.toThrow(
+			'Could not canonicalize the default of column "missing" on table "jobs" with PostgreSQL. Reason: ',
+		);
 	});
 
 	it.each([

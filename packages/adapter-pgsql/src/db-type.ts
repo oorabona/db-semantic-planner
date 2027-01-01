@@ -7,7 +7,8 @@ export type SplitDbType = {
 	schemaQualified: boolean;
 };
 
-const TEMPORAL_TZ_SUFFIXES = [' without time zone', ' with time zone'] as const;
+// Try each run of whitespace once, including inside non-temporal modifiers.
+const TEMPORAL_TZ_SUFFIX = /(?<!\s)\s+with(?:out)?\s+time\s+zone$/i;
 const SAFE_LOWERCASE_IDENTIFIER_RE = /^[a-z_][a-z0-9_]*$/;
 
 const MULTIWORD_BASE_TYPES = new Set([
@@ -176,16 +177,14 @@ export function splitDbType(input: string): SplitDbType {
 		rest = rest.slice(0, -2).trimEnd();
 	}
 
-	const lowerRest = rest.toLowerCase();
-	for (const suffix of TEMPORAL_TZ_SUFFIXES) {
-		if (!lowerRest.endsWith(suffix)) continue;
-
-		const beforeSuffix = rest.slice(0, -suffix.length).trimEnd();
+	const suffix = TEMPORAL_TZ_SUFFIX.exec(rest);
+	if (suffix) {
+		const beforeSuffix = rest.slice(0, suffix.index);
 		const temporal = splitTrailingModifier(beforeSuffix);
 		const temporalBase = normalizeBase(temporal.base).toLowerCase();
 
 		if (temporalBase === 'timestamp' || temporalBase === 'time') {
-			const base = normalizeBase(`${temporal.base}${suffix}`);
+			const base = normalizeBase(`${temporal.base}${suffix[0].toLowerCase()}`);
 			return {
 				base,
 				modifier: temporal.modifier,
@@ -701,11 +700,17 @@ export function dbTypesEqual(a: string, b: string): boolean {
  */
 export function pgBuiltInTypeFamily(
 	type: string,
-): 'integer' | 'bigint' | undefined {
+): 'smallint' | 'integer' | 'bigint' | undefined {
 	const physicalBuiltInFamily = (
 		name: string,
-	): 'integer' | 'bigint' | undefined =>
-		name === 'int4' ? 'integer' : name === 'int8' ? 'bigint' : undefined;
+	): 'smallint' | 'integer' | 'bigint' | undefined =>
+		name === 'int2'
+			? 'smallint'
+			: name === 'int4'
+				? 'integer'
+				: name === 'int8'
+					? 'bigint'
+					: undefined;
 	const split = splitDbType(type);
 	if (split.modifier !== undefined || split.isArray) return undefined;
 	const qualified = splitQualifiedIdentifier(split.base);
@@ -722,7 +727,9 @@ export function pgBuiltInTypeFamily(
 	// keywords. Only a bare unquoted spelling reaches PostgreSQL's alias rewrite.
 	if (base.includes('"')) return physicalBuiltInFamily(name);
 	const canonical = TYPE_ALIASES.get(name) ?? name;
-	return canonical === 'integer' || canonical === 'bigint'
+	return canonical === 'smallint' ||
+		canonical === 'integer' ||
+		canonical === 'bigint'
 		? canonical
 		: undefined;
 }

@@ -24,6 +24,7 @@ function resolver(entries: {
 		column: () => entries.column,
 		logicalColumn: () => undefined,
 		constraint: () => entries.constraint,
+		isPrimaryKey: () => false,
 		index: () => entries.index,
 		enum: () => undefined,
 		uniqueIndex: () => undefined,

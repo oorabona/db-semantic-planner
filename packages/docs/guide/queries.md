@@ -6,6 +6,11 @@ title: Queries
 
 `@dbsp/core` provides a fluent, immutable query builder that compiles your intent into optimized PostgreSQL SQL. Every method returns a new builder instance — you can safely branch and reuse partial queries.
 
+The adapter handles schema selection and decides how to compile features
+such as returned mutation columns, window functions, and native array
+expressions. Scalar membership filters use the adapter's representation
+for lists of values.
+
 ---
 
 ## Basic Select
@@ -365,7 +370,7 @@ const departments = await orm.select('users')
   .dump();
 // SQL: SELECT DISTINCT "department" FROM "users"
 
-// DISTINCT ON — PostgreSQL-specific
+// DISTINCT ON — select the first row per key
 const latest = await orm.select('posts')
   .distinctOn('authorId')
   .orderBy('authorId')
@@ -382,7 +387,7 @@ orm.select('posts')
   .dump();
 // SQL: SELECT DISTINCT ON (posts."authorId") posts.* FROM posts ORDER BY posts."authorId" ASC, posts."createdAt" DESC
 
-// DISTINCT ON a joined relation column — compile-only inspection
+// PostgreSQL DISTINCT ON a joined include — compile-only inspection
 const latestPostPerAuthorEmail = orm.select('posts')
   .include('author', { join: 'inner' })
   .distinctOn('author.email')
@@ -399,6 +404,10 @@ if (
 ```
 
 `.distinct()` compares the values that the SQL query returns for a row. The list of related rows that `.include()` reads by default is one of them: two root rows are merged only when their lists are equal as well. Select the primary key to keep the root rows apart.
+
+On SQLite, joined, windowed or grouped `distinctOn()` reads rank the complete qualifying input to produce a page of representatives.
+
+A SQLite `withCte().query()` read can rank its producer or receiver. A ranked `unionAll()` operand can order and page its own representatives before the compound applies its ordering and bounds. List each ranked SELECT's output columns explicitly. The [SQLite ranked CTE example](https://github.com/oorabona/db-semantic-planner/blob/main/packages/adapter-sqlite/README.md#jsonb-filters-and-one-row-per-group) shows a named producer with a JSONB filter and a window result.
 
 PostgreSQL has no equality for the type `json`. dbsp reads as `jsonb` the lists that a `.distinct()` query builds, so a list of `json` values selected in NQL holds them as `jsonb` keeps them, without the order of the keys of an object. PostgreSQL refuses a selected column of type `json`: declare the column `jsonb`, or leave it out.
 

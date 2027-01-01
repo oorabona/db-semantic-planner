@@ -11,6 +11,24 @@ const table: ResourceAddress = {
 };
 
 describe('admission predicate truth tables', () => {
+	it('finds an object within its parent, and within what holds the parent', () => {
+		const index = { ...table, kind: 'index', name: 'by_code', parent: table };
+		const within = (parent: ResourceAddress) =>
+			resourceScopeCovers([parent], [index]);
+		expect(within(table)).toBe(true);
+		expect(within({ ...table, kind: 'schema', name: 'tenant' })).toBe(true);
+		expect(within({ ...table, name: 'invoices' })).toBe(false);
+		expect(within({ ...table, schema: 'other' })).toBe(false);
+		expect(within({ ...table, database: 'other' })).toBe(false);
+		for (const elsewhere of [
+			{ ...table, database: 'other' },
+			{ ...table, engine: 'other' },
+		])
+			expect(
+				resourceScopeCovers([elsewhere], [{ ...index, parent: elsewhere }]),
+			).toBe(false);
+	});
+
 	it('OBL-PRED1 mutation: changing one covered resource to a case variant rejects an otherwise exact scope', () => {
 		const schema = { ...table, kind: 'schema', name: 'tenant' };
 		expect(resourceScopeCovers([schema], [structuredClone(table)])).toBe(true);

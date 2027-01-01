@@ -491,7 +491,7 @@ describe('creations a replay skipped without comparing them (#1998)', () => {
 				outcome: 'partially-applied',
 				detail: 'step generator:1 failed',
 				completedStepKeys: ['generator:0'],
-				notStartedStepKeys: [],
+				notStartedStepKeys: ['generator:1'],
 				unverified: [
 					{ stepKey: 'generator:0', reason: 'record-without-digest' },
 				],
@@ -499,6 +499,8 @@ describe('creations a replay skipped without comparing them (#1998)', () => {
 			expect(await run()).toBe(
 				[
 					`partially-applied: ${fixture.journal.run.runId}`,
+					'completed: generator:0',
+					'not started: generator:1',
 					'detail: step generator:1 failed',
 					'step generator:0: not compared with the creation recorded at its address (no comparable creation record); its identity and catalogue checks passed',
 				].join('\n'),

@@ -10,6 +10,7 @@ import {
 import {
 	and,
 	any,
+	batchValues,
 	caseWhen,
 	cast,
 	col,
@@ -83,6 +84,539 @@ const nodeRelations = schema({
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
+});
+
+describe('compiler choices for ordinary relation reads', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const model = schema({
+		users: { id },
+		posts: {
+			id,
+			authorId: ref('users', { unique: true, as: 'author', inverse: 'posts' }),
+		},
+		comments: {
+			id,
+			postId: ref('posts', { unique: true, as: 'post', inverse: 'comments' }),
+		},
+		notes: { id: 'integer', authorId: 'integer' },
+		incoming: { id: 'integer' },
+	});
+	let client: PoolClient;
+	beforeAll(async () => {
+		client = await (await getTestPool()).connect();
+		await client.query(`BEGIN;
+			CREATE TEMP TABLE users (id integer primary key);
+			CREATE TEMP TABLE posts (id integer primary key, "authorId" integer);
+			CREATE TEMP TABLE comments (id integer primary key, "postId" integer);
+			CREATE TEMP TABLE notes (id integer, author_id integer);
+			CREATE TEMP TABLE incoming (id integer);
+			INSERT INTO users VALUES (1), (2);
+			INSERT INTO posts VALUES (10, 1), (11, 2);
+			INSERT INTO comments VALUES (20, 10);
+			INSERT INTO notes VALUES (30, 2);`);
+	});
+	afterAll(async () => {
+		if (client) {
+			try {
+				await client.query('ROLLBACK');
+			} finally {
+				client.release();
+			}
+		}
+	});
+
+	const adapter = () =>
+		createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' });
+	const preferJoin = (pg: ReturnType<typeof adapter>) =>
+		vi
+			.spyOn(pg, 'resolveIncludeStrategy')
+			.mockImplementation(({ requested }) => ({
+				strategy: requested?.strategy ?? 'join',
+				reason: requested?.reason ?? 'compiler preference',
+				alternatives: ['json_agg', 'lateral', 'join'],
+			}));
+	const jsonAuthor = `SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.users AS __t__ WHERE __t__.id = posts."authorId"), '[]'::json) AS author_json FROM pg_temp.posts WHERE posts.id = $1`;
+	const joinAuthor =
+		'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1';
+	const authoredRow = [{ id: 10, authorId: 1, author: { id: 1 } }];
+
+	it('keeps the root when an automatically joined author is filtered out', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const orm = createOrm({
+			schema: schema(model.definition, undefined, {
+				defaultFilters: { users: eq('id', 2) },
+			}),
+			adapter: pg,
+		});
+		const query = orm
+			.select('posts')
+			.include('author', {
+				select: { type: 'fields', fields: ['id'] },
+			})
+			.orderBy('id');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts LEFT JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+		expect(answer).toHaveBeenCalledTimes(1);
+		expect(answer.mock.calls[0]?.[0]).toMatchObject({
+			relation: {
+				source: 'posts',
+				target: 'users',
+				type: 'belongsTo',
+				cardinality: 'one',
+				foreignKey: 'authorId',
+				targetKey: ['id'],
+			},
+			include: {
+				relation: 'author',
+				select: { type: 'fields', fields: ['id'] },
+			},
+			output: 'nested',
+			defaultFilter: {
+				kind: 'comparison',
+				field: 'id',
+				operator: 'eq',
+				value: 2,
+			},
+		});
+		expect(await query.all()).toEqual([
+			{ id: 10, authorId: 1, author: null },
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+		const imposed = query.withPlanOptions({ defaultIncludeStrategy: 'join' });
+		const authored = imposed.dump();
+		expect([authored.sql, authored.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+		expect(await imposed.all()).toEqual([
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+
+		answer.mockClear();
+		answer.mockImplementation(({ hasPerParentLimit }) => ({
+			strategy: hasPerParentLimit ? 'json_agg' : 'join',
+			reason: 'limited read',
+			alternatives: [],
+		}));
+		const limited = orm
+			.select('posts')
+			.include('author', {
+				select: { type: 'fields', fields: ['id'] },
+				include: [
+					{
+						relation: 'posts',
+						limit: 1,
+						orderBy: [{ field: 'id', direction: 'desc' }],
+						select: { type: 'fields', fields: ['id'] },
+					},
+				],
+			})
+			.orderBy('id');
+		const limitedDump = limited.dump();
+		expect([limitedDump.sql, limitedDump.params]).toEqual([
+			`SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) || jsonb_build_object('posts', COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object('id', __t1__.id) AS __row, __t1__.id AS __key0 FROM pg_temp.posts AS __t1__ WHERE __t1__."authorId" = __t__.id ORDER BY __t1__.id DESC LIMIT 1) AS __lim), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.users AS __t__ WHERE __t__.id = posts."authorId" AND __t__.id = $1), '[]'::json) AS author_json FROM pg_temp.posts ORDER BY posts.id ASC`,
+			[2],
+		]);
+		expect(
+			answer.mock.calls.map(([request]) => ({
+				path: request.relationPath,
+				limited: request.hasPerParentLimit,
+				limit: request.include.limit,
+				orderBy: request.include.orderBy,
+			})),
+		).toEqual([
+			{ path: 'author', limited: true, limit: undefined, orderBy: undefined },
+			{
+				path: 'author.posts',
+				limited: true,
+				limit: 1,
+				orderBy: [{ field: 'id', direction: 'desc' }],
+			},
+		]);
+		expect(await limited.all()).toEqual([
+			{ id: 10, authorId: 1, author: null },
+			{ id: 11, authorId: 2, author: { id: 2, posts: { id: 11 } } },
+		]);
+	});
+
+	it('preserves filtered roots under an override that leaves the strategy free', async () => {
+		const filtered = schema(model.definition, undefined, {
+			defaultFilters: { users: eq('id', 2) },
+		});
+		const select = (pg: ReturnType<typeof adapter>) =>
+			createOrm({ schema: filtered, adapter: pg })
+				.select('posts')
+				.include('author', { select: { type: 'fields', fields: ['id'] } })
+				.orderBy('id');
+		const stock = adapter();
+		const imposed = select(stock).withPlanOptions({
+			dialectCapabilities: {
+				...stock.dialectCapabilities,
+				supportsJsonAgg: false,
+			},
+		});
+		const authored = imposed.dump();
+		expect([authored.sql, authored.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+		expect(await imposed.all()).toEqual([
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+
+		const pg = adapter();
+		preferJoin(pg);
+		const query = select(pg).withPlanOptions({
+			dialectCapabilities: { ...pg.dialectCapabilities },
+		});
+		expect(await query.all()).toEqual([
+			{ id: 10, authorId: 1, author: null },
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+		const free = query.dump();
+		expect([free.sql, free.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts LEFT JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+	});
+
+	it('explains the LEFT JOIN cascade when a required target has a default filter', async () => {
+		const pg = adapter();
+		preferJoin(pg);
+		const orm = createOrm({
+			schema: schema(model.definition, undefined, {
+				defaultFilters: { posts: eq('id', 11) },
+			}),
+			adapter: pg,
+		});
+		const query = orm.select('comments').include('post.author').orderBy('id');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT comments.*, post.id AS "post.id", post."authorId" AS "post.authorId", post.id AS __dbsp_presence_post, author.id AS "post.author.id", author.id AS "__dbsp_presence_post.author" FROM pg_temp.comments LEFT JOIN pg_temp.posts AS post ON comments."postId" = post.id AND post.id = $1 LEFT JOIN pg_temp.users AS author ON post."authorId" = author.id ORDER BY comments.id ASC',
+			[11],
+		]);
+		expect(await query.all()).toEqual([{ id: 20, postId: 10, post: null }]);
+		expect(
+			dump.plan?.decisions
+				.filter((decision) => decision.type === 'join-type')
+				.map((decision) => decision.reasoning),
+		).toEqual([
+			'Relation comments.post has a default filter - using LEFT JOIN to preserve parent rows without matches',
+			'Relation posts.author inherits a LEFT JOIN from a default-filtered ancestor to preserve parent rows without matches',
+		]);
+	});
+
+	it('keeps inherited flat output through three includes', async () => {
+		const pg = adapter();
+		const answer = vi
+			.spyOn(pg, 'resolveIncludeStrategy')
+			.mockImplementation(({ output }) => ({
+				strategy: output === 'flat' ? 'join' : 'json_agg',
+				reason: 'requested output',
+				alternatives: [],
+			}));
+		const query: QueryIntent = {
+			type: 'select',
+			from: 'users',
+			orderBy: [{ field: 'id', direction: 'asc' }],
+			include: [
+				{
+					relation: 'posts',
+					strategy: 'flat',
+					include: [{ relation: 'comments', include: [{ relation: 'post' }] }],
+				},
+			],
+		};
+		const read = pg.compile({ query }, { model: model.model });
+		expect([read.sql, read.parameters]).toEqual([
+			'SELECT users.*, posts.id AS "posts.id", comments.id AS "posts.comments.id", post.id AS "posts.comments.post.id" FROM pg_temp.users LEFT JOIN pg_temp.posts AS posts ON users.id = posts."authorId" LEFT JOIN pg_temp.comments AS comments ON posts.id = comments."postId" LEFT JOIN pg_temp.posts AS post ON comments."postId" = post.id ORDER BY users.id ASC',
+			[],
+		]);
+		expect((await client.query(read.sql)).rows).toEqual([
+			{
+				id: 1,
+				'posts.id': 10,
+				'posts.comments.id': 20,
+				'posts.comments.post.id': 10,
+			},
+			{
+				id: 2,
+				'posts.id': 11,
+				'posts.comments.id': null,
+				'posts.comments.post.id': null,
+			},
+		]);
+		expect(
+			answer.mock.calls.map(([request]) => [
+				request.output,
+				request.parent?.output,
+			]),
+		).toEqual([
+			['flat', undefined],
+			['flat', 'flat'],
+			['flat', 'flat'],
+		]);
+	});
+
+	it('uses the strategy in an ordinary NQL plan, dump and execution', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const orm = createOrm({ schema: model, adapter: pg });
+		const query = orm.nql`posts | select *, author.* | order by id`;
+		expect(
+			query.plan().decisions.find((entry) => entry.type === 'include-strategy')
+				?.choice,
+		).toBe('join');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id ORDER BY posts.id ASC',
+			[],
+		]);
+		expect(await query.all()).toEqual([
+			{ id: 10, authorId: 1, author: { id: 1 } },
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+		expect(answer.mock.calls.map(([request]) => request.relationPath)).toEqual([
+			'author',
+			'author',
+			'author',
+		]);
+	});
+
+	it('uses the strategy once per nested include in a dump and a hooked read', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const observed = vi.fn();
+		const orm = createOrm({
+			schema: model,
+			adapter: pg,
+			hooks: createHookManager().afterQuery(({ sql, parameters }) =>
+				observed(sql, parameters),
+			),
+		});
+		const query = orm.select('users').include('posts.comments').orderBy('id');
+		const expectedSql =
+			'SELECT users.*, posts.id AS "posts.id", posts."authorId" AS "posts.authorId", posts.id AS __dbsp_presence_posts, comments.id AS "posts.comments.id", comments."postId" AS "posts.comments.postId", comments.id AS "__dbsp_presence_posts.comments" FROM pg_temp.users LEFT JOIN pg_temp.posts AS posts ON users.id = posts."authorId" LEFT JOIN pg_temp.comments AS comments ON posts.id = comments."postId" ORDER BY users.id ASC';
+		const expectedRequests = [
+			['include[0]', 'posts', undefined],
+			[
+				'include[0].include[0]',
+				'posts.comments',
+				{ strategy: 'join', output: 'nested' },
+			],
+		];
+		const requests = () =>
+			answer.mock.calls.map(([request]) => [
+				request.intentPath,
+				request.relationPath,
+				request.parent,
+			]);
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([expectedSql, []]);
+		expect(
+			dump.plan?.decisions.filter((entry) => entry.type === 'include-strategy'),
+		).toEqual([
+			{
+				id: 'includestrategy-001',
+				type: 'include-strategy',
+				choice: 'join',
+				reasoning:
+					'Relation users.posts (hasOne, cardinality: one) - using join selected by compiler preference',
+				alternatives: [],
+				context: { intentPath: 'include[0]', nodeId: 'include[0]' },
+			},
+			{
+				id: 'includestrategy-002',
+				type: 'include-strategy',
+				choice: 'join',
+				reasoning:
+					'Relation posts.comments (hasOne, cardinality: one) - using join selected by compiler preference',
+				alternatives: [],
+				context: {
+					intentPath: 'include[0].include[0]',
+					nodeId: 'include[0].include[0]',
+				},
+			},
+		]);
+		expect(requests()).toEqual(expectedRequests);
+		answer.mockClear();
+		expect(await query.all()).toEqual([
+			{
+				id: 1,
+				posts: { id: 10, authorId: 1, comments: { id: 20, postId: 10 } },
+			},
+			{ id: 2, posts: { id: 11, authorId: 2, comments: null } },
+		]);
+		expect(observed.mock.calls).toEqual([[expectedSql, []]]);
+		expect(requests()).toEqual(expectedRequests);
+	});
+
+	it('reuses a supplied plan and asks the receiving compiler in a CTE scope', async () => {
+		const issuer = adapter();
+		const issuingOrm = createOrm({ schema: model, adapter: issuer });
+		const receiver = adapter();
+		const answer = preferJoin(receiver);
+		const receivingOrm = createOrm({ schema: model, adapter: receiver });
+		const read = issuingOrm
+			.select('posts')
+			.include('author')
+			.where(eq('id', 10));
+		const plan = read.plan();
+		const stored = receiver.compile(plan, { model: model.model });
+		expect([stored.sql, stored.parameters]).toEqual([jsonAuthor, [10]]);
+		expect(answer).not.toHaveBeenCalled();
+		const dialectCapabilities = {
+			...issuer.dialectCapabilities,
+			supportsJsonAgg: false,
+		};
+		expect(() =>
+			receiver.compile(plan, { model: model.model, dialectCapabilities }),
+		).toThrow(
+			new Error(
+				'JSON aggregation for relation includes not supported by this adapter',
+			),
+		);
+		expect(answer).not.toHaveBeenCalled();
+		expect(await read.all()).toEqual(authoredRow);
+
+		const cte = receivingOrm
+			.withCte('ids')
+			.fromUnnest({ id: [10] }, { id: 'int4' })
+			.query(read);
+		const expectedSql =
+			'WITH ids AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $2';
+		const dump = cte.dump();
+		expect([dump.sql, dump.params]).toEqual([expectedSql, [[10], 10]]);
+		expect(answer).toHaveBeenCalledTimes(1);
+		answer.mockClear();
+		expect(await cte.execute()).toEqual(authoredRow);
+		expect(answer).toHaveBeenCalledTimes(1);
+
+		const override = read.withPlanOptions({ dialectCapabilities });
+		const overridden = override.dump();
+		expect([overridden.sql, overridden.params]).toEqual([joinAuthor, [10]]);
+		expect(await override.all()).toEqual(authoredRow);
+
+		if (!plan.intent) throw new Error('Expected the authored read');
+		answer.mockClear();
+		const direct = receiver.compile(
+			{ query: plan.intent },
+			{ model: model.model },
+		);
+		expect([direct.sql, direct.parameters]).toEqual([joinAuthor, [10]]);
+		const directWithOverride = receiver.compile(
+			{ query: plan.intent },
+			{ model: model.model, dialectCapabilities },
+		);
+		expect([directWithOverride.sql, directWithOverride.parameters]).toEqual([
+			joinAuthor,
+			[10],
+		]);
+		expect(answer.mock.calls.map(([, override]) => override)).toEqual([
+			undefined,
+			dialectCapabilities,
+		]);
+	});
+
+	it('asks for strategies in flat set operands and a write source compiled from an intent', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		answer.mockReturnValueOnce({
+			strategy: 'lateral',
+			reason: 'compiler preference',
+			alternatives: [],
+		});
+		const flat = (id: number): QueryIntent => ({
+			type: 'select',
+			from: 'posts',
+			select: { type: 'fields', fields: ['id', 'authorId'] },
+			include: [{ relation: 'author', strategy: 'flat' }],
+			where: eq('id', id),
+		});
+		const set = pg.compileSetOperation(
+			{
+				kind: 'setOperation',
+				op: 'union',
+				all: true,
+				left: flat(10),
+				right: flat(11),
+				orderBy: [{ field: 'id', direction: 'asc' }],
+			},
+			model.model,
+		);
+		expect([set.sql, set.parameters]).toEqual([
+			'SELECT posts.id, posts."authorId", users_lat_0.id AS "author.id" FROM pg_temp.posts LEFT JOIN LATERAL (SELECT users_inner_0.id FROM pg_temp.users AS users_inner_0 WHERE users_inner_0.id = posts."authorId") AS users_lat_0 ON true WHERE posts.id = $1 UNION ALL SELECT posts.id, posts."authorId", author.id AS "author.id" FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $2 ORDER BY id ASC',
+			[10, 11],
+		]);
+		expect((await client.query(set.sql, [...set.parameters])).rows).toEqual([
+			{ id: 10, authorId: 1, 'author.id': 1 },
+			{ id: 11, authorId: 2, 'author.id': 2 },
+		]);
+		expect(
+			answer.mock.calls.map(([request]) => request.include.strategy),
+		).toEqual(['flat', 'flat']);
+		answer.mockClear();
+		const source: QueryIntent = {
+			...flat(10),
+			select: { type: 'fields', fields: ['id'] },
+			include: [{ relation: 'author' }],
+		};
+		const write = pg.compileInsertFrom(
+			{
+				type: 'insert_from',
+				table: 'incoming',
+				source: 'picked',
+				columns: ['id'],
+				sourceQuery: source,
+			},
+			{ model: model.model },
+		);
+		expect([write.sql, write.parameters]).toEqual([
+			'WITH __dbsp_write_source_1 AS (SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1) INSERT INTO pg_temp.incoming (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
+			[10],
+		]);
+		await client.query(write.sql, [...write.parameters]);
+		expect((await client.query('SELECT id FROM incoming')).rows).toEqual([
+			{ id: 10 },
+		]);
+		expect(answer).toHaveBeenCalledTimes(1);
+	});
+
+	it('uses the issuing compiler casing in a composed read regardless of the dialect name', async () => {
+		const pg = createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+			dbCasing: 'snake_case',
+		});
+		Object.defineProperty(pg, 'dialectCapabilities', {
+			value: { ...pg.dialectCapabilities, name: 'another-dialect' },
+		});
+		const issuer = createOrm({ model: model.model, adapter: pg });
+		const receiver = createOrm({ model: model.model, adapter: adapter() });
+		const condition = existsSubquery(
+			issuer.select('notes').where(eq('authorId', 2)),
+		);
+		const read = (orm: typeof issuer) =>
+			orm.select('users').columns(['id']).where(condition).orderBy('id');
+		const query = read(issuer);
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT users.id FROM pg_temp.users WHERE EXISTS (SELECT 1 FROM pg_temp.notes AS notes_sq WHERE notes_sq.author_id = $1) ORDER BY users.id ASC',
+			[2],
+		]);
+		expect(await query.all()).toEqual([{ id: 1 }, { id: 2 }]);
+		expect(() => read(receiver).dump()).toThrow(
+			expect.objectContaining({
+				name: 'InvalidOperationError',
+				message:
+					'Invalid query composition: the issued builder adapter casing must match the statement adapter casing',
+			}),
+		);
+	});
 });
 
 it('keeps the issuing composite type through an NQL binding (#1441)', async () => {
@@ -3763,10 +4297,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					schema: model,
 					adapter: createPgAdapter(client, { borrowedClient: true }),
 				}).withSchema(SCHEMA);
-				const portable = createOrm({
+				const otherDialect = createOrm({
 					schema: model,
 					adapter: createMockAdapter({
-						dialectCapabilities: SQLITE_CAPABILITIES,
+						dbCasing: 'snake_case',
+						dialectCapabilities: {
+							...SQLITE_CAPABILITIES,
+							supportsSchemas: true,
+						},
 					}),
 				}).withSchema(SCHEMA);
 				const body = (issuer: typeof source) =>
@@ -3786,7 +4324,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					params: [1, 1],
 				});
 				expect(await scalar.all()).toStrictEqual([{ copy: 'snake value' }]);
-				expect(await select(compatible, portable).all()).toStrictEqual([
+				expect(await select(compatible, otherDialect).all()).toStrictEqual([
 					{ copy: 'snake value' },
 				]);
 
@@ -3904,6 +4442,224 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			params: [1, 4],
 		});
 		expect(await query.all()).toEqual([{ id: 5 }, { id: 6 }]);
+	});
+
+	it('bounds the recursive range when the joined table also has a depth column', async () => {
+		await execInSchema(
+			SCHEMA,
+			`CREATE TABLE depth_nodes (id integer PRIMARY KEY, parent_id integer, depth integer);
+			 INSERT INTO depth_nodes VALUES (1, NULL, -1), (2, 1, -1), (3, 2, -1), (4, 3, -1);`,
+		);
+		const definition = schema({
+			depthNodes: {
+				id: { type: 'integer', primaryKey: true },
+				parentId: { type: 'integer', nullable: true },
+				depth: 'integer',
+			},
+		});
+		const orm = createOrm({
+			schema: definition,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const query = orm
+			.recursive('walk', {
+				base: orm
+					.select('depthNodes')
+					.columns(['id', literal(0).as('depth')])
+					.where(eq('id', 1)),
+				step: orm
+					.select('depthNodes')
+					.join('walk', {
+						as: 'r',
+						on: eq('depthNodes.parentId', exprRef('r.id')),
+					})
+					.columns(['id', op('+', exprRef('r.depth'), literal(1)).as('depth')]),
+				maxDepth: 2,
+			})
+			.columns(['id', 'depth'])
+			.orderBy('depth');
+		expect.soft(query.dump()).toMatchObject({
+			sql: 'WITH RECURSIVE walk AS (SELECT depth_nodes.id, 0 AS depth FROM one_ast_composition_e2e.depth_nodes WHERE depth_nodes.id = $1 UNION ALL SELECT depth_nodes.id, r.depth + 1 AS depth FROM one_ast_composition_e2e.depth_nodes JOIN walk AS r ON depth_nodes.parent_id = r.id WHERE r.depth < $2) SELECT walk.id, walk.depth FROM walk ORDER BY walk.depth ASC',
+			params: [1, 2],
+		});
+		expect(await query.all()).toStrictEqual([
+			{ id: 1, depth: 0 },
+			{ id: 2, depth: 1 },
+			{ id: 3, depth: 2 },
+		]);
+	});
+
+	describe('resolved recursive depth bounds', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const depth = 'd'.repeat(63);
+		const longDepth = `${depth}_long`;
+		const definition = schema({
+			boundedNodes: {
+				id,
+				parentId: ref('walk', { as: 'parent' }),
+				depth: 'integer',
+			},
+			boundedEdges: {
+				id,
+				parentId: 'integer',
+				markerId: ref('boundedMarkers', { as: 'markerRow' }),
+			},
+			boundedMarkers: { id, depth: 'integer' },
+			boundedLongNodes: { id, parentId: 'integer', [depth]: 'integer' },
+			walk: { id, depth: 'integer' },
+		});
+		const rows = [{ id: 1 }, { id: 2 }, { id: 3 }];
+		const depthOrm = async () =>
+			createOrm({
+				schema: definition,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+		beforeAll(async () => {
+			await execInSchema(
+				SCHEMA,
+				`CREATE TABLE bounded_nodes(id INT PRIMARY KEY, parent_id INT, depth INT);
+				INSERT INTO bounded_nodes VALUES(1,0,-1),(2,1,-1),(3,2,-1),(4,3,-1);
+				CREATE TABLE bounded_markers(id INT PRIMARY KEY, depth INT);
+				INSERT INTO bounded_markers VALUES(1,-1);
+				CREATE TABLE bounded_edges(id INT PRIMARY KEY, parent_id INT, marker_id INT);
+				INSERT INTO bounded_edges VALUES(1,0,1),(2,1,1),(3,2,1),(4,3,1);
+				CREATE TABLE walk(id INT PRIMARY KEY, depth INT);
+				INSERT INTO walk VALUES(0,0);
+				CREATE TABLE bounded_long_nodes(id INT PRIMARY KEY, parent_id INT, "${depth}" INT);
+				INSERT INTO bounded_long_nodes VALUES(1,0,-1),(2,1,-1),(3,2,-1),(4,3,-1);`,
+			);
+		});
+
+		it('uses the recursive binding when a batch has the same name', async () => {
+			const orm = await depthOrm();
+			const batch = batchValues(
+				[
+					[2, 3, 4],
+					[-1, -1, -1],
+				],
+				['key', 'depth'],
+				['int4', 'int4'],
+				{ alias: 'walk' },
+			);
+			const query = orm
+				.recursive('walk', {
+					base: orm
+						.select('boundedNodes')
+						.columns(['id', literal(0).as('depth')])
+						.where(eq('id', 1)),
+					step: orm
+						.select('boundedNodes')
+						.join(batch, { on: eq('boundedNodes.id', exprRef('walk.key')) })
+						.join('walk', {
+							as: 'r',
+							on: eq('boundedNodes.parentId', exprRef('r.id')),
+						})
+						.columns([
+							'id',
+							op('+', exprRef('r.depth'), literal(1)).as('depth'),
+						]),
+					maxDepth: 2,
+				})
+				.columns(['id'])
+				.orderBy('id');
+			expect.soft(query.dump()).toMatchObject({
+				sql: 'WITH RECURSIVE walk AS (SELECT bounded_nodes.id, 0 AS depth FROM one_ast_composition_e2e.bounded_nodes WHERE bounded_nodes.id = $1 UNION ALL SELECT bounded_nodes.id, r.depth + 1 AS depth FROM one_ast_composition_e2e.bounded_nodes JOIN (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS key, pg_catalog.unnest(CAST($3 AS int4[])) AS depth) AS walk ON bounded_nodes.id = walk.key JOIN walk AS r ON bounded_nodes.parent_id = r.id WHERE r.depth < $4) SELECT walk.id FROM walk ORDER BY walk.id ASC',
+				params: [1, [2, 3, 4], [-1, -1, -1], 2],
+			});
+			expect(await query.all()).toStrictEqual(rows);
+		});
+
+		it('qualifies the bound when a joined include exposes a depth column', async () => {
+			const orm = await depthOrm();
+			const query = orm
+				.recursive('walk', {
+					base: orm
+						.select('boundedEdges')
+						.columns(['id', literal(0).as('depth')])
+						.where(eq('id', 1))
+						.include('markerRow', { join: 'left' }),
+					step: orm
+						.select('boundedEdges')
+						.join('walk', {
+							as: 'r',
+							on: eq('boundedEdges.parentId', exprRef('r.id')),
+						})
+						.columns([
+							'id',
+							op('+', exprRef('r.depth'), literal(1)).as('depth'),
+						])
+						.include('markerRow', { join: 'left' }),
+					maxDepth: 2,
+				})
+				.columns(['id'])
+				.orderBy('id');
+			expect.soft(query.dump()).toMatchObject({
+				sql: 'WITH RECURSIVE walk AS (SELECT bounded_edges.id, 0 AS depth, "markerRow".id AS "markerRow.id", "markerRow".depth AS "markerRow.depth", "markerRow".id AS "__dbsp_presence_markerRow" FROM one_ast_composition_e2e.bounded_edges LEFT JOIN one_ast_composition_e2e.bounded_markers AS "markerRow" ON bounded_edges.marker_id = "markerRow".id WHERE bounded_edges.id = $1 UNION ALL SELECT bounded_edges.id, r.depth + 1 AS depth, "markerRow".id AS "markerRow.id", "markerRow".depth AS "markerRow.depth", "markerRow".id AS "__dbsp_presence_markerRow" FROM one_ast_composition_e2e.bounded_edges JOIN walk AS r ON bounded_edges.parent_id = r.id LEFT JOIN one_ast_composition_e2e.bounded_markers AS "markerRow" ON bounded_edges.marker_id = "markerRow".id WHERE r.depth < $2) SELECT walk.id FROM walk ORDER BY walk.id ASC',
+				params: [1, 2],
+			});
+			expect(await query.all()).toStrictEqual(rows);
+		});
+
+		it('uses the alias of a recursive binding reached through a joined include', async () => {
+			const orm = await depthOrm();
+			const include = {
+				join: 'inner',
+				select: { type: 'fields', fields: ['id', 'depth'] },
+			} as const;
+			const query = orm
+				.recursive('walk', {
+					base: orm
+						.select('boundedNodes')
+						.columns(['id', literal(0).as('depth')])
+						.include('parent', include)
+						.where(eq('id', 1)),
+					step: orm
+						.select('boundedNodes')
+						.columns([
+							'id',
+							op('+', exprRef('parent.depth'), literal(1)).as('depth'),
+						])
+						.include('parent', include),
+					maxDepth: 2,
+				})
+				.columns(['id'])
+				.orderBy('id');
+			expect.soft(query.dump()).toMatchObject({
+				sql: 'WITH RECURSIVE walk AS (SELECT bounded_nodes.id, 0 AS depth, parent.id AS "parent.id", parent.depth AS "parent.depth", parent.id AS __dbsp_presence_parent FROM one_ast_composition_e2e.bounded_nodes JOIN one_ast_composition_e2e.walk AS parent ON bounded_nodes.parent_id = parent.id WHERE bounded_nodes.id = $1 UNION ALL SELECT bounded_nodes.id, parent.depth + 1 AS depth, parent.id AS "parent.id", parent.depth AS "parent.depth", parent.id AS __dbsp_presence_parent_1 FROM one_ast_composition_e2e.bounded_nodes JOIN walk AS parent ON bounded_nodes.parent_id = parent.id WHERE parent.depth < $2) SELECT walk.id FROM walk ORDER BY walk.id ASC',
+				params: [1, 2],
+			});
+			expect(await query.all()).toStrictEqual(rows);
+		});
+
+		it('qualifies a depth alias that PostgreSQL truncates to a declared column name', async () => {
+			const orm = await depthOrm();
+			const query = orm
+				.recursive('long_walk', {
+					base: orm
+						.select('boundedLongNodes')
+						.columns(['id', literal(0).as(longDepth)])
+						.where(eq('id', 1)),
+					step: orm
+						.select('boundedLongNodes')
+						.join('long_walk', {
+							as: 'r',
+							on: eq('boundedLongNodes.parentId', exprRef('r.id')),
+						})
+						.columns([
+							'id',
+							op('+', exprRef(`r.${longDepth}`), literal(1)).as(longDepth),
+						]),
+					maxDepth: 2,
+					depthColumn: longDepth,
+				})
+				.columns(['id'])
+				.orderBy('id');
+			expect.soft(query.dump()).toMatchObject({
+				sql: `WITH RECURSIVE long_walk AS (SELECT bounded_long_nodes.id, 0 AS ${longDepth} FROM one_ast_composition_e2e.bounded_long_nodes WHERE bounded_long_nodes.id = $1 UNION ALL SELECT bounded_long_nodes.id, r.${longDepth} + 1 AS ${longDepth} FROM one_ast_composition_e2e.bounded_long_nodes JOIN long_walk AS r ON bounded_long_nodes.parent_id = r.id WHERE r.${longDepth} < $2) SELECT long_walk.id FROM long_walk ORDER BY long_walk.id ASC`,
+				params: [1, 2],
+			});
+			expect(await query.all()).toStrictEqual(rows);
+		});
 	});
 
 	it('filters the root row after a beforeQuery hook copies the include predicate', async () => {

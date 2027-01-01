@@ -106,3 +106,49 @@ export function builtShape(query: CompiledQuery): StatementShape {
 	if (ast === undefined) throw new Error('the compiled query kept no tree');
 	return statementShape(ast);
 }
+
+/**
+ * The tables that a query, an INSERT, an UPDATE or a DELETE reads or writes
+ * outside `schema`, when no WITH visible at that place defines the name. A
+ * schema-scoped statement has none.
+ */
+export function tablesOutsideSchema(
+	sql: string,
+	schema: string,
+): readonly string[] {
+	const found = new Set<string>();
+	const visit = (node: unknown, visible: ReadonlySet<string>): void => {
+		if (Array.isArray(node)) {
+			for (const item of node) visit(item, visible);
+			return;
+		}
+		if (node === null || typeof node !== 'object') return;
+		const { withClause, ...rest } = node as Record<string, unknown> & {
+			withClause?: WithClause;
+		};
+		const scope = new Set(visible);
+		const ctes = (withClause?.ctes ?? []).map(
+			(cte) => (cte as { CommonTableExpr: CommonTableExpr }).CommonTableExpr,
+		);
+		if (withClause?.recursive)
+			for (const cte of ctes) scope.add(cte.ctename ?? '');
+		for (const cte of ctes) {
+			visit(cte.ctequery, new Set(scope));
+			scope.add(cte.ctename ?? '');
+		}
+		for (const [key, value] of Object.entries(rest)) {
+			const range = value as { relname?: string; schemaname?: string };
+			if (key === 'RangeVar' || (key === 'relation' && range?.relname)) {
+				// The target of a write is always a table, whatever the WITH defines.
+				const isWith =
+					key !== 'relation' &&
+					!range.schemaname &&
+					scope.has(range.relname ?? '');
+				if (!isWith && range.schemaname !== schema)
+					found.add(`${range.schemaname ?? ''}.${range.relname}`);
+			} else visit(value, scope);
+		}
+	};
+	visit(parseSync(sql), new Set());
+	return [...found];
+}

@@ -5,8 +5,9 @@
  * No React/Ink dependency — usable by interactive REPL, batch mode, tests.
  */
 
+import { basename } from 'node:path';
 import type { ModelIR } from '@dbsp/core';
-import { NqlLexer } from '@dbsp/nql';
+import type { ResolvedCondition } from '@dbsp/types';
 import { getResolvedIncludeNode } from '@dbsp/types/internal';
 import {
 	config as appConfig,
@@ -15,7 +16,9 @@ import {
 } from '../../config.js';
 import {
 	dropLeadingComments,
+	dropLeadingSqliteComments,
 	NO_LINE,
+	trimSqliteSql,
 	unfinishedStatementError,
 } from '../batch-internals.js';
 import {
@@ -27,10 +30,21 @@ import {
 	type DbConnection,
 	getDatabaseName,
 } from '../db-connection.js';
-import { type BatchState, processDotCommand } from '../dot-commands.js';
+import {
+	type BatchState,
+	processDotCommand,
+	SQLITE_UNAVAILABLE_DOT_COMMANDS,
+} from '../dot-commands.js';
 import { showIncluded } from '../exact-values.js';
-import { getModeWarning, parseInputMode } from '../mode-escape.js';
+import {
+	getModeWarning,
+	isRawSqlInput,
+	parseInputMode,
+	readNqlConfirmation,
+} from '../mode-escape.js';
 import { compileNqlToSql } from '../nql-executor.js';
+import type { openSqliteSession } from '../sqlite-batch.js';
+import { sqliteErrorMessage } from '../sqlite-presentation.js';
 import type { QueryResult } from '../types.js';
 import type {
 	EngineConfig,
@@ -53,6 +67,12 @@ const DIALECT_STRATEGIES: Record<string, readonly string[]> = {
 	mssql: ['auto', 'join', 'cte'],
 	duckdb: ['auto', 'join', 'cte', 'json_agg'],
 };
+
+const NO_PLAN_OF_A_PROGRAM =
+	'The statements of this program run one after the other, so there is no single plan for them. ' +
+	'For the plan of one of them, on PostgreSQL 16 or later: turn explain mode off with .explain off, ' +
+	'enter the program without ! to see its SQL, then send EXPLAIN (GENERIC_PLAN) and the SQL of that statement ' +
+	'as raw SQL, after ! or in .sql mode.';
 
 type TableConfigKey = keyof typeof TABLE_OPTIONS;
 
@@ -108,6 +128,13 @@ export class ReplEngine {
 	private schemaPath: string;
 	private model: ModelIR;
 	private dbConnection: DbConnection | null = null;
+	private readonly sqlite: EngineConfig['sqlite'];
+	private sqliteSession:
+		| Awaited<ReturnType<typeof openSqliteSession>>
+		| undefined;
+	private sqliteOpening: Promise<void> | undefined;
+	private sqliteAcceptingInput = true;
+	private sqliteClosing: Promise<void> | undefined;
 	private completionProvider: CompletionProvider;
 	private databaseUrl: string | undefined;
 	private readonly engineDotHandlers: Map<string, (arg: string) => void>;
@@ -117,17 +144,20 @@ export class ReplEngine {
 		this.schemaPath = config.schemaPath;
 		this.model = config.schema.model;
 		this.databaseUrl = config.databaseUrl;
+		this.sqlite = config.sqlite;
 		this.completionProvider = new CompletionProvider(config.schema);
 
 		this.state = {
 			mode: 'natural',
-			execMode: config.initialExecMode ?? false,
+			execMode:
+				!!config.initialExecMode &&
+				(!this.sqlite || this.sqlite.path !== undefined),
 			connected: false,
 			explainMode: false,
 			parseMode: config.initialParseMode ?? false,
 			aliasingMode: 'always',
 			includeStrategy: 'auto',
-			dialect: 'postgresql',
+			dialect: this.sqlite ? 'sqlite' : 'postgresql',
 			...(config.initialSchemaName !== undefined && {
 				schemaName: config.initialSchemaName,
 			}),
@@ -161,6 +191,11 @@ export class ReplEngine {
 	 * Must be called after construction for async init.
 	 */
 	async init(): Promise<void> {
+		if (this.sqlite) {
+			if (this.sqliteClosing) return;
+			this.sqliteOpening ??= this.initSqlite(this.sqlite.path);
+			return this.sqliteOpening;
+		}
 		if (!this.databaseUrl) return;
 
 		try {
@@ -181,6 +216,31 @@ export class ReplEngine {
 			});
 			this.emitStateChange();
 		}
+	}
+
+	private async initSqlite(path: string | undefined): Promise<void> {
+		try {
+			const { openSqliteSession } = await import('../sqlite-batch.js');
+			this.sqliteSession = await openSqliteSession(
+				path,
+				this.model,
+				'interactive',
+			);
+			if (path !== undefined) {
+				this.state.connected = true;
+				this.emit({
+					type: 'info',
+					message: `✓ Connected to SQLite: ${basename(path)}`,
+				});
+			}
+		} catch (error) {
+			this.state.execMode = false;
+			this.emit({
+				type: 'init-error',
+				message: `SQLite session failed: ${sqliteErrorMessage(error)}`,
+			});
+		}
+		this.emitStateChange();
 	}
 
 	/** Subscribe to engine events. Returns unsubscribe function. */
@@ -214,6 +274,7 @@ export class ReplEngine {
 
 	/** Get database name for header display. */
 	getDatabaseName(): string | undefined {
+		if (this.sqlite) return this.sqlite.path && basename(this.sqlite.path);
 		return this.databaseUrl ? getDatabaseName(this.databaseUrl) : undefined;
 	}
 
@@ -222,10 +283,20 @@ export class ReplEngine {
 	 * Handles dot commands, raw SQL, and NQL queries.
 	 */
 	async submit(input: string): Promise<void> {
-		const statement = dropLeadingComments(input);
+		const trim = this.sqlite ? trimSqliteSql : undefined;
+		const statement = this.sqlite
+			? dropLeadingSqliteComments(input)
+			: dropLeadingComments(input);
 		if (!statement) return;
+		if (this.sqlite) {
+			await this.init();
+			if (this.sqliteClosing || !this.sqliteAcceptingInput) return;
+		}
 
-		if (statement.endsWith('\\')) {
+		if (
+			statement.endsWith('\\') &&
+			!(this.sqlite && isRawSqlInput(statement, this.state.mode))
+		) {
 			this.emit({
 				type: 'error',
 				message: unfinishedStatementError(NO_LINE),
@@ -235,6 +306,13 @@ export class ReplEngine {
 
 		// --- Dot commands ---
 		if (statement.startsWith('.')) {
+			if (this.sqlite && /[\r\n]/.test(statement)) {
+				this.emit({
+					type: 'error',
+					message: 'Submit SQLite terminal commands one at a time.',
+				});
+				return;
+			}
 			await this.processDotCommand(statement);
 			return;
 		}
@@ -243,6 +321,7 @@ export class ReplEngine {
 		const { content, isRawSql, escaped } = parseInputMode(
 			statement,
 			this.state.mode,
+			trim,
 		);
 
 		if (!content) {
@@ -263,6 +342,11 @@ export class ReplEngine {
 		}
 	}
 
+	/** Cancel submissions still waiting to open the SQLite session. */
+	stopAcceptingSqliteInput(): void {
+		this.sqliteAcceptingInput = false;
+	}
+
 	/** Whether closing now could lose writes that no COMMIT has kept. */
 	async mayHoldUncommittedWrites(): Promise<boolean> {
 		return (await this.dbConnection?.mayHoldUncommittedWrites()) ?? false;
@@ -270,6 +354,16 @@ export class ReplEngine {
 
 	/** Cleanup resources. */
 	async destroy(): Promise<void> {
+		if (this.sqlite) {
+			this.sqliteClosing ??= (this.sqliteOpening ?? Promise.resolve()).then(
+				async () => {
+					await this.sqliteSession?.close();
+					this.sqliteSession = undefined;
+					this.state.connected = false;
+				},
+			);
+			return this.sqliteClosing;
+		}
 		if (this.dbConnection) {
 			await this.dbConnection.close();
 			this.dbConnection = null;
@@ -299,6 +393,13 @@ export class ReplEngine {
 		const [rawCmd = '', ...args] = input.trim().split(/\s+/);
 		const cmd = rawCmd.toLowerCase();
 		const arg = args.join(' ').trim();
+		if (this.sqlite && SQLITE_UNAVAILABLE_DOT_COMMANDS.has(cmd)) {
+			this.emit({
+				type: 'error',
+				message: `${cmd} is not available in the SQLite REPL.`,
+			});
+			return;
+		}
 
 		// Engine-level commands first
 		const engineHandler = this.engineDotHandlers.get(cmd);
@@ -311,6 +412,7 @@ export class ReplEngine {
 		const batchState: BatchState = {
 			mode: this.state.mode,
 			execEnabled: this.state.execMode,
+			...(this.sqlite && { connected: this.state.connected }),
 			schemaName: this.state.schemaName as string | undefined,
 			dbConnection: this.dbConnection ?? undefined,
 			explainMode: this.state.explainMode,
@@ -642,16 +744,23 @@ export class ReplEngine {
 		this.emit({ type: 'query-result', result: queryResult });
 
 		// Execute if in exec mode and connected
-		if (this.state.execMode && this.state.connected && this.dbConnection) {
+		const connection = this.sqliteSession ?? this.dbConnection;
+		if (this.state.execMode && this.state.connected && connection) {
 			try {
-				const execResult = await this.dbConnection.executeRaw(content, []);
+				const execResult = await connection.executeRaw(content, []);
 				this.emit({
 					type: 'execution-result',
-					result: execResult,
+					result: this.sqlite
+						? { ...execResult, dialect: 'sqlite', rawSql: true }
+						: execResult,
 					query: queryResult,
 				});
 			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
+				const message = this.sqlite
+					? sqliteErrorMessage(err)
+					: err instanceof Error
+						? err.message
+						: String(err);
 				this.emit({
 					type: 'query-result',
 					result: { sql: content, params: [], error: message },
@@ -665,6 +774,38 @@ export class ReplEngine {
 	// ========================================================================
 
 	private async handleNql(content: string): Promise<void> {
+		if (this.sqlite) {
+			if (!this.sqliteSession) {
+				this.emit({ type: 'error', message: 'SQLite session is unavailable.' });
+				return;
+			}
+			try {
+				for (const event of await this.sqliteSession.submit(
+					content,
+					this.state.execMode,
+				)) {
+					if (event.type === 'execution-result') {
+						this.emit({
+							...event,
+							result: { ...event.result, dialect: 'sqlite' },
+						});
+					} else {
+						this.emit(event);
+						if (
+							event.type === 'query-result' &&
+							event.result.requiresConfirmation
+						)
+							this.emit({
+								type: 'info',
+								message: 'DRY-RUN (add ! to execute)',
+							});
+					}
+				}
+			} catch (error) {
+				this.emit({ type: 'error', message: sqliteErrorMessage(error) });
+			}
+			return;
+		}
 		if (!this.model) {
 			this.emit({
 				type: 'error',
@@ -674,20 +815,14 @@ export class ReplEngine {
 		}
 
 		try {
-			const trimmed = content.trim();
-			// The lexer reads a bang inside a string or a comment as part of it, and
-			// reports one outside of them, because NQL has no such token.
-			const hasBangSuffix =
-				trimmed.endsWith('!') &&
-				NqlLexer.tokenize(trimmed).errors.some(
-					({ offset }) => offset === trimmed.length - 1,
-				);
-			const nqlContent = hasBangSuffix ? trimmed.slice(0, -1).trim() : content;
+			const { source: nqlContent, confirmed: hasBangSuffix } =
+				readNqlConfirmation(content);
 
-			const result = await compileNqlToSql(nqlContent, this.model, {
+			const options = {
 				...(this.state.schemaName ? { schemaName: this.state.schemaName } : {}),
 				...(this.state.dbCasing ? { dbCasing: this.state.dbCasing } : {}),
-			});
+			};
+			const result = await compileNqlToSql(nqlContent, this.model, options);
 
 			const endsWithRead =
 				result.intentType === 'query' || result.intentType === 'setOperation';
@@ -695,6 +830,8 @@ export class ReplEngine {
 			const isDryRun = isMutation && !hasBangSuffix;
 
 			const explain = endsWithRead && this.state.explainMode;
+			if (explain && result.sequence !== undefined)
+				throw new Error(NO_PLAN_OF_A_PROGRAM);
 			const finalSql = explain ? `EXPLAIN ${result.sql}` : result.sql;
 
 			let planInfo = '';
@@ -719,11 +856,16 @@ export class ReplEngine {
 			this.emit({ type: 'query-result', result: queryResult });
 
 			if (this.shouldExecuteQuery(isMutation, isDryRun) && this.dbConnection) {
-				const execResult = await this.dbConnection.executeRaw(
-					finalSql,
-					result.params,
-				);
-				showIncluded(execResult, result.includePayloads);
+				const execResult =
+					result.sequence === undefined
+						? await this.dbConnection.executeRaw(finalSql, result.params)
+						: await this.dbConnection.executeProgram(
+								nqlContent,
+								this.model,
+								options,
+							);
+				if (result.sequence === undefined)
+					showIncluded(execResult, result.includePayloads);
 				this.emit({
 					type: 'execution-result',
 					result: execResult,
@@ -762,12 +904,36 @@ export class ReplEngine {
 				node.targetRange.table,
 				...includeTables(node.children),
 			]);
+		/** Adds the tables of the relation predicates of a condition, not those in its subqueries. */
+		const addConditionTables = (
+			condition: ResolvedCondition | undefined,
+			tables: Set<string>,
+		): Set<string> => {
+			switch (condition?.kind) {
+				case 'and':
+				case 'or':
+					for (const part of condition.conditions)
+						addConditionTables(part, tables);
+					break;
+				case 'not':
+					addConditionTables(condition.condition, tables);
+					break;
+				case 'relation':
+					for (const { from, to } of condition.hops)
+						tables.add(from.table).add(to.table);
+					for (const { range } of condition.joins) tables.add(range.table);
+					addConditionTables(condition.predicate, tables);
+					break;
+			}
+			return tables;
+		};
 		return {
 			sql: finalSql,
 			params: nqlResult.params,
 			intent: nqlResult.intent,
 			...(nqlResult.hasWrites && {
 				hasWrites: nqlResult.hasWrites,
+				...(nqlResult.sequence && { sequence: nqlResult.sequence }),
 				...(isDryRun && { requiresConfirmation: true }),
 			}),
 			plan: {
@@ -789,6 +955,7 @@ export class ReplEngine {
 							? [
 									pr.execution.rootRange.table,
 									...includeTables(pr.execution.includes),
+									...addConditionTables(pr.execution.where, new Set()),
 								]
 							: []),
 					]),

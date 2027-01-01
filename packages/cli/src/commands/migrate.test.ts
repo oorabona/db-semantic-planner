@@ -578,6 +578,12 @@ describe('dbsp migrate outcomes', () => {
 			'drops NOT NULL on eligible managed columns',
 		);
 		expect(singleLineHelp).toContain(
+			'SQLite checks by default and writes with --apply.',
+		);
+		expect(singleLineHelp).toContain(
+			'SQLite outcomes: no-drift (0), applied (0), would-apply (2), failed (1).',
+		);
+		expect(singleLineHelp).toContain(
 			'applied (0): admitted changes, adoptions, or index operations applied',
 		);
 		expect(help).toContain('--external-index <model-table:index>');
@@ -785,6 +791,21 @@ describe('dbsp migrate outcomes', () => {
 		expect(value).toMatchObject({ outcome: 'invalid-options', exitCode: 70 });
 		expect(deps.loadSchema).not.toHaveBeenCalled();
 	});
+
+	it.each(['check', 'apply'] as const)(
+		'refuses PostgreSQL --%s before loading or connecting',
+		async (mode) => {
+			const deps = dependencies();
+			const result = await runMigrate('schema.ts', { db, [mode]: true }, deps);
+			expect(result).toMatchObject({
+				outcome: 'invalid-options',
+				exitCode: 70,
+				error: '--check and --apply are only supported for SQLite.',
+			});
+			expect(deps.loadSchema).not.toHaveBeenCalled();
+			expect(deps.createDbConnection).not.toHaveBeenCalled();
+		},
+	);
 
 	it('defines every outcome once and reserves exit zero for success', () => {
 		expect(MIGRATE_OUTCOME_CONTRACT).toContainEqual([

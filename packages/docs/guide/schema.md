@@ -199,11 +199,84 @@ expect(generateDDL(inHr)).toEqual([
 ]);
 ```
 
-dbsp writes the target schema in front of both names. It does not create that schema: run `CREATE SCHEMA` first when it does
-not exist. `schema()` refuses an enum or a sequence that it does not
+PostgreSQL DDL qualifies both names with the target schema. Run `CREATE SCHEMA` first when that schema is absent.
+`schema()` refuses an enum or a sequence that it does not
 declare. An enum keeps the name that you give it, and `dbCasing` maps the name of a sequence. `type` gives the TypeScript
 type of an enum column. A sequence default follows the declared sequence: a comparison finds a change when the database uses
 another one.
+
+The SQLite adapter also accepts `dbType: { enum: 'mood' }` on a scalar column.
+It stores the label in a TEXT column, records the declaration in a named CHECK
+constraint and uses declaration order in typed ordering and comparisons.
+Use the same enum declaration on both columns of a comparison. SQLite
+migrations can add a label after an existing one and apply the change across
+the managed tables that use the enum in one transaction. Use
+`dbType: { enum: 'mood', array: true }` and sequence defaults with PostgreSQL.
+
+## Primary key: its order, its name, or none
+
+`primaryKey: true` marks the columns of the key (`isPrimaryKey: true` in a `ref()`). A table without a mark takes its column
+`id`, or else all its `ref()` columns, as its key. The option `primaryKey` of the table corrects the result:
+
+```typescript
+import { schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const visitsDb = schema(
+  {
+    visits: {
+      employeeId: { type: 'integer', primaryKey: true },
+      startsOn: { type: 'date', primaryKey: true },
+    },
+    measures: { id: 'integer', value: 'integer' },
+  },
+  {
+    visits: { primaryKey: { columns: ['startsOn', 'employeeId'], name: 'who_when' } },
+    measures: { primaryKey: false },
+  },
+);
+
+expect(
+  generateDDL(
+    createPgPhysicalModel({ mode: 'logical', model: visitsDb.model, schema: 'hr', dbCasing: 'snake_case' }),
+  ),
+).toEqual([
+  `CREATE TABLE "hr"."visits" (
+  "employee_id" INTEGER NOT NULL,
+  "starts_on" DATE NOT NULL,
+  CONSTRAINT "who_when" PRIMARY KEY ("starts_on", "employee_id")
+);`,
+  `CREATE TABLE "hr"."measures" (
+  "id" INTEGER NOT NULL,
+  "value" INTEGER NOT NULL
+);`,
+]);
+```
+
+| Value | Effect |
+|-------|--------|
+| `false` | The table declares no primary key. No column can have the mark |
+| `{ columns }` | All the columns of the key, in its order. The marks still say which columns they are |
+| `{ name }` | The constraint's name in the database, exactly as written: `dbCasing` does not map it. PostgreSQL keeps at most 63 bytes, and a longer name is refused. Without it, the name is `pk_<table>` |
+
+`dbsp introspect` and `getSchemaFromDb()` write the name of each key that they read, its order when the marks give another
+one, and `false` for a table that has no key and would get one. When the role of the connection cannot read the whole key,
+`getSchemaFromDb()` warns, writes no option for that table and gives its model no key. `schema()` can then still take a key
+from a column `id` or from the `ref()` columns of the definition. A foreign key is left out, with a warning, when the role
+cannot read one of its columns or, in a table of the same schema, a column that it refers to. So is a foreign key of one
+column that refers to such a key, unless that column is named `id` or is unique by itself through a unique B-tree index
+of that column alone, and a foreign key that refers to a key `schema()` took from a foreign key left out. To keep the key,
+read the schema as the owner of the table; `SELECT` on its columns is not enough. `dbsp introspect` writes the whole key of every table that it reads.
+
+A comparison ignores the name: a key with another name in the database is no change. `.onConflictConstraint(name)` takes the
+declared name. When no constraint is declared as `pk_<table>`, with the name of the
+table in the schema, it also takes that name, and uses the one that dbsp computes for the key of that table. The database
+must have a constraint with the computed name, and `dbsp verify` does not check it.
+
+A comparison never renames a key. When a key stays in the database under a name that a new object needs, such as a CHECK
+constraint of the same table, or an index or a sequence of the schema, generating the SQL of the change fails and names
+the key. Rename the constraint of the key in the database first. A key also stays when its removal is left out of the SQL
+as destructive: the message then says so.
 
 ## Unique constraints over several columns
 
@@ -353,7 +426,7 @@ await pool.query('DROP SCHEMA unique_guide CASCADE');
 
 `dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
 constraint of a column: `employees_area_code_key` on a table `employees` whose column `area_code` is unique. A schema
-that declares both is refused. The same goes for a constraint with the name computed for the primary key, `pk_employees`.
+that declares both is refused.
 A comparison of the database with that file can then propose to drop the constraint: rename it in the database and export again
 to keep it.
 
@@ -615,17 +688,24 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 ### Names in an introspected schema
 
 `getSchemaFromDb()` uses the names of the file that `dbsp introspect` writes for the same database and the same `dbCasing`.
-You can start with one and move to the other without changing the names in your queries. The primary key can differ:
-the file lists its columns in the order of the table, and gives a key to a table that has none when it finds a column to
-infer it from. A query that depends on the key, such as `byIds()`, can then read other rows.
+You can start with one and move to the other without changing the names in your queries when both read the same
+tables: `dbsp introspect` leaves out `_migrations`, `_prisma*` and `pg_*` by default, and `getSchemaFromDb()` does not.
+Where `information_schema` shows the role a table, or a table its relations reference, only in part, the file has
+columns, keys and relations that `getSchemaFromDb()` leaves out, and a relation left out can change the names of the
+others. For the other tables, both have the primary keys of the database.
 
 **Tables and columns.** With an adapter whose `dbCasing` is `snake_case`, `department_id` becomes `departmentId`, in the
 schema, in queries, in writes and in rows. With `preserve`, the default, names stay as they are in the database.
 `tables` and `exclude` always take the names of the database.
 
 **Relations.** Every foreign key between two tables that are read gives a relation to each of them, also when two
-constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a temporal
-key (`PERIOD`), and a key with a column that the role of the connection cannot read.
+constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a
+temporal key (`PERIOD`), and a key with a column that the role of the connection cannot read. A schema read with
+`getSchemaFromDb()` has only the columns `information_schema` shows the role, and no primary key that the role cannot read
+whole: a warning names such a table, and the foreign keys left out with it are listed under
+[Primary key](#primary-key-its-order-its-name-or-none). The file
+that `dbsp introspect` writes has every column, keeps such a key with its relations, and warns about the columns the
+role cannot select.
 
 | Foreign keys, with `preserve` | Relations |
 |--------------|-----------|
@@ -719,13 +799,16 @@ each fact of a table. The first ones cost a protection or data:
 - row-level security and its policies, `FORCE ROW LEVEL SECURITY`, triggers and rules;
 - `EXCLUDE` constraints; `DEFERRABLE`, `INCLUDE`, `WITHOUT OVERLAPS` and `NULLS NOT DISTINCT` on a primary key or on a UNIQUE
   constraint of one column;
-- a primary key that the declaration has and that was not read, because `schema()` gives one to a column `id` or to foreign
-  key columns, or that was read with its columns in another order;
+- a primary key that the role of the connection cannot read whole, when `schema()` gives one to a column `id` or to foreign
+  key columns;
 - partitioning and inheritance; views, materialized views and foreign tables;
 - a sequence that belongs to a column and that a copy does not create, an enum without labels, generated and identity columns.
 
 The others are the order or the collation of an index, the collation of a column, storage parameters, `UNLOGGED`, a `NOT NULL`
 that is `NOT VALID`, and comments.
+
+`dbsp apply` leaves alone an identity that the file does not declare, except on a table with a directive such as `adopt`. See
+[What a schema file cannot declare](/guide/schema-versioning#what-a-schema-file-cannot-declare).
 
 These warnings are about the declaration. `model` has some of these facts, such as row-level security, and the DDL of a physical
 model made from it creates them. Read the schema with a role that can read all the facts, such as the owner: the warnings do

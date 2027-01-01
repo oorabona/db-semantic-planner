@@ -65,6 +65,7 @@ import {
 	beginPgOutcome,
 	commitPgOutcome,
 	executePgAdmittedOperation,
+	objectLabel,
 	PgCommitAcknowledgementAmbiguousError,
 	type PgLockedRun,
 	type PgOutcomeCheckpointObserver,
@@ -156,6 +157,15 @@ function matchesReviewedReplacementSelector(
 	);
 }
 
+type DestructiveRefusal = {
+	/** The exact live authority that remained withheld at admission. */
+	readonly withheldAuthority: string;
+	/** The object that the refusal names, when it names one. */
+	readonly address?: LedgerAddress;
+	/** `managed` when the ledger records that dbsp manages the object, else `unknown`. */
+	readonly state?: 'managed' | 'unknown';
+};
+
 export type GeneratorExecutionResult = (
 	| { readonly outcome: 'completed' }
 	| {
@@ -163,20 +173,27 @@ export type GeneratorExecutionResult = (
 			readonly detail: string;
 			readonly completedStepKeys: readonly string[];
 			readonly notStartedStepKeys: readonly string[];
+			/**
+			 * The authority that refused the destructive step that stopped the run. The
+			 * removal of an index in a transaction gives its reason in `detail` only.
+			 */
+			readonly refusal?: DestructiveRefusal;
 	  }
 	| { readonly outcome: 'selection-incomplete'; readonly detail: string }
-	| { readonly outcome: 'adoption-refused'; readonly detail: string }
+	| {
+			readonly outcome: 'adoption-refused';
+			readonly detail: string;
+			/** The object whose adoption was refused. */
+			readonly refusal?: { readonly address: LedgerAddress };
+	  }
 	| { readonly outcome: 'readdress-unsupported'; readonly detail: string }
 	| { readonly outcome: 'readdress-refused'; readonly detail: string }
 	| {
 			readonly outcome: 'destructive-authority-refused';
 			readonly detail: string;
-			/** The exact live authority that remained withheld at admission. */
-			readonly refusal?: {
-				readonly withheldAuthority: string;
-				/** The refused table, when it is not the first one of the plan. */
-				readonly address?: LedgerAddress;
-			};
+			/** The step that was refused, when the steps before it had nothing to do. */
+			readonly refusedStepKey?: string | undefined;
+			readonly refusal?: DestructiveRefusal;
 	  }
 	| { readonly outcome: 'prior-step-events-refusal'; readonly detail: string }
 	| {
@@ -325,7 +342,10 @@ function withheldDestructiveAuthority(
 function withheldDestructiveAuthorityFromReason(
 	reason: string,
 ): string | undefined {
-	if (reason.includes('operator acceptance'))
+	if (
+		reason.includes('operator acceptance') ||
+		reason.includes('destructive approval outside its trust root')
+	)
 		return 'destructive operator acceptance authority';
 	if (reason.includes('ledger lineage'))
 		return 'destructive ledger lineage authority';
@@ -641,6 +661,48 @@ async function removalContainment(
 }
 
 /**
+ * A refusal of an object dbsp cannot show it manages: name it and say why. The
+ * change is left to a migration written and reviewed by hand, since a bare
+ * statement would skip the checks the plan makes.
+ */
+function unownedObjectDetail(
+	address: LedgerAddress,
+	removal: boolean,
+	reasons: readonly string[],
+): string {
+	return `${objectLabel(address)} cannot be ${removal ? 'removed' : 'changed'}: dbsp cannot show that it manages it (${reasons.join('; ')}). Write and review a migration for it by hand`;
+}
+
+/**
+ * Whether the closure reading under the lock differs from the one before it.
+ * An undecidable reading keeps only its first cause, so a change behind that
+ * cause is not seen.
+ */
+function closureMoved(
+	before: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+	locked: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+): boolean {
+	if (
+		before?.kind === 'all-contained-or-managed' &&
+		locked?.kind === 'all-contained-or-managed'
+	)
+		return before.closureDigest !== locked.closureDigest;
+	return !isDeepStrictEqual(unordered(before), unordered(locked));
+}
+
+/** A reading whose effects are compared as a set, not in row order. */
+function unordered(
+	closure: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+): unknown {
+	return closure?.kind === 'reaches-unmanaged'
+		? {
+				...closure,
+				effects: closure.effects.map((effect) => JSON.stringify(effect)).sort(),
+			}
+		: closure;
+}
+
+/**
  * Executes the in-memory, just-presented generator material.  It never reads
  * a generator run back by id: that persisted row remains review-only.
  */
@@ -737,24 +799,42 @@ async function executeGeneratorPlanSteps(
 		approvals: (input.accepts ?? []).map((value) => ({ class: value })),
 	};
 	const completedStepKeys: string[] = [];
-	let destructiveRefusal:
-		| {
-				readonly withheldAuthority: string;
-				readonly address?: LedgerAddress;
-		  }
-		| undefined;
+	/** Completed steps that had nothing to do in this run. */
+	let unchangedSteps = 0;
+	let destructiveRefusal: DestructiveRefusal | undefined;
 	let destructiveClosureReplanRequired = false;
+	let unownedRefusal: string | undefined;
+	const partiallyApplied = (detail: string) => ({
+		outcome: 'partially-applied' as const,
+		detail,
+		completedStepKeys,
+		notStartedStepKeys: managedSteps(manifest)
+			.filter((step) => !completedStepKeys.includes(step.stepKey))
+			.map((step) => step.stepKey),
+	});
 	const partial = (detail: string): GeneratorExecutionResult =>
 		completedStepKeys.length === 0
 			? { outcome: 'execution-failed', detail }
-			: {
-					outcome: 'partially-applied',
-					detail,
-					completedStepKeys,
-					notStartedStepKeys: managedSteps(manifest)
-						.filter((step) => !completedStepKeys.includes(step.stepKey))
-						.map((step) => step.stepKey),
-				};
+			: partiallyApplied(detail);
+	// What this run did before a refusal stays done, so the result names it.
+	const refusedStep = (
+		detail: string,
+		refusal: DestructiveRefusal | undefined,
+	): GeneratorExecutionResult => {
+		const stopped = partiallyApplied(detail);
+		return {
+			...(completedStepKeys.length === unchangedSteps
+				? {
+						outcome: 'destructive-authority-refused',
+						detail,
+						...(unchangedSteps === 0
+							? {}
+							: { refusedStepKey: stopped.notStartedStepKeys[0] }),
+					}
+				: stopped),
+			...(refusal === undefined ? {} : { refusal }),
+		};
+	};
 	const buildCreationOutcome = (
 		step: NormalizedManagedStep,
 		address: LedgerAddress,
@@ -1295,6 +1375,7 @@ async function executeGeneratorPlanSteps(
 					recomputedPlanDigest: input.planDigest,
 					operation: {
 						kind: 'single-outcome',
+						requireDestructiveApproval: true,
 						request: {
 							plan: {
 								claimId,
@@ -1421,6 +1502,9 @@ async function executeGeneratorPlanSteps(
 				return {
 					outcome: 'adoption-refused',
 					detail: `declared adoption for ${step.address?.name ?? step.stepKey} refuses live shape mismatch`,
+					...(step.address === undefined
+						? {}
+						: { refusal: { address: step.address } }),
 				};
 			const lifecycle = step.lifecycle;
 			if (
@@ -1461,6 +1545,7 @@ async function executeGeneratorPlanSteps(
 				return {
 					outcome: 'adoption-refused',
 					detail: `sequence adoption step ${step.stepKey} has a non-canonical declared sequence`,
+					refusal: { address },
 				};
 			const preflight = await preflightPgDeclaredAdoption({
 				executor: input.pool,
@@ -1487,20 +1572,37 @@ async function executeGeneratorPlanSteps(
 			});
 			if (preflight.outcome !== 'ready' && preflight.outcome !== 'no-op')
 				return preflight.outcome === 'adoption-refused'
-					? { outcome: 'adoption-refused', detail: preflight.detail }
+					? {
+							outcome: 'adoption-refused',
+							detail: preflight.detail,
+							refusal: { address },
+						}
 					: { outcome: 'execution-failed', detail: preflight.detail };
 		}
-		const replacementSelectors = steps
-			.filter((step) => step.selection?.kind === 'replacement')
+		const replacementSteps = steps.filter(
+			(step) => step.selection?.kind === 'replacement',
+		);
+		const replacementSelectors = replacementSteps
 			.map((step) => step.selection?.selector)
 			.filter((selector): selector is string => selector !== undefined);
-		if (replacementSelectors.length > 0 && !input.replaces?.length)
+		if (replacementSelectors.length > 0 && !input.replaces?.length) {
+			const address = replacementSteps[0]?.address;
+			// The refusal stands whether or not the ledger can be read.
+			const isManaged =
+				address !== undefined &&
+				(await managed(input.pool, address).catch(() => false));
 			return {
 				outcome: 'destructive-authority-refused',
 				detail:
 					'replacement requires a named --replace selector from the reviewed plan',
-				refusal: { withheldAuthority: 'destructive declaration authority' },
+				refusal: {
+					withheldAuthority: 'destructive declaration authority',
+					...(address === undefined
+						? {}
+						: { address, state: isManaged ? 'managed' : 'unknown' }),
+				},
 			};
+		}
 		for (const selector of input.replaces ?? [])
 			if (
 				!replacementSelectors.some((reviewed) =>
@@ -1641,6 +1743,7 @@ async function executeGeneratorPlanSteps(
 					...(input.observer === undefined ? {} : { observer: input.observer }),
 				});
 				if (adopted.outcome === 'completed' || adopted.outcome === 'no-op') {
+					if (adopted.outcome === 'no-op') unchangedSteps += 1;
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
@@ -1649,7 +1752,11 @@ async function executeGeneratorPlanSteps(
 				if (input.reportAdoptionPartial && completedStepKeys.length > 0)
 					return partial(adopted.detail);
 				if (adopted.outcome === 'adoption-refused')
-					return { outcome: 'adoption-refused', detail: adopted.detail };
+					return {
+						outcome: 'adoption-refused',
+						detail: adopted.detail,
+						refusal: { address },
+					};
 				return { outcome: 'execution-failed', detail: adopted.detail };
 			}
 			if (step.lifecycle?.kind === 'index-adoption') {
@@ -1666,7 +1773,13 @@ async function executeGeneratorPlanSteps(
 				if (adopted.kind === 'ambiguous')
 					return { outcome: 'transport-ambiguous', detail: adopted.detail };
 				if (adopted.kind === 'refused' && completedStepKeys.length === 0)
-					return { outcome: 'adoption-refused', detail: adopted.detail };
+					return {
+						outcome: 'adoption-refused',
+						detail: adopted.detail,
+						...(step.address === undefined
+							? {}
+							: { refusal: { address: step.address } }),
+					};
 				return partial(adopted.detail);
 			}
 			if (step.lifecycle?.kind === 'readdress') {
@@ -1683,6 +1796,7 @@ async function executeGeneratorPlanSteps(
 					...(input.observer === undefined ? {} : { observer: input.observer }),
 				});
 				if (result.outcome === 'completed' || result.outcome === 'no-op') {
+					if (result.outcome === 'no-op') unchangedSteps += 1;
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
@@ -1694,6 +1808,7 @@ async function executeGeneratorPlanSteps(
 					detail: `adoption step ${step.stepKey} was not dispatched as an adoption`,
 				};
 			if (step.statementBundle.statements.length === 0) {
+				unchangedSteps += 1;
 				completedStepKeys.push(step.stepKey);
 				continue;
 			}
@@ -1725,6 +1840,7 @@ async function executeGeneratorPlanSteps(
 							stepKey: step.stepKey,
 							reason: replay.unverified,
 						});
+					unchangedSteps += 1;
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
@@ -1908,12 +2024,16 @@ async function executeGeneratorPlanSteps(
 								lockedAuthority.containment.closureDigest ||
 							attachedPartition !== undefined)
 					) {
-						destructiveClosureReplanRequired = true;
+						// The advice says the two closure readings of this step differ.
+						destructiveClosureReplanRequired = closureMoved(
+							containment,
+							lockedAuthority.containment,
+						);
 						const decision = decideDestructiveDecision(
 							{ kind: 'removal', address },
 							{ ...lockedAuthority.evidence, containment: 'undecidable' },
 						);
-						if (decision.kind === 'destructive-decision-refused')
+						if (decision.kind === 'destructive-decision-refused') {
 							destructiveRefusal = {
 								withheldAuthority:
 									withheldDestructiveAuthority({
@@ -1921,6 +2041,20 @@ async function executeGeneratorPlanSteps(
 										containment: 'undecidable',
 									}) ?? 'destructive containment authority',
 							};
+							if (
+								attachedPartition === undefined &&
+								lockedAuthority.evidence.ownership !== 'managed-by-me' &&
+								lockedAuthority.evidence.operatorAcceptance ===
+									'destructive-plan-accepted'
+							) {
+								unownedRefusal = unownedObjectDetail(
+									address,
+									true,
+									decision.reasons,
+								);
+								destructiveRefusal = { ...destructiveRefusal, address };
+							}
+						}
 						return decision;
 					}
 					const decision = decideDestructiveDecision(
@@ -1937,12 +2071,25 @@ async function executeGeneratorPlanSteps(
 						},
 						lockedAuthority.evidence,
 					);
-					if (decision.kind === 'destructive-decision-refused')
+					if (decision.kind === 'destructive-decision-refused') {
 						destructiveRefusal = {
 							withheldAuthority:
 								withheldDestructiveAuthority(lockedAuthority.evidence) ??
 								'destructive authority',
 						};
+						if (
+							lockedAuthority.evidence.ownership !== 'managed-by-me' &&
+							lockedAuthority.evidence.operatorAcceptance ===
+								'destructive-plan-accepted'
+						) {
+							unownedRefusal = unownedObjectDetail(
+								address,
+								step.classification === 'removal',
+								decision.reasons,
+							);
+							destructiveRefusal = { ...destructiveRefusal, address };
+						}
+					}
 					return decision;
 				},
 				...(input.observer === undefined ? {} : { observer: input.observer }),
@@ -2129,31 +2276,25 @@ async function executeGeneratorPlanSteps(
 					`destructive claim ${claim.claimId} remains pending after executing: ${executed.reason}`,
 				);
 			if (attachedPartition !== undefined)
-				return {
-					outcome: 'destructive-authority-refused',
-					detail: attachedPartition.detail,
-					refusal: {
-						withheldAuthority: attachedPartition.withheldAuthority,
-						address: attachedPartition.address,
-					},
-				};
-			if (executed.kind !== 'executed-destructive-outcome')
-				return {
-					outcome: 'destructive-authority-refused',
-					detail: destructiveClosureReplanRequired
-						? `${executed.reason}; destructive closure changed under lock; replan required`
-						: executed.reason,
-					...(destructiveRefusal === undefined &&
-					withheldDestructiveAuthorityFromReason(executed.reason) === undefined
-						? {}
-						: {
-								refusal: destructiveRefusal ?? {
-									withheldAuthority:
-										withheldDestructiveAuthorityFromReason(executed.reason) ??
-										'destructive authority',
-								},
-							}),
-				};
+				return refusedStep(attachedPartition.detail, {
+					withheldAuthority: attachedPartition.withheldAuthority,
+					address: attachedPartition.address,
+				});
+			if (executed.kind !== 'executed-destructive-outcome') {
+				const withheldAuthority = withheldDestructiveAuthorityFromReason(
+					executed.reason,
+				);
+				return refusedStep(
+					unownedRefusal ??
+						(destructiveClosureReplanRequired
+							? `${executed.reason}; destructive closure changed under lock; replan required`
+							: executed.reason),
+					destructiveRefusal ??
+						(withheldAuthority === undefined
+							? undefined
+							: { withheldAuthority }),
+				);
+			}
 			completedStepKeys.push(step.stepKey);
 		}
 		return { outcome: 'completed' };

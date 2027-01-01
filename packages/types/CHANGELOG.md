@@ -1,5 +1,55 @@
 # Changelog
 
+## [11.2.0](https://github.com/oorabona/db-semantic-planner/compare/types-v11.1.1...types-v11.2.0) (2026-12-31)
+
+
+### Features
+
+* **adapter-sqlite:** Add direct schema and table maintenance helpers ([#2319](https://github.com/oorabona/db-semantic-planner/issues/2319)) ([dd242f0](https://github.com/oorabona/db-semantic-planner/commit/dd242f09ebcad12420d14f12ec8c84dea3e65ff9))
+* **adapter-sqlite:** Execute composed NQL reads ([#2302](https://github.com/oorabona/db-semantic-planner/issues/2302)) ([fd56ca7](https://github.com/oorabona/db-semantic-planner/commit/fd56ca7b2c48c95e63965bde8b4a3174e4f74e2a)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Execute ordered NQL programs with scalar bindings ([#2310](https://github.com/oorabona/db-semantic-planner/issues/2310)) ([b43ea34](https://github.com/oorabona/db-semantic-planner/commit/b43ea34c67e4cd427231f0ca97d32fce58f3fe3d)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Execute ordinary NQL reads ([#2299](https://github.com/oorabona/db-semantic-planner/issues/2299)) ([b0bb5aa](https://github.com/oorabona/db-semantic-planner/commit/b0bb5aa5203292fe96a8bd6b10aeaad71e0fc696)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Expose native execution and offline compilation ([2702a18](https://github.com/oorabona/db-semantic-planner/commit/2702a18e974d903e34d140214e1a964d29f83507))
+* **adapter-sqlite:** Read NQL relations through bindings ([b7c2af2](https://github.com/oorabona/db-semantic-planner/commit/b7c2af2f10aa0c25a3f19e0de01bdffb9e4b6331)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223) [#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)
+* **adapter-sqlite:** Read ordinary relation includes ([#2278](https://github.com/oorabona/db-semantic-planner/issues/2278)) ([c85533b](https://github.com/oorabona/db-semantic-planner/commit/c85533bd803acb0eb47300df5827e3d47bbd8890))
+* **adapter-sqlite:** Run portable queries and transactions ([#2231](https://github.com/oorabona/db-semantic-planner/issues/2231)) ([722f2e5](https://github.com/oorabona/db-semantic-planner/commit/722f2e5491a966a164e4b9d2c732ff7b2da038b3)), closes [#2221](https://github.com/oorabona/db-semantic-planner/issues/2221)
+* **adapter-sqlite:** Stream typed SQLite reads ([#2273](https://github.com/oorabona/db-semantic-planner/issues/2273)) ([3c3976f](https://github.com/oorabona/db-semantic-planner/commit/3c3976f88133445bcf6f36bdf7f0062f8157bad5))
+* **adapter-sqlite:** Write from NQL bindings and compose final reads ([#2311](https://github.com/oorabona/db-semantic-planner/issues/2311)) ([4163887](https://github.com/oorabona/db-semantic-planner/commit/416388709a188e5b3ba93b431b4a32e952688f4c)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **cli:** Generate, verify, and introspect SQLite schemas (Fixes [#2322](https://github.com/oorabona/db-semantic-planner/issues/2322)) ([cf39fc9](https://github.com/oorabona/db-semantic-planner/commit/cf39fc941064d8d6d77085e1787b388f9158371c))
+
+
+### Bug Fixes
+
+* **adapter-sqlite:** Admit supported schema declarations (Fixes [#2257](https://github.com/oorabona/db-semantic-planner/issues/2257)) ([a1b8b06](https://github.com/oorabona/db-semantic-planner/commit/a1b8b06df79bfd66e757ce7a169d778c01394915)), closes [#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)
+
+## [11.1.1](https://github.com/oorabona/db-semantic-planner/compare/types-v11.1.0...types-v11.1.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cli:** Run the statements of a program that writes one after the other ([#2218](https://github.com/oorabona/db-semantic-planner/issues/2218)) ([110dff7](https://github.com/oorabona/db-semantic-planner/commit/110dff72a0d209f1b961dd00e775af82caa0a14b))
+* **core,adapter-pgsql:** Order an include by a UNIQUE constraint of several columns ([#2196](https://github.com/oorabona/db-semantic-planner/issues/2196)) ([5e4705d](https://github.com/oorabona/db-semantic-planner/commit/5e4705d2d870ecd0e14a1f70071d73f63fd592bc)), closes [#2172](https://github.com/oorabona/db-semantic-planner/issues/2172)
+* **core,types,cli:** Announce no CTE that the statement lacks ([#2189](https://github.com/oorabona/db-semantic-planner/issues/2189)) ([97dc809](https://github.com/oorabona/db-semantic-planner/commit/97dc8094f3d8482cc016e43c8611059c85ffb92c)), closes [#2182](https://github.com/oorabona/db-semantic-planner/issues/2182)
+* **nql:** Compile or refuse by name the expressions and columns NQL misread ([#2210](https://github.com/oorabona/db-semantic-planner/issues/2210)) ([22e3f31](https://github.com/oorabona/db-semantic-planner/commit/22e3f31891bc17fc313fa25db4c95cc50c028117)), closes [#2009](https://github.com/oorabona/db-semantic-planner/issues/2009) [#1109](https://github.com/oorabona/db-semantic-planner/issues/1109) [#2045](https://github.com/oorabona/db-semantic-planner/issues/2045) [#1858](https://github.com/oorabona/db-semantic-planner/issues/1858) [#2000](https://github.com/oorabona/db-semantic-planner/issues/2000) [#1876](https://github.com/oorabona/db-semantic-planner/issues/1876) [#1845](https://github.com/oorabona/db-semantic-planner/issues/1845)
+* **types,adapter-pgsql:** Keep the exact rows of a bind between statements ([#2213](https://github.com/oorabona/db-semantic-planner/issues/2213)) ([8f505cc](https://github.com/oorabona/db-semantic-planner/commit/8f505ccc6b0e2855fc6b8adc852b5e002aeeafb8)), closes [#2181](https://github.com/oorabona/db-semantic-planner/issues/2181) [#2183](https://github.com/oorabona/db-semantic-planner/issues/2183) [#1645](https://github.com/oorabona/db-semantic-planner/issues/1645)
+* **types,nql,core,docs:** Run a final with or set operation after a write ([#2215](https://github.com/oorabona/db-semantic-planner/issues/2215)) ([158b000](https://github.com/oorabona/db-semantic-planner/commit/158b000c01b40cfccb8f434e46ee85bd364353a8))
+
+## [11.1.0](https://github.com/oorabona/db-semantic-planner/compare/types-v11.0.0...types-v11.1.0) (2026-12-25)
+
+
+### Features
+
+* **core,adapter-pgsql,cli:** Declare the order and name of a primary key, or none ([#2176](https://github.com/oorabona/db-semantic-planner/issues/2176)) ([fb66573](https://github.com/oorabona/db-semantic-planner/commit/fb66573a886442c05b932f6951381a0458b0bd13)), closes [#1933](https://github.com/oorabona/db-semantic-planner/issues/1933) [#1742](https://github.com/oorabona/db-semantic-planner/issues/1742) [#1969](https://github.com/oorabona/db-semantic-planner/issues/1969)
+* **core,types,adapter-pgsql,cli:** Export types, enums, CHECKs and sequences ([#2102](https://github.com/oorabona/db-semantic-planner/issues/2102)) ([5662809](https://github.com/oorabona/db-semantic-planner/commit/56628092a9b007cd0dd0a1fe86082fee57befa80)), closes [#1932](https://github.com/oorabona/db-semantic-planner/issues/1932) [#2104](https://github.com/oorabona/db-semantic-planner/issues/2104)
+* **core,types,adapter-pgsql,cli:** Name what an exported schema cannot say ([#2146](https://github.com/oorabona/db-semantic-planner/issues/2146)) ([dcf38f6](https://github.com/oorabona/db-semantic-planner/commit/dcf38f62e50066ae21c63135b670b2d2863b9623)), closes [#1786](https://github.com/oorabona/db-semantic-planner/issues/1786) [#1790](https://github.com/oorabona/db-semantic-planner/issues/1790)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Leave a view or a foreign table the schema does not declare ([#2121](https://github.com/oorabona/db-semantic-planner/issues/2121)) ([56a4e83](https://github.com/oorabona/db-semantic-planner/commit/56a4e83b068315061f88b33378d69907d13a96fc)), closes [#1722](https://github.com/oorabona/db-semantic-planner/issues/1722)
+* **types,core,adapter-pgsql,cli:** Compare a replayed creation with the recorded one ([#2063](https://github.com/oorabona/db-semantic-planner/issues/2063)) ([893d11c](https://github.com/oorabona/db-semantic-planner/commit/893d11c2c74b24f753e54afa08307db088edcfd6)), closes [#1998](https://github.com/oorabona/db-semantic-planner/issues/1998)
+* **types,nql,core:** Test both bounds of a period on one related row ([#2078](https://github.com/oorabona/db-semantic-planner/issues/2078)) ([b6813c0](https://github.com/oorabona/db-semantic-planner/commit/b6813c03608bed6bd7027fdb4530f2baabce00eb)), closes [#2011](https://github.com/oorabona/db-semantic-planner/issues/2011)
+
 ## [11.0.0](https://github.com/oorabona/db-semantic-planner/compare/types-v10.2.0...types-v11.0.0) (2026-12-25)
 
 

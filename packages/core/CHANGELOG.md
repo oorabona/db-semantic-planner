@@ -1,5 +1,100 @@
 # Changelog
 
+## [12.2.0](https://github.com/oorabona/db-semantic-planner/compare/core-v12.1.1...core-v12.2.0) (2026-12-31)
+
+
+### Features
+
+* **adapter-sqlite:** Add direct schema and table maintenance helpers ([#2319](https://github.com/oorabona/db-semantic-planner/issues/2319)) ([dd242f0](https://github.com/oorabona/db-semantic-planner/commit/dd242f09ebcad12420d14f12ec8c84dea3e65ff9))
+* **adapter-sqlite:** Add typed FTS5 search (Fixes [#2324](https://github.com/oorabona/db-semantic-planner/issues/2324)) ([409fdc9](https://github.com/oorabona/db-semantic-planner/commit/409fdc9d232b2ea1d9be64ec95a67b6a08533c81))
+* **adapter-sqlite:** Compile membership and presence subqueries ([#2244](https://github.com/oorabona/db-semantic-planner/issues/2244)) ([1a0a20c](https://github.com/oorabona/db-semantic-planner/commit/1a0a20c1ea6a8fc72932a0f2ab9618e8a89a7cbf)), closes [#2222](https://github.com/oorabona/db-semantic-planner/issues/2222)
+* **adapter-sqlite:** Compile named UNION ALL reads ([ca99016](https://github.com/oorabona/db-semantic-planner/commit/ca990166584a10d2660bb5e1f527209db8d85af2))
+* **adapter-sqlite:** Compile portable scalar reads with a dialect (Fixes [#323](https://github.com/oorabona/db-semantic-planner/issues/323)) ([7e44bd2](https://github.com/oorabona/db-semantic-planner/commit/7e44bd2b909d8dbee852d224d81c8eb6c9451844))
+* **adapter-sqlite:** Execute composed NQL reads ([#2302](https://github.com/oorabona/db-semantic-planner/issues/2302)) ([fd56ca7](https://github.com/oorabona/db-semantic-planner/commit/fd56ca7b2c48c95e63965bde8b4a3174e4f74e2a)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Execute ordered NQL programs with scalar bindings ([#2310](https://github.com/oorabona/db-semantic-planner/issues/2310)) ([b43ea34](https://github.com/oorabona/db-semantic-planner/commit/b43ea34c67e4cd427231f0ca97d32fce58f3fe3d)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Execute ordinary NQL reads ([#2299](https://github.com/oorabona/db-semantic-planner/issues/2299)) ([b0bb5aa](https://github.com/oorabona/db-semantic-planner/commit/b0bb5aa5203292fe96a8bd6b10aeaad71e0fc696)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Execute typed batches (Fixes [#2270](https://github.com/oorabona/db-semantic-planner/issues/2270)) ([0a656ba](https://github.com/oorabona/db-semantic-planner/commit/0a656baa3b9e988d9a2ae00ef951c2e26fd941b8)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **adapter-sqlite:** Read NQL relations through bindings ([b7c2af2](https://github.com/oorabona/db-semantic-planner/commit/b7c2af2f10aa0c25a3f19e0de01bdffb9e4b6331)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223) [#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)
+* **adapter-sqlite:** Read ordinary relation includes ([#2278](https://github.com/oorabona/db-semantic-planner/issues/2278)) ([c85533b](https://github.com/oorabona/db-semantic-planner/commit/c85533bd803acb0eb47300df5827e3d47bbd8890))
+* **adapter-sqlite:** Run portable queries and transactions ([#2231](https://github.com/oorabona/db-semantic-planner/issues/2231)) ([722f2e5](https://github.com/oorabona/db-semantic-planner/commit/722f2e5491a966a164e4b9d2c732ff7b2da038b3)), closes [#2221](https://github.com/oorabona/db-semantic-planner/issues/2221)
+* **adapter-sqlite:** Stream typed SQLite reads ([#2273](https://github.com/oorabona/db-semantic-planner/issues/2273)) ([3c3976f](https://github.com/oorabona/db-semantic-planner/commit/3c3976f88133445bcf6f36bdf7f0062f8157bad5))
+* **adapter-sqlite:** Write from NQL bindings and compose final reads ([#2311](https://github.com/oorabona/db-semantic-planner/issues/2311)) ([4163887](https://github.com/oorabona/db-semantic-planner/commit/416388709a188e5b3ba93b431b4a32e952688f4c)), closes [#2223](https://github.com/oorabona/db-semantic-planner/issues/2223)
+* **cli:** Generate, verify, and introspect SQLite schemas (Fixes [#2322](https://github.com/oorabona/db-semantic-planner/issues/2322)) ([cf39fc9](https://github.com/oorabona/db-semantic-planner/commit/cf39fc941064d8d6d77085e1787b388f9158371c))
+* **cli:** Run NQL batches against SQLite (Fixes [#2317](https://github.com/oorabona/db-semantic-planner/issues/2317)) ([dc1aa5d](https://github.com/oorabona/db-semantic-planner/commit/dc1aa5db893607918d0cd75d528b1150cc00e539))
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Bind authored JSONB key parameters ([#2281](https://github.com/oorabona/db-semantic-planner/issues/2281)) ([390db7c](https://github.com/oorabona/db-semantic-planner/commit/390db7cbdc3400ec846d57f6e9139d2d6a6b0fe9))
+* **adapter-sqlite:** Admit supported schema declarations (Fixes [#2257](https://github.com/oorabona/db-semantic-planner/issues/2257)) ([a1b8b06](https://github.com/oorabona/db-semantic-planner/commit/a1b8b06df79bfd66e757ce7a169d778c01394915)), closes [#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)
+* **core:** Accept TypeScript 7.1 in the published declarations ([#2346](https://github.com/oorabona/db-semantic-planner/issues/2346)) ([8b01166](https://github.com/oorabona/db-semantic-planner/commit/8b011665a9e5d530cf5c9e99b90ce940a952c494)), closes [#2344](https://github.com/oorabona/db-semantic-planner/issues/2344)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 6.1.0
+    * @dbsp/types bumped to 11.2.0
+
+## [12.1.1](https://github.com/oorabona/db-semantic-planner/compare/core-v12.1.0...core-v12.1.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cli:** Run the statements of a program that writes one after the other ([#2218](https://github.com/oorabona/db-semantic-planner/issues/2218)) ([110dff7](https://github.com/oorabona/db-semantic-planner/commit/110dff72a0d209f1b961dd00e775af82caa0a14b))
+* **core,adapter-pgsql,cli:** Correct what a schema comparison answers ([#2195](https://github.com/oorabona/db-semantic-planner/issues/2195)) ([916e9f0](https://github.com/oorabona/db-semantic-planner/commit/916e9f0cd74f64e32b0b38bdea6df61220b1e3a8)), closes [#2165](https://github.com/oorabona/db-semantic-planner/issues/2165) [#2171](https://github.com/oorabona/db-semantic-planner/issues/2171) [#1970](https://github.com/oorabona/db-semantic-planner/issues/1970) [#2150](https://github.com/oorabona/db-semantic-planner/issues/2150) [#2092](https://github.com/oorabona/db-semantic-planner/issues/2092) [#2076](https://github.com/oorabona/db-semantic-planner/issues/2076) [#2017](https://github.com/oorabona/db-semantic-planner/issues/2017)
+* **core,adapter-pgsql:** Order an include by a UNIQUE constraint of several columns ([#2196](https://github.com/oorabona/db-semantic-planner/issues/2196)) ([5e4705d](https://github.com/oorabona/db-semantic-planner/commit/5e4705d2d870ecd0e14a1f70071d73f63fd592bc)), closes [#2172](https://github.com/oorabona/db-semantic-planner/issues/2172)
+* **core,types,cli:** Announce no CTE that the statement lacks ([#2189](https://github.com/oorabona/db-semantic-planner/issues/2189)) ([97dc809](https://github.com/oorabona/db-semantic-planner/commit/97dc8094f3d8482cc016e43c8611059c85ffb92c)), closes [#2182](https://github.com/oorabona/db-semantic-planner/issues/2182)
+* **core:** Leave out a foreign key whose target key a reading role cannot see ([#2205](https://github.com/oorabona/db-semantic-planner/issues/2205)) ([8c8afa1](https://github.com/oorabona/db-semantic-planner/commit/8c8afa1f2b855bc54c991c8cb3015e8f6d7b94da)), closes [#2167](https://github.com/oorabona/db-semantic-planner/issues/2167)
+* **core:** Read the relation a typed reference names in conditions ([#2198](https://github.com/oorabona/db-semantic-planner/issues/2198)) ([24ca5e8](https://github.com/oorabona/db-semantic-planner/commit/24ca5e827942b2c8418626dbcf67c771bbfae7b1))
+* **nql:** Compile or refuse by name the expressions and columns NQL misread ([#2210](https://github.com/oorabona/db-semantic-planner/issues/2210)) ([22e3f31](https://github.com/oorabona/db-semantic-planner/commit/22e3f31891bc17fc313fa25db4c95cc50c028117)), closes [#2009](https://github.com/oorabona/db-semantic-planner/issues/2009) [#1109](https://github.com/oorabona/db-semantic-planner/issues/1109) [#2045](https://github.com/oorabona/db-semantic-planner/issues/2045) [#1858](https://github.com/oorabona/db-semantic-planner/issues/1858) [#2000](https://github.com/oorabona/db-semantic-planner/issues/2000) [#1876](https://github.com/oorabona/db-semantic-planner/issues/1876) [#1845](https://github.com/oorabona/db-semantic-planner/issues/1845)
+* **types,nql,core,docs:** Run a final with or set operation after a write ([#2215](https://github.com/oorabona/db-semantic-planner/issues/2215)) ([158b000](https://github.com/oorabona/db-semantic-planner/commit/158b000c01b40cfccb8f434e46ee85bd364353a8))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 6.0.2
+    * @dbsp/types bumped to 11.1.1
+
+## [12.1.0](https://github.com/oorabona/db-semantic-planner/compare/core-v12.0.0...core-v12.1.0) (2026-12-25)
+
+
+### Features
+
+* **core,adapter-pgsql,cli:** Declare the order and name of a primary key, or none ([#2176](https://github.com/oorabona/db-semantic-planner/issues/2176)) ([fb66573](https://github.com/oorabona/db-semantic-planner/commit/fb66573a886442c05b932f6951381a0458b0bd13)), closes [#1933](https://github.com/oorabona/db-semantic-planner/issues/1933) [#1742](https://github.com/oorabona/db-semantic-planner/issues/1742) [#1969](https://github.com/oorabona/db-semantic-planner/issues/1969)
+* **core,types,adapter-pgsql,cli:** Export types, enums, CHECKs and sequences ([#2102](https://github.com/oorabona/db-semantic-planner/issues/2102)) ([5662809](https://github.com/oorabona/db-semantic-planner/commit/56628092a9b007cd0dd0a1fe86082fee57befa80)), closes [#1932](https://github.com/oorabona/db-semantic-planner/issues/1932) [#2104](https://github.com/oorabona/db-semantic-planner/issues/2104)
+* **core,types,adapter-pgsql,cli:** Name what an exported schema cannot say ([#2146](https://github.com/oorabona/db-semantic-planner/issues/2146)) ([dcf38f6](https://github.com/oorabona/db-semantic-planner/commit/dcf38f62e50066ae21c63135b670b2d2863b9623)), closes [#1786](https://github.com/oorabona/db-semantic-planner/issues/1786) [#1790](https://github.com/oorabona/db-semantic-planner/issues/1790)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,core:** Compare an array column with a list of arrays ([#2050](https://github.com/oorabona/db-semantic-planner/issues/2050)) ([69d1074](https://github.com/oorabona/db-semantic-planner/commit/69d1074496d6907cb20855d12b46e2bb25ec6849)), closes [#2040](https://github.com/oorabona/db-semantic-planner/issues/2040)
+* **adapter-pgsql:** Leave a view or a foreign table the schema does not declare ([#2121](https://github.com/oorabona/db-semantic-planner/issues/2121)) ([56a4e83](https://github.com/oorabona/db-semantic-planner/commit/56a4e83b068315061f88b33378d69907d13a96fc)), closes [#1722](https://github.com/oorabona/db-semantic-planner/issues/1722)
+* **adapter-pgsql:** Read the column types of a nested query in its own schema ([#2059](https://github.com/oorabona/db-semantic-planner/issues/2059)) ([3633884](https://github.com/oorabona/db-semantic-planner/commit/3633884ec8271fa205555153eb146f89c8a70f19)), closes [#2044](https://github.com/oorabona/db-semantic-planner/issues/2044)
+* **adapter-pgsql:** Read the range type of a column through a CTE ([#2080](https://github.com/oorabona/db-semantic-planner/issues/2080)) ([7d71449](https://github.com/oorabona/db-semantic-planner/commit/7d714499e24717f305076d158a56f914fc23def1)), closes [#2061](https://github.com/oorabona/db-semantic-planner/issues/2061)
+* **adapter-pgsql:** Read the visible CTE in a filtered lateral include ([#2141](https://github.com/oorabona/db-semantic-planner/issues/2141)) ([a70080a](https://github.com/oorabona/db-semantic-planner/commit/a70080ab114ce5f191dc996f45c3060df5d05fba)), closes [#1196](https://github.com/oorabona/db-semantic-planner/issues/1196)
+* **cli:** Report every statement of a batch as executed, compiled, failed or not run ([#1971](https://github.com/oorabona/db-semantic-planner/issues/1971)) ([24f17b3](https://github.com/oorabona/db-semantic-planner/commit/24f17b38ef2d5bcc704c735bc7452c5dde5e1d4c)), closes [#1404](https://github.com/oorabona/db-semantic-planner/issues/1404) [#1579](https://github.com/oorabona/db-semantic-planner/issues/1579) [#1583](https://github.com/oorabona/db-semantic-planner/issues/1583) [#1625](https://github.com/oorabona/db-semantic-planner/issues/1625) [#1627](https://github.com/oorabona/db-semantic-planner/issues/1627) [#1630](https://github.com/oorabona/db-semantic-planner/issues/1630)
+* **core,adapter-pgsql:** Apply the scope of an acceptance to every removal ([#2168](https://github.com/oorabona/db-semantic-planner/issues/2168)) ([d60a9b7](https://github.com/oorabona/db-semantic-planner/commit/d60a9b77e9e84906e1961aef62138e6d2e011f4e)), closes [#2163](https://github.com/oorabona/db-semantic-planner/issues/2163)
+* **core,adapter-pgsql:** Read every column of a relation from a bind after a with ([#2170](https://github.com/oorabona/db-semantic-planner/issues/2170)) ([3550890](https://github.com/oorabona/db-semantic-planner/commit/3550890f2a5324322ae93c6d4aef342aeff13cf7)), closes [#2140](https://github.com/oorabona/db-semantic-planner/issues/2140)
+* **core:** Join a binding's relation by the key that the binding renames ([#2156](https://github.com/oorabona/db-semantic-planner/issues/2156)) ([03b8785](https://github.com/oorabona/db-semantic-planner/commit/03b8785400c0560dc6aa9ba30e0e784b25602646)), closes [#2136](https://github.com/oorabona/db-semantic-planner/issues/2136) [#2114](https://github.com/oorabona/db-semantic-planner/issues/2114)
+* **core:** Read the relations after a bind with json_agg whatever their hint ([#2134](https://github.com/oorabona/db-semantic-planner/issues/2134)) ([93951d4](https://github.com/oorabona/db-semantic-planner/commit/93951d488b21178a7fe1d91cf17f83b9869aa2d3))
+* **core:** Refuse a relation column over a binding when its table is filtered ([#2157](https://github.com/oorabona/db-semantic-planner/issues/2157)) ([6eccf64](https://github.com/oorabona/db-semantic-planner/commit/6eccf64304071002df375aca051dda7de1436225))
+* **nql,core:** Follow the hierarchy that a role names after a bind ([#2108](https://github.com/oorabona/db-semantic-planner/issues/2108)) ([0f22354](https://github.com/oorabona/db-semantic-planner/commit/0f22354f9ed5a6f9ac6d7c1a39174e6ff7321db9))
+* **nql,core:** Read a name on the right of a condition as a column ([#2084](https://github.com/oorabona/db-semantic-planner/issues/2084)) ([c38c4f7](https://github.com/oorabona/db-semantic-planner/commit/c38c4f7d19d98919b58bd5c798ef53b62e714a34)), closes [#2082](https://github.com/oorabona/db-semantic-planner/issues/2082)
+* **types,core,adapter-pgsql,cli:** Compare a replayed creation with the recorded one ([#2063](https://github.com/oorabona/db-semantic-planner/issues/2063)) ([893d11c](https://github.com/oorabona/db-semantic-planner/commit/893d11c2c74b24f753e54afa08307db088edcfd6)), closes [#1998](https://github.com/oorabona/db-semantic-planner/issues/1998)
+* **types,nql,core:** Test both bounds of a period on one related row ([#2078](https://github.com/oorabona/db-semantic-planner/issues/2078)) ([b6813c0](https://github.com/oorabona/db-semantic-planner/commit/b6813c03608bed6bd7027fdb4530f2baabce00eb)), closes [#2011](https://github.com/oorabona/db-semantic-planner/issues/2011)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 6.0.1
+    * @dbsp/types bumped to 11.1.0
+
 ## [12.0.0](https://github.com/oorabona/db-semantic-planner/compare/core-v11.2.0...core-v12.0.0) (2026-12-25)
 
 

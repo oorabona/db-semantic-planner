@@ -5181,26 +5181,61 @@ describe('exact number of an NQL function argument (#1628)', () => {
 	);
 
 	it.each([
-		['select sum(9007199254740993) as n', '9007199254740993'],
-		['group by id + 9007199254740993 | select id', '(id + 9007199254740993)'],
-		['order by id + 9007199254740993 | select id', '(id + 9007199254740993)'],
 		[
-			'select lag(9007199254740993) over (order by id) as n',
-			'9007199254740993',
+			'select sum(9007199254740993) as n',
+			'SELECT sum(9007199254740993) AS n FROM items',
 		],
-		[
-			'select lead(9007199254740993) over (order by id) as n',
-			'9007199254740993',
-		],
-	])('reads a column, not a number, in %s', (text, column) => {
+	])('writes the number in the expression of %s (#2009)', (text, sql) => {
+		const orm = createOrm({
+			schema: items,
+			adapter: createPgCompileOnlyAdapter({ model: items.model }),
+		});
+		expect(
+			orm.nql([`items | ${text}`] as unknown as TemplateStringsArray).dump()
+				.sql,
+		).toBe(sql);
+	});
+
+	it('refuses an expression in group by by naming it (#2009)', () => {
 		const orm = createOrm({
 			schema: items,
 			adapter: createPgCompileOnlyAdapter({ model: items.model }),
 		});
 		expect(() =>
-			orm.nql([`items | ${text}`] as unknown as TemplateStringsArray).dump(),
-		).toThrow(`Table 'items' has no column '${column}'.`);
+			orm
+				.nql([
+					'items | group by id + 9007199254740993 | select id',
+				] as unknown as TemplateStringsArray)
+				.dump(),
+		).toThrow(
+			expect.objectContaining({
+				message:
+					"NQL compilation failed: group by takes a column, and 'id + 9007199254740993' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+			}),
+		);
 	});
+
+	it.each([
+		[
+			'select lag(9007199254740993) over (order by id) as n',
+			"NQL compilation failed: The argument of lag() over (...) takes a column, and '9007199254740993' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'select lead(9007199254740993) over (order by id) as n',
+			"NQL compilation failed: The argument of lead() over (...) takes a column, and '9007199254740993' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+	])(
+		'refuses a number as the argument of a window in %s (#2009)',
+		(text, message) => {
+			const orm = createOrm({
+				schema: items,
+				adapter: createPgCompileOnlyAdapter({ model: items.model }),
+			});
+			expect(() =>
+				orm.nql([`items | ${text}`] as unknown as TemplateStringsArray).dump(),
+			).toThrow(expect.objectContaining({ message }));
+		},
+	);
 });
 
 describe('whole-table authorization of NQL mutations (#1686)', () => {

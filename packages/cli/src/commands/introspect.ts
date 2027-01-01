@@ -6,13 +6,25 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import type { IntrospectionResult } from '@dbsp/types';
 import { Command } from 'commander';
 import {
 	generateSchemaFileWithDiagnostics,
 	type SchemaCodegenOptions,
 	warningLine,
 } from '../generators/schema-codegen.js';
-import { createDbConnection, redactDbUrl } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	redactDbUrl,
+	sqliteDatabasePath,
+} from '../utils/db-utils.js';
+import { writeSqliteOutput } from '../utils/sqlite-database.js';
+import {
+	observeSqliteSchema,
+	requireMainSchema,
+	sqliteSchemaDiagnosticText,
+	sqliteSchemaRefusals,
+} from '../utils/sqlite-schema.js';
 
 function reportWarnings(warnings: readonly string[]): void {
 	for (const warning of warnings) {
@@ -20,37 +32,149 @@ function reportWarnings(warnings: readonly string[]): void {
 	}
 }
 
+async function introspectSqlite(
+	path: string,
+	out: string,
+	dbTypeComments: boolean,
+): Promise<void> {
+	const { driver, observed, file } = await observeSqliteSchema(path);
+	const refusals = sqliteSchemaRefusals(observed);
+	if (refusals.length > 0) {
+		throw new Error(
+			`SQLite schema export refused.\n${refusals.map(sqliteSchemaDiagnosticText).map(warningLine).join('\n')}`,
+		);
+	}
+	const warnings = observed.warnings.map(sqliteSchemaDiagnosticText);
+	const checks: IntrospectionResult['checkConstraints'] = new Map(
+		[...observed.tables].map(([table, { checkConstraints = [] }]) => [
+			table,
+			checkConstraints.flatMap(({ name, expression }) => {
+				if (observed.sqlite.get(table)?.anonymousChecks.has(name)) {
+					warnings.push(
+						sqliteSchemaDiagnosticText({
+							table,
+							reason: `Unnamed ${expression} in the input catalogue.`,
+						}),
+					);
+					return [];
+				}
+				// The reader returns CHECK (...). The DSL takes its condition and adds CHECK.
+				return [
+					{
+						name,
+						expression: expression.slice('CHECK ('.length, -1),
+						columns: [],
+					},
+				];
+			}),
+		]),
+	);
+	const exportable = {
+		...observed,
+		warnings,
+		checkConstraints: checks,
+	};
+	const generated = generateSchemaFileWithDiagnostics(exportable, {
+		sqlite: {
+			tables: observed.sqlite,
+			validateModel(model) {
+				driver.generateDDL(model, { schema: 'main' });
+			},
+		},
+		includeDbTypeComments: dbTypeComments,
+	});
+	reportWarnings(generated.warnings);
+	const outPath = writeSqliteOutput(
+		out,
+		generated.code,
+		{
+			path: file.path,
+			identity: file.identity,
+			message:
+				'The schema output refers to the input SQLite database. Choose a different --out file.',
+		},
+		['-wal', '-shm', '-journal'].map((suffix) => file.path + suffix),
+	);
+	console.log(`✅ Generated schema: ${outPath}`);
+	console.log(`   Tables: ${observed.tables.size}`);
+	const foreignKeys = [...observed.tables.values()].reduce(
+		(count, table) => count + table.foreignKeys.length,
+		0,
+	);
+	console.log(`   Foreign keys: ${foreignKeys}`);
+}
+
 export const introspectCommand = new Command('introspect')
 	.description('Generate schema.ts from database introspection')
-	.requiredOption('-d, --db <url>', 'Database connection URL (required)')
+	.requiredOption(
+		'-d, --db <url>',
+		'PostgreSQL connection URL or sqlite:<path> (required)',
+	)
 	.option('-o, --out <file>', 'Output schema file', './dbsp.schema.ts')
-	.option('--schema-name <name>', 'Database schema name', 'public')
+	.option(
+		'--schema-name <name>',
+		'Database schema name (default: public for PostgreSQL, main for SQLite)',
+	)
 	.option(
 		'--exclude <patterns>',
-		'Tables to exclude (comma-separated glob patterns)',
+		'PostgreSQL table exclusions (comma-separated glob patterns)',
 		'_migrations,_prisma*,pg_*',
 	)
-	.option('--include <patterns>', 'Tables to include (comma-separated)')
+	.option(
+		'--include <patterns>',
+		'PostgreSQL table inclusions (comma-separated)',
+	)
 	.option('--no-db-type-comments', 'Omit original DB type comments')
 	.option(
 		'--db-casing <casing>',
-		'Database column casing (snake_case → camelCase in generated code)',
-		'snake_case',
+		'Database column casing (default: snake_case for PostgreSQL, preserve for SQLite)',
 	)
 	.action(
-		async (options: {
-			db: string;
-			out: string;
-			schemaName: string;
-			exclude: string;
-			include?: string;
-			dbTypeComments: boolean;
-			dbCasing: 'snake_case' | 'camelCase' | 'preserve';
-		}) => {
+		async (
+			options: {
+				db: string;
+				out: string;
+				schemaName?: string;
+				exclude: string;
+				include?: string;
+				dbTypeComments: boolean;
+				dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
+			},
+			command: Command,
+		) => {
+			const sqlitePath = sqliteDatabasePath(options.db);
+			if (sqlitePath !== undefined) {
+				try {
+					const explicit = (option: string) =>
+						command.getOptionValueSource(option) === 'cli';
+					requireMainSchema(
+						explicit('schemaName') ? options.schemaName : undefined,
+					);
+					if (explicit('include') || explicit('exclude'))
+						throw new Error(
+							'SQLite introspection reads the main schema. Omit --include and --exclude.',
+						);
+					if (explicit('dbCasing') && options.dbCasing !== 'preserve')
+						throw new Error('SQLite introspection uses --db-casing preserve.');
+					await introspectSqlite(
+						sqlitePath,
+						options.out,
+						options.dbTypeComments,
+					);
+				} catch (error) {
+					console.error(
+						`❌ ${error instanceof Error ? error.message : String(error)}`,
+					);
+					process.exitCode = 1;
+				}
+				return;
+			}
 			const redactedUrl = redactDbUrl(options.db);
+			const schemaName = options.schemaName ?? 'public';
+			const dbCasing = options.dbCasing ?? 'snake_case';
 
 			console.log(`🔍 Introspecting database: ${redactedUrl}`);
-			console.log(`   Schema: ${options.schemaName}`);
+			console.log(`   Schema: ${schemaName}`);
 			if (options.exclude) {
 				console.log(`   Excluding: ${options.exclude}`);
 			}
@@ -74,10 +198,11 @@ export const introspectCommand = new Command('introspect')
 
 					// Introspect the database directly (returns IntrospectedModelIR)
 					const model = await introspect(pool, {
-						schema: options.schemaName,
+						schema: schemaName,
 						...(excludePatterns ? { exclude: excludePatterns } : {}),
 						...(includePatterns ? { include: includePatterns } : {}),
-						catalogNames: options.dbCasing === 'snake_case',
+						catalogNames: dbCasing === 'snake_case',
+						allColumns: true,
 						unsaid: true,
 					});
 
@@ -95,8 +220,8 @@ export const introspectCommand = new Command('introspect')
 						sourceUrl: options.db,
 						includeDbTypeComments: options.dbTypeComments,
 						introspectedAt: model.introspectedAt,
-						schemaName: options.schemaName,
-						dbCasing: options.dbCasing,
+						schemaName,
+						dbCasing,
 						...(model.catalogNames && {
 							catalogColumns: model.catalogNames,
 						}),

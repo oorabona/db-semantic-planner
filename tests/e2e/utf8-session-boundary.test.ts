@@ -3,7 +3,7 @@ import { readPgExecutionTargetFromClient } from '@dbsp/adapter-pgsql';
 import type { TransitionSessionClient } from '@dbsp/types';
 import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
-import { getTestPool } from './testkit/index.js';
+import { dropTestDatabase, getTestPool } from './testkit/index.js';
 
 const database = `dbsp_latin1_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 const schema = 'schéma';
@@ -46,9 +46,6 @@ describe('PostgreSQL UTF-8 lease boundary', () => {
 
 	afterAll(async () => {
 		await latin1Pool?.end();
-		const admin = await getTestPool();
-		await admin.query(
-			`DROP DATABASE IF EXISTS ${quoteIdent(database)} WITH (FORCE)`,
-		);
+		await dropTestDatabase(await getTestPool(), database);
 	});
 });

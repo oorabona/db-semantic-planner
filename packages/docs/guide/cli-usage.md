@@ -21,7 +21,7 @@ and maintenance of managed indexes. There is no migration-file `apply` or `rollb
 | `dbsp reconcile <run-id>` | Classify a previously recorded run against live state. |
 | `dbsp release <address>` | Release managed authority when its safety checks permit it. |
 | `dbsp preflight --reinitialize` | Check and explicitly reinitialize a managed ledger when allowed. |
-| `dbsp migrate <schema-file>` | Apply startup schema changes without review through `migratePg`. |
+| `dbsp migrate <schema-file>` | Apply startup schema changes on PostgreSQL. |
 
 ```bash
 dbsp plan ./schema.ts --db "$DATABASE_URL" --schema "$DBSP_SCHEMA"
@@ -106,6 +106,11 @@ When another constraint of the table has the name of a foreign key to add,
 `fk_ambiguous`, when several foreign keys that differ have the columns and the reference of the declared
 one and none has its name.
 
+A schema cannot declare the options of a primary key, or of a UNIQUE constraint on one column:
+`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT` and `WITHOUT OVERLAPS`. When the schema declares
+the key and the database has it with some of these options, `verify` gives the warning `key_option_mismatch`.
+`plan` and `apply` ignore this difference.
+
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
 temporal one, which it leaves out with a warning. It also writes the exact type of the
@@ -126,6 +131,14 @@ You can create the tables in another PostgreSQL schema from this file, with thei
 sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a
 function of it. The file lists them in `boundTo`, and the commands refuse another schema until
 [you have handled each one](/guide/schema#names-in-an-introspected-schema).
+
+`introspect` reads columns and keys from the PostgreSQL catalogue, so a role with privileges on
+some columns of a table gets every column of it, its whole primary key, and its foreign keys to
+the tables that are read too. It
+warns for each table with columns that the role cannot select, and names them. A table stays out
+when the role neither owns it nor holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it or on
+one of its columns. When the server refuses a catalogue, `introspect` stops
+with PostgreSQL's message, which names it (`permission denied for table pg_attribute`).
 
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and
@@ -227,7 +240,7 @@ For `verify` and `generate ddl`, `-s, --schema <path>` is the schema file.
 dbsp migrate ./schema.ts --db "$DATABASE_URL" --schema "$DBSP_SCHEMA" --format json
 ```
 
-`dbsp migrate` runs [`migratePg`](./migrate.md) once. The migration guide lists the
+On PostgreSQL, `dbsp migrate` runs [`migratePg`](./migrate.md) once. The migration guide lists the
 changes it admits before sending DDL, including declared adoptions, additions,
 eligible columns becoming nullable and managed index maintenance. `dbsp plan` and `dbsp apply`
 adopt tables only; they refuse a sequence marked `adopt: true`. It asks for no confirmation and has no dry
@@ -253,7 +266,7 @@ Commands that support JSON emit one JSON document to stdout. Human diagnostics
 escape control and terminal-control sequences in database-controlled names;
 SQL text, credentials, and declarations are not logged by default.
 
-In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant, such as
+In the PostgreSQL REPL, the JSON report and `db.value.equals` hold a date as an instant, such as
 `2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
@@ -278,6 +291,84 @@ line end. SQL shown on a terminal has the same form: do not copy SQL with such a
 The reports of `--input` and the other commands do not change the characters that they write to a file
 or a pipe in this way. The interactive session always uses this form, except in the line that you type,
 and a narrow table can cut it in two.
+
+## NQL programs that write
+
+In the PostgreSQL REPL, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
+a statement comes after one that writes, the statements run one after the other, as with `orm.nql`, and each sees what
+the earlier ones wrote:
+
+```text
+insert into employees set id = 9, name = 'Eve' | select id | bind added
+employees | select id, name | order by id!
+```
+
+In an `--input` file, end each line but the last with ` \`. The `!` at the end confirms the run; without it, the program
+is only shown. When only the last statement writes, and has no bind of its own, the program is sent as one SQL statement
+and has no `sequence`. One statement that is an `insert into ... from` or an `upsert into ... from` is refused: use
+`orm.nql`.
+
+- **Transaction.** The program runs in one transaction: when a statement fails, nothing that the program wrote stays. After
+  `.begin` or `!BEGIN`, it runs in your transaction, and you commit it. The result of a program without your
+  transaction is shown after PostgreSQL has confirmed the commit. If the connection is lost during the commit, the error
+  is shown, but the commit may have succeeded: look at your data before you run the program again.
+- **Result.** The rows shown are those of the last statement. When it is a write that returns no
+  columns, a session shows how many rows all the writes changed.
+- **SQL.** The reports and the views show each statement of the program, with its bind. The JSON report has them in
+  `sequence`; its `sql` and `params`, and the assertions on them, are those of the last statement. A bound read that is
+  neither the last statement nor kept from before a write is in the list too, but it is not sent alone: a later
+  statement can hold it as a `WITH` clause. The rows of a write, and of a read kept from before a write, are not known before the run, so the SQL shown reads
+  them from an empty list, also after the run.
+- **Plan.** With `.explain on`, a program that writes and ends with a read is refused, because it has no single plan. On
+  PostgreSQL 16 or later, turn explain mode off, enter the program without `!`, and send `EXPLAIN (GENERIC_PLAN)` with
+  the SQL of one statement, after `!` or in `.sql` mode. For a statement that reads the rows of a write, this is the plan
+  for an empty list.
+
+A program is refused and rolled back when a later statement reads the rows of a write, or of a read kept from before a
+write, and these rows have one of the following, even in a column that the statement does not use:
+
+- a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO (NULL and `infinity`
+  are accepted); add
+  `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its connection closes,
+  after an error or a pause of 30 seconds;
+- an array that contains NULL, after `SET array_nulls = off`, but only when the statement uses it;
+- an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
+- a bind of more than about 536 million UTF-16 code units once written as JSON, the longest string of Node.js: bind
+  fewer columns or rows;
+- an array in a bind that is read before a write with both `order by` and a row lock such as `for update`: see below.
+
+Some settings of the session can also change a value of such a bind without an error: a floating-point number when
+`extra_float_digits` is 0 or less, a NULL in a domain over an array when `array_nulls` is off, and a `regclass`, an
+`interval` or a `money` when the program changes `search_path`, `IntervalStyle` or `lc_monetary`. The default settings
+keep every value. See [the rows of a binding](../nql/index.md#typescript-tag-mutations).
+
+### An array in an ordered and locked bind
+
+The last case above needs no special setting. `dbsp repl` ran such a program up to `@dbsp/cli` 9.1.0; it now refuses it,
+as `orm.nql` does. Here `skills` is a `text[]`:
+
+```text
+employees | where status = 'waiting' | select id, skills | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+picked | select id, skills
+```
+
+```text
+Invalid NQL binding picked.skills: cannot preserve the result order of a row-locking producer
+```
+
+Nothing is written. The program is refused even if its last statement is `picked | select id`. Bind only the key, with
+the same order and lock, and read the array from the table afterwards:
+
+```text
+employees | where status = 'waiting' | select id | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+employees | where id in (picked | select id) | select id, skills
+```
+
+The same row is locked and updated, and its `skills` are shown. The last statement reads the table after the write, so
+it shows the new value of a column that the program changes. When several rows are bound, give the last statement its
+own `order by`. If you do not need the order or the lock, remove it from the bind instead.
 
 ## `.dump` and `.load` do not copy a table
 

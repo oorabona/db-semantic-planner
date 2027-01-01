@@ -45,8 +45,25 @@ export function dropLeadingComments(text: string): string {
 	return first === -1 ? '' : lines.slice(first).join('\n').trim();
 }
 
+/** SQLite can use other Unicode space characters inside unquoted identifiers. */
+export function trimSqliteSql(sql: string): string {
+	const whitespace = '\t\n\f\r ';
+	let start = 0;
+	let end = sql.length;
+	while (start < end && whitespace.includes(sql.charAt(start))) start++;
+	while (end > start && whitespace.includes(sql.charAt(end - 1))) end--;
+	return sql.slice(start, end);
+}
+
+/** Skip REPL comment lines without changing line endings inside native SQL. */
+export function dropLeadingSqliteComments(sql: string): string {
+	const statement = trimSqliteSql(sql);
+	const comments = /(?:#[^\r\n]*(?:\r\n|[\r\n]|$)[\t\n\f\r ]*)*/y;
+	return statement.slice(comments.exec(statement)?.[0].length ?? 0);
+}
+
 /** Whether the statement ends the batch. */
-function isExitCommand(text: string): boolean {
+export function isExitCommand(text: string): boolean {
 	return /^\.(exit|quit)(\s|$)/i.test(text.trim());
 }
 

@@ -9,6 +9,13 @@ PostgreSQL's `jsonb` type stores semi-structured data as a binary-parsed JSON do
 
 > **Note:** `op()` validates operator tokens against `OPERATOR_PATTERN = /^[a-zA-Z_<>=!@#%^&|~*+\-/.]+$/`. The `?` character is not in this set, so the `?`, `?|`, and `?&` key-existence operators are **not** available via `op()` — they throw `Error: Invalid operator`. Use the dedicated `jsonb_exists(field, key)` SQL function via `fn('jsonb_exists', ...)`, or rely on built-in `WhereJsonExistsIntent` (`{ kind: 'jsonExists', field, key }`) in your WHERE clause instead.
 
+In a `WhereJsonExistsIntent`, use a key string or a plain object whose only own
+properties are `kind: 'param'` and `value` set to a string or `null`. Both
+properties hold data directly.
+`orm.select(...).where(...)` also accepts `param('email')` in an inline
+`jsonExists` condition. Use the plain object with `subquery().where()`.
+A bound SQL NULL key produces SQL NULL.
+
 ## Why this matters
 
 The common misconception is "I'll just store it as text and parse in application code." Storing JSON as `text` eliminates all server-side operators: you lose containment checks, path extraction, and GIN-indexed lookups. The `jsonb` type gives you SQL-level introspection with predictable performance characteristics that a text column cannot match.

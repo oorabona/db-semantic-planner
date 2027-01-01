@@ -6,6 +6,7 @@
  * replacing the previous result.
  */
 
+import type { ExecutionResult } from '../db-connection.js';
 import type { EngineEvent } from '../engine/engine-types.js';
 import { MAX_DISPLAYED_ROWS } from '../result-formatter.js';
 
@@ -19,28 +20,20 @@ export interface ConversationEntry {
 	events: EngineEvent[];
 }
 
-/** Keep of a result only the rows that the conversation can show. */
-function withDisplayedRows(event: EngineEvent): EngineEvent {
-	if (
-		event.type !== 'execution-result' ||
-		event.result.rows.length <= MAX_DISPLAYED_ROWS
-	) {
-		return event;
-	}
-	const { rows, texts, repeated } = event.result;
+/** Keep only the rows the terminal can display, and retain the total count. */
+export function resultForDisplay(result: ExecutionResult): ExecutionResult {
+	if (result.rows.length <= MAX_DISPLAYED_ROWS) return result;
+	const { rows, texts, repeated } = result;
 	return {
-		...event,
-		result: {
-			...event.result,
-			rows: rows.slice(0, MAX_DISPLAYED_ROWS),
-			...(texts && { texts: texts.slice(0, MAX_DISPLAYED_ROWS) }),
-			...(repeated && {
-				repeated: {
-					rows: repeated.rows.slice(0, MAX_DISPLAYED_ROWS),
-					texts: repeated.texts.slice(0, MAX_DISPLAYED_ROWS),
-				},
-			}),
-		},
+		...result,
+		rows: rows.slice(0, MAX_DISPLAYED_ROWS),
+		...(texts && { texts: texts.slice(0, MAX_DISPLAYED_ROWS) }),
+		...(repeated && {
+			repeated: {
+				rows: repeated.rows.slice(0, MAX_DISPLAYED_ROWS),
+				texts: repeated.texts.slice(0, MAX_DISPLAYED_ROWS),
+			},
+		}),
 	};
 }
 
@@ -70,7 +63,11 @@ export class ConversationManager {
 	appendEvent(entryId: number, event: EngineEvent): void {
 		const entry = this.entries.find((e) => e.id === entryId);
 		if (entry) {
-			entry.events.push(withDisplayedRows(event));
+			entry.events.push(
+				event.type === 'execution-result'
+					? { ...event, result: resultForDisplay(event.result) }
+					: event,
+			);
 		}
 	}
 

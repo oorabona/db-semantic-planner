@@ -2220,6 +2220,41 @@ describe('re-entrancy guard per async chain', () => {
 		expect(errorRuns).toBe(1);
 	});
 
+	it('reports a late stream hook failure for adapters without cancellation support', async () => {
+		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
+		const iterators = addStreamSupport(adapter);
+		let rejectHook!: (error: Error) => void;
+		const hook = new Promise<never>((_, reject) => {
+			rejectHook = reject;
+		});
+		const before = vi.fn(() => hook);
+		const onError = vi.fn();
+		const orm = createOrm({
+			schema: testSchema,
+			adapter,
+			hooks: createHookManager().beforeQuery(before).onError(onError),
+		});
+		const stream = orm.select('users').stream();
+		const pending = stream.next().catch((error: unknown) => error);
+		try {
+			expect(before).toHaveBeenCalledOnce();
+			expect(await stream.return?.()).toStrictEqual({
+				done: true,
+				value: undefined,
+			});
+		} finally {
+			rejectHook(new Error('Pending query hook failed'));
+			await pending;
+		}
+		expect(await pending).toMatchObject({
+			message: 'Pending query hook failed',
+		});
+		expect(onError).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ phase: 'beforeQuery' }),
+		);
+		expect(iterators).toStrictEqual([]);
+	});
+
 	it('skips onError for a stream throw() issued from an onError hook', async () => {
 		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
 		const iterators = addStreamSupport(adapter);

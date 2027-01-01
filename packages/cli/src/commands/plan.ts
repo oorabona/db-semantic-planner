@@ -55,7 +55,10 @@ import type {
 import type { PostgreSqlObservationTargetIdentity } from '@dbsp/types/internal';
 import { Command } from 'commander';
 import type { Pool, PoolClient } from 'pg';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+} from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import { printedError } from '../utils/printed-error.js';
 import { type LoadedSchema, loadSchema } from '../utils/schema-loader.js';
@@ -88,6 +91,8 @@ export interface PlanResult {
 	readonly declaredReaddress?: true;
 	/** The tables a generator plan re-addresses, under their new names. */
 	readonly readdressedTables?: readonly string[];
+	/** What the database has, the schema file cannot declare and the plan leaves alone. */
+	readonly warnings?: readonly string[];
 }
 
 function logicalIdentityTransition(
@@ -437,7 +442,11 @@ const defaultPlanDeps: PlanDeps = {
 			}
 			return await createPgAdapter(lease.client, {
 				borrowedClient: true,
-			}).introspect(schema === undefined ? {} : { schema });
+			}).introspect(
+				schema === undefined
+					? { allColumns: true }
+					: { schema, allColumns: true },
+			);
 		} finally {
 			lease.release();
 		}
@@ -525,6 +534,7 @@ export async function runPlan(
 	options: PlanOptions,
 	overrides?: Partial<PlanDeps>,
 ): Promise<PlanResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	const deps = resolvedDeps(overrides);
 	const format = options.format ?? 'sql';
 	if (format !== 'sql' && format !== 'json') {
@@ -568,7 +578,11 @@ export async function runPlan(
 						{
 							borrowedClient: true,
 						},
-					).introspect(schema === undefined ? {} : { schema });
+					).introspect(
+						schema === undefined
+							? { allColumns: true }
+							: { schema, allColumns: true },
+					);
 					if (pending)
 						pendingAdoptionIdentityTransition ??= logicalIdentityTransition(
 							physical.model,
@@ -796,6 +810,7 @@ export function formatPlanJson(result: PlanResult, dryRun: boolean) {
 		planDigest: result.planDigest,
 		...(result.plan ? { plan: result.plan } : {}),
 		...(result.sql ? { sql: result.sql } : {}),
+		...(result.warnings ? { warnings: result.warnings } : {}),
 		...(dryRun && result.proveKind === 'proven'
 			? { preview: 'non-executable; no durable dbsp record' }
 			: {}),
@@ -803,6 +818,15 @@ export function formatPlanJson(result: PlanResult, dryRun: boolean) {
 }
 
 export function formatPlanHuman(result: PlanResult, dryRun: boolean): string {
+	return [
+		formatPlanOutcomeHuman(result, dryRun),
+		...(result.warnings ?? []).map(
+			(warning) => `Warning: ${escapeDiagnosticText(warning)}`,
+		),
+	].join('\n');
+}
+
+function formatPlanOutcomeHuman(result: PlanResult, dryRun: boolean): string {
 	if (result.proveKind === 'proven') {
 		return [
 			dryRun

@@ -9,7 +9,7 @@ import type {
 	TruncateOptions,
 	VacuumOptions,
 } from '@dbsp/core';
-import { validateDbTypeName, validateSqlExpression } from '../validate.js';
+import { validateDbTypeName, validateSchemaExpression } from '../validate.js';
 import { formatSqlDefault, quoteIdent } from './phases/utils.js';
 
 // S-2: quoteIdentifier now delegates to quoteIdent (validates + double-quotes).
@@ -75,7 +75,7 @@ export function generateAlterColumnSQL(
 					`ALTER COLUMN USING: expression must be a plain string, got ${typeof using}.`,
 				);
 			}
-			validateSqlExpression(using, 'ALTER COLUMN USING expression');
+			validateSchemaExpression(using, 'ALTER COLUMN USING expression');
 			statements.push(`${prefix} TYPE ${safeType} USING ${using}`);
 		} else {
 			statements.push(`${prefix} TYPE ${safeType}`);

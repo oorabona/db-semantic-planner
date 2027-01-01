@@ -26,7 +26,11 @@ import type {
 } from '@dbsp/types';
 import { Command } from 'commander';
 import type { Pool } from 'pg';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+	SqliteLedgerSelectionError,
+} from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import {
 	authorizationDigest,
@@ -343,6 +347,7 @@ export async function runRecover(
 	options: { readonly db: string; readonly planDigest?: string },
 	pool?: Pool,
 ): Promise<RecoverRunResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	if (!options.planDigest) return { outcome: 'plan-digest-required', runId };
 	const expectedPlanDigest = options.planDigest;
 	const owned =
@@ -465,9 +470,12 @@ export const recoverCommand = new Command('recover')
 						readonly runId: string;
 						readonly error: string;
 				  };
+			let sqliteRefusal: string | undefined;
 			try {
 				result = await runRecover(runId, options);
 			} catch (error) {
+				if (error instanceof SqliteLedgerSelectionError)
+					sqliteRefusal = error.message;
 				result = {
 					outcome: 'recovery-failed',
 					runId,
@@ -479,6 +487,7 @@ export const recoverCommand = new Command('recover')
 				exitCode: exitCodeForRecoverOutcome(result.outcome),
 			};
 			if (options.format === 'json') printCliJson(document);
+			else if (sqliteRefusal !== undefined) console.error(sqliteRefusal);
 			else console.log(`${result.outcome}: ${runId}`);
 			process.exitCode = document.exitCode;
 		},

@@ -19,6 +19,7 @@ import type {
 import type { JsonAggOrderByEntry } from '@dbsp/types/internal';
 import { unknownColumnMessage } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
+import type { AdapterCompilerDeps } from '../adapter-compiler-deps.js';
 import type { FkColumnDerivation } from '../assert-field.js';
 import { sqlColumnRef, sqlColumnRefStar } from '../ast-helpers.js';
 import {
@@ -61,6 +62,7 @@ export type IncludeHandlerStrategy = (typeof INCLUDE_STRATEGIES)[number];
  * Immutable context passed to all handlers during compilation.
  */
 export interface CompilerContext {
+	readonly compilerDialect?: AdapterCompilerDeps['compilerDialect'];
 	/** The plan's conditions were resolved by core at plan(); compile them through the resolved route. */
 	readonly resolvedExecution?: boolean;
 	/** Core resolved every HAVING, CASE WHEN and FILTER root. */

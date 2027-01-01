@@ -22,6 +22,7 @@ import {
 import { parsePostgresUrl } from '../../packages/gui/sidecar/profile-resolver.js';
 import {
 	handleExecuteNQL,
+	handleExecuteSQL,
 	handleFetchMore,
 } from '../../packages/gui/sidecar/query-executor.js';
 import { handleSchemaDiff } from '../../packages/gui/sidecar/schema-diff-handler.js';
@@ -172,6 +173,42 @@ describe('#420 GUI live comparator', () => {
 	});
 });
 
+describe('GUI result pages', () => {
+	const descending = Array.from({ length: 6500 }, (_, i) => 6500 - i);
+	it.each([
+		{
+			name: 'a descending id',
+			sql: 'SELECT i AS id FROM generate_series(1, 6500) AS i ORDER BY i DESC',
+			params: [],
+			expected: descending,
+		},
+		{
+			name: 'another column, with a parameter',
+			// The even ids come first, each half in descending order.
+			sql: 'SELECT i AS id, i % 2 AS odd FROM generate_series(1, $1::int) AS i ORDER BY odd, i DESC',
+			params: [6500],
+			expected: [
+				...descending.filter((id) => id % 2 === 0),
+				...descending.filter((id) => id % 2 === 1),
+			],
+		},
+	])('reads 6500 rows ordered by $name', async ({ sql, params, expected }) => {
+		let page = await handleExecuteSQL(
+			{ connectionId: connectionId!, sql, params, maxRows: 1000 },
+			getPool,
+		);
+		const ids = page.rows.map(({ id }) => id);
+		while (page.cursorId !== undefined) {
+			// The editor offers the next page only on a truncated result.
+			expect(page.truncated).toBe(true);
+			page = await handleFetchMore({ cursorId: page.cursorId }, getPool);
+			ids.push(...page.rows.map(({ id }) => id));
+		}
+		expect(page.truncated).toBe(false);
+		expect(ids).toEqual(expected);
+	});
+});
+
 describe('#1624 GUI NQL programs', () => {
 	const boundWrite = 'insert into first_rows set id = 11 | select id | bind w';
 
@@ -265,7 +302,7 @@ describe('#1624 GUI NQL programs', () => {
 	it('shows the values a statement took from an earlier one', async () => {
 		const result = await run(`${boundWrite}\nw | select id`);
 
-		expect(result.params).toEqual([[11], [11]]);
+		expect(result.params).toEqual([[11], ['[{"c0":"11"}]']]);
 	});
 
 	it('counts the rows of a last write that returns none', async () => {
@@ -317,14 +354,19 @@ describe('#1624 GUI NQL programs', () => {
 		expect(await stored('first_rows')).toEqual([]);
 	});
 
-	it('refuses a union after a bound write, and stores nothing', async () => {
-		await expect(
-			run(
-				`${boundWrite}\nsource_rows | select id | union (final_rows | select id)`,
-			),
-		).rejects.toThrow();
+	it.each([
+		['union', 'source_rows | select id | union (w | select id)'],
+		['with', 'with q as (w | select id) q | select id'],
+	])('shows the rows of a last %s after a bound write', async (kind, read) => {
+		const result = await run(`${boundWrite}\n${read}`);
 
-		expect(await stored('first_rows')).toEqual([]);
+		const ids = result.rows.map(({ id }) => Number(id));
+		expect(ids.sort((a, b) => a - b)).toEqual(
+			kind === 'with' ? [11] : [1, 2, 3, 11],
+		);
+		expect(result.columns).toEqual(['id']);
+		expect(result.params).toHaveLength(2);
+		expect(await stored('first_rows')).toEqual([11]);
 	});
 
 	it('does not mark a result of exactly the row limit', async () => {

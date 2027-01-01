@@ -808,6 +808,9 @@ describe('generator execution fixture shim', () => {
 			outcome: 'adoption-refused',
 			detail:
 				'sequence adoption step sequence-adoption:0 has a non-canonical declared sequence',
+			refusal: {
+				address: expect.objectContaining({ name: 'union_group_seq' }),
+			},
 		});
 		expect(preflightPgDeclaredAdoption).not.toHaveBeenCalled();
 	});
@@ -884,6 +887,9 @@ describe('generator execution fixture shim', () => {
 		).resolves.toEqual({
 			outcome: 'adoption-refused',
 			detail: 'live shape mismatch',
+			refusal: {
+				address: expect.objectContaining({ name: 'union_group_seq' }),
+			},
 		});
 		expect(verifier).toHaveBeenCalledTimes(2);
 	});
@@ -1016,6 +1022,7 @@ describe('generator execution fixture shim', () => {
 		).resolves.toEqual({
 			outcome: 'adoption-refused',
 			detail: 'live shape mismatch',
+			refusal: { address: expect.objectContaining({ name: 'accounts' }) },
 		});
 		expect(verifier).toHaveBeenCalledTimes(2);
 	});
@@ -1039,7 +1046,10 @@ describe('generator execution fixture shim', () => {
 				plan: {
 					steps: [
 						declaredAdoptionStep('adoption:0', 0),
-						declaredAdoptionStep('adoption:1', 1),
+						{
+							...declaredAdoptionStep('adoption:1', 1),
+							address: { ...dataDestructiveStep.address!, name: 'invoices' },
+						},
 					],
 				},
 				planDigest: 'reviewed-plan',
@@ -1051,6 +1061,7 @@ describe('generator execution fixture shim', () => {
 		).resolves.toEqual({
 			outcome: 'adoption-refused',
 			detail: 'live shape mismatch',
+			refusal: { address: expect.objectContaining({ name: 'invoices' }) },
 		});
 	});
 

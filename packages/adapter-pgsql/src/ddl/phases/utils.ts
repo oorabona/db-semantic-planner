@@ -16,6 +16,7 @@ import {
 	validateCollationName,
 	validateExtensionName,
 	validateIdentifier,
+	validateSchemaExpression,
 	validateSqlExpression,
 } from '../../validate.js';
 import { escapeCanonicalSqlLiterals } from '../rendered-sql.js';
@@ -283,14 +284,14 @@ export function formatSqlDefault(
 				`formatSqlDefault({ sql }): expected string, got ${typeof rawSql}`,
 			);
 		}
-		validateSqlExpression(rawSql, context);
+		validateSchemaExpression(rawSql, context);
 		return rawSql;
 	}
 
 	// Function-like expressions (e.g. 'now()') — validate then emit unquoted
 	if (typeof value === 'string') {
 		if (value.endsWith('()')) {
-			validateSqlExpression(value, context);
+			validateSchemaExpression(value, context);
 			return value;
 		}
 		return sqlStringLiteral(value);

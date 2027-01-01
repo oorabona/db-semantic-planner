@@ -195,6 +195,12 @@ or has no `OF` at all. A `WHERE` condition that rejects NULL on that table (`u.i
 join as an inner one, and the lock is then taken on both tables. To lock only some of the tables of a join, restructure the query: issue a separate locking `SELECT`
 on the target table first, then join the already-locked IDs.
 
+### Locks in an NQL program that writes
+
+A read that an NQL program binds before a write, and reads again after it, cannot have an array column, an `order by`
+and a row lock together. The program is refused and rolled back: see
+[the example and what to write](../nql/index.md#an-array-in-an-ordered-and-locked-binding).
+
 ### Locks and set operations
 
 Lock clauses cannot be combined with set operations (`UNION`, `INTERSECT`, `EXCEPT`) at the SQL level — PostgreSQL rejects the combination. Apply locks in individual queries before combining results, or restructure the query to avoid set operations at the locked level.

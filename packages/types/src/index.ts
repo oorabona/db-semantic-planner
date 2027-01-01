@@ -13,6 +13,7 @@ export type {
 	AdapterCapabilities,
 	AdapterLogger,
 	AdapterStreamOptions,
+	AdapterTypedStreamOptions,
 	AlterColumnOptions,
 	BaseAdapter,
 	CompiledNqlQuery,
@@ -35,6 +36,8 @@ export type {
 	FeatureBehaviorConfig,
 	FeatureTranslator,
 	FeatureWarning,
+	IncludeStrategyDecision,
+	IncludeStrategyRequest,
 	IndexColumnDef,
 	IndexInfo,
 	IntrospectingAdapter,
@@ -51,6 +54,7 @@ export type {
 	RawSqlAdapter,
 	SchemaChange,
 	SchemaDiff,
+	SchemaFeatureAdmission,
 	StreamingAdapter,
 	TableDDLGeneratorAdapter,
 	TransactionalAdapter,
@@ -59,6 +63,7 @@ export type {
 	TranslationContext,
 	TruncateOptions,
 	UnsupportedFeatureBehavior,
+	UnsupportedSchemaFeature,
 	VacuumOptions,
 } from './adapter.js';
 // Bigint read-side conversion helper

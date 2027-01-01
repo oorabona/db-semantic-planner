@@ -817,15 +817,27 @@ describe('compile-mutation: RETURNING with alias', () => {
 		);
 	});
 
-	it('rejects aliased dotted RETURNING sources', () => {
+	it('reads a column qualified with the written table in RETURNING (#1858)', () => {
 		const result = compile(
-			"insert into users set name = 'Alice' | select users.name as who",
+			"insert into users set name = 'Alice' | select users.name as who | bind m\nm | select who",
+			null,
+		);
+
+		expect(result.success).toBe(true);
+		expect(result.ast?.mutationBindings?.get('m')?.returningItems).toEqual([
+			{ source: 'name', output: 'who' },
+		]);
+	});
+
+	it('refuses a column of another table in RETURNING (#1858)', () => {
+		const result = compile(
+			"update users set name = 'b' where id = 1 | select posts.id",
 			null,
 		);
 
 		expect(result.success).toBe(false);
-		expect(result.errors[0]?.message).toMatch(
-			/Mutation RETURNING alias cannot use dotted source 'users\.name'/,
+		expect(result.errors[0]?.message).toBe(
+			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read the other table or the relation in a separate query.",
 		);
 	});
 

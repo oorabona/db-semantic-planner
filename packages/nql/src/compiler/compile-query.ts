@@ -62,10 +62,10 @@ import {
 	assertNoBindingRelationPath,
 	conditionRows,
 	expressionToField,
-	expressionToSql,
 	getKnownBindingColumns,
 	isBindingTable,
 	namedQueryInList,
+	refuseExpressionIn,
 	resolveBindingRecursiveRelationColumn,
 	resolveBindingRelationColumn,
 	resolveBindingRelationFilter,
@@ -108,6 +108,7 @@ export function compileNestedQuery(
 ): QueryIntent | SetOperationIntent {
 	const savedContext = {
 		currentFromTable: ctx.currentFromTable,
+		currentFromWritten: ctx.currentFromWritten,
 		currentRelationTarget: ctx.currentRelationTarget,
 		quantifiers: ctx.quantifiers,
 		currentHavingAliases: ctx.currentHavingAliases,
@@ -126,6 +127,7 @@ export function compileNestedQuery(
 		return fns.compileQuery(query, ctx);
 	} finally {
 		ctx.currentFromTable = savedContext.currentFromTable;
+		ctx.currentFromWritten = savedContext.currentFromWritten;
 		ctx.currentRelationTarget = savedContext.currentRelationTarget;
 		ctx.quantifiers = savedContext.quantifiers;
 		ctx.currentHavingAliases = savedContext.currentHavingAliases;
@@ -398,7 +400,7 @@ function findDirectSourceProjection(
 	return directProjectionLineage.find(
 		(projection) =>
 			projection.sourceTable === sourceTable &&
-			columnsMatch(projection.sourceColumn, sourceColumn),
+			projection.sourceColumn === sourceColumn,
 	);
 }
 
@@ -1150,6 +1152,7 @@ function compileQueryInternal(
 	const isBindingSource =
 		bindingSource !== undefined || isBindingTable(ctx, query.table);
 	ctx.currentFromTable = query.table;
+	ctx.currentFromWritten = false;
 	ctx.validator?.validateTable(query.table);
 	if (isBindingSource) {
 		validateBindingFinalQuery(query, ctx);
@@ -1459,7 +1462,6 @@ function getExplicitColumnCount(
 	switch (q.select.type) {
 		case 'all':
 			return undefined;
-		/* v8 ignore next — NQL compiler never produces 'fields' in set operations (always expressions or all) -- @preserve */
 		case 'fields':
 			return q.select.fields.length;
 		/* v8 ignore next — NQL compiler never produces 'aggregate' SelectIntent directly -- @preserve */
@@ -2046,7 +2048,16 @@ function compileSetOperation(
 				`Set operation references unbound name '${setClause.boundName}'. Use | bind ${setClause.boundName} in a preceding statement.`,
 			);
 		}
-		right = bound;
+		const columns = ctx.bindingOutputColumns.get(setClause.boundName);
+		right = ctx.keptBinding(setClause.boundName)
+			? {
+					type: 'select',
+					from: setClause.boundName,
+					select: columns
+						? { type: 'fields', fields: [...columns] }
+						: { type: 'all' },
+				}
+			: bound;
 	} /* v8 ignore start — defensive: parser guarantees right or boundName -- @preserve */ else {
 		throw new Error('Set operation missing right operand');
 	}
@@ -2082,15 +2093,13 @@ function compileGroupByClause(
 	ctx: CompilerContext,
 ): readonly string[] {
 	return clause.expressions.map((expr) => {
+		if (expr.type !== 'path') return refuseExpressionIn('group by', expr);
 		validateNqlExpressionPaths(expr, ctx);
-		if (expr.type === 'path') {
-			const field = expr.segments.join('.');
-			if (ctx.currentFromTable && !field.includes('.')) {
-				validateColumnForTable(ctx, ctx.currentFromTable, field);
-			}
-			return field;
+		const field = expr.segments.join('.');
+		if (ctx.currentFromTable && !field.includes('.')) {
+			validateColumnForTable(ctx, ctx.currentFromTable, field);
 		}
-		return expressionToSql(expr);
+		return field;
 	});
 }
 
@@ -2111,9 +2120,9 @@ function compileOrderItem(
 	item: NqlOrderItem,
 	ctx: CompilerContext,
 ): OrderByIntent {
-	validateNqlExpressionPaths(item.expression, ctx);
 	const field = expressionToField(item.expression);
 	if (field) {
+		validateNqlExpressionPaths(item.expression, ctx);
 		if (
 			ctx.currentFromTable &&
 			field.includes('.') &&
@@ -2137,6 +2146,5 @@ function compileOrderItem(
 			'Choose a trusted structural path for dynamic ordering, such as nqlRaw("order by ...") or the query builder after validating the requested column and direction.',
 		);
 	}
-	const sqlExpr = expressionToSql(item.expression);
-	return { field: sqlExpr, direction: item.direction };
+	return refuseExpressionIn('order by', item.expression);
 }

@@ -233,6 +233,32 @@ describe('introspect', () => {
 		expect(users!.columns[0]!.type).toBe('integer');
 	});
 
+	it('escapes the table name of a key that the role cannot read whole', async () => {
+		const pool = createMockPool([
+			[
+				{
+					table_name: 'line\nbreak\u202e',
+					column_name: 'id',
+					data_type: 'integer',
+					udt_name: 'int4',
+					is_nullable: 'NO',
+					column_default: null,
+				},
+			],
+			[{ table_name: 'line\nbreak\u202e', column_name: 'id', visible: false }],
+			[],
+		]);
+
+		const result = await introspect(pool);
+
+		const table = result.tables.get('line\nbreak\u202e');
+		expect(table?.columns.map((column) => column.name)).toEqual(['id']);
+		expect(table?.primaryKey).toBeUndefined();
+		expect(result.warnings).toEqual([
+			'Table "line\\nbreak\\u202e" has a primary key that this role cannot read whole, so the schema gives it none',
+		]);
+	});
+
 	it('does not synthesize bigint js read type metadata', async () => {
 		const pool = createMockPool([
 			[
@@ -1005,7 +1031,7 @@ describe('introspect', () => {
 					return queryResult(rows);
 				}
 
-				if (normalized.includes('FROM information_schema.table_constraints')) {
+				if (normalized.includes("pk.contype = 'p'")) {
 					const rows = [{ table_name: 'jobQueue', column_name: 'id' }];
 					return queryResult(rows);
 				}
@@ -1127,12 +1153,12 @@ describe('introspect', () => {
 			['"dbsp_meta"."dbsp_logical_identity"'], // Logical-identity carrier
 		]);
 		const uniqueConstraintQuery = mockQuery.mock.calls.find((call) =>
-			String(call[0]).includes('array_length(c.conkey, 1) = 1'),
+			String(call[0]).includes('array_length(k.conkey, 1) = 1'),
 		);
 		expect(uniqueConstraintQuery?.[0]).toContain(
-			'c.conname AS constraint_name',
+			'k.conname AS constraint_name',
 		);
-		expect(uniqueConstraintQuery?.[0]).toContain("c.contype = 'u'");
+		expect(uniqueConstraintQuery?.[0]).toContain("k.contype = 'u'");
 	});
 
 	it('should handle FK onDelete rules', async () => {

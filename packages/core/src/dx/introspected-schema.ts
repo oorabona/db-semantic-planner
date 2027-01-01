@@ -31,6 +31,7 @@ import {
 	type DeclaredEnumType,
 	inferPrimaryKey,
 	isRef,
+	isReferenceableColumn,
 	type RefDefinition,
 	type RefOptions,
 	ref,
@@ -55,6 +56,7 @@ export type TranslatableModel = ModelIR & {
 	readonly defaultFacts?: IntrospectionResult['defaultFacts'];
 	readonly schemaTypes?: IntrospectionResult['schemaTypes'];
 	readonly unsaid?: IntrospectionResult['unsaid'];
+	readonly unreadPrimaryKeys?: IntrospectionResult['unreadPrimaryKeys'];
 };
 
 /** An object of the database that the schema leaves out. */
@@ -99,7 +101,7 @@ export function schemaName(name: string, casing: DbCasing): string {
  * A foreign key counts even when the model does not have its column, which a role
  * may not be allowed to read. `schema()` does not see that foreign key.
  */
-export function translatedPrimaryKey(
+function translatedPrimaryKey(
 	table: TableIR,
 	casing: DbCasing,
 ): TableIR['primaryKey'] {
@@ -113,6 +115,54 @@ export function translatedPrimaryKey(
 			name: schemaName(column.name, casing),
 		})),
 	);
+}
+
+/** The primary key of a translated table: what `schema()` is told, and what it gives. */
+export interface ExportedPrimaryKey {
+	/** The option that corrects the key of the columns. */
+	readonly option?: NonNullable<SchemaTableOptions['primaryKey']>;
+	/** The columns to mark, in database names. */
+	readonly marked: ReadonlySet<string>;
+	/** The columns of the key of the schema, in database names and in their order. */
+	readonly columns: readonly string[];
+	readonly name?: string;
+}
+
+export function exportedPrimaryKey(
+	source: TranslatableModel,
+	table: TableIR,
+	casing: DbCasing,
+): ExportedPrimaryKey {
+	const declaredName = (column: string) => schemaName(column, casing);
+	const key = [table.primaryKey ?? []].flat();
+	if (key.length > 0) {
+		const columns = declaredKeyColumns(table, key, declaredName);
+		const ordered = columns.every((column, index) => column === key[index]);
+		const { primaryKeyName: name } = table;
+		return {
+			marked: new Set(key),
+			columns: key,
+			...((!ordered || name !== undefined) && {
+				option: {
+					...(!ordered && { columns: key.map(declaredName) }),
+					...(name !== undefined && { name }),
+				},
+			}),
+			...(name !== undefined && { name }),
+		};
+	}
+	const inferred = translatedPrimaryKey(table, casing);
+	// A key that the role cannot read is not "no key": the file says neither.
+	if (!source.unreadPrimaryKeys?.includes(table.name))
+		return {
+			marked: new Set(),
+			columns: [],
+			...(inferred !== undefined && { option: false }),
+		};
+	return {
+		marked: new Set(),
+		columns: declaredKeyColumns(table, inferred, declaredName),
+	};
 }
 
 export function notExpressedMessage(entry: NotExpressed): string {
@@ -207,7 +257,11 @@ function hierarchyNames(
  * foreign key added later can take a name away from a relation, and never gives
  * that name to another one.
  */
-function allocateRelationNames(model: ModelIR, casing: DbCasing) {
+function allocateRelationNames(
+	model: ModelIR,
+	casing: DbCasing,
+	unnamedIdentity: SchemaTranslationAnswers['unnamedForeignKeyIdentity'],
+) {
 	type Claim = {
 		names: ReadonlySet<string>;
 		reserved: ReadonlySet<string>;
@@ -269,18 +323,23 @@ function allocateRelationNames(model: ModelIR, casing: DbCasing) {
 		const counts = new Map<string, number>();
 		const constraints = new Set(tableLevelForeignKeys(table));
 		for (const fk of table.foreignKeys) {
+			const { table: target, schema } = fk.references;
+			if (schema === undefined && scopes.has(target) && fk.columns.length > 0)
+				counts.set(target, (counts.get(target) ?? 0) + 1);
+		}
+		for (const fk of table.foreignKeys) {
 			if (fk.references.schema !== undefined) continue;
 			const target = scopes.get(fk.references.table);
 			const column = fk.columns[0];
 			if (!target || column === undefined) continue;
-			counts.set(
-				fk.references.table,
-				(counts.get(fk.references.table) ?? 0) + 1,
-			);
-			const constraint = readForeignKeyName(fk)?.name ?? fk.name;
+			const self = target === source;
+			const needsAlias = !self && (counts.get(target.name) ?? 0) > 1;
+			const constraint =
+				readForeignKeyName(fk)?.name ??
+				fk.name ??
+				(needsAlias ? unnamedIdentity?.(fk) : undefined);
 			const base = stemOf(column);
 			const stem = fk.columns.map(stemOf).join('_');
-			const self = target === source;
 			if (self && !constraints.has(fk)) {
 				const roles: HierarchyNames = hierarchyRoles(column);
 				names.set(fk, roles);
@@ -667,6 +726,7 @@ function indexNotExpressed(
 
 /** The schema cannot declare two constraints of one name (#1881). */
 function uniqueNotExpressed(
+	source: TranslatableModel,
 	table: TableIR,
 	constraint: UniqueConstraintIR,
 	casing: DbCasing,
@@ -675,6 +735,7 @@ function uniqueNotExpressed(
 	const written = (name: string) =>
 		answers.databaseName?.(schemaName(name, casing), casing) ?? name;
 	const tableName = written(table.name);
+	const primaryKey = exportedPrimaryKey(source, table, casing);
 	const column = table.columns.find(
 		({ name, unique }) =>
 			unique === true &&
@@ -683,8 +744,9 @@ function uniqueNotExpressed(
 	);
 	const owner = column
 		? `UNIQUE constraint of column ${JSON.stringify(column.name)}`
-		: answers.primaryKeyName?.(tableName) === constraint.name &&
-				translatedPrimaryKey(table, casing) !== undefined
+		: primaryKey.columns.length > 0 &&
+				(primaryKey.name ?? answers.primaryKeyName?.(tableName)) ===
+					constraint.name
 			? 'primary key'
 			: undefined;
 	return owner === undefined
@@ -722,8 +784,25 @@ export function withoutTemporalForeignKeys<T extends ModelIR>(source: T): T {
 	return keepForeignKeys(source, (fk) => fk.period !== true);
 }
 
-/** A foreign key can have a column that the role of the connection cannot read. */
-function foreignKeyNotExpressed(
+/**
+ * A foreign key can have a column that the role of the connection cannot read, or
+ * refer to a key or unique constraint that information_schema does not show it.
+ */
+function foreignKeyEntry(
+	table: TableIR,
+	fk: ForeignKeyIR,
+	reason: string,
+): NotExpressed {
+	const name = readForeignKeyName(fk)?.name ?? fk.name;
+	return {
+		table: table.name,
+		kind: 'Foreign key',
+		...(name !== undefined && { name }),
+		reason: `is left out of the schema: ${reason}`,
+	};
+}
+
+function foreignKeyColumnNotRead(
 	model: ModelIR,
 	table: TableIR,
 	fk: ForeignKeyIR,
@@ -740,15 +819,80 @@ function foreignKeyNotExpressed(
 		const known = new Set(owner?.columns.map(({ name }) => name));
 		const missing = names.find((name) => !known.has(name));
 		if (owner === undefined || missing === undefined) continue;
-		const name = readForeignKeyName(fk)?.name ?? fk.name;
-		return {
-			table: table.name,
-			kind: 'Foreign key',
-			...(name !== undefined && { name }),
-			reason: `is left out of the schema: column ${JSON.stringify(missing)} of table ${JSON.stringify(owner.name)} was not read. The role of the connection needs a privilege on it.`,
-		};
+		return foreignKeyEntry(
+			table,
+			fk,
+			`column ${JSON.stringify(missing)} of table ${JSON.stringify(owner.name)} was not read. The role of the connection needs a privilege on it.`,
+		);
 	}
 	return undefined;
+}
+
+/**
+ * schema() checks the target of a single-column foreign key only; PostgreSQL
+ * guarantees it, so a target the model gives no key for was not read.
+ */
+function foreignKeyTargetNotRead(
+	model: ModelIR,
+	table: TableIR,
+	fk: ForeignKeyIR,
+	primaryKeyOf: (target: TableIR) => TableIR['primaryKey'],
+): NotExpressed | undefined {
+	const { references } = fk;
+	const target =
+		references.schema === undefined
+			? model.getTable(references.table)
+			: undefined;
+	const [column] = references.columns;
+	if (
+		target === undefined ||
+		column === undefined ||
+		references.columns.length !== 1 ||
+		isReferenceableColumn(target, primaryKeyOf(target), column)
+	)
+		return undefined;
+	return foreignKeyEntry(
+		table,
+		fk,
+		`table ${JSON.stringify(target.name)} has no primary key or unique constraint on (${JSON.stringify(column)}) that this role can read.`,
+	);
+}
+
+/**
+ * The foreign keys the schema leaves out, by foreign key. A target's inferred key
+ * can rest on the target's own foreign keys, so leaving one out can take away the
+ * key another one needs: the check repeats on what is kept until nothing changes.
+ */
+function unreadForeignKeysOf(
+	source: TranslatableModel,
+	casing: DbCasing,
+): Map<ForeignKeyIR, NotExpressed> {
+	const unread = new Map<ForeignKeyIR, NotExpressed>();
+	for (const table of source.tables.values())
+		for (const fk of table.foreignKeys) {
+			if (fk.period === true) continue;
+			const entry = foreignKeyColumnNotRead(source, table, fk);
+			if (entry) unread.set(fk, entry);
+		}
+	for (;;) {
+		const model = keepForeignKeys(
+			source,
+			(fk) => fk.period !== true && !unread.has(fk),
+		);
+		const keys = new Map<string, TableIR['primaryKey']>();
+		const primaryKeyOf = (target: TableIR) => {
+			if (!keys.has(target.name))
+				keys.set(target.name, translatedPrimaryKey(target, casing));
+			return keys.get(target.name);
+		};
+		const before = unread.size;
+		for (const table of model.tables.values())
+			for (const fk of table.foreignKeys) {
+				const entry = foreignKeyTargetNotRead(model, table, fk, primaryKeyOf);
+				if (entry) unread.set(fk, entry);
+			}
+		if (unread.size === before) return unread;
+	}
 }
 
 const REMOVED = 'A comparison with this schema proposes to remove it.';
@@ -972,17 +1116,22 @@ export function translateIntrospectedModel(
 	answers: SchemaTranslationAnswers = {},
 ): TranslatedSchema {
 	const notExpressed: NotExpressed[] = [];
-	const unreadForeignKeys = new Set<ForeignKeyIR>();
-	const model = keepForeignKeys(source, (fk, table) => {
-		if (fk.period === true) return false;
-		const entry = foreignKeyNotExpressed(source, table, fk);
-		if (entry) {
-			notExpressed.push(entry);
-			unreadForeignKeys.add(fk);
+	const unread = unreadForeignKeysOf(source, casing);
+	for (const table of source.tables.values())
+		for (const fk of table.foreignKeys) {
+			const entry = unread.get(fk);
+			if (entry) notExpressed.push(entry);
 		}
-		return entry === undefined;
-	});
-	const relationNames = allocateRelationNames(model, casing);
+	const unreadForeignKeys: ReadonlySet<ForeignKeyIR> = new Set(unread.keys());
+	const model = keepForeignKeys(
+		source,
+		(fk) => fk.period !== true && !unread.has(fk),
+	);
+	const relationNames = allocateRelationNames(
+		model,
+		casing,
+		answers.unnamedForeignKeyIdentity,
+	);
 	const keep = <T>(
 		items: readonly T[],
 		refusal: (item: T) => NotExpressed | undefined,
@@ -1048,14 +1197,14 @@ export function translateIntrospectedModel(
 				.filter((fk) => !constraintKeys.has(fk))
 				.map((fk) => [fk.columns[0], fk]),
 		);
-		const primaryKey = new Set([table.primaryKey ?? []].flat());
+		const primaryKey = exportedPrimaryKey(source, table, casing);
 		definition.push([
 			name,
 			// An assignment would lose a column named __proto__.
 			Object.fromEntries(
 				table.columns.map((column) => {
 					const fk = columnKeys.get(column.name);
-					const isPrimaryKey = primaryKey.has(column.name);
+					const isPrimaryKey = primaryKey.marked.has(column.name);
 					const dbType = dbTypeOf(table.name, column);
 					return [
 						schemaName(column.name, casing),
@@ -1085,7 +1234,8 @@ export function translateIntrospectedModel(
 					({ columns, include = [] }) =>
 						[...columns, ...include].every((column) => columnNames.has(column)),
 				),
-				(constraint) => uniqueNotExpressed(table, constraint, casing, answers),
+				(constraint) =>
+					uniqueNotExpressed(source, table, constraint, casing, answers),
 			),
 		].map((constraint) => translateUnique(constraint, casing));
 		const indexes = keep(table.indexes, (index) =>
@@ -1102,15 +1252,19 @@ export function translateIntrospectedModel(
 			notExpressed,
 		);
 		if (
+			primaryKey.option !== undefined ||
 			indexes.length +
 				uniqueConstraints.length +
 				foreignKeys.length +
 				checkConstraints.length >
-			0
+				0
 		)
 			constraints.push([
 				name,
 				{
+					...(primaryKey.option !== undefined && {
+						primaryKey: primaryKey.option,
+					}),
 					...(indexes.length > 0 && { indexes }),
 					...(uniqueConstraints.length > 0 && { uniqueConstraints }),
 					...(foreignKeys.length > 0 && { foreignKeys }),
@@ -1138,10 +1292,10 @@ export function translateIntrospectedModel(
 		...(Object.keys(extras).length > 0 && { extras }),
 		notExpressed,
 		unreadForeignKeys,
-		unsaid: unsaidFacts(model.tables.values(), source.unsaid, (table) =>
-			declaredKeyColumns(table, translatedPrimaryKey(table, casing), (name) =>
-				schemaName(name, casing),
-			),
+		unsaid: unsaidFacts(
+			model.tables.values(),
+			source.unsaid,
+			(table) => exportedPrimaryKey(source, table, casing).columns,
 		),
 	};
 }
@@ -1241,6 +1395,7 @@ export function renameIntrospectedModel(
 	source: ModelIR & {
 		readonly hierarchies?: IntrospectionResult['hierarchies'];
 		readonly defaultFacts?: IntrospectionResult['defaultFacts'];
+		readonly unreadPrimaryKeys?: IntrospectionResult['unreadPrimaryKeys'];
 	},
 	{ definition, constraints, extras, unreadForeignKeys }: TranslatedSchema,
 	casing: DbCasing,
@@ -1357,6 +1512,9 @@ export function renameIntrospectedModel(
 		nodeIdColumn: rename(hierarchy.nodeIdColumn),
 	}));
 	return Object.assign(model, {
+		...(source.unreadPrimaryKeys && {
+			unreadPrimaryKeys: source.unreadPrimaryKeys.map(rename),
+		}),
 		...(hierarchies && { hierarchies }),
 		...(defaultFacts && { defaultFacts }),
 	});

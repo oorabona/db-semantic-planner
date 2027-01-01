@@ -51,7 +51,7 @@ import {
 	pgIndexInventory,
 } from './automatic-indexes.js';
 import {
-	assertPgUniqueConstraintName,
+	assertPgKeyConstraintName,
 	pgObservedConstraints,
 	physicalizeObservedPgConstraints,
 } from './observed-constraints.js';
@@ -320,6 +320,18 @@ export function pgDatabaseName(name: string, casing: DbCasing): string {
 export function pgPrimaryKeyName(table: string): string {
 	return truncateIdentifier(`pk_${table}`);
 }
+/**
+ * The name that a primary key with a declared name had before: a table created
+ * then can still have it, so an upsert may name it.
+ */
+export function pgReplacedPrimaryKeyName(
+	physical: PgPhysicalModel,
+	physicalTable: string,
+): string | undefined {
+	return physical.model.getTable(physicalTable)?.primaryKeyName === undefined
+		? undefined
+		: pgPrimaryKeyName(physicalTable);
+}
 export function pgForeignKeyName(
 	table: string,
 	columns: readonly string[],
@@ -354,7 +366,7 @@ export function assertPgExportedForeignKeyNames(
 			);
 		}
 		if (names.size === 0) continue;
-		const pk = pgPrimaryKeyName(physicalTable);
+		const pk = table.primaryKeyName ?? pgPrimaryKeyName(physicalTable);
 		if (table.primaryKey !== undefined && names.has(pk)) {
 			claims.add(
 				'constraint',
@@ -469,6 +481,10 @@ export function buildPgPhysicalModel(
 		names.add(constraint);
 		catalogueConstraintNames.set(table, names);
 	};
+	/** The index of a primary key has the name declared for its constraint. */
+	const catalogueIndexNames = new Set<string>();
+	const indexAddress = (schema: string, index: string) =>
+		`${schema}\u0000${index}`;
 	const tableNames = new Map<string, string>();
 	for (const table of input.model.tables.values())
 		tableNames.set(table.name, name(table.name));
@@ -587,10 +603,15 @@ export function buildPgPhysicalModel(
 			primaryKey !== undefined &&
 			(physical || table.primaryKeyName !== undefined)
 		) {
-			const logicalPk = physical ? `pk_${table.name}` : table.primaryKeyName!;
-			const physicalPk = physical
-				? pgPrimaryKeyName(physicalTable)
-				: table.primaryKeyName!;
+			// A declared name is the database's as written.
+			const declaredPk = table.primaryKeyName;
+			if (physical && declaredPk !== undefined) {
+				assertPgKeyConstraintName('PRIMARY KEY', table.name, declaredPk);
+				keepCatalogueName(physicalTable, declaredPk);
+				catalogueIndexNames.add(indexAddress(tableSchema, declaredPk));
+			}
+			const logicalPk = declaredPk ?? `pk_${table.name}`;
+			const physicalPk = declaredPk ?? pgPrimaryKeyName(physicalTable);
 			entries.push(
 				entry('constraint', tableSchema, table.name, logicalPk, physicalPk),
 			);
@@ -737,7 +758,7 @@ export function buildPgPhysicalModel(
 		});
 		// The name is the database's as written.
 		const uniqueConstraints = table.uniqueConstraints?.map((constraint) => {
-			assertPgUniqueConstraintName(table.name, constraint.name);
+			assertPgKeyConstraintName('UNIQUE', table.name, constraint.name);
 			keepCatalogueName(physicalTable, constraint.name);
 			claims.add(
 				'constraint',
@@ -828,9 +849,8 @@ export function buildPgPhysicalModel(
 			(!physical && table.primaryKeyName === undefined)
 				? {}
 				: {
-						primaryKeyName: physical
-							? pgPrimaryKeyName(physicalTable)
-							: table.primaryKeyName,
+						primaryKeyName:
+							table.primaryKeyName ?? pgPrimaryKeyName(physicalTable),
 					}),
 			...(checkConstraints === undefined
 				? {}
@@ -959,9 +979,13 @@ export function buildPgPhysicalModel(
 		validateIdentifier(input.schema, 'schema');
 		for (const claim of claims.values) {
 			if (
-				claim.namespace === 'constraint' &&
-				claim.table !== undefined &&
-				catalogueConstraintNames.get(claim.table)?.has(claim.physicalName)
+				claim.namespace === 'constraint'
+					? claim.table !== undefined &&
+						catalogueConstraintNames.get(claim.table)?.has(claim.physicalName)
+					: claim.namespace === 'pg_class' &&
+						catalogueIndexNames.has(
+							indexAddress(claim.schema, claim.physicalName),
+						)
 			)
 				continue;
 			validateIdentifier(claim.physicalName, 'alias');
