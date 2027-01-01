@@ -587,29 +587,6 @@ describe('cycles, filters and paths', () => {
 		).toEqual([1, 2]);
 	});
 
-	it.each(FORMS)(
-		'A13: a visible CTE of the table name is the hierarchy that is walked (%s)',
-		async (form, as) => {
-			await load(chain(4));
-			const within = (id: number) =>
-				(orm as Any)
-					.withCte('employees')
-					.fromUnnest(
-						{ id: [1, 2, 4], managerId: [null, 1, 3], tag: ['k', 'k', 'k'] },
-						{ id: 'int4', managerId: 'int4', tag: 'text' },
-					)
-					.query((from: Any) =>
-						from
-							.select('employees')
-							.columns(['id'])
-							.where(exists('allReports', { where: as(eq('id', id)) })),
-					);
-			expect(written(within(2))).toBe(form);
-			expect(await ids(within(2))).toEqual([1]);
-			expect(await ids(within(4))).toEqual([]);
-		},
-	);
-
 	it('A23: a role joined inside a predicate', async () => {
 		await load(chain(4));
 		const reports = (join: 'inner' | 'left', where: WhereIntent) =>

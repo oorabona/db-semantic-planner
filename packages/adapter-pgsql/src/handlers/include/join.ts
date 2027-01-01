@@ -1,9 +1,5 @@
 import { andExpr } from '../../ast-helpers.js';
-import {
-	compileIncludeDefaultFilter,
-	includeRequestsWildcard,
-	wildcardAliasColumns,
-} from './shared.js';
+import { compileIncludeDefaultFilter } from './shared.js';
 /**
  * JOIN Include Strategy Handler
  *
@@ -32,16 +28,8 @@ import {
 	sqlRangeVar,
 	sqlResTarget,
 } from '../../ast-helpers.js';
-import {
-	assertDeclaredTableNameable,
-	rangeBinding,
-	withRanges,
-} from '../../binding-registry.js';
-import {
-	contextScope,
-	requireRelationTargetColumns,
-	resolveRelationTarget,
-} from '../../relation-target-projection.js';
+import { rangeBinding, withRanges } from '../../binding-registry.js';
+import { contextScope } from '../../relation-target-projection.js';
 import { queryLocal, resolveDeclaredIdentifier } from '../../sql-identifier.js';
 import type {
 	CompilerContext,
@@ -74,32 +62,17 @@ function buildJoin(
 		ctx,
 	);
 
-	const localTarget = resolveRelationTarget(
-		queryLocal(targetTable),
-		ctx,
-	).cteName;
-	const targetName =
-		localTarget ??
-		resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
-			kind: 'table',
-			table: targetTable,
-		});
-	if (localTarget === undefined)
-		assertDeclaredTableNameable(
-			targetTable,
-			targetName,
-			ctx.scope,
-			ctx.bindingNames,
-			ctx.schema !== undefined,
-		);
+	const targetName = resolveDeclaredIdentifier(
+		ctx.declaredNames,
+		ctx.dbCasing ?? 'preserve',
+		{ kind: 'table', table: targetTable },
+	);
 	const joinExpr: JoinExpr = {
 		jointype: joinType === 'inner' ? 'JOIN_INNER' : 'JOIN_LEFT',
 		rarg: sqlRangeVar(
 			targetName,
 			queryLocal(targetAlias),
-			localTarget === undefined && ctx.schema !== undefined
-				? queryLocal(ctx.schema)
-				: undefined,
+			ctx.schema !== undefined ? queryLocal(ctx.schema) : undefined,
 		),
 		quals: joinCondition,
 	};
@@ -143,22 +116,6 @@ export const joinIncludeHandler: IncludeHandler = {
 		const targetColumn = decision.targetColumn;
 		if (!targetColumn)
 			throw new Error("Missing required column 'targetColumn' in join include");
-		const target = resolveRelationTarget(queryLocal(targetTable), ctx);
-		requireRelationTargetColumns(
-			target,
-			toColumnList(targetColumn).map(queryLocal),
-			'join key',
-			relation,
-		);
-		if (columns) {
-			requireRelationTargetColumns(
-				target,
-				columns.filter((column) => column !== '*').map(queryLocal),
-				'selected column',
-				relation,
-			);
-		}
-
 		// Build the JOIN (LEFT or INNER based on decision.joinType)
 		const parentScope = contextScope(ctx);
 		const targetBinding = rangeBinding(
@@ -246,28 +203,15 @@ export const joinIncludeHandler: IncludeHandler = {
 			targets.splice(
 				0,
 				targets.length,
-				...(target.openOutputs && includeRequestsWildcard(decision)
-					? [
-							sqlResTarget(sqlColumnRefStar(queryLocal(targetAlias))),
-							...wildcardAliasColumns(decision).map((column) =>
-								sqlResTarget(
-									sqlColumnRef(
-										queryLocal(column.physicalName),
-										queryLocal(targetAlias),
-									),
-									queryLocal(column.outputLabel),
-								),
-							),
-						]
-					: decision.payloadShape.columns.map((column) =>
-							sqlResTarget(
-								sqlColumnRef(
-									queryLocal(column.physicalName),
-									queryLocal(targetAlias),
-								),
-								queryLocal(column.outputLabel),
-							),
-						)),
+				...decision.payloadShape.columns.map((column) =>
+					sqlResTarget(
+						sqlColumnRef(
+							queryLocal(column.physicalName),
+							queryLocal(targetAlias),
+						),
+						queryLocal(column.outputLabel),
+					),
+				),
 			);
 		}
 		const presence = decision.payloadShape?.presence;

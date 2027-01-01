@@ -2665,21 +2665,31 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 				recursive: { direction: 'down' },
 			}));
 			const model = {
-				getTable: () => ({
-					columns: ['id', 'code', 'managerId', 'mentorId'].map((name) => ({
-						name,
-					})),
-					pseudoColumns: roles.map(
-						([name, foreignKeyColumn, targetColumn, descendantKeyword]) => ({
-							table: 'staff',
-							foreignKeyColumn,
-							targetColumn,
-							parentRole: `${name}_parent`,
-							childRole: `${name}_children`,
-							descendantKeyword,
-						}),
-					),
-				}),
+				getTable: (name: string) =>
+					name !== 'staff'
+						? undefined
+						: {
+								columns: ['id', 'code', 'managerId', 'mentorId'].map(
+									(name) => ({
+										name,
+									}),
+								),
+								pseudoColumns: roles.map(
+									([
+										name,
+										foreignKeyColumn,
+										targetColumn,
+										descendantKeyword,
+									]) => ({
+										table: 'staff',
+										foreignKeyColumn,
+										targetColumn,
+										parentRole: `${name}_parent`,
+										childRole: `${name}_children`,
+										descendantKeyword,
+									}),
+								),
+							},
 				getRelationsFrom: () => down,
 				getRelation: (qualifiedName: string) =>
 					down.find(({ name }) => `staff.${name}` === qualifiedName),

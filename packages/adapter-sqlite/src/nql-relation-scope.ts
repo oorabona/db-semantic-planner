@@ -1,3 +1,7 @@
+import {
+	assertQueryNamesFree,
+	nqlQueryNames,
+} from '@dbsp/adapter-pgsql/internal';
 import { forEachIntentNode } from '@dbsp/core/internal';
 import {
 	type CompiledNqlQuery,
@@ -11,11 +15,9 @@ import {
 	getTrustedNqlRelationFilterFields,
 	issuedValueMark,
 	NQL_PROGRAM_STATEMENTS,
-	NQL_PROGRAM_STEP,
 	type NqlProgramStatements,
-	type NqlProgramStepScope,
 } from '@dbsp/types/internal';
-import { foldSqliteIdentifier } from './names.js';
+import { sqliteDeclaredNames } from './names.js';
 
 function refusePosition(): never {
 	const error = new NotYetSupportedError(
@@ -61,11 +63,10 @@ function checkPosition(
 	});
 }
 
-function addNestedTargets(
+function checkNestedRelations(
 	includes: readonly IncludeIntent[] | undefined,
 	from: string,
 	model: ModelIR,
-	targets: Set<string>,
 ): void {
 	for (const include of includes ?? []) {
 		const relation = findDeclaredRelation(
@@ -80,18 +81,16 @@ function addNestedTargets(
 			include.strategy === 'flat'
 		)
 			refuseShape();
-		targets.add(relation.target);
-		addNestedTargets(include.include, relation.target, model, targets);
+		checkNestedRelations(include.include, relation.target, model);
 	}
 }
 
-function finalRelationTargets(
+function checkFinalRelations(
 	bundle: CompiledNqlQuery,
 	query: QueryIntent,
 	bindings: ReadonlySet<string>,
 	model: ModelIR | undefined,
-): Set<string> {
-	const targets = new Set<string>();
+): void {
 	const fromBinding = bindings.has(query.from);
 	const metadata = bundle.bindingOutputSchemas?.get(
 		query.from,
@@ -106,9 +105,8 @@ function finalRelationTargets(
 			include.strategy === 'flat'
 		)
 			refuseShape();
-		targets.add(relation.targetTable);
 		if (model)
-			addNestedTargets(include.include, relation.targetTable, model, targets);
+			checkNestedRelations(include.include, relation.targetTable, model);
 	}
 	const columns =
 		query.select?.type === 'expressions' ? query.select.columns : [];
@@ -121,19 +119,15 @@ function finalRelationTargets(
 			(proof.cardinality !== 'one' && !proof.recursive)
 		)
 			refuseShape();
-		targets.add(proof.targetTable);
-		for (const hop of proof.hops) targets.add(hop.target);
 	}
-	return targets;
 }
 
 export function checkSqliteNqlBindingRelations(
 	bundle: CompiledNqlQuery,
 	model?: ModelIR,
 ): void {
-	const scope = issuedValueMark(bundle, NQL_PROGRAM_STEP) as
-		| NqlProgramStepScope
-		| undefined;
+	if (model)
+		assertQueryNamesFree(nqlQueryNames(bundle), sqliteDeclaredNames(model));
 	const composed = issuedValueMark(bundle, NQL_PROGRAM_STATEMENTS) as
 		| NqlProgramStatements
 		| undefined;
@@ -155,25 +149,5 @@ export function checkSqliteNqlBindingRelations(
 	if (bundle.setOperation) checkPosition(bundle.setOperation, true, bindings);
 	if (!finalRead) return;
 	checkPosition(finalRead, true, bindings, finalRead);
-	const targets = finalRelationTargets(bundle, finalRead, bindings, model);
-	if (!targets.size) return;
-
-	const names = new Set(
-		[
-			...(scope?.names ?? []),
-			...(bundle.bindings?.keys() ?? []),
-			...(bundle.mutationBindings?.keys() ?? []),
-			...(bundle.runtimeBindings?.keys() ?? []),
-			...(bundle.cteQuery?.ctes.map(({ name }) => name) ?? []),
-			...(sequence?.flatMap(({ bindName }) =>
-				bindName === undefined ? [] : [bindName],
-			) ?? []),
-		].map(foldSqliteIdentifier),
-	);
-	for (const target of targets) {
-		if (names.has(foldSqliteIdentifier(target)))
-			throw new Error(
-				`SQLite relation table "${target}" cannot share the name of a binding or WITH query. Give the binding another name.`,
-			);
-	}
+	checkFinalRelations(bundle, finalRead, bindings, model);
 }

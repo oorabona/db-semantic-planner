@@ -59,9 +59,6 @@ const testSchema = schema({
 		name: { type: 'text' },
 		parent_id: { type: 'integer' },
 	},
-	chain: {
-		id: { type: 'integer', primaryKey: true },
-	},
 	departments: {
 		id: { type: 'integer', primaryKey: true },
 		name: { type: 'text' },
@@ -96,10 +93,10 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 		'WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, walk.depth + 1 AS depth FROM calls JOIN walk AS walk ON calls.callee_id = walk.id WHERE walk.depth < $2)';
 	const opaqueBody =
 		'WITH RECURSIVE walk AS (SELECT symbols.* FROM symbols WHERE symbols.id = $1 UNION ALL SELECT walk.* FROM walk WHERE walk.id = $2)';
-	const symbolsBody =
-		'WITH RECURSIVE symbols AS (SELECT calls.caller_id, 0 AS depth FROM calls WHERE calls.callee_id = $1 UNION SELECT calls.caller_id, symbols.depth + 1 AS depth FROM calls JOIN symbols AS symbols ON calls.callee_id = symbols.caller_id WHERE symbols.depth < $2)';
-	const scopedSymbolsBody =
-		'WITH RECURSIVE symbols AS (SELECT calls.caller_id, 0 AS depth FROM t1.calls WHERE calls.callee_id = $1 UNION SELECT calls.caller_id, symbols.depth + 1 AS depth FROM t1.calls JOIN symbols AS symbols ON calls.callee_id = symbols.caller_id WHERE symbols.depth < $2)';
+	const callersBody =
+		'WITH RECURSIVE callers AS (SELECT calls.caller_id, 0 AS depth FROM calls WHERE calls.callee_id = $1 UNION SELECT calls.caller_id, callers.depth + 1 AS depth FROM calls JOIN callers AS callers ON calls.callee_id = callers.caller_id WHERE callers.depth < $2)';
+	const scopedCallersBody =
+		'WITH RECURSIVE callers AS (SELECT calls.caller_id, 0 AS depth FROM t1.calls WHERE calls.callee_id = $1 UNION SELECT calls.caller_id, callers.depth + 1 AS depth FROM t1.calls JOIN callers AS callers ON calls.callee_id = callers.caller_id WHERE callers.depth < $2)';
 
 	function walk(db = orm, name = 'walk') {
 		return db.recursive(name, {
@@ -122,22 +119,21 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 		});
 	}
 
-	function symbols(db = orm) {
-		return db.recursive('symbols', {
+	function callers(db = orm) {
+		return db.recursive('callers', {
 			base: db
 				.select('calls')
 				.where(eq('calleeId', 42))
 				.columns(['callerId', literal(0).as('depth')]),
 			step: db
 				.select('calls')
-				// The CTE hides the declared table of this name, whose columns differ.
-				.join('symbols' as string, {
-					on: eq('calls.calleeId', exprRef('symbols.caller_id')),
-					as: 'symbols',
+				.join('callers', {
+					on: eq('calls.calleeId', exprRef('callers.caller_id')),
+					as: 'callers',
 				})
 				.columns([
 					'callerId',
-					op('+', exprRef('symbols.depth'), literal(1)).as('depth'),
+					op('+', exprRef('callers.depth'), literal(1)).as('depth'),
 				]),
 			maxDepth: 3,
 			unionAll: false,
@@ -289,27 +285,24 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 	});
 
 	it.each([
-		['without schema', () => symbols(), symbolsBody],
+		['without schema', () => callers(), callersBody],
 		[
 			'under withSchema',
-			() => symbols(orm.withSchema('t1')),
-			scopedSymbolsBody,
+			() => callers(orm.withSchema('t1')),
+			scopedCallersBody,
 		],
-	] as const)(
-		'AC8 keys resolve against the homonymous CTE %s',
-		(_, build, cte) => {
-			const outer =
-				'SELECT DISTINCT ON (caller_id) symbols.caller_id FROM symbols GROUP BY symbols.caller_id ORDER BY symbols.caller_id ASC';
-			expectDump(
-				build()
-					.columns(['callerId'])
-					.orderBy('callerId')
-					.distinctOn('callerId')
-					.groupBy(['callerId']),
-				`${cte} ${outer}`,
-			);
-		},
-	);
+	] as const)('AC8 keys resolve against the CTE %s', (_, build, cte) => {
+		const outer =
+			'SELECT DISTINCT ON (caller_id) callers.caller_id FROM callers GROUP BY callers.caller_id ORDER BY callers.caller_id ASC';
+		expectDump(
+			build()
+				.columns(['callerId'])
+				.orderBy('callerId')
+				.distinctOn('callerId')
+				.groupBy(['callerId']),
+			`${cte} ${outer}`,
+		);
+	});
 
 	it('AC8 the walk itself remains unqualified under withSchema', () => {
 		expectDump(
@@ -355,16 +348,16 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 			'WITH RECURSIVE "select" AS (SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, "select".depth + 1 AS depth FROM calls JOIN "select" AS "select" ON calls.callee_id = "select".id WHERE "select".depth < $2) SELECT DISTINCT ON ("select".id) "select".id FROM "select" GROUP BY "select".id ORDER BY "select".id ASC',
 		);
 		const logicalAlias = () =>
-			symbols().columns([
+			callers().columns([
 				op('%', exprRef('callerId'), literal(2)).as('callerId'),
 			]);
 		expectDump(
 			logicalAlias().orderBy('callerId').distinctOn('callerId'),
-			`${symbolsBody} SELECT DISTINCT ON (caller_id) caller_id % 2 AS "callerId" FROM symbols ORDER BY "callerId" ASC`,
+			`${callersBody} SELECT DISTINCT ON (caller_id) caller_id % 2 AS "callerId" FROM callers ORDER BY "callerId" ASC`,
 		);
 		expectDump(
-			logicalAlias().orderBy('symbols.callerId').distinctOn('symbols.callerId'),
-			`${symbolsBody} SELECT DISTINCT ON (symbols.caller_id) caller_id % 2 AS "callerId" FROM symbols ORDER BY symbols.caller_id ASC`,
+			logicalAlias().orderBy('callers.callerId').distinctOn('callers.callerId'),
+			`${callersBody} SELECT DISTINCT ON (callers.caller_id) caller_id % 2 AS "callerId" FROM callers ORDER BY callers.caller_id ASC`,
 		);
 		const dottedAlias = () =>
 			walk()
@@ -578,10 +571,10 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 
 		it('refuses a model-only column under withSchema', () => {
 			expect(() =>
-				keyBy(symbols(orm.withSchema('t1')).columns(['callerId']), 'id').dump(),
+				keyBy(callers(orm.withSchema('t1')).columns(['callerId']), 'id').dump(),
 			).toThrow(
 				expect.objectContaining({
-					message: "CTE 'symbols' does not project column 'id'.",
+					message: "CTE 'callers' does not project column 'id'.",
 				}),
 			);
 		});
@@ -870,23 +863,18 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 		).toThrow(/schema scope/);
 	});
 
-	it('keeps a physical table in the anchor and its own name in the step', () => {
-		const orm = (buildOrm() as any).withSchema('tenant_x');
-
-		const dump = orm
-			.recursive('chain', {
-				base: orm.select('chain'),
-				step: orm.select('chain'),
-			})
-			.dump();
-
-		expect(ws(dump.sql)).toEqual(
-			'WITH RECURSIVE chain AS (' +
-				'SELECT chain.* FROM tenant_x.chain' +
-				' UNION ALL ' +
-				'SELECT chain.* FROM chain' +
-				') SELECT chain.* FROM chain',
-		);
+	it('refuses the name of a table of the schema (#1013)', () => {
+		const orm = buildOrm() as any;
+		for (const db of [orm, orm.withSchema('tenant_x')])
+			for (const read of ['symbols', 'categories'])
+				expect(() =>
+					db.recursive('symbols', {
+						base: db.select(read),
+						step: db.select('symbols'),
+					}),
+				).toThrow(
+					"Invalid recursive: A query cannot be named 'symbols': it is the name of table 'symbols' of the schema. Give the query another name.",
+				);
 	});
 
 	it('T2: UNION (dedup) instead of UNION ALL', () => {
@@ -1501,8 +1489,6 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 			id: { type: 'integer', primaryKey: true },
 			name: { type: 'text' },
 		},
-		// The CTE name, declared so the step builder type-checks (as in T12).
-		chain: { id: { type: 'integer', primaryKey: true } },
 	} as const;
 	const db = schema(tables, undefined, {
 		defaultFilters: { users: eq('id', 7) },
@@ -1518,7 +1504,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 	const rc = (o: Orm = orm) =>
 		o.recursive('chain', {
 			base: o.select('categories').where(eq('parent_id', 1)),
-			step: o.select('chain'),
+			step: o.select('chain' as never),
 			maxDepth: 3,
 		});
 	const HEAD =
@@ -1856,16 +1842,16 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		expect(
 			out(
 				orm
-					.recursive('users', {
+					.recursive('people', {
 						base: orm.select('categories'),
-						step: off.select('users'),
+						step: off.select('people' as never),
 						maxDepth: 2,
 					})
-					.where(eq('id', subquery('users').max('id')))
+					.where(eq('id', subquery('people').max('id')))
 					.dump(),
 			),
 		).toEqual([
-			'WITH RECURSIVE users AS (SELECT categories.* FROM categories UNION ALL SELECT users.* FROM users WHERE users.depth < $1) SELECT users.* FROM users WHERE users.id = (SELECT max(users_1.id) FROM users AS users_1)',
+			'WITH RECURSIVE people AS (SELECT categories.* FROM categories UNION ALL SELECT people.* FROM people WHERE people.depth < $1) SELECT people.* FROM people WHERE people.id = (SELECT max(people_1.id) FROM people AS people_1)',
 			[2],
 		]);
 	});
@@ -1883,7 +1869,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 				filtered
 					.recursive('chain', {
 						base: filtered.withoutDefaultFilters().select('categories'),
-						step: filtered.select('chain'),
+						step: filtered.select('chain' as never),
 						maxDepth: 3,
 					})
 					.dump(),
@@ -1897,7 +1883,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 				orm
 					.recursive('chain', {
 						base: off.select('categories'),
-						step: orm.select('chain'),
+						step: orm.select('chain' as never),
 						maxDepth: 3,
 					})
 					.dump(),
@@ -1912,7 +1898,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.recursive('chain', {
 						base: orm.select('categories').where(eq('parent_id', 1)),
 						step: off
-							.select('chain')
+							.select('chain' as never)
 							.where(eq('id', subquery('users').max('id'))),
 						maxDepth: 3,
 					})
@@ -1929,7 +1915,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.recursive('chain', {
 						base: orm.select('categories').where(eq('parent_id', 1)),
 						step: orm
-							.select('chain')
+							.select('chain' as never)
 							.where(eq('id', subquery('users').max('id'))),
 						maxDepth: 3,
 					})

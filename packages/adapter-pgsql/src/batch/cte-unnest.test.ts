@@ -15,13 +15,11 @@ import {
 	cast,
 	createOrm,
 	eq,
-	exists,
 	existsSubquery,
 	exprRef,
 	fn,
 	gt,
 	InvalidOperationError,
-	inSubquery,
 	isNull,
 	literal,
 	NotYetSupportedError,
@@ -1089,136 +1087,6 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			},
 		],
 		[
-			'AC11 shadow-relations kept (C1)',
-			() =>
-				o
-					.withCte('posts')
-					.fromUnnest(
-						{ id: [1], authorId: [1] },
-						{ id: 'int4', authorId: 'int4' },
-					)
-					.query(
-						o
-							.select('users')
-							.columns([
-								subquery('posts').where(exists('author')).count().asExpr('n'),
-							]),
-					),
-			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t."authorId" AS "authorId" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "authorId") AS t) SELECT (SELECT count(*) FROM posts WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."authorId" = users_exists_0.id)) AS n FROM users',
-				params: [[1], [1]],
-			},
-		],
-		[
-			'AC11 shadow-relations refused (C2)',
-			() =>
-				o
-					.withCte('posts')
-					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.query(
-						o
-							.select('users')
-							.columns([
-								subquery('posts').where(exists('author')).count().asExpr('n'),
-							]),
-					),
-			{
-				error: "CTE 'posts' does not project column 'authorId'.",
-			},
-		],
-		[
-			'AC7 policy-shadow (C3)',
-			() =>
-				of
-					.withCte('posts')
-					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
-					.query(
-						of
-							.select('users')
-							.columns([
-								of.select('posts').columns(['id']).limit(1).asExpr('v'),
-							]),
-					),
-			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT (SELECT posts.id FROM posts LIMIT 1) AS v FROM users',
-				params: [[1], [5]],
-			},
-		],
-		[
-			'AC7 policy-shadow (C4)',
-			() =>
-				of
-					.withCte('posts')
-					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.query(
-						of
-							.select('users')
-							.columns([
-								of.select('posts').columns(['id']).limit(1).asExpr('v'),
-							]),
-					),
-			{
-				sql: 'WITH posts AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT (SELECT posts.id FROM posts LIMIT 1) AS v FROM users',
-				params: [[1]],
-			},
-		],
-		[
-			'AC7 descendant-shadow existsSubquery (D2)',
-			() =>
-				of
-					.withCte('posts')
-					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
-					.query(
-						of.select('users').columns([
-							of
-								.select('posts')
-								.where(
-									existsSubquery(
-										new SubqueryExpression({ type: 'select', from: 'posts' }),
-									),
-								)
-								.count('*', 'n')
-								.asExpr('n'),
-						]),
-					),
-			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT (SELECT count(*) AS n FROM posts WHERE EXISTS (SELECT 1 FROM posts AS posts_sq)) AS n FROM users',
-				params: [[1], [5]],
-			},
-		],
-		[
-			'AC7 descendant-shadow inSubquery (D3)',
-			() =>
-				of
-					.withCte('posts')
-					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
-					.query(
-						of.select('users').columns([
-							of
-								.select('posts')
-								.where(inSubquery('id', subquery('posts').select('id')))
-								.count('*', 'n')
-								.asExpr('n'),
-						]),
-					),
-			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT (SELECT count(*) AS n FROM posts WHERE posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0)) AS n FROM users',
-				params: [[1], [5]],
-			},
-		],
-		[
-			'AC7 descendant-shadow root (D4)',
-			() =>
-				of
-					.withCte('posts')
-					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
-					.query(of.select('users').where(existsSubquery(of.select('posts')))),
-			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq)',
-				params: [[1], [5]],
-			},
-		],
-		[
 			'AC5 one (A5)',
 			() =>
 				recent([1, 2]).query(o.select('posts').columns(['id', star('recent')])),
@@ -1511,19 +1379,6 @@ describe('a query body CTE (#1190)', () => {
 		).toEqual({
 			sql: 'WITH a AS (SELECT posts.id FROM tenant_1.posts WHERE posts.score = $1) SELECT a.* FROM a',
 			params: [0],
-		});
-	});
-
-	it("reads a later CTE's name in an earlier body as the table", () => {
-		const built = orm2
-			.withCte('a')
-			.as(orm2.select('users').columns(['id']))
-			.withCte('users')
-			.fromUnnest({ id: [9] }, { id: 'int4' })
-			.query((db) => db.select('users'));
-		expect(dumped(built)).toEqual({
-			sql: 'WITH a AS (SELECT users.id FROM users WHERE users.score = $1), users AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS t) SELECT users.* FROM users',
-			params: [1, [9]],
 		});
 	});
 
@@ -1833,27 +1688,30 @@ describe('a query body CTE (#1190)', () => {
 		}
 	});
 
-	it('refuses a query body CTE named like a declared table', () => {
-		expect(thrown(() => orm.withCte('posts').as(orm.select('users')))).toEqual(
-			refusal(
-				'withCte',
-				"CTE 'posts' has the name of a declared table; name a query body CTE differently",
-			),
+	it('refuses a CTE named like a table of the schema, at the call', () => {
+		const taken = refusal(
+			'withCte',
+			"A query cannot be named 'posts': it is the name of table 'posts' of the schema. Give the query another name.",
 		);
+		for (const o of [orm, orm.withSchema('tenant_1')]) {
+			expect(thrown(() => o.withCte('posts'))).toEqual(taken);
+			const later = o.withCte('ids').fromUnnest({ id: [1] }, { id: 'int4' });
+			expect(thrown(() => later.withCte('posts'))).toEqual(taken);
+		}
 		expect(
 			dumped(
 				orm
-					.withCte('posts')
+					.withCte('picked')
 					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.query((db) => db.select('posts')),
+					.query((db) => db.select('picked')),
 			),
 		).toEqual({
-			sql: 'WITH posts AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts',
+			sql: 'WITH picked AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT picked.* FROM picked',
 			params: [[1]],
 		});
 	});
 
-	it('refuses a root read of a table whose emitted name a query body CTE takes', () => {
+	it('refuses a query body CTE that has the emitted name of a table', () => {
 		const items = schema({
 			users: { id: { type: 'integer', primaryKey: true } },
 			postItems: {
@@ -1869,12 +1727,12 @@ describe('a query body CTE (#1190)', () => {
 			}),
 		});
 		const capture = new Error(
-			"Declared table 'postItems' emits as 'post_items', which is shadowed by bind or CTE 'post_items' in scope.",
+			"A query cannot be named 'post_items': it is the name of table 'postItems' in the database. Give the query another name.",
 		);
-		const named = (o: typeof snake) =>
-			o.withCte('post_items').as(o.select('users').columns(['id']));
-		const joined = (o: typeof snake) =>
-			named(o).query((db) =>
+		const named = (o: typeof snake, name: string) =>
+			o.withCte(name).as(o.select('users').columns(['id']));
+		const joined = (o: typeof snake, name: string) =>
+			named(o, name).query((db) =>
 				db.select('users').join('postItems', {
 					as: 'p',
 					on: eq('users.id', exprRef('p.userId')),
@@ -1882,13 +1740,14 @@ describe('a query body CTE (#1190)', () => {
 			);
 		for (const o of [snake, snake.withSchema('probe')])
 			expect(() =>
-				named(o)
+				named(o, 'post_items')
 					.query((db) => db.select('postItems'))
 					.dump(),
 			).toThrow(capture);
-		expect(() => joined(snake).dump()).toThrow(capture);
-		expect(joined(snake.withSchema('probe')).dump().sql).toBe(
-			'WITH post_items AS (SELECT users.id FROM probe.users) SELECT users.* FROM probe.users JOIN probe.post_items AS p ON users.id = p.user_id',
+		for (const o of [snake, snake.withSchema('probe')])
+			expect(() => joined(o, 'post_items').dump()).toThrow(capture);
+		expect(joined(snake.withSchema('probe'), 'picked').dump().sql).toBe(
+			'WITH picked AS (SELECT users.id FROM probe.users) SELECT users.* FROM probe.users JOIN probe.post_items AS p ON users.id = p.user_id',
 		);
 	});
 
@@ -2098,19 +1957,6 @@ describe('a query body CTE (#1190)', () => {
 		).toEqual({
 			sql: 'WITH w AS (SELECT posts.id FROM posts WHERE posts.score = $1 FOR UPDATE) SELECT w.* FROM w',
 			params: [0],
-		});
-		expect(
-			dumped(
-				orm2
-					.withCte('a')
-					.as(orm2.select('users').columns(['id']).forUpdate())
-					.withCte('users')
-					.fromUnnest({ id: [9] }, { id: 'int4' })
-					.query((db) => db.select('a')),
-			),
-		).toEqual({
-			sql: 'WITH a AS (SELECT users.id FROM users WHERE users.score = $1 FOR UPDATE), users AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS t) SELECT a.* FROM a',
-			params: [1, [9]],
 		});
 	});
 });
@@ -2722,17 +2568,6 @@ describe('a chain ending with an insert (#1212)', () => {
 				'a lock on a CTE read does not lock its source rows; put the lock in the body that reads the table',
 			),
 		);
-		expect(
-			orm
-				.withCte('a')
-				.as(orm.select('posts').columns(['id']).forUpdate())
-				.withCte('posts')
-				.fromUnnest({ id: [9] }, { id: 'int4' })
-				.query((db) => db.insert('archive').from('a', { columns: ['id'] }))
-				.dump().sql,
-		).toBe(
-			'INSERT INTO archive (id) WITH a AS (SELECT posts.id FROM posts FOR UPDATE), posts AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT a.id FROM a',
-		);
 	});
 
 	it('keeps the chain out of the conflict clause', () => {
@@ -2752,29 +2587,6 @@ describe('a chain ending with an insert (#1212)', () => {
 				)
 				.dump(),
 		).toThrow("Declared table 'recent' is absent from the physical model.");
-		expect(
-			orm
-				.withCte('posts')
-				.fromUnnest(
-					{ id: [1], score: [2], title: ['a'] },
-					{ id: 'int4', score: 'int4', title: 'text' },
-				)
-				.query((db) =>
-					db
-						.upsert('archive')
-						.from('posts', { columns: C })
-						.onConflict(['id'])
-						.doUpdate(
-							{ score: 9 },
-							existsSubquery(
-								new SubqueryExpression({ type: 'select', from: 'posts' }),
-							),
-						),
-				)
-				.dump().sql,
-		).toBe(
-			'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS t) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq)',
-		);
 	});
 });
 

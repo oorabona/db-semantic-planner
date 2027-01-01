@@ -216,6 +216,28 @@ describe('nql-executor', () => {
 		});
 	});
 
+	it('refuses a label that is the name of a table in the database (#2012)', async () => {
+		const { model } = schema({
+			staffMembers: { id: { type: 'integer', primaryKey: true } },
+			other: { id: { type: 'integer', primaryKey: true } },
+		});
+		const options = { dbCasing: 'snake_case' } as const;
+		for (const text of [
+			'other | select id | bind X',
+			'other | select id | union (other | select id | bind X)',
+			'update other set id = 2 where id = 1 | select id | bind X',
+		]) {
+			await expect(
+				compileNqlToSql(text.replace('X', 'staff_members'), model, options),
+			).rejects.toThrow(
+				"A query cannot be named 'staff_members': it is the name of table 'staffMembers' in the database. Give the query another name.",
+			);
+			await expect(
+				compileNqlToSql(text.replace('X', 'picked'), model, options),
+			).resolves.toBeDefined();
+		}
+	});
+
 	describe('getNqlIntent', () => {
 		const model = testModel;
 

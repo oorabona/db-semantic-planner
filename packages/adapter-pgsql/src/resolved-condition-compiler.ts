@@ -43,10 +43,7 @@ import {
 	stringNode,
 	typeCast,
 } from './ast-helpers.js';
-import {
-	assertDeclaredTableNameable,
-	sourceBindingFor,
-} from './binding-registry.js';
+import { sourceBindingFor } from './binding-registry.js';
 import {
 	commonKnownArrayType,
 	guardArrayFamilyExpression,
@@ -941,21 +938,12 @@ function from(range: ResolvedRange, ctx: CompilerContext): Node {
 			kind: 'table',
 			table: range.table,
 		});
-	if (local === undefined)
-		assertDeclaredTableNameable(
-			range.table,
-			name,
-			ctx.scope,
-			ctx.bindingNames,
-			ctx.schema !== undefined,
-		);
 	return sqlRangeVar(
 		name,
 		queryLocal(range.alias),
 		local !== undefined || ctx.schema === undefined
 			? undefined
 			: queryLocal(ctx.schema),
-		local === undefined && range.source === 'declared',
 	);
 }
 function projection(

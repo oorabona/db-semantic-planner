@@ -3,6 +3,7 @@ import {
 	MYSQL_CAPABILITIES,
 	POSTGRESQL_CAPABILITIES,
 } from './dialects/index.js';
+import { exists } from './dx/filters.js';
 import { ref, schema } from './dx/schema.js';
 import type { QueryIntent } from './index.js';
 import type { RecursiveIntent } from './intent-ast.js';
@@ -1257,6 +1258,49 @@ describe('Semantic Planner', () => {
 		});
 
 		describe('planRecursive', () => {
+			it.each(['categories', 'posts'])(
+				'refuses the name of table %s (#1013)',
+				(cteName) => {
+					const { model } = schema({
+						categories: {
+							id: { type: 'integer', primaryKey: true },
+							parentId: 'integer',
+						},
+						posts: {
+							id: { type: 'integer', primaryKey: true },
+							categoryId: ref('categories', {
+								as: 'category',
+								inverse: 'posts',
+							}),
+						},
+					});
+					expect(() =>
+						planRecursive(
+							{
+								type: 'recursive',
+								cteName,
+								start: {
+									from: 'categories',
+									nodeIdExpr: { kind: 'column', name: 'id' },
+									where: exists('posts'),
+								},
+								traversal: {
+									kind: 'adjacency',
+									nodeTable: 'categories',
+									nodeId: 'id',
+									parentId: 'parentId',
+									direction: 'descendants',
+								},
+								maxDepth: 2,
+							},
+							model,
+						),
+					).toThrow(
+						`Invalid recursive: A query cannot be named '${cteName}': it is the name of table '${cteName}' of the schema. Give the query another name.`,
+					);
+				},
+			);
+
 			it('should create recursive-cte decision for adjacency traversal', () => {
 				const intent: RecursiveIntent = {
 					type: 'recursive',

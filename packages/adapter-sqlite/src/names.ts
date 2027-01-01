@@ -56,6 +56,8 @@ export function sqliteDeclaredNames(model: ModelIR): DeclaredNameResolver {
 	);
 	const resolver: DeclaredNameResolver = {
 		table: (name) => (model.tables.has(name) ? name : undefined),
+		logicalTable: (physicalName) =>
+			model.tables.has(physicalName) ? physicalName : undefined,
 		column: (table, name) =>
 			columns.get(table)?.get(foldSqliteIdentifier(name)) === name
 				? name

@@ -785,22 +785,16 @@ f | where renamed = ${value} | select id`.all(),
 		}
 	});
 
-	it('compares an extraction that a flat projection relays', async () => {
+	it('compares an SQL array that a flat projection relays', async () => {
 		const scoped = await orm;
-		const value: unknown[] = [1, 2];
-		expect(
-			await scoped.nql`docs | select id, json_extract(body, 'a') as body | bind docs
-notes | select id, doc.body as document | flat | bind enriched
-enriched | where document = ${value} | select id`.all(),
-		).toEqual([{ id: 2 }]);
 		// The relayed column stays an SQL array: its NULL cells are checked.
 		const cells: unknown[] = [1, null];
-		const relayed = scoped.nql`docs | select id, cells | bind docs
-notes | select id, doc.cells as document | flat | bind enriched
+		const relayed =
+			scoped.nql`notes | select id, doc.cells as document | flat | bind enriched
 enriched | where document = ${cells} | select id`.dump();
 		expect(relayed.params).toEqual([[1, null]]);
 		expect(relayed.sql).toBe(
-			`WITH docs AS (SELECT docs.id, docs.cells FROM ${SCHEMA}.docs), enriched AS (SELECT notes.id, doc.cells AS document FROM ${SCHEMA}.notes JOIN docs AS doc ON notes.doc_id = doc.id) SELECT enriched.id FROM enriched WHERE enriched.document = CASE WHEN CASE WHEN NOT ((CAST($1 AS jsonb[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS jsonb[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END`,
+			`WITH enriched AS (SELECT notes.id, doc.cells AS document FROM ${SCHEMA}.notes JOIN ${SCHEMA}.docs AS doc ON notes.doc_id = doc.id) SELECT enriched.id FROM enriched WHERE enriched.document = CASE WHEN CASE WHEN NOT ((CAST($1 AS jsonb[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS jsonb[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END`,
 		);
 	});
 
