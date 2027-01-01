@@ -1,5 +1,14 @@
 # Changelog
 
+## [6.1.1](https://github.com/oorabona/db-semantic-planner/compare/nql-v6.1.0...nql-v6.1.1) (2027-01-01)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 11.2.1
+
 ## [6.1.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v6.0.2...nql-v6.1.0) (2026-12-31)
 
 
