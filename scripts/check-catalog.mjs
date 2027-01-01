@@ -47,9 +47,13 @@ const WORKSPACE_FORMS = new Set(['workspace:*', 'workspace:^']);
  * A future legitimate comparator or prerelease is a deliberate guard edit:
  * widening to general npm ranges would need semver parsing and would change the
  * published-range policy, not merely recognise another spelling.
+ *
+ * `X.Y.Z-r.N` is the name of every stable `@duckdb/node-api` release: release N
+ * of the client for DuckDB X.Y.Z. It is accepted as an exact version only, since
+ * a range over it would follow npm's rules for prereleases.
  */
 function isAllowedCatalogSpecifier(specifier) {
-	return /^(?:[~^]?\d+\.\d+\.\d+)$/.test(specifier);
+	return /^(?:[~^]?\d+\.\d+\.\d+|\d+\.\d+\.\d+-r\.\d+)$/.test(specifier);
 }
 
 /** Which form a name must use is decided by what the name IS, not by the caller. */

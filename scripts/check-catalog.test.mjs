@@ -201,7 +201,7 @@ test('refuses a git shorthand in a catalog specifier', () => {
 });
 
 test('accepts every catalog specifier admitted by the closed release policy', () => {
-	for (const specifier of ['1.2.3', '~1.2.3', '^1.2.3']) {
+	for (const specifier of ['1.2.3', '~1.2.3', '^1.2.3', '1.2.3-r.1']) {
 		const fixture = baseline();
 		fixture.workspace.catalog.pg = specifier;
 		fixture.catalogs.default.pg.specifier = specifier;
@@ -211,7 +211,7 @@ test('accepts every catalog specifier admitted by the closed release policy', ()
 });
 
 test('refuses catalog specifiers outside the closed release policy', () => {
-	for (const specifier of ['*', '1beta', 'latest', '1.2.3 || 2.0.0', 'npm:pg@1.2.3', '>=8.0.0 <9.0.0']) {
+	for (const specifier of ['*', '1beta', '1.2.3-beta.1', '^1.2.3-r.1', '~1.2.3-r.1', 'latest', '1.2.3 || 2.0.0', 'npm:pg@1.2.3', '>=8.0.0 <9.0.0']) {
 		const fixture = baseline();
 		fixture.workspace.catalog.pg = specifier;
 		refuses(fixture, /disallowed specifier/);

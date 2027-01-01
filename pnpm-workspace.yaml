@@ -62,6 +62,10 @@ catalog:
   '@commitlint/cli': ^21.2.0
   '@commitlint/config-conventional': ^21.2.0
   '@conventional-commits/parser': 0.4.1
+  # The DuckDB engine, for the test of the SQL that is common to several
+  # databases. Exact: its releases are named like pre-releases (`-r.1`), and the
+  # test lists what this version refuses.
+  '@duckdb/node-api': 2.0.1-r.1
   '@inkjs/ui': ^2.0.0
   '@lezer/highlight': ^1.2.3
   '@modelcontextprotocol/sdk': ^1.32.0
