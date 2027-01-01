@@ -3647,7 +3647,7 @@ void dbSchema.tables.parents.child;
 						dbCasing: 'snake_case',
 					}),
 				).join('\n');
-				expect(ddl).toContain('"code" INTEGER UNIQUE');
+				expect(ddl).toContain('"code" INT4 UNIQUE');
 				expect(ddl).toContain(
 					'CONSTRAINT "fk_employees_department_id" FOREIGN KEY',
 				);
