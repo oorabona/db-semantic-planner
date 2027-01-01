@@ -451,8 +451,11 @@ export function captureParameter(
 	if (
 		!(nativeArrays && Array.isArray(value)) &&
 		hasCustomPostgresSerializer(value)
-	)
+	) {
+		// The caller holds this value, even an array that an earlier snapshot created.
+		capturedArrays.delete(value);
 		return value;
+	}
 	if (consumeGuardObservations && Array.isArray(value)) {
 		const observations = guardedArrays.get(value);
 		if (observations?.length) {
