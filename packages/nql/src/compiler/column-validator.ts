@@ -6,7 +6,6 @@
 import type {
 	ColumnJsReadType,
 	NqlBindingColumnTypeInfo,
-	NqlBindingRelationFilterMetadata,
 	NqlBindingVirtualRelation,
 } from '@dbsp/types';
 import { toColumnList } from '@dbsp/types';
@@ -21,6 +20,7 @@ import {
 import { NqlErrorCodes, NqlSemanticException } from '../errors/index.js';
 import { DEFAULT_RELATION_TARGET_COLUMN } from './binding-relation-utils.js';
 import type {
+	BindingRelationFilters,
 	ColumnValidatorPseudoColumn,
 	ColumnValidatorRelation,
 	ColumnValidatorSchema,
@@ -34,10 +34,8 @@ export class ColumnValidator {
 	private knownCteTables: Set<string> = new Set();
 	private virtualBindingTables: Map<string, readonly string[]> = new Map();
 	private openVirtualBindingTables = new Set<string>();
-	private virtualBindingRelationFilters: Map<
-		string,
-		NqlBindingRelationFilterMetadata
-	> = new Map();
+	private virtualBindingRelationFilters: Map<string, BindingRelationFilters> =
+		new Map();
 
 	constructor(private readonly schema: ColumnValidatorSchema) {}
 
@@ -75,7 +73,7 @@ export class ColumnValidator {
 	addVirtualBindingTable(
 		name: string,
 		columns: readonly string[],
-		relationFilters?: NqlBindingRelationFilterMetadata,
+		relationFilters?: BindingRelationFilters,
 	): void {
 		this.virtualBindingTables.set(name, columns);
 		if (relationFilters) {
@@ -86,7 +84,7 @@ export class ColumnValidator {
 	addOpenVirtualBindingTable(
 		name: string,
 		columns: readonly string[],
-		relationFilters?: NqlBindingRelationFilterMetadata,
+		relationFilters?: BindingRelationFilters,
 	): void {
 		this.addVirtualBindingTable(name, columns, relationFilters);
 		this.openVirtualBindingTables.add(name);
@@ -492,7 +490,7 @@ export class ColumnValidator {
 		bindingName: string,
 		relationName: string,
 		sourceTable: string,
-		metadata: NqlBindingRelationFilterMetadata,
+		metadata: BindingRelationFilters,
 	): string | undefined {
 		const hierarchies = this.getRelationsFrom(sourceTable).filter(
 			(relation) =>
@@ -504,6 +502,13 @@ export class ColumnValidator {
 			(relation) => relation.name === relationName,
 		);
 		const lowerRelationName = relationName.toLowerCase();
+		const roles = named
+			? undefined
+			: metadata.sharedWords?.get(lowerRelationName);
+		if (roles) {
+			const names = roles.map((role) => `'${role}'`).join(', ');
+			return `'${relationName}' may mean several roles of table '${sourceTable}'. Read a column of one of them by its name: ${names}`;
+		}
 		const pseudoColumns = this.getPseudoColumns(sourceTable);
 		const namedFkColumns = toColumnList(named?.foreignKey);
 		const matching = pseudoColumns.filter((candidate) => {

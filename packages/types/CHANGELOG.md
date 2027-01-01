@@ -1,5 +1,12 @@
 # Changelog
 
+## [11.2.1](https://github.com/oorabona/db-semantic-planner/compare/types-v11.2.0...types-v11.2.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **core,adapter-pgsql:** Reach the table the ORM reads from the table helpers ([#2355](https://github.com/oorabona/db-semantic-planner/issues/2355)) ([56b9c4d](https://github.com/oorabona/db-semantic-planner/commit/56b9c4d8de07534663cb26abbc705d36c2156561)), closes [#2347](https://github.com/oorabona/db-semantic-planner/issues/2347)
+
 ## [11.2.0](https://github.com/oorabona/db-semantic-planner/compare/types-v11.1.1...types-v11.2.0) (2026-12-31)
 
 

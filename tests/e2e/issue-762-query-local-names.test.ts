@@ -228,6 +228,253 @@ describe('Issue #762 — query-local names', () => {
 		expect(await orm.select('camelWidgets').all()).toEqual([]);
 	});
 
+	describe('transfers a table with declared names', () => {
+		/** An adapter that has its schema and its casing, and no model. */
+		const adapterWithoutModel = (
+			pool: Awaited<ReturnType<typeof getTestPool>>,
+		) => createPgAdapter(pool, { schemaName: SCHEMA, dbCasing: 'snake_case' });
+
+		async function fileOf(csv: AsyncIterable<Uint8Array>) {
+			const chunks: Uint8Array[] = [];
+			for await (const chunk of csv) chunks.push(Uint8Array.from(chunk));
+			return Buffer.concat(chunks);
+		}
+
+		it('exports and imports the table of the adapter schema under its declared column names', async () => {
+			const pool = await resetCamelWidgets('first', 'second');
+			const { camelWidgets } = createOrm({
+				schema: issue762Schema,
+				adapter: adapterWithoutModel(pool),
+			}).tables;
+			const file = await fileOf(camelWidgets.exportCsv());
+			// The contract lets an export put any cell between quotes.
+			const [header, ...records] = file
+				.toString('utf8')
+				.replaceAll('"', '')
+				.split('\n');
+			expect(header).toBe('id,displayName,coverLabel');
+			expect(records.sort()).toEqual(['', '1,first,', '2,second,']);
+
+			await resetCamelWidgets();
+			expect(await camelWidgets.importCsv([file])).toBe(2);
+			expect(
+				(
+					await pool.query(
+						`SELECT * FROM "${SCHEMA}".camel_widgets ORDER BY id`,
+					)
+				).rows,
+			).toEqual([
+				{ id: 1, display_name: 'first', cover_label: null },
+				{ id: 2, display_name: 'second', cover_label: null },
+			]);
+		});
+
+		it('writes a declared name of 70 characters whole in the header, and reads it back', async () => {
+			const long =
+				'measuredTemperatureOfTheOutsideAirAtTheNorthernWeatherStationInCelsius';
+			expect(long).toHaveLength(70);
+			const pool = await getTestPool();
+			// PostgreSQL cuts this name to 63 characters.
+			await pool.query(`
+				CREATE TABLE "${SCHEMA}".weather_reports (
+					id integer,
+					measured_temperature_of_the_outside_air_at_the_northern_weather_station_in_celsius text
+				);
+				INSERT INTO "${SCHEMA}".weather_reports VALUES (1, 'cold')
+			`);
+			try {
+				const { weatherReports } = createOrm({
+					schema: schema({
+						weatherReports: {
+							id: 'integer',
+							measuredTemperatureOfTheOutsideAirAtTheNorthernWeatherStationInCelsius:
+								'text',
+						},
+					}),
+					adapter: adapterWithoutModel(pool),
+				}).tables;
+				const file = await fileOf(weatherReports.exportCsv());
+				expect(file.toString('utf8').replaceAll('"', '')).toBe(
+					`id,${long}\n1,cold\n`,
+				);
+
+				await pool.query(`TRUNCATE "${SCHEMA}".weather_reports`);
+				expect(await weatherReports.importCsv([file])).toBe(1);
+				expect(
+					(
+						await pool.query(
+							`SELECT t.*::text AS row FROM "${SCHEMA}".weather_reports t`,
+						)
+					).rows,
+				).toEqual([{ row: '(1,cold)' }]);
+			} finally {
+				await pool.query(`DROP TABLE "${SCHEMA}".weather_reports`);
+			}
+		});
+	});
+
+	describe('table helpers of an adapter created without a model (#2347)', () => {
+		const NOTES_SCHEMA = 'issue_2347_helper_names';
+		const notesSchema = schema(
+			{ userNotes: { id: 'integer', createdAt: 'date' } },
+			{
+				userNotes: {
+					indexes: [{ name: 'userNotesCreatedAtIdx', columns: ['createdAt'] }],
+				},
+			},
+		);
+
+		/** `user_notes`, the table the ORM reads, beside one named as declared. */
+		async function notesFixture() {
+			await dropSchema(NOTES_SCHEMA);
+			await createSchema(NOTES_SCHEMA);
+			const pool = await getTestPool();
+			for (const statement of [
+				'CREATE TABLE s.user_notes (id integer NOT NULL, created_at date)',
+				'CREATE TABLE s."userNotes" (id integer NOT NULL, "createdAt" date)',
+				"INSERT INTO s.user_notes SELECT n, '2027-01-01' FROM generate_series(1, 1000) n",
+				`INSERT INTO s."userNotes" VALUES (7, '2027-01-02')`,
+			])
+				await pool.query(statement.replaceAll('s.', `"${NOTES_SCHEMA}".`));
+			const counts = async () =>
+				(
+					await pool.query(
+						`SELECT (SELECT count(*)::int FROM "${NOTES_SCHEMA}".user_notes) AS read,
+							(SELECT count(*)::int FROM "${NOTES_SCHEMA}"."userNotes") AS other`,
+					)
+				).rows[0];
+			const indexes = async () =>
+				(
+					await pool.query<{ index: string }>(
+						`SELECT tablename || '.' || indexname AS index FROM pg_indexes
+						WHERE schemaname = $1 ORDER BY indexname COLLATE "C"`,
+						[NOTES_SCHEMA],
+					)
+				).rows.map((row) => row.index);
+			const orm = createOrm({
+				schema: notesSchema,
+				adapter: createPgAdapter(pool, {
+					schemaName: NOTES_SCHEMA,
+					dbCasing: 'snake_case',
+				}),
+			});
+			return { pool, orm, counts, indexes };
+		}
+
+		afterAll(() => dropSchema(NOTES_SCHEMA));
+
+		it('truncate() empties only the table that the ORM reads', async () => {
+			const { orm, counts } = await notesFixture();
+			expect(await counts()).toEqual({ read: 1000, other: 1 });
+			await orm.tables.userNotes.truncate();
+			expect(await orm.select('userNotes').all()).toEqual([]);
+			expect(await counts()).toEqual({ read: 0, other: 1 });
+		});
+
+		it('truncate() keeps that table through withSchema()', async () => {
+			const { pool, counts } = await notesFixture();
+			const orm = createOrm({
+				schema: notesSchema,
+				adapter: createPgAdapter(pool, { dbCasing: 'snake_case' }),
+			}).withSchema(NOTES_SCHEMA);
+			await orm.tables.userNotes.truncate();
+			expect(await counts()).toEqual({ read: 0, other: 1 });
+		});
+
+		it('truncate() keeps that table in a transaction', async () => {
+			const { orm, counts } = await notesFixture();
+			await orm.transaction((tx) => tx.tables.userNotes.truncate());
+			expect(await counts()).toEqual({ read: 0, other: 1 });
+		});
+
+		it('storageSize(), vacuum() and alterColumn() reach that table', async () => {
+			const { pool, orm } = await notesFixture();
+			const notes = orm.tables.userNotes;
+			const { rows } = await pool.query<{ size: number }>(
+				`SELECT pg_total_relation_size('"${NOTES_SCHEMA}".user_notes')::int AS size`,
+			);
+			expect(rows[0]!.size).toBeGreaterThan(8192);
+			expect(await notes.storageSize()).toBe(rows[0]!.size);
+
+			await notes.alterColumn('createdAt', { setNotNull: true });
+			const nullable = await pool.query(
+				`SELECT column_name, is_nullable FROM information_schema.columns
+				WHERE table_schema = $1 AND lower(replace(column_name, '_', '')) = 'createdat'
+				ORDER BY column_name COLLATE "C"`,
+				[NOTES_SCHEMA],
+			);
+			expect(nullable.rows).toEqual([
+				{ column_name: 'createdAt', is_nullable: 'YES' },
+				{ column_name: 'created_at', is_nullable: 'NO' },
+			]);
+
+			// VACUUM FULL gives the table it rewrites a new file.
+			const files = async () =>
+				(
+					await pool.query(
+						`SELECT pg_relation_filenode('"${NOTES_SCHEMA}".user_notes') AS read,
+							pg_relation_filenode('"${NOTES_SCHEMA}"."userNotes"') AS other`,
+					)
+				).rows[0];
+			const before = await files();
+			await notes.vacuum({ full: true });
+			const after = await files();
+			expect(after.read).not.toBe(before.read);
+			expect(after.other).toBe(before.other);
+		});
+
+		it('the index helpers reach that table and its declared index', async () => {
+			const { pool, orm, indexes } = await notesFixture();
+			const { indexes: helpers } = orm.tables.userNotes;
+			await pool.query(
+				`CREATE INDEX unrelated ON "${NOTES_SCHEMA}"."userNotes" (id)`,
+			);
+			const create = () =>
+				helpers.create({
+					name: 'userNotesCreatedAtIdx',
+					columns: ['createdAt'],
+				});
+
+			await create();
+			const created = [
+				'userNotes.unrelated',
+				'user_notes.user_notes_created_at_idx',
+			];
+			expect((await indexes()).sort()).toEqual(created);
+			const listed = await helpers.list();
+			expect(listed.map((index) => index.definition)).toEqual([
+				`CREATE INDEX user_notes_created_at_idx ON ${NOTES_SCHEMA}.user_notes USING btree (created_at)`,
+			]);
+			expect(await helpers.exists('userNotesCreatedAtIdx')).toBe(true);
+			expect(await helpers.exists('unrelated')).toBe(false);
+
+			await helpers.drop('userNotesCreatedAtIdx');
+			expect(await indexes()).toEqual(['userNotes.unrelated']);
+
+			await create();
+			const [entry] = await helpers.list();
+			await helpers.drop(entry!);
+			expect(await indexes()).toEqual(['userNotes.unrelated']);
+
+			await create();
+			await orm.ddl.dropIndex('userNotesCreatedAtIdx');
+			expect(await indexes()).toEqual(['userNotes.unrelated']);
+		});
+
+		it('keeps taking the database name of a column that the schema does not declare', async () => {
+			const { pool, orm } = await notesFixture();
+			await pool.query(
+				`ALTER TABLE "${NOTES_SCHEMA}".user_notes ADD COLUMN archived_at date, ADD COLUMN "archivedAt" date`,
+			);
+			const { indexes: helpers } = orm.tables.userNotes;
+			await helpers.create({ name: 'ArchivedIdx', columns: ['archivedAt'] });
+			expect(await helpers.exists('ArchivedIdx')).toBe(true);
+			expect((await helpers.list()).map((index) => index.definition)).toEqual([
+				`CREATE INDEX "ArchivedIdx" ON ${NOTES_SCHEMA}.user_notes USING btree ("archivedAt")`,
+			]);
+		});
+	});
+
 	describe('the index that a removal addresses (#1704)', () => {
 		const INDEX_SCHEMA = 'issue_1704_index_removal';
 		const indexSchema = schema(

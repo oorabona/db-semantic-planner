@@ -2346,6 +2346,8 @@ const RESERVED_RELATION_NAMES = new Set([
 	'truncate',
 	'vacuum',
 	'storageSize',
+	'exportCsv',
+	'importCsv',
 	'alterColumn',
 	'indexes',
 	...Object.getOwnPropertyNames(Object.prototype),

@@ -9,7 +9,7 @@ export default defineConfig({
 	dts: true,
 	sourcemap: true,
 	clean: true,
-	target: 'node22',
+	target: 'node24',
 	external: [
 		'fs',
 		'path',
@@ -21,5 +21,6 @@ export default defineConfig({
 		'pg',
 		'pg-pool',
 		'pg-cursor',
+		'pg-copy-streams',
 	],
 });

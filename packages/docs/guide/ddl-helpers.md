@@ -4,7 +4,7 @@ title: DDL Helpers
 
 # How to Use DDL Helpers
 
-The DDL helpers give you a type-safe API for table maintenance and index management operations directly from your ORM instance, without writing complete DDL statements; `where`, index `expression`, `using`, and an `alterColumn` `setDefault` given as `{ sql }` or as a string ending in `()` are the raw SQL fragments they accept (see Gotchas). Use this guide when you need to truncate tables, create or drop indexes, alter columns, or check table storage size — especially in multi-tenant setups where schema scoping matters.
+The DDL helpers give you a type-safe API for table maintenance and index management operations directly from your ORM instance, without writing complete DDL statements; `where`, index `expression`, `using`, and an `alterColumn` `setDefault` given as `{ sql }` or as a string ending in `()` are the raw SQL fragments they accept (see Gotchas). Use this guide when you need to truncate tables, create or drop indexes, alter columns, check table storage size, or export or import a table as CSV — especially in multi-tenant setups where schema scoping matters.
 
 ## When
 
@@ -18,6 +18,9 @@ Helper arguments use the names declared by your schema. With PostgreSQL
 `alterColumn('displayName', ...)` address `user_profiles.display_name`.
 `indexes.create()` gives a declared index its database name and uses any other
 name as given.
+The names come from the schema given to `createOrm()`, as in a query, unless the
+adapter was created with a `model` of its own, which then gives them. The
+PostgreSQL schema is chosen separately: see [Schema Scoping](#schema-scoping).
 
 On PostgreSQL, `indexes.drop()`, `indexes.exists()` and `orm.ddl.dropIndex()` read the live
 indexes first. The table helpers look at the indexes of their table, and
@@ -131,7 +134,10 @@ orm.ddl.dropIndex(name, options)  // name: string, options?: DropIndexOptions �
 ### Schema Scoping
 
 PostgreSQL DDL methods use the adapter's configured schema.
-`orm.withSchema('public')` or a tenant schema overrides it. The default is `public`.
+`orm.withSchema('public')` or a tenant schema overrides it. The default is `public`,
+whatever the `search_path`. A query without a configured schema follows the
+`search_path` instead: configure the schema when the two differ, so that queries
+and helpers use the same one.
 
 ```typescript
 // doctest: skip — exec-only DDL operation; requires a real PostgreSQL connection and table bootstrap
@@ -161,6 +167,253 @@ AUTOINCREMENT counter. `alterColumn()` supports `setNotNull: true` and
 Run file maintenance and statistics directly with `adapter.executeRaw()`.
 `adapter.executeDDL()` accepts one native `CREATE`, `ALTER` or `DROP`, including
 a complete trigger body.
+
+## Table Transfer (CSV)
+
+`exportCsv()` writes the rows of a table as a stream of CSV bytes. `importCsv()` inserts the rows of such a stream and returns their number. Both are on `orm.tables.<name>`, and the PostgreSQL adapter provides them. An adapter without them refuses: `exportCsv()` throws an `InvalidOperationError` that names the helper, and `importCsv()` rejects with it. The SQLite adapter does not provide them.
+
+What you export with some options, you import with the same options, into an empty copy of the table: you get the same rows back. That holds when the role may run `COPY FROM` on the copy, when no trigger of the copy changes the rows, and when the table:
+
+- has at least one column;
+- has only declared columns, none of them generated;
+- has no `INHERITS` child.
+
+It holds whatever `client_encoding` and `TimeZone` each side has, as long as the time zone offset is under 16 hours. It holds whatever `DateStyle`, `IntervalStyle`, `bytea_output` and `extra_float_digits` the import side has. An import that is refused inserts no row.
+
+Both methods use the schema that the helpers use: the one of `orm.withSchema()`, else the one of the adapter, else `public`. They call no hook.
+
+### Write a file
+
+```typescript
+// doctest: skip — writes a file on disk
+import { createWriteStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+
+const file = orm.tables.users.exportCsv();
+await pipeline(file, createWriteStream('users.csv'));
+console.log(file.rowCount); // the number of rows written
+```
+
+### Read a file
+
+```typescript
+// doctest: skip — reads a file on disk
+import { createReadStream } from 'node:fs';
+
+const inserted = await orm.tables.users.importCsv(createReadStream('users.csv'));
+console.log(inserted); // the number of rows inserted
+```
+
+Give the stream no `encoding`: the source must give `Uint8Array` chunks, and a `Buffer` is one. A chunk that is a string is refused, and no row stays.
+
+### The two methods
+
+| Call | Returns |
+|---|---|
+| `exportCsv(options?)` | an object that you iterate once with `for await`. It gives `Uint8Array` chunks. A second iteration throws. |
+| `importCsv(source, options?)` | a promise of the number of rows that the import inserted. `source` is an iterable or an async iterable of `Uint8Array`. |
+
+`rowCount` of an export is a number once the iteration has ended normally and PostgreSQL has confirmed the export. It is `undefined` in every other state: before the end, after you left the loop early, and after a failure.
+
+The number that `importCsv()` returns is the one that PostgreSQL gives for the import. A `BEFORE INSERT` trigger that skips a row lowers it. Inside a transaction, the rows stay only if the transaction commits.
+
+`exportCsv()` throws at the call when:
+
+- an option is refused;
+- the table has a default filter;
+- the table has no declared column;
+- the adapter has no `exportCsv`;
+- the ORM comes from `withPinnedConnection()` and no transaction is open on its connection.
+
+Everything else rejects the read that is in progress: an adapter without a connection, a setting that the export refuses, and a failure of PostgreSQL or a lost connection after the first chunk. `exportCsv()` sends nothing and takes no connection before the first read.
+
+`importCsv()` does not throw: every refusal is a rejection of its promise, those of the options included.
+
+### The options
+
+Pass the same object to both methods. The call reads it once: a later change of the object changes nothing.
+
+| Option | Default | What is accepted |
+|---|---|---|
+| `delimiter` | `,` | one character from U+0001 to U+007F, except LF, CR, the `quote`, `.` and `\` |
+| `quote` | `"` | one character from U+0001 to U+007F, except LF, CR and `\` |
+| `nullText` | empty text | characters from U+0001 to U+007F, without the `delimiter`, the `quote`, LF or CR, and not `\.` |
+| `header` | `true` | `true` or `false` |
+
+Anything else is refused before the adapter is called, a value of another type and the name of an unknown option included. PostgreSQL receives exactly the characters that you give.
+
+### What the file holds
+
+- The file is UTF-8, whatever the encoding of the connection.
+- Cells are separated by the `delimiter`. A record ends with LF.
+- A cell is written between `quote` when it holds the `delimiter`, the `quote`, LF or CR, or when it equals `nullText`. A `quote` inside it is doubled. The text `\.` is written between `quote` when it is the whole record. An export may put other cells between `quote` too, so a reader must accept that.
+- A `NULL` is `nullText`, without `quote`. With the defaults, an empty cell is `NULL` and `""` is an empty text.
+- With `header: true`, the first record holds the names of the columns as your schema declares them, not the names in the database.
+- The columns are all the declared columns, in the order of the schema.
+- The rows are the ones that an ordinary read of the table gives to the role, in no promised order. The rows of `INHERITS` children and of partitions are in.
+
+How each kind of column is written:
+
+| Kind of column | Text |
+|---|---|
+| integers | decimal digits, with `-` |
+| `decimal` | decimal digits with the scale of the column, no exponent; `NaN`, `Infinity`, `-Infinity` |
+| floats | the shortest text that gives back the same value, an exponent is possible; `NaN`, `Infinity`, `-Infinity` |
+| boolean | `t`, `f` |
+| text, varchar, uuid, enum | the value |
+| date | `2026-02-01` |
+| time | `10:00:00`, up to 6 decimals |
+| timestamp | `2026-02-01 10:00:00`, up to 6 decimals |
+| timestamptz | the same, then an offset such as `+02`, `-03:30` or `+00:09:21`. The offset is the one of the session. |
+| json | the JSON text as it is stored |
+| jsonb | its JSON text |
+| bytes | `\x`, then lowercase hexadecimal |
+
+Any other value is written in the text of its own database: an infinite date, a date before year 1, an array, an interval, a range, a type of an extension. Only a database of the same kind is promised to read it back.
+
+An import reads this format, and two forms that other tools write: CRLF when every record has it, and, with `header: true`, one UTF-8 byte order mark at the start of the file. For any other form of a row, the result is the one of your database and its version, and nothing more is promised. Examples are a `quote` in the middle of a cell, a date without its offset, and a bare record `\.`, which ends the data on PostgreSQL 15 and is a value on PostgreSQL 18.
+
+### What an import does with the header
+
+With `header: true`, the names of the first record say which columns the file has and in which order.
+
+- A name is compared exactly with the declared names. `nullText` does not apply to it. A name may be between `quote` or not.
+- A declared column that the file does not have gets its default.
+- These are refused before any row is sent: a name that the table does not declare, a name given twice, a `quote` in the middle of a name that is not between `quote` (it reads as a name that the table does not declare), and a source that has no first record.
+
+With `header: false`, the cells are the declared columns, in the order of the schema. An empty table exports no byte with `header: false`, and importing that empty source gives `0`.
+
+An import inserts all the rows or none. The promise rejects with the first error that the transfer receives, from PostgreSQL or from your source, unchanged. When the transfer ends before its source, for whatever reason, dbsp asks the source for nothing more and calls its `return()` if it has one. The promise and the connection do not wait for it, and a failure of `return()` is ignored.
+
+### Where a transfer runs
+
+| The ORM runs on | The transfer runs |
+|---|---|
+| a pool | on a connection of its own, until the export has been iterated to its end or the import has settled. An export has a transaction of its own. An import that you feed directly from an export needs two connections. |
+| `orm.transaction()`, nested ones included | in that transaction |
+| a client that you gave with `borrowedClient: true` | in the transaction that is open on it. With none open, one command inserts all the rows of an import (dbsp first sends a `SAVEPOINT`, to learn whether a transaction is open), and an export needs `managedTransactions: true` to open its own: without it, the first read rejects. |
+| a client or a pool in the `pipeline` mode of the driver | refused, because the driver would send other statements inside the `COPY` |
+| `orm.withPinnedConnection()` or an advisory lock | refused with a message that names `transaction()`, when no transaction is open on its connection. With one open (a `transaction()` or your own `BEGIN`), it runs in it. |
+
+A `transaction()` opened from a pinned connection runs a transfer.
+
+### While a transfer is open
+
+On a connection that you hold (a `transaction()` or a given client), a transfer is open from the first read of an export, or the call of an import, until it ends.
+
+- Every other operation of dbsp on that connection is refused at once: a statement, a second transfer, a nested `transaction()`. A `withSchema()` ORM on the same connection is refused too. The refusal does not wait for the transfer. A `beforeQuery` hook of the refused read has run.
+- A transfer that you ask for while a statement is running waits for that statement.
+- A `stream()` or `streamRaw()` on the same connection that has been read and not ended refuses the transfer before anything is sent. Read the stream to its end, or leave it, and ask again. The transaction keeps its earlier writes.
+- On a given client, dbsp does not see what you send on the client itself. Send nothing on it from the start of a transfer, the call of an import included, until its end.
+- An export that is first read after the end of its `transaction()` rejects.
+
+Await every transfer, and read every export to its end or leave the loop. When a scope of dbsp ends while a transfer is open on its connection, the transfer rejects, and so do the `transaction()` and the scopes of dbsp around it, even when a callback catches the error. No write of them stays. A scope is a `transaction()`, or a `withPinnedConnection()` or an advisory lock used in one. It ends when its callback returns or throws, or when its `AbortSignal` fires. An import is open until PostgreSQL has confirmed it. So an `importCsv()` that you forget to await, in a callback that then returns, loses the whole transaction. Nothing waits for the source of an import or for the reader of an export.
+
+When such a scope ends, dbsp stops the transfer on the connection. On a connection that the outermost scope took from a pool, it closes the connection. On a client that you gave, the client stays open and what dbsp opened is rolled back. This waits for the answer of PostgreSQL, and the client is not given back before it. What you did before, such as a `BEGIN` and a write, stays. In a `withPinnedConnection()` or an advisory lock inside your own `BEGIN`, dbsp opened no transaction: the other writes of the callback stay in yours, and you commit it or roll it back. When this recovery fails, the error says so: this is the case of an advisory lock taken in a `transaction()` on a client that you gave. The session still holds the lock after the rollback, and you release it.
+
+An export that you have begun to read keeps its connection until you have read it to its end or left it, also when PostgreSQL has sent all its bytes. On a pool, outside a transaction, that is a connection taken from the pool.
+
+Leaving an export early (`break`, `return()`) is not an error. The transaction stays usable with its earlier writes, and leaving can mean reading the rest of the rows first. When reading the rest fails, `return()` rejects with that error, and the transaction is as after a failed statement. On a pool, outside a `transaction()`, the connection can be closed instead.
+
+### When a transfer fails
+
+| The transfer is refused before it is sent | The transfer fails after it was sent |
+|---|---|
+| a bad option, a refused setting, a refused header, a place where it does not run | a bad value, a constraint, a failing source, a lost connection |
+| the transaction stays usable, with its earlier writes | it acts as an `insert` that fails |
+
+After a failed transfer:
+
+- a `transaction()` is aborted;
+- a nested `transaction()` goes back to its savepoint;
+- the open transaction of a given client stays usable.
+
+The `statement_timeout` of PostgreSQL applies to a transfer as to any statement. The `query_timeout` of the `pg` driver does not apply to the `COPY` itself: it would drop the command while PostgreSQL still runs it. dbsp replaces it there by the longest delay that Node.js takes, about 24 days. The short commands around the `COPY`, such as `BEGIN` and `COMMIT`, keep it.
+
+Under `transactionTimeoutMs`, a nested transaction keeps the rule of [Transactions](./transactions.md): when the limit cannot be kept, the whole transaction is rolled back.
+
+When the connection is lost, the transfer rejects as any other statement does. An import outside a transaction whose confirmation is lost has an unknown result, as any write.
+
+### Reload a table in one transaction
+
+`truncate()` then `importCsv()` in one `orm.transaction()` empties the table and loads it, or leaves the table as it was.
+
+```typescript
+// doctest: skip — reads a file on disk and empties the table
+import { createReadStream } from 'node:fs';
+
+await orm.transaction(async (tx) => {
+  await tx.tables.users.truncate();
+  await tx.tables.users.importCsv(createReadStream('users.csv'));
+});
+```
+
+When the import rejects (a wrong value, a wrong header) and the rejection leaves the callback, the transaction is rolled back and the old rows are back. A callback that catches a refused header and returns commits the empty table. While the transaction is open, other sessions wait for its end to read the table, from the `truncate()` on.
+
+### Several tables that agree
+
+Export the tables in one `transaction()` with the isolation level `repeatable read`. They all come from one snapshot. The exports run one after the other, because another operation is refused while a transfer is open.
+
+```typescript
+// doctest: skip — writes files on disk
+import { createWriteStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+
+await orm.transaction(
+  async (tx) => {
+    await pipeline(tx.tables.users.exportCsv(), createWriteStream('users.csv'));
+    await pipeline(tx.tables.posts.exportCsv(), createWriteStream('posts.csv'));
+  },
+  { isolationLevel: 'repeatable read' },
+);
+```
+
+### Settings that an export refuses
+
+Neither method changes a setting of your session. The policies, triggers and defaults of the table see what they see for an ordinary statement. So an export needs settings that write the texts of the file:
+
+| Setting | What the export needs |
+|---|---|
+| `DateStyle` | an ISO style, in any order of day and month |
+| `IntervalStyle` | `postgres` |
+| `bytea_output` | `hex` |
+| `extra_float_digits` | 1 or more |
+
+These are the defaults of PostgreSQL. With another value, whatever the columns of the table, the first read rejects before any byte. The message has the name of the setting, its value and the `SET` to run. The settings are read in the transaction of the rows, right before them.
+
+Set them in one place:
+
+- in the role (`ALTER ROLE ... SET`);
+- in the database (`ALTER DATABASE ... SET`);
+- in the connection string;
+- in the transaction, for example with `setTransactionParameters()` (see [Transactions](./transactions.md)).
+
+`client_encoding` and `TimeZone` can have any value: the file is in UTF-8, and the offset of a `timestamptz` is in the file. An import needs none of these settings.
+
+### Default filters
+
+A table that has a default filter is refused by `exportCsv()`, with a message that names `orm.withoutDefaultFilters()`. That ORM exports all the rows that the role may see. Without this rule, the file would silently hold rows that the reads of the ORM hide, or silently miss rows.
+
+`importCsv()` writes the rows of its source. A default filter of the table does not apply to them.
+
+### Locks
+
+PostgreSQL holds an `ACCESS SHARE` lock on the table for an export and a `ROW EXCLUSIVE` lock for an import, until the end of the transaction. Other sessions can read and write the table. An `ALTER TABLE ... ADD COLUMN` waits.
+
+### Known limits
+
+- **Undeclared columns.** A column of the database that your schema does not declare is not in the file.
+- **Targets that PostgreSQL refuses.** PostgreSQL refuses an import into a generated column, a plain view, or a table whose row-level security applies to the role.
+- **Tables with `INHERITS` children.** The file of a table that has `INHERITS` children holds their rows too. Loading it back is not promised: all the rows go to the parent, which can refuse them. Partitions are covered.
+- **Triggers and defaults.** An import only adds rows. The triggers and the defaults of the table act as for any insert, with their own effects: they can change other rows, and some effects stay after a refused import, such as a sequence that has moved. The `ON INSERT` rules of the table are not used. An import does not move a sequence up to the values that the file gives.
+- **`xml`.** A value that is not a whole document is refused on import under `xmloption=document`.
+- **Settings that change what an import reads.** `array_nulls=off` turns a `NULL` in an array into the text `NULL`. `lc_monetary` changes how `money` is read, and `search_path` how `regclass` and its kin are read. Keep the same values on both sides, and keep `array_nulls` on.
+- **Locks, reload, several tables.** See the sections above: the locks, `truncate()` then `importCsv()` in one transaction, and `repeatable read` for tables that must agree.
+- **A given client.** dbsp does not see what you send on the client itself: see "While a transfer is open".
+- **Settings that an export refuses.** Where to set them: see "Settings that an export refuses".
+- **Order of the rows.** An export promises none.
+- **Other databases.** The file is for a database of the same kind. Loading it into another database is not promised.
+- **Files from other tools.** Only the forms listed under "What the file holds" are read as written there.
 
 ## Examples
 
@@ -324,6 +577,6 @@ console.log(`embeddings table: ${(size / 1024 / 1024).toFixed(1)} MB`)
 - **`expression` in `CreateIndexOptions` is raw SQL** — it is not parameterized, and identifiers inside it are not rewritten. Use database column names after `dbCasing`; wrap non-function expression keys in their own parentheses as PostgreSQL requires.
 - **`using` and SQL-form `setDefault` in `AlterColumnOptions` are raw SQL** — `using`, `setDefault: { sql }` and a `setDefault` string ending in `()` are emitted as SQL, not parameterized. Write them in code; never build them from request data.
 - **`storageSize()` uses `pg_total_relation_size`** — this includes the table heap, indexes, and TOAST storage. For heap-only size use `pg_relation_size`.
-- **The adapter generates SQL for these DDL helpers.** Truncate, vacuum and alter-column require the corresponding adapter generator. Both index-drop helpers require the adapter's `dropIndex()`, which reads the live indexes before it removes one. PostgreSQL wrappers forward the `'execute'` argument when delegating `generateCreateIndex()` from an executing helper.
+- **The adapter generates SQL for these DDL helpers.** Truncate, vacuum and alter-column require the corresponding adapter generator. Both index-drop helpers require the adapter's `dropIndex()`, which reads the live indexes before it removes one. PostgreSQL wrappers forward the `'execute'` argument when delegating `generateCreateIndex()` from an executing helper. The ORM passes its model as the last argument of every helper method: a wrapper that forwards arguments one by one forwards it too, otherwise a PostgreSQL adapter without a `model` of its own takes the names as database names.
 - **Adapter-backed identifier checks use the adapter's diagnostic.** PostgreSQL reports `InvalidIdentifierError` with the authored name and its role.
 - **`alterColumn` with `setNotNull: true`** triggers a full table scan in PostgreSQL to validate the constraint. On large tables, prefer adding a CHECK constraint first and then promoting it.

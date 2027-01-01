@@ -211,6 +211,10 @@ export default withMermaid(
 			resolve: {
 				alias: {
 					pg: path.resolve(__dirname, 'theme/pg-stub.ts'),
+					'pg-copy-streams': path.resolve(
+						__dirname,
+						'theme/pg-copy-streams-stub.ts',
+					),
 					// tsup strips the `node:` prefix, so the built adapter imports bare
 					// `crypto`. Alias both — the prefixed form is what the source says,
 					// and the bare form is what actually reaches the bundler.
@@ -239,7 +243,7 @@ export default withMermaid(
 				},
 			},
 			optimizeDeps: {
-				exclude: ['pg'],
+				exclude: ['pg', 'pg-copy-streams'],
 				include: [
 					'mermaid',
 					'dayjs',

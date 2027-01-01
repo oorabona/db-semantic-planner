@@ -1,11 +1,11 @@
 {
 	"name": "@dbsp/core",
-	"version": "12.2.0",
+	"version": "12.2.1",
 	"description": "Intent-first semantic query planner for databases — declare WHAT to fetch, the planner decides HOW",
 	"author": "Olivier Orabona <oorabona@users.noreply.github.com>",
 	"license": "MIT",
 	"engines": {
-		"node": ">=22"
+		"node": ">=24"
 	},
 	"keywords": [
 		"orm",

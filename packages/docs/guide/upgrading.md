@@ -1619,7 +1619,26 @@ try {
 | `dbsp introspect` when the casing gives two names of the database one name, such as columns `"userName"` and `user_name` ([#1946](https://github.com/oorabona/db-semantic-planner/pull/1946)) | wrote the file | exits 1 before writing and names both; an existing file stays as it was; use `--db-casing preserve`, or rename one of them | scripts that run `dbsp introspect` |
 | `dbsp apply` removing a partitioned table whose partition the schema keeps ([#2118](https://github.com/oorabona/db-semantic-planner/pull/2118)) | PostgreSQL removed the partition with its table, rows included: `completed`, exit 0, when the partition was still declared, and `destructive-authority-refused`, exit 59, when dbsp did not manage it, with both tables gone either way | `destructive-authority-refused`, exit 59, before the first statement, and both tables stay; the `detail:` line names the partition and the `ALTER TABLE … DETACH PARTITION …` that keeps it; otherwise remove the partition from the schema too | look in the database for the partitioned table and its partitions, not at the code or the exit code: exit 59 also answers a plan that is not accepted |
 
+## Node.js 24 or later
+
+The next major release of each package declares `"node": ">=24"` in `engines` and build for Node.js 24.
+Node.js 22 leaves maintenance on 2027-04-30. The 24 line has no lower bound inside it: no dependency asks for more than
+22.12, and the code of the published packages uses nothing newer than Node.js 24.0.0, on which the unit suites run.
+
+On Node.js 22 nothing in the packages stops by itself, but the combination is no longer tested:
+
+| Installing with | On Node.js 22 |
+|---|---|
+| `npm install` | succeeds, with an `EBADENGINE` warning for each `@dbsp/*` package |
+| `pnpm add` | succeeds without a message |
+| `npm install --engine-strict`, `engine-strict=true` in `.npmrc`, or pnpm with `engine-strict` | refuses: `EBADENGINE` (npm) or `ERR_PNPM_UNSUPPORTED_ENGINE` (pnpm) |
+
+Move your runtime, your CI and your `engines` field to Node.js 24 or later before you upgrade. On the 26 line, use 26.15.1
+or later: earlier releases have a [critical vulnerability in `JSON.parse`](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability).
+
 ## The order to follow
+
+Run [Node.js 24 or later](#node-js-24-or-later) first, then:
 
 1. Upgrade every `@dbsp/*` package at once, so that one copy of `@dbsp/types` is loaded.
 2. Run the type check. It finds the renamed and removed names, the column names of each query, the row types of
@@ -1638,7 +1657,34 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 
 ## What later releases changed
 
-### The next major release
+### `@dbsp/nql` 7.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A column of `ascendant` or `descendant` in the `select` after a `bind`, where several hierarchies of the table share the word; with `schema()`, all of them do ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | read the first hierarchy of the schema whose column the binding selects | refused; the message lists the roles to write, for example `manager_descendants.id` in place of `descendant.id`. The key in the row changes with it, unless the column has an alias. A word that means one role still works, and so does a role that has the word for its own name | `ascendant` and `descendant`, also with a depth such as `descendant[1]`, in NQL that reads a `bind` |
+| On such a table, a relation to another table that is itself named `ascendant` or `descendant`, read in the `select` after a `bind` by a column or by `*` ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | could read the other table | refused; give the relation another name in the schema, for example `as: 'team'`, and read `team.*` | relations declared with one of these two names |
+
+### `@dbsp/adapter-pgsql` 14.1.1
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A `date`, `timestamp` or `timestamptz` in a binding that a later statement of an NQL program reads, when PostgreSQL returned it in another form than ISO, the default `DateStyle`; NULL and `infinity` are accepted ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | stored or compared as NULL, without an error | refused, and the program is rolled back; run `SET datestyle = 'ISO'`, or leave the column out of the binding | `datestyle` in the role, the database or the connection string |
+| The rows of a binding in the parameters that hooks receive ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | one parameter for each value | one JSON text for each binding that has rows; `redactParams()` hides it as a whole when one cell matches | hooks that read `parameters` by position |
+
+### `@dbsp/cli` 9.1.1
+
+"Before" is what the versions up to 9.1.0 do.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| An NQL program that writes and then reads, in `dbsp repl` ([#2174](https://github.com/oorabona/db-semantic-planner/issues/2174)) | one `WITH`, and the read showed the rows from before the write | the statements run one after the other, and the read shows what the program wrote; `sql` and `params` are those of the last statement, and `sequence` in the JSON report has them all | assertion files with `sql.equals`, `sql.matches` or `params` on such a program |
+| The same program with `.explain on`, when it ends with a read | the plan of the one `WITH` | refused; the message says how to get the plan of one statement | `.explain on` in `--input` files |
+| The same program, when a later statement reads a bind that has an `aclitem[]`, an array that contains NULL under `array_nulls = off`, a date in a `DateStyle` other than ISO, or more than about 536 million UTF-16 code units | ran | refused, and the program is rolled back | programs with such a column in a bind |
+| The same program, when a later statement reads a bind that is read before the write with an array column, `order by` and a row lock such as `for update` together, also with the default settings | ran | refused with `cannot preserve the result order of a row-locking producer`, and rolled back; bind only the key and read the array from the table afterwards, as in [this example](./cli-usage.md#an-array-in-an-ordered-and-locked-bind) | programs with `for update` and `order by` in a bind |
+
+## The next major release
+
+### A query with the name of a table is refused
 
 | Change | Before | Now | Find it |
 |---|---|---|---|
@@ -1667,20 +1713,30 @@ the name of a table, write its new name with a cast, `orm.select('chain' as neve
 A relation that starts from a named query still works: `employees | where active = true | bind active_staff`, then
 `active_staff | select id, department.name`.
 
-### `@dbsp/adapter-pgsql` 14.1.1
+### `exportCsv` and `importCsv` are reserved relation names
 
-| Change | Before | Now | Find it |
-|---|---|---|---|
-| A `date`, `timestamp` or `timestamptz` in a binding that a later statement of an NQL program reads, when PostgreSQL returned it in another form than ISO, the default `DateStyle`; NULL and `infinity` are accepted ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | stored or compared as NULL, without an error | refused, and the program is rolled back; run `SET datestyle = 'ISO'`, or leave the column out of the binding | `datestyle` in the role, the database or the connection string |
-| The rows of a binding in the parameters that hooks receive ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | one parameter for each value | one JSON text for each binding that has rows; `redactParams()` hides it as a whole when one cell matches | hooks that read `parameters` by position |
+`orm.tables.<name>` now has the helpers `exportCsv()` and `importCsv()` (see [table transfer](./ddl-helpers.md#table-transfer-csv)), like `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. So `schema()` refuses `exportCsv` and `importCsv` as the declared name of a relation.
 
-### `@dbsp/cli` 9.1.1
+| You are concerned if your schema… | What you see | What to write |
+|---|---|---|
+| names a relation `exportCsv` or `importCsv` with `as`, with `inverse`, as a role of a table that refers to itself, or as the key of a many-to-many relation | `schema()` throws a `SchemaValidationError` whose message starts `Duplicate or invalid relation name <table>.exportCsv: the declared name is reserved.` | another name. Change it in every call that names the relation: `include()`, `join()`, `exists()` and dotted paths. |
+| has a foreign key `exportCsvId` or `importCsvId` without `as`, so that the relation takes its name from the column | nothing at `schema()`. Queries keep working. On `orm.tables.<name>`, `exportCsv` is now the helper, not the relation. | the same name if you only use it in queries. To reach the relation as a reference, use `schema.tables.<name>` (below). Or give the foreign key an `as` with another name. |
+| has a column named `exportCsv` or `importCsv` | nothing at `schema()`. Queries keep working. On `orm.tables.<name>`, `exportCsv` is now the helper, not the column. | the same name if you only use it in queries. To reach the column as a reference, use `schema.tables.<name>` (below). |
 
-"Before" is what the versions up to 9.1.0 do.
+Search your code for `exportCsv` and `importCsv`.
 
-| Change | Before | Now | Find it |
-|---|---|---|---|
-| An NQL program that writes and then reads, in `dbsp repl` ([#2174](https://github.com/oorabona/db-semantic-planner/issues/2174)) | one `WITH`, and the read showed the rows from before the write | the statements run one after the other, and the read shows what the program wrote; `sql` and `params` are those of the last statement, and `sequence` in the JSON report has them all | assertion files with `sql.equals`, `sql.matches` or `params` on such a program |
-| The same program with `.explain on`, when it ends with a read | the plan of the one `WITH` | refused; the message says how to get the plan of one statement | `.explain on` in `--input` files |
-| The same program, when a later statement reads a bind that has an `aclitem[]`, an array that contains NULL under `array_nulls = off`, a date in a `DateStyle` other than ISO, or more than about 536 million UTF-16 code units | ran | refused, and the program is rolled back | programs with such a column in a bind |
-| The same program, when a later statement reads a bind that is read before the write with an array column, `order by` and a row lock such as `for update` together, also with the default settings | ran | refused with `cannot preserve the result order of a row-locking producer`, and rolled back; bind only the key and read the array from the table afterwards, as in [this example](./cli-usage.md#an-array-in-an-ordered-and-locked-bind) | programs with `for update` and `order by` in a bind |
+### A column or a relation that a helper hides
+
+A helper name hides a column or a derived relation of the same name on `orm.tables.<name>` only. This was already so for `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. `schema.tables.<name>` still gives the reference to it, where `schema` is the value that `schema()` returned:
+
+```typescript
+// doctest: skip — illustrates a table that has a column named like a helper
+import { eq, schema } from '@dbsp/core';
+
+const db = schema({
+  reports: { id: 'integer', exportCsv: { type: 'boolean', nullable: true } },
+});
+
+// `orm.tables.reports.exportCsv` is the helper. The column is here:
+const flagged = eq(db.tables.reports.exportCsv, true);
+```

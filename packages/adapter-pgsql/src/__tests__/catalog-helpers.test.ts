@@ -102,6 +102,59 @@ describe('#762 physical names through public ORM helpers', () => {
 		]);
 	});
 
+	it('translates names with the model of the call, and keeps them as given without one (#2347)', () => {
+		const { model } = schema({
+			userProfiles: { id: 'integer', displayName: 'string' },
+		});
+		const adapter = createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
+		expect(adapter.generateTruncate('userProfiles', 'public')).toBe(
+			'TRUNCATE "public"."userProfiles"',
+		);
+		expect(
+			adapter.generateTruncate('userProfiles', 'public', undefined, model),
+		).toBe('TRUNCATE "public"."user_profiles"');
+		expect(
+			adapter.generateCreateIndex('userProfiles', 'public', {
+				name: 'LegacyIdx',
+				columns: ['displayName'],
+			}),
+		).toBe(
+			'CREATE INDEX "LegacyIdx" ON "public"."userProfiles" ("displayName")',
+		);
+		expect(
+			adapter.generateCreateIndex(
+				'userProfiles',
+				'public',
+				{
+					name: 'LegacyIdx',
+					columns: ['displayName'],
+					dialectOptions: {
+						opclass: { displayName: 'text_pattern_ops' },
+						include: ['displayName'],
+					},
+				},
+				undefined,
+				model,
+			),
+		).toBe(
+			'CREATE INDEX "LegacyIdx" ON "public"."user_profiles" ("display_name" text_pattern_ops) INCLUDE ("display_name")',
+		);
+		const alter = (column: string) =>
+			adapter.generateAlterColumn(
+				'userProfiles',
+				'public',
+				column,
+				{ setNotNull: true },
+				model,
+			);
+		expect(alter('displayName')).toBe(
+			'ALTER TABLE "public"."user_profiles" ALTER COLUMN "display_name" SET NOT NULL',
+		);
+		expect(alter('archivedAt')).toBe(
+			'ALTER TABLE "public"."user_profiles" ALTER COLUMN "archivedAt" SET NOT NULL',
+		);
+	});
+
 	it('refuses a declared helper column absent from the physical inventory', () => {
 		const model = schema({ userProfiles: { id: 'integer' } }).model;
 		const adapter = createPgCompileOnlyAdapter({

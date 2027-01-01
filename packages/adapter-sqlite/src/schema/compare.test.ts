@@ -2108,6 +2108,68 @@ describe('SQLite schema comparison', () => {
 		]);
 	});
 
+	it('keeps the automatic index beside an index on the present keys', (test) => {
+		const database = open(test);
+		const model = schema(
+			{
+				departments: { id: { type: 'integer', primaryKey: true } },
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					departmentId: ref('departments', { nullable: true }),
+				},
+			},
+			{
+				employees: {
+					indexes: [
+						{
+							name: 'present',
+							columns: ['departmentId'],
+							where: '"departmentId" IS NOT NULL',
+						},
+					],
+				},
+			},
+		).model;
+		expect(
+			generateDDL(model).filter((sql) => sql.startsWith('CREATE INDEX')),
+		).toStrictEqual([
+			'CREATE INDEX "main"."present" ON "employees" ("departmentId") WHERE "departmentId" IS NOT NULL;',
+			'CREATE INDEX "main"."idx_employees_departmentId" ON "employees" ("departmentId");',
+		]);
+		provision(database, model);
+		expect(compareSchemata(model, introspect(database))).toMatchObject({
+			changes: [],
+			refusals: [],
+		});
+
+		database.exec('DROP INDEX "idx_employees_departmentId"');
+		expect(
+			compareSchemata(model, introspect(database)).changes.map(
+				({ kind, meta }) => [kind, meta?.index],
+			),
+		).toStrictEqual([
+			[
+				'create_index',
+				{ name: 'idx_employees_departmentId', columns: ['departmentId'] },
+			],
+		]);
+		const full = new ModelIRImpl(
+			new Map(model.tables).set('employees', {
+				...model.tables.get('employees')!,
+				indexes: [],
+			}),
+			new Map(),
+		);
+		expect(
+			compareSchemata(full, introspect(database)).changes.map(
+				({ kind, destructive }) => [kind, destructive],
+			),
+		).toStrictEqual([
+			['create_index', false],
+			['drop_index', false],
+		]);
+	});
+
 	it('keeps logical compound UNIQUE names distinct from SQLite autoindex identities', (test) => {
 		const database = open(test);
 		database.exec(

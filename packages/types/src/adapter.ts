@@ -1121,6 +1121,10 @@ export type IndexInfo = {
  * Mixin for adapters that can generate table-scoped DDL SQL strings.
  * When present on an adapter, buildTableDDL in core delegates SQL generation
  * to these methods instead of generating SQL inline.
+ *
+ * Each method takes an optional last `model`: the model of the calling ORM, which
+ * declares the names in the other arguments. An adapter that has a model of its
+ * own can resolve them with that one. A direct call can omit it.
  */
 export interface TableDDLGeneratorAdapter {
 	/** Truncate a table when the adapter must check live state within the write. */
@@ -1128,6 +1132,7 @@ export interface TableDDLGeneratorAdapter {
 		table: string,
 		schemaName: string,
 		options?: TruncateOptions,
+		model?: ModelIR,
 	): Promise<void>;
 
 	/** Alter a column when the adapter must check live state within the write. */
@@ -1136,6 +1141,7 @@ export interface TableDDLGeneratorAdapter {
 		schemaName: string,
 		column: string,
 		options: AlterColumnOptions,
+		model?: ModelIR,
 	): Promise<void>;
 
 	/**
@@ -1145,6 +1151,7 @@ export interface TableDDLGeneratorAdapter {
 		table: string,
 		schemaName: string,
 		options?: TruncateOptions,
+		model?: ModelIR,
 	): string;
 
 	/**
@@ -1154,6 +1161,7 @@ export interface TableDDLGeneratorAdapter {
 		table: string,
 		schemaName: string,
 		options?: VacuumOptions,
+		model?: ModelIR,
 	): string;
 
 	/**
@@ -1164,6 +1172,7 @@ export interface TableDDLGeneratorAdapter {
 		schemaName: string,
 		column: string,
 		options: AlterColumnOptions,
+		model?: ModelIR,
 	): string;
 
 	/**
@@ -1176,6 +1185,7 @@ export interface TableDDLGeneratorAdapter {
 		schemaName: string,
 		options: CreateIndexOptions,
 		purpose?: 'execute',
+		model?: ModelIR,
 	): string;
 
 	/**
@@ -1192,6 +1202,7 @@ export interface TableDDLGeneratorAdapter {
 		schemaName: string,
 		options?: DropIndexOptions,
 		table?: string,
+		model?: ModelIR,
 	): Promise<void>;
 
 	/**
@@ -1201,19 +1212,86 @@ export interface TableDDLGeneratorAdapter {
 		table: string,
 		schema?: string,
 		options?: { namePattern?: string },
+		model?: ModelIR,
 	): Promise<IndexInfo[]>;
 
 	/**
 	 * Check whether the table has an index that the name designates, with the
 	 * same matching as `dropIndex()`.
 	 */
-	indexExists?(name: string, table: string, schema?: string): Promise<boolean>;
+	indexExists?(
+		name: string,
+		table: string,
+		schema?: string,
+		model?: ModelIR,
+	): Promise<boolean>;
 
 	/**
 	 * Return the total storage size of a table in bytes.
 	 * Requires a live pool connection — compile-only adapters must throw.
 	 */
-	storageSize?(table: string, schema?: string): Promise<number>;
+	storageSize?(
+		table: string,
+		schema?: string,
+		model?: ModelIR,
+	): Promise<number>;
+}
+
+// ============================================================================
+// Table Transfer Adapter
+// ============================================================================
+
+/** Format of the CSV file of `exportCsv()` and `importCsv()`. */
+export type CsvOptions = {
+	/** Character between two cells. Default: `,`. */
+	readonly delimiter?: string;
+	/** Character around a cell. Default: `"`. */
+	readonly quote?: string;
+	/** Text of a NULL, written without quotes. Default: empty. */
+	readonly nullText?: string;
+	/** Whether the first record holds the declared column names. Default: `true`. */
+	readonly header?: boolean;
+};
+
+/** CSV options that core has checked and completed with their defaults. */
+export type CsvFormat = Required<CsvOptions>;
+
+/** Bytes of an export. They can be read once. */
+export interface CsvExport extends AsyncIterable<Uint8Array> {
+	/**
+	 * Number of rows, once the iteration has ended normally and the database has
+	 * confirmed the export. `undefined` in every other state.
+	 */
+	readonly rowCount: number | undefined;
+}
+
+/** Bytes of a CSV file. */
+export type CsvSource = Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+
+/**
+ * Mixin for adapters that can write a table to CSV and read it back.
+ *
+ * `table` and the names of a header are declared names, which `model`, the model
+ * of the calling ORM, resolves. Core has checked `format`, and that the table has
+ * at least one declared column.
+ */
+export interface TableTransferAdapter {
+	/** Sends nothing and takes no connection before the first read. */
+	exportCsv?(
+		table: string,
+		schemaName: string,
+		format: CsvFormat,
+		model: ModelIR,
+	): CsvExport;
+
+	/** Insert all the rows of `source`, or none, and return their number. */
+	importCsv?(
+		table: string,
+		schemaName: string,
+		source: CsvSource,
+		format: CsvFormat,
+		model: ModelIR,
+	): Promise<number>;
 }
 
 // ============================================================================
@@ -1236,7 +1314,8 @@ export interface Adapter<DB = unknown>
 		IntrospectingAdapter,
 		TransactionalAdapter<DB>,
 		RawSqlAdapter,
-		TableDDLGeneratorAdapter {
+		TableDDLGeneratorAdapter,
+		TableTransferAdapter {
 	/**
 	 * Naming convention used by this adapter.
 	 *
