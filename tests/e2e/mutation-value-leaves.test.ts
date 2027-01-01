@@ -23528,9 +23528,9 @@ upsert into archive on id from chosen`.dump();
 				['b@x'],
 			]);
 			await adapter.execute(compiled);
-			expect(
-				(await fixture.query('SELECT id FROM narrow')).rows,
-			).toStrictEqual([{ id: 2 }]);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[{ id: 2 }],
+			);
 		});
 
 		it('rolls back an earlier tagged write when the final write receives opaque SQL', async () => {
