@@ -595,7 +595,7 @@ describe('Database execution assertions in a connected batch', () => {
 		const ended = await whileHeld(
 			'users',
 			[[`.load users ${more}`, 'db.success: false']],
-			(pid) => pool.query('SELECT pg_terminate_backend($1)', [pid]),
+			(pid) => pool.query('SELECT pg_terminate_backend($1::int)', [pid]),
 		);
 		expect(outcomes(ended)).toEqual({
 			results: [[false, false]],
@@ -659,7 +659,7 @@ describe('Database execution assertions in a connected batch', () => {
 		const ended = await whileHeld(
 			'users',
 			[[`.dump users ${kept}`, 'db.success: false']],
-			(pid) => pool.query('SELECT pg_terminate_backend($1)', [pid]),
+			(pid) => pool.query('SELECT pg_terminate_backend($1::int)', [pid]),
 		);
 		expect(outcomes(ended)).toEqual({
 			results: [[false, false]],
