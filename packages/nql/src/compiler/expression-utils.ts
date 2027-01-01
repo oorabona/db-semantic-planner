@@ -1081,12 +1081,12 @@ export function coerceToStringKey(
 	if (expr.type === 'path') {
 		hint = ', and a word without single quotes is a name.';
 		const [name] = expr.segments;
-		// The same word in quotes is the text meant only when it is a plain one:
-		// a dotted name has several parts, and json_path() splits '{a,b}'.
+		// No text to write for a dotted path, for a name in braces, which
+		// json_path() would split, or for one that breaks the line.
 		if (
 			expr.segments.length === 1 &&
 			name &&
-			/^[\p{L}\p{N}_ %'-]+$/u.test(name)
+			!/^\{|[\p{C}\p{Zl}\p{Zp}]/u.test(name)
 		)
 			hint += ` For the text, write '${name.replaceAll("'", "''")}'.`;
 	}

@@ -890,6 +890,14 @@ describe('compile-expression: a text in single quotes', () => {
 			"LIKE pattern must be a string literal or a named parameter, and a word without single quotes is a name. For the text, write 'o''neil'.",
 		],
 		[
+			'name like "ann.%"',
+			"LIKE pattern must be a string literal or a named parameter, and a word without single quotes is a name. For the text, write 'ann.%'.",
+		],
+		[
+			'data ? "a.b"',
+			"? operator key must be a string literal or a named parameter, and a word without single quotes is a name. For the text, write 'a.b'.",
+		],
+		[
 			'name like a.b',
 			'LIKE pattern must be a string literal or a named parameter, and a word without single quotes is a name.',
 		],
