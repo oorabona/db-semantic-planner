@@ -439,25 +439,6 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}
 		});
 
-		it('keeps the settings of the session over a pause', async () => {
-			const { engine, submit } = await open();
-			try {
-				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-				try {
-					await submit("!SET application_name = 'kept'");
-					await vi.advanceTimersByTimeAsync(3_600_000);
-				} finally {
-					vi.useRealTimers();
-				}
-				expect(
-					(await submit("!SELECT current_setting('application_name') AS name"))
-						.rows,
-				).toEqual([{ name: 'kept' }]);
-			} finally {
-				await engine.destroy();
-			}
-		});
-
 		it('says that a COMMIT after an error rolled the transaction back (#2188)', async () => {
 			const { engine, insert, submit, stored } = await open();
 			const reason =

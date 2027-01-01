@@ -201,8 +201,7 @@ export async function createDbConnection(
 		connectionString,
 		max: 1, // Single connection for REPL
 		connectionTimeoutMillis: 10000,
-		// An idle client stays, with the settings of the session such as its role.
-		idleTimeoutMillis: 0,
+		idleTimeoutMillis: 30000,
 	});
 
 	// The pool drops an idle client whose connection is lost. The next query
@@ -219,8 +218,8 @@ export async function createDbConnection(
 	}
 
 	// The client of an open transaction, whether `.begin` or a raw BEGIN opened
-	// it. From the pool, the next write could get another connection, once this
-	// one is lost, and be committed there. If the connection is
+	// it. In the pool, a pause would close its connection, and the next write
+	// would be committed on another one. If the connection is
 	// lost once PostgreSQL has answered in the transaction, the client stays:
 	// every statement is refused until the user ends the transaction.
 	let txClient: pg.PoolClient | null = null;

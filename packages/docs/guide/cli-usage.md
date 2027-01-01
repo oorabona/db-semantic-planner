@@ -328,8 +328,8 @@ A program is refused and rolled back when a later statement reads the rows of a 
 write, and these rows have one of the following, even in a column that the statement does not use:
 
 - a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO (NULL and `infinity`
-  are accepted); run `!SET datestyle = 'ISO'`, or add `options=-c%20datestyle%3DISO` to the connection URL. The session
-  keeps a `SET` after an error and during a pause, and loses it when its connection is lost;
+  are accepted); add `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its
+  connection closes, such as after a pause of 30 seconds outside a transaction;
 - an array that contains NULL, after `SET array_nulls = off`, but only when the statement uses it;
 - an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
 - a bind of more than about 536 million UTF-16 code units once written as JSON, the longest string of Node.js: bind
@@ -406,8 +406,8 @@ have the same values. The commands use `exportCsv()` and `importCsv()`, so the
 - **The schema file** must be accepted as a whole by the PostgreSQL adapter for the `--casing` in use, as for NQL: a table
   named `user-tags` in it stops both commands for every table.
 - **The path** is the rest of the line, with the spaces inside it. A relative one may not leave the working folder
-  as it is written (`../f.csv`); an absolute one may be anywhere. Symbolic links are followed, also out of the folder,
-  with the rights of the process.
+  as it is written (`../f.csv`); an absolute one may be anywhere. `..` is resolved in the text first, then symbolic links
+  are followed, also out of the folder, with the rights of the process.
 
 ### Load a file of another tool
 
@@ -422,17 +422,8 @@ have the same values. The commands use `exportCsv()` and `importCsv()`, so the
 | other names in the header, or a column that the table does not have | correct the file |
 
 With the wrong `--quote`, the quotes of the file can come into a text column without an error, or the file is refused.
-Load in a transaction, look at the rows, then keep them or not. `.exec on` runs the query, and `.use` makes it read the
-table of the `.load`:
-
-```text
-.exec on
-.use public
-.begin
-.load --delimiter ; employees f.csv
-employees | limit 5
-.commit
-```
+To check a file, load it in a transaction in the terminal: `.exec on`, `.begin`, the `.load`, then read some rows that
+the file has, and end with `.commit` or `.rollback`. Use `.use` before, so that the query reads the table of the `.load`.
 
 `/dev/stdin` is a source for a batch whose commands come from `--eval` or from another file:
 
@@ -444,8 +435,9 @@ In a terminal, and with `--input /dev/stdin`, the standard input carries the com
 
 ### When a command fails
 
-After an error, the session keeps its settings, such as the role of a `SET ROLE`. When the connection is lost, the next
-statement opens another one, with the role of `--db` and without these settings.
+A statement that fails outside a transaction leaves the session with its settings, such as the role of a `SET ROLE`. A
+rollback also undoes the `SET` that its transaction ran. Outside a transaction, when the connection is lost or after a pause of 30 seconds,
+the next statement opens another connection, with the role of `--db` and without these settings.
 
 A `.load` that PostgreSQL refuses leaves no row of the file in the table. When it succeeds, the message has the number of
 rows that PostgreSQL inserted: a trigger can skip some ([triggers and defaults](./ddl-helpers.md#known-limits)). When
@@ -469,7 +461,7 @@ export is complete:
 
 `db.success` in an assertion file is the outcome on the database: `true` when PostgreSQL confirmed the transfer, also if the
 file of `.dump` fails after it; `false` when PostgreSQL refused it or the connection failed. It has no value when dbsp or
-a file stopped the command; when PostgreSQL and the file fail at the same moment, the file can be the one that is told.
+a file stopped the transfer before PostgreSQL confirmed it; when both fail at the same moment, the file can be the one that is told.
 
 ### In a transaction
 
