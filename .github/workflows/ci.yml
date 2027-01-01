@@ -235,8 +235,10 @@ jobs:
           --filter @dbsp/adapter-pgsql --filter @dbsp/cli --filter @dbsp/mcp-server
           test
       # The suites import the sources; this starts the built executables.
-      - run: node packages/cli/dist/index.js --help
-      - run: node packages/mcp-server/dist/index.js --help
+      - run: node packages/cli/dist/index.js --help | grep -F 'Usage: dbsp'
+        shell: bash
+      - run: node packages/mcp-server/dist/index.js --help | grep -F 'dbsp-mcp --schema'
+        shell: bash
 
   # The compile cache check runs every unit and E2E suite again with each cache
   # hit compared with a fresh statement, on Node.js 24; the other jobs use
