@@ -4,7 +4,6 @@
  * Manages PostgreSQL connection for REPL execution mode.
  */
 
-import { InvalidIdentifierError } from '@dbsp/adapter-pgsql';
 import {
 	connectPgCheckout,
 	keepPgCheckoutExclusive,
@@ -231,6 +230,32 @@ export async function createDbConnection(
 	const transfers = new Set<Promise<unknown>>();
 	const transferClients = new Set<pg.PoolClient>();
 
+	// The clients that did not answer after a failure: PostgreSQL can still work.
+	const silentClients = new WeakSet<object>();
+
+	/**
+	 * Learn the state of a client after a failure. PostgreSQL sends an error
+	 * before this state, which is known once the client answers again.
+	 */
+	async function learnState(client: pg.PoolClient): Promise<void> {
+		try {
+			await queryPgCheckout(client, () => client.query(''));
+		} catch {
+			silentClients.add(client);
+		}
+	}
+
+	/**
+	 * Give a client back to the pool. After a failure it stays, with the settings
+	 * of the session such as its role, only when PostgreSQL says that it is idle
+	 * outside a transaction. A lost one leaves the pool in every case.
+	 */
+	function giveBack(client: pg.PoolClient, failure?: unknown): void {
+		const idle =
+			!silentClients.has(client) && poolClientTransactionOpen(client) === false;
+		releasePgCheckout(client, idle ? undefined : failure);
+	}
+
 	/**
 	 * Keep the client while its transaction is open, or give it back. A driver
 	 * that does not know the state leaves it to `begun`.
@@ -238,7 +263,7 @@ export async function createDbConnection(
 	function settle(client: pg.PoolClient, begun: boolean, failure?: unknown) {
 		const open = !closing && (poolClientTransactionOpen(client) ?? begun);
 		txClient = open ? client : null;
-		if (!open) releasePgCheckout(client, failure);
+		if (!open) giveBack(client, failure);
 	}
 
 	/** Send on a client, and learn the state of the transaction from its answer. */
@@ -249,9 +274,7 @@ export async function createDbConnection(
 		try {
 			return await queryPgCheckout(client, query);
 		} catch (error) {
-			// PostgreSQL sends the error before the state of the transaction, which
-			// is known once the client answers again. A lost one rejects.
-			await queryPgCheckout(client, () => client.query('')).catch(() => {});
+			await learnState(client);
 			throw error;
 		}
 	}
@@ -273,12 +296,13 @@ export async function createDbConnection(
 			}
 		} catch (error) {
 			failure = error;
+			await learnState(client);
 			throw error;
 		} finally {
 			// Whatever the answer, the transaction ends here. Without an answer,
 			// closing the connection ends it.
 			txClient = null;
-			releasePgCheckout(client, failure);
+			giveBack(client, failure);
 		}
 	}
 
@@ -407,11 +431,11 @@ export async function createDbConnection(
 			return await run(adapter, client, held);
 		} catch (error) {
 			failure = error;
+			if (!held) await learnState(client);
 			throw error;
 		} finally {
 			ended();
-			const usable = failure instanceof TransferFailure && failure.clientUsable;
-			if (!held) releasePgCheckout(client, usable ? undefined : failure);
+			if (!held) giveBack(client, failure);
 		}
 	}
 
@@ -466,11 +490,8 @@ export async function createDbConnection(
 		const first = firstFailure(error);
 		const lost = lostPgCheckout(client);
 		const answered = first instanceof pg.DatabaseError && lost?.cause !== first;
-		// A file, or dbsp, refused to go on.
 		const stopped =
-			first instanceof FileFailure ||
-			first instanceof InvalidOperationError ||
-			first instanceof InvalidIdentifierError;
+			first instanceof FileFailure || first instanceof InvalidOperationError;
 		const closedFirst = closing && !answered && !stopped;
 		const byDatabase =
 			!closedFirst &&
@@ -484,25 +505,20 @@ export async function createDbConnection(
 					? reason.message
 					: String(reason),
 			first,
-			{
-				byDatabase,
-				unanswered: byDatabase && !answered && !held,
-				// An aggregate says that the recovery failed too.
-				clientUsable: stopped && !(error instanceof AggregateError),
-			},
+			{ byDatabase, unanswered: byDatabase && !answered && !held },
 		);
 	}
 
 	const transferSession: TransferSession = {
 		assertOpen: assertNotClosing,
 		async onTable(model, table, options, use) {
-			let connected = false;
+			let used: pg.PoolClient | undefined;
 			try {
 				return await onSession(
 					model,
 					options,
 					async (adapter, client, held) => {
-						connected = true;
+						used = client;
 						transferClients.add(client);
 						try {
 							// Without the default filters: a file has every row.
@@ -510,15 +526,15 @@ export async function createDbConnection(
 							return await use(orm.tables[table] as TableDDL);
 						} catch (error) {
 							throw transferFailure(client, held, error);
-						} finally {
-							transferClients.delete(client);
 						}
 					},
 				);
 			} catch (error) {
-				if (connected || closing) throw error;
+				if (used || closing) throw error;
 				const message = error instanceof Error ? error.message : String(error);
 				throw new TransferFailure(message, error, { byDatabase: true });
+			} finally {
+				if (used) transferClients.delete(used);
 			}
 		},
 	};

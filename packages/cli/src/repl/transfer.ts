@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import { constants, type FileHandle, lstat, open, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { getSystemErrorMap } from 'node:util';
@@ -19,18 +20,15 @@ export class TransferFailure extends Error {
 	readonly byDatabase: boolean;
 	/** Outside a transaction, the connection was lost before an answer. */
 	readonly unanswered: boolean;
-	/** The client can go back to the pool with the settings of the session. */
-	readonly clientUsable: boolean;
 
 	constructor(
 		message: string,
 		cause: unknown,
-		{ byDatabase = false, unanswered = false, clientUsable = false },
+		{ byDatabase = false, unanswered = false },
 	) {
 		super(message, { cause });
 		this.byDatabase = byDatabase;
 		this.unanswered = unanswered;
-		this.clientUsable = clientUsable;
 	}
 }
 
@@ -59,28 +57,54 @@ async function named<T>(file: string, operation: Promise<T>): Promise<T> {
 	}
 }
 
+/** Close a file whose end changes nothing of the result. */
+async function closeQuietly(handle: FileHandle): Promise<void> {
+	await handle.close().catch(() => undefined);
+}
+
+/** Give back an open file, or close it when it is not of the accepted kind. */
+async function accept(
+	handle: FileHandle,
+	file: string,
+	refuse: (stats: Stats) => string | undefined,
+): Promise<FileHandle> {
+	try {
+		const reason = refuse(await named(file, handle.stat()));
+		if (reason !== undefined) throw new FileFailure(`'${file}' ${reason}`);
+		return handle;
+	} catch (error) {
+		await closeQuietly(handle);
+		throw error;
+	}
+}
+
 export async function openSource(
 	path: string,
 	file: string,
 ): Promise<FileHandle> {
-	const source = await named(file, open(path));
-	if (!(await source.stat()).isDirectory()) return source;
-	await source.close();
-	throw new FileFailure(`'${file}' is a folder`);
+	return accept(await named(file, open(path)), file, (stats) =>
+		stats.isDirectory() ? 'is a folder' : undefined,
+	);
 }
 
-/** Read a file to its end. Each chunk is valid until the next one. */
+/**
+ * Read a file to its end, from a position or from where it is. Each chunk is
+ * valid until the next one.
+ */
 export async function* readBytes(
 	source: FileHandle,
 	file: string,
+	position: number | null = null,
 ): AsyncGenerator<Uint8Array, void, undefined> {
 	const buffer = Buffer.allocUnsafe(CHUNK_SIZE);
+	let next = position;
 	for (;;) {
 		const { bytesRead } = await named(
 			file,
-			source.read(buffer, 0, CHUNK_SIZE, null),
+			source.read(buffer, 0, CHUNK_SIZE, next),
 		);
 		if (bytesRead === 0) return;
+		if (next !== null) next += bytesRead;
 		yield buffer.subarray(0, bytesRead);
 	}
 }
@@ -107,31 +131,30 @@ async function openTarget(
 		}
 		throw new FileFailure(`'${file}' is a symbolic link to nothing`);
 	}
-	if ((await target.stat()).isFile()) return target;
-	await target.close();
-	throw new FileFailure(`'${file}' is not a file`);
+	return accept(target, file, (stats) =>
+		stats.isFile() ? undefined : 'is not a file',
+	);
 }
 
 /** Write the whole dump into its target, which then holds nothing else. */
 async function copyDump(
-	from: string,
+	dump: FileHandle,
 	path: string,
 	file: string,
 	existing: FileHandle | undefined,
 ): Promise<void> {
-	const dump = await open(from);
+	const target = existing ?? (await named(file, open(path, 'wx')));
 	try {
-		const target = existing ?? (await named(file, open(path, 'wx')));
-		try {
-			for await (const chunk of readBytes(dump, from))
-				await named(file, target.writeFile(chunk));
-			await named(file, target.truncate((await dump.stat()).size));
-			await named(file, target.close());
-		} finally {
-			await target.close().catch(() => undefined);
+		let size = 0;
+		for await (const chunk of readBytes(dump, file, 0)) {
+			await named(file, target.writeFile(chunk));
+			size += chunk.length;
 		}
-	} finally {
-		await dump.close();
+		await named(file, target.truncate(size));
+		await named(file, target.close());
+	} catch (error) {
+		await closeQuietly(target);
+		throw error;
 	}
 }
 
@@ -158,7 +181,9 @@ export async function writeDump(
 	const target = await openTarget(path, file);
 	try {
 		const temporaryPath = join(dirname(path), `.dbsp-${randomUUID()}.tmp`);
-		const temporary = await open(temporaryPath, 'wx', 0o600).catch((error) => {
+		// This handle stays open until the end: the name could come to mean
+		// another file.
+		const temporary = await open(temporaryPath, 'wx+', 0o600).catch((error) => {
 			throw new FileFailure(
 				`the folder of '${file}' takes no new file (${fileError(error)})`,
 				{ cause: error },
@@ -168,26 +193,27 @@ export async function writeDump(
 		let complete = false;
 		let failure: unknown;
 		try {
+			// The umask can take away the right to read it.
+			await named(file, temporary.chmod(0o600));
 			rowCount = await exportRows((bytes) =>
 				named(file, temporary.writeFile(bytes)),
 			);
-			await named(file, temporary.close());
 			assertOpen();
 			complete = true;
-			await copyDump(temporaryPath, path, file, target);
+			await copyDump(temporary, path, file, target);
 		} catch (error) {
 			failure = error;
-			await temporary.close().catch(() => undefined);
-			if (complete)
-				return {
-					rowCount,
-					failure,
-					left: {
-						path: temporaryPath,
-						note: `The whole dump is in ${temporaryPath}`,
-					},
-				};
 		}
+		await closeQuietly(temporary);
+		if (complete && failure !== undefined)
+			return {
+				rowCount,
+				failure,
+				left: {
+					path: temporaryPath,
+					note: `The whole dump is in ${temporaryPath}`,
+				},
+			};
 		try {
 			await rm(temporaryPath, { force: true });
 			return { rowCount, failure };
@@ -202,6 +228,6 @@ export async function writeDump(
 			};
 		}
 	} finally {
-		await target?.close().catch(() => undefined);
+		if (target) await closeQuietly(target);
 	}
 }

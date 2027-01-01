@@ -635,7 +635,7 @@ const handleLoad: DotCommandHandler = async (arg, schema, state) => {
 			const { where } = (err.cause ?? {}) as { readonly where?: string };
 			if (where) notes.push(where);
 			if (where && options.header !== false)
-				notes.push('The line of the COPY is counted after the header.');
+				notes.push('Any COPY line number above is counted after the header.');
 			if (err.unanswered && allRead)
 				notes.push(
 					'PostgreSQL did not confirm the load: its rows may be in the table. Look at the table before you load the file again.',

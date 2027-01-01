@@ -598,6 +598,7 @@ describe('processDotCommand — coverage', () => {
 	describe.each(['.load', '.dump'])('a refusal of %s', (command) => {
 		it.each([
 			['no table', command, {}, 'Usage: '],
+			['no file', `${command} users`, {}, 'Usage: '],
 			[
 				'no connection',
 				`${command} users f.csv`,

@@ -23,6 +23,7 @@ import {
 } from 'node:fs';
 import { resolve } from 'node:path';
 import { schema as declareSchema } from '@dbsp/core';
+import pg from 'pg';
 import {
 	afterAll,
 	afterEach,
@@ -461,11 +462,12 @@ describe('Database execution assertions in a connected batch', () => {
 	) {
 		const pool = await getTestPool();
 		const holder = await pool.connect();
+		let batch: ReturnType<typeof submit> | undefined;
 		try {
 			await holder.query(
 				`BEGIN; LOCK TABLE ${schemaName}.${table} IN ACCESS EXCLUSIVE MODE`,
 			);
-			const batch = submit(steps);
+			batch = submit(steps);
 			const pid = await vi.waitFor(
 				async () => {
 					const { rows } = await pool.query<{ pid: number }>(
@@ -483,6 +485,8 @@ describe('Database execution assertions in a connected batch', () => {
 		} finally {
 			await holder.query('ROLLBACK');
 			holder.release();
+			// The batch uses the files and the tables until its end.
+			await batch?.catch(() => undefined);
 		}
 	}
 
@@ -555,6 +559,27 @@ describe('Database execution assertions in a connected batch', () => {
 		);
 		expect(stopped.results).toEqual(Array(6).fill([false, undefined]));
 		expect(stopped.assertions).toEqual(Array(6).fill(false));
+
+		// A source that cannot be opened: nothing is sent for the load.
+		const query = vi.spyOn(pg.Client.prototype, 'query');
+		try {
+			const copies = () =>
+				query.mock.calls
+					.map(([sent]) => (sent as unknown as { text?: string }).text ?? '')
+					.filter((sql) => sql.startsWith('COPY '));
+			const { results: absent } = await submit([
+				`.load --no-header posts ${missing}`,
+				'.tables',
+			]);
+			expect(absent[0]?.error).toBe(
+				`❌ .load failed: ENOENT: no such file or directory, '${missing}'`,
+			);
+			expect(copies()).toEqual([]);
+			await submit([`.load posts ${post}`]);
+			expect(copies()).toHaveLength(1);
+		} finally {
+			query.mockRestore();
+		}
 
 		const pool = await getTestPool();
 		const more = fixtureFile('more.csv', 'id,name,email\n40,more,more\n');

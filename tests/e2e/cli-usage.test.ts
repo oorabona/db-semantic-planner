@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, writeFileSync } from 'node:fs';
-import {
+import fileSystem, {
 	chmod,
 	link,
 	lstat,
@@ -16,6 +16,7 @@ import {
 	symlink,
 	writeFile,
 } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { type AddressInfo, connect, createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1743,6 +1744,11 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				"insert into employees set id = 3, name = 'Cy', active = false";
 			try {
 				await waitForText('Connected to SQLite: Project #%.db');
+				await submit('.help');
+				await waitForText('.tables');
+				await waitForText('.exit / .quit');
+				for (const absent of ['.dump', '.load', '--null-text'])
+					expect(stripVTControlCharacters(shown())).not.toContain(absent);
 				await submit('employees | select wide');
 				await waitForText('SELECT "employees"."wide" FROM "main"."employees"');
 				await submit('.exec on');
@@ -5198,6 +5204,9 @@ describe('.dump and .load', () => {
 		const write = (name: string, content: string) =>
 			writeFile(path(name), content);
 		const read = (name: string) => readFile(path(name), 'utf8');
+		/** The records of a file, in order: a dump promises none. */
+		const records = async (name: string) =>
+			(await read(name)).split('\n').slice(0, -1).sort();
 
 		/** Run lines in the real command, after a `.use`, and give their results. */
 		function command(
@@ -5210,6 +5219,8 @@ describe('.dump and .load', () => {
 				/** Shell commands that run before it, in its process. */
 				shell?: string;
 				status?: number;
+				/** Stop the command after this time. */
+				timeout?: number;
 			} = {},
 		) {
 			const url = new URL(databaseUrl as string);
@@ -5237,6 +5248,10 @@ describe('.dump and .load', () => {
 					cwd: folder,
 					encoding: 'utf8',
 					env: { ...process.env, TZ: 'Europe/Paris' },
+					...(options.timeout && {
+						timeout: options.timeout,
+						killSignal: 'SIGKILL' as const,
+					}),
 				},
 			);
 			expect(child.status, child.stderr + child.stdout).toBe(
@@ -5279,7 +5294,6 @@ describe('.dump and .load', () => {
 			await engine.init();
 			return {
 				engine,
-				name,
 				async submit(input: string) {
 					const events: EngineEvent[] = [];
 					const stop = engine.on((event) => events.push(event));
@@ -5287,6 +5301,18 @@ describe('.dump and .load', () => {
 					stop();
 					return mapEventsToBatchResult(input, events, 'json');
 				},
+				/** Wait until PostgreSQL has ended the session. */
+				ended: () =>
+					vi.waitFor(
+						async () => {
+							const { rows } = await pool.query(
+								'SELECT pid FROM pg_stat_activity WHERE application_name = $1',
+								[name],
+							);
+							expect(rows).toEqual([]);
+						},
+						{ timeout: 5_000, interval: 50 },
+					),
 				/** Wait until the session waits for a lock. Gives its process. */
 				waiting: () =>
 					vi.waitFor(
@@ -5325,6 +5351,7 @@ describe('.dump and .load', () => {
 			path,
 			write,
 			read,
+			records,
 			command,
 			session,
 			hold,
@@ -5467,7 +5494,7 @@ describe('.dump and .load', () => {
 	}, 60_000);
 
 	it('writes and reads the format that is asked for', async () => {
-		const { command, rows, read } = await project(
+		const { command, rows, records } = await project(
 			{
 				...notes,
 				notes_copy: notes.notes as never,
@@ -5492,8 +5519,17 @@ describe('.dump and .load', () => {
 			true,
 			true,
 		]);
-		expect(await read('semicolon.csv')).toBe("1;\\N\n2;\n3;'it''s'\n");
-		expect(await read('tab.csv')).toBe('id\tbody\n1\t\n2\t""\n3\tit\'s\n');
+		expect(await records('semicolon.csv')).toEqual([
+			'1;\\N',
+			'2;',
+			"3;'it''s'",
+		]);
+		expect(await records('tab.csv')).toEqual([
+			'1\t',
+			'2\t""',
+			"3\tit's",
+			'id\tbody',
+		]);
 		const expected = ['(1,)', '(2,"")', "(3,it's)"];
 		expect(await rows('notes_copy')).toEqual(expected);
 		expect(await rows('tabs')).toEqual(expected);
@@ -5502,7 +5538,7 @@ describe('.dump and .load', () => {
 	it('uses the declared names and the chosen schema', async () => {
 		const named = { id: 'integer', displayName: 'text' };
 		const table = `notes_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-		const { scope, command, rows, read, write } = await project(
+		const { scope, command, rows, read, records, write } = await project(
 			{ userNotes: named, [table]: { id: 'integer' } },
 			() => `
 				CREATE TABLE user_notes (id integer, display_name text, extra text DEFAULT 'kept');
@@ -5545,7 +5581,7 @@ describe('.dump and .load', () => {
 				`✅ Dumped 2 rows, 1 columns from public.${table} to out.csv`,
 				`✅ Loaded 1 rows into public.${table}`,
 			]);
-		expect.soft(await read('out.csv')).toBe('id\n100\n101\n');
+		expect.soft(await records('out.csv')).toEqual(['100', '101', 'id']);
 		expect.soft(await rows(table, 'public')).toEqual(['(100)', '(101)', '(7)']);
 		expect.soft(await rows(table)).toEqual(['(1)']);
 
@@ -5597,15 +5633,23 @@ describe('.dump and .load', () => {
 	}, 60_000);
 
 	it('writes the target in one place', async () => {
-		const { command, session, write, read, path, holdGate, temporary } =
-			await project(
-				{ ...notes, held: { id: 'integer' } },
-				(scope) => `
+		const {
+			command,
+			session,
+			write,
+			read,
+			records,
+			path,
+			holdGate,
+			temporary,
+		} = await project(
+			{ ...notes, held: { id: 'integer' } },
+			(scope) => `
 					CREATE TABLE notes (id integer, body text);
 					INSERT INTO notes VALUES (1, 'a');
 					${gate(scope)};
 					CREATE VIEW held AS SELECT ${scope}.gate(i, 3) AS id FROM generate_series(1, 3) i`,
-			);
+		);
 		await write('real.csv', 'a longer content than the one of the dump');
 		await chmod(path('real.csv'), 0o640);
 		await link(path('real.csv'), path('second.csv'));
@@ -5641,19 +5685,23 @@ describe('.dump and .load', () => {
 			`❌ .dump failed: EEXIST: file already exists, '${path('appears.csv')}'\nThe whole dump is in ${path(file)}`,
 		);
 		expect(await read('appears.csv')).toBe('of somebody else');
-		expect(await read(file)).toBe('id\n1\n2\n3\n');
+		expect(await records(file)).toEqual(['1', '2', '3', 'id']);
 		expect((await stat(path(file))).mode & 0o777).toBe(0o600);
 	}, 120_000);
 
 	it('writes the rows that a default filter hides', async () => {
-		const { command, read } = await project(
+		const { command, records } = await project(
 			notes,
 			() =>
 				"CREATE TABLE notes (id integer, body text); INSERT INTO notes VALUES (1, 'shown'), (2, 'hidden')",
 			"import { eq, schema } from '@dbsp/core';\nexport default schema({ notes: { id: 'integer', body: 'text' } }, undefined, { defaultFilters: { notes: eq('id', 1) } });\n",
 		);
 		expect(command(['.dump notes out.csv'])[0]?.success).toBe(true);
-		expect(await read('out.csv')).toBe('id,body\n1,shown\n2,hidden\n');
+		expect(await records('out.csv')).toEqual([
+			'1,shown',
+			'2,hidden',
+			'id,body',
+		]);
 	}, 60_000);
 
 	it('loads all the rows or none', async () => {
@@ -5672,7 +5720,7 @@ describe('.dump and .load', () => {
 			error:
 				'❌ .load failed: duplicate key value violates unique constraint "strict_key"\n' +
 				'COPY strict, line 151\n' +
-				'The line of the COPY is counted after the header.',
+				'Any COPY line number above is counted after the header.',
 		});
 		expect(await rows('strict')).toEqual([]);
 	}, 60_000);
@@ -5680,10 +5728,11 @@ describe('.dump and .load', () => {
 	it.each(['.begin', '!BEGIN'])(
 		'follows the transaction of the session (%s)',
 		async (begin) => {
-			const { scope, session, write, read, path, rows } = await project(
-				{ ...notes, absent: { id: 'integer' } },
-				() => 'CREATE TABLE notes (id integer PRIMARY KEY, body text)',
-			);
+			const { scope, session, write, read, records, path, rows } =
+				await project(
+					{ ...notes, absent: { id: 'integer' } },
+					() => 'CREATE TABLE notes (id integer PRIMARY KEY, body text)',
+				);
 			await write('twice.csv', 'id,body\n5,a\n5,b\n');
 			await write('wrong.csv', 'id,team\n6,a\n');
 			await write('good.csv', 'id,body\n7,g\n');
@@ -5718,7 +5767,7 @@ describe('.dump and .load', () => {
 			);
 			expect((await submit('.rollback')).success).toBe(true);
 			expect(await rows('notes')).toEqual(['(1,kept)']);
-			expect(await read('back.csv')).toBe('id,body\n1,kept\n7,g\n');
+			expect(await records('back.csv')).toEqual(['1,kept', '7,g', 'id,body']);
 		},
 		60_000,
 	);
@@ -5749,7 +5798,7 @@ describe('.dump and .load', () => {
 			);
 			await write('one.csv', 'id\n1\n');
 			const release = await holdTable('sink');
-			const { engine, submit, waiting } = await session();
+			const { engine, submit, waiting, ended } = await session();
 			if (begin) await submit(begin);
 			const load = submit(`.load sink ${path('one.csv')}`);
 			await waiting();
@@ -5758,16 +5807,15 @@ describe('.dump and .load', () => {
 			expect(stopped.error).toBe('❌ .load failed: The connection is closed');
 			expect(stopped).not.toHaveProperty('dbSuccess');
 			await release();
-			await delay(200);
+			await ended();
 			expect(await rows('sink')).toEqual([]);
 		});
 
 		it.each([undefined, '.begin'])('a .dump (%s)', async (begin) => {
-			const { write, read, path, session, holdGate, temporary } = await project(
-				definition,
-				ddl,
-			);
+			const { write, read, path, folder, session, holdGate, temporary } =
+				await project(definition, ddl);
 			await write('out.csv', 'earlier');
+			const before = (await readdir(folder)).sort();
 			await holdGate();
 			const { engine, submit, waiting } = await session();
 			if (begin) await submit(begin);
@@ -5778,7 +5826,7 @@ describe('.dump and .load', () => {
 				expect((await stat(path(file))).size).toBeGreaterThan(100_000),
 			);
 			expect(await close(engine)).toBe('closed');
-			expect(await temporary()).toEqual([]);
+			expect((await readdir(folder)).sort()).toEqual(before);
 			expect(await read('out.csv')).toBe('earlier');
 			expect((await dump).error).toBe(
 				'❌ .dump failed: The connection is closed',
@@ -5813,38 +5861,65 @@ describe('.dump and .load', () => {
 			const reference = await read('reference.csv');
 			expect(reference).toHaveLength(9 * 1_000_000 + 'id\n'.length);
 			await write('out.csv', 'earlier');
+			// The removal of the temporary file waits for the test.
+			const { rm: remove } = fileSystem;
+			const restore = async () => {
+				fileSystem.rm = remove;
+				syncBuiltinESMExports();
+			};
+			undo.push(restore);
+			let letGo = (): void => {};
+			const allowed = new Promise<void>((resolve) => {
+				letGo = resolve;
+			});
+			undo.push(async () => letGo());
+			let asked = false;
+			fileSystem.rm = async (...args) => {
+				asked = true;
+				await allowed;
+				return remove(...args);
+			};
+			syncBuiltinESMExports();
 			const dump = submit(`.dump big ${path('out.csv')}`);
 			const size = async () => (await stat(path('out.csv'))).size;
 			while ((await size()) < 60_000) await delay(1);
 			const closing = engine.destroy();
 			expect(await size()).toBeLessThan(reference.length);
+			await vi.waitFor(() => expect(asked).toBe(true), { timeout: 10_000 });
+			expect(
+				await Promise.race([
+					closing.then(() => 'closed'),
+					delay(300, 'waits for the removal'),
+				]),
+			).toBe('waits for the removal');
+			expect(await temporary()).toHaveLength(1);
+			letGo();
 			await closing;
-			expect((await read('out.csv')) === reference).toBe(true);
 			expect(await temporary()).toEqual([]);
+			expect((await read('out.csv')) === reference).toBe(true);
 			expect((await dump).success).toBe(true);
 		});
 
 		it('and does not commit the earlier writes of a raw BEGIN', async () => {
-			const { scope, write, path, session, holdTable, rows, query } =
-				await project(definition, ddl);
+			const { scope, write, path, session, holdTable, rows } = await project(
+				definition,
+				ddl,
+			);
 			await write('one.csv', 'id\n1\n');
 			const release = await holdTable('sink');
-			const { engine, name, submit, waiting } = await session();
+			const { engine, submit, waiting, ended } = await session();
 			await submit('!BEGIN');
 			await submit(`!INSERT INTO ${scope}.witness VALUES (1)`);
+			expect((await submit(`!SELECT id FROM ${scope}.witness`)).rows).toEqual([
+				{ id: 1 },
+			]);
 			const load = submit(`.load sink ${path('one.csv')}`);
 			await waiting();
 			expect(await close(engine)).toBe('closed');
 			expect((await load).success).toBe(false);
 			expect(await rows('witness')).toEqual([]);
 			await release();
-			await vi.waitFor(async () =>
-				expect(
-					await query(
-						`SELECT pid FROM pg_stat_activity WHERE application_name = '${name}'`,
-					),
-				).toEqual([]),
-			);
+			await ended();
 			expect(await rows('witness')).toEqual([]);
 			expect(await rows('sink')).toEqual([]);
 		});
@@ -5913,16 +5988,23 @@ describe('.dump and .load', () => {
 	it('keeps the role of the session after a refusal', async () => {
 		const role = `transfer_${randomUUID().replaceAll('-', '')}`;
 		const { scope, session, write, path, rows } = await project(
-			{ signed: { id: 'integer' } },
-			() =>
-				'CREATE TABLE signed (id integer, by_role text DEFAULT current_user)',
+			{
+				signed: { id: 'integer' },
+				signed_view: { id: 'integer' },
+				failing: { id: 'integer' },
+			},
+			() => `
+				CREATE TABLE signed (id integer, by_role text DEFAULT current_user);
+				CREATE VIEW signed_view AS SELECT id FROM signed;
+				CREATE VIEW failing AS SELECT 1 / (3 - i) AS id FROM generate_series(1, 3) i`,
 		);
 		const pool = await getTestPool();
 		undo.push(() => pool.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`));
 		await pool.query(
-			`CREATE ROLE ${role}; GRANT USAGE ON SCHEMA ${scope} TO ${role}; GRANT SELECT, INSERT ON ${scope}.signed TO ${role}`,
+			`CREATE ROLE ${role}; GRANT USAGE ON SCHEMA ${scope} TO ${role}; GRANT SELECT, INSERT ON ${scope}.signed, ${scope}.signed_view, ${scope}.failing TO ${role}`,
 		);
 		await write('wrong.csv', 'team\n1\n');
+		await write('text.csv', 'id\nx\n');
 		await write('good.csv', 'id\n1\n');
 		const { submit } = await session();
 		await submit(`!SET ROLE ${role}`);
@@ -5930,8 +6012,19 @@ describe('.dump and .load', () => {
 			`.load signed ${path('missing.csv')}`,
 			`.load signed ${path('wrong.csv')}`,
 			`.dump --delimiter ;; signed ${path('out.csv')}`,
+			// PostgreSQL refuses these ones.
+			`.load signed ${path('text.csv')}`,
+			`.load signed_view ${path('good.csv')}`,
+			`.dump failing ${path('out.csv')}`,
 		])
 			expect((await submit(refused)).success).toBe(false);
+		// So does it for a raw statement, and for a commit.
+		expect((await submit('!SELECT 1/0')).error).toBe(
+			'Database error: division by zero',
+		);
+		await submit('.begin');
+		await submit('!SELECT 1/0');
+		expect((await submit('.commit')).error).toContain('Commit failed');
 		expect((await submit(`.load signed ${path('good.csv')}`)).success).toBe(
 			true,
 		);
@@ -5961,6 +6054,85 @@ describe('.dump and .load', () => {
 		).toEqual([{ name: 'kept' }]);
 		expect(await rows('notes')).toEqual([]);
 	});
+
+	it('keeps the settings of the session after a model that it refuses', async () => {
+		const { command } = await project(
+			{ ...notes, userNotes: { id: 'integer' }, user_notes: { id: 'integer' } },
+			() => 'CREATE TABLE notes (id integer, body text)',
+		);
+		const results = command(
+			[
+				"!SET application_name = 'kept'",
+				'.dump notes out.csv',
+				"!SELECT current_setting('application_name') AS name",
+			],
+			{ args: ['--casing', 'snake', '--input', 'input.dbsp'], status: 1 },
+		);
+		expect(results[1]?.error).toContain('"user_notes"');
+		expect(results[2]?.rows).toEqual([{ name: 'kept' }]);
+	}, 60_000);
+
+	it('leaves a connection whose transaction is still open', async () => {
+		const { session, path } = await project(
+			{ failing: { id: 'integer' } },
+			() =>
+				'CREATE VIEW failing AS SELECT 1 / (3 - i) AS id FROM generate_series(1, 3) i',
+		);
+		let dropped = 0;
+		const { port } = await relay((bytes) => {
+			if (!bytes.includes('ROLLBACK')) return true;
+			dropped += 1;
+			return false;
+		});
+		const { submit } = await session({ port, timeout: '1000' });
+		const failed = await submit(`.dump failing ${path('out.csv')}`);
+		expect(failed.error?.split('\n')[0]).toBe(
+			'❌ .dump failed: division by zero',
+		);
+		expect(dropped).toBe(1);
+		expect((await submit('!SELECT 1 AS one')).rows).toEqual([{ one: 1 }]);
+	});
+
+	it('reads the dump back from the file that it wrote', async () => {
+		const {
+			command,
+			session,
+			write,
+			read,
+			records,
+			path,
+			holdGate,
+			temporary,
+		} = await project(
+			{ held: { id: 'integer' } },
+			(scope) => `
+					${gate(scope)};
+					CREATE VIEW held AS SELECT ${scope}.gate(i, 2) AS id FROM generate_series(1, 2) i`,
+		);
+		// The umask takes away the right to read a new file.
+		expect(
+			command(['.dump held masked.csv'], { shell: 'umask 0400' })[0]?.output,
+		).toContain('Dumped 2 rows');
+		await chmod(path('masked.csv'), 0o600);
+		expect(await records('masked.csv')).toEqual(['1', '2', 'id']);
+
+		const release = await holdGate();
+		const { submit, waiting } = await session();
+		await write('out.csv', 'earlier');
+		const umask = process.umask(0o400);
+		undo.push(async () => process.umask(umask));
+		const dump = submit(`.dump held ${path('out.csv')}`);
+		await waiting();
+		process.umask(umask);
+		const [file = ''] = await temporary();
+		expect((await stat(path(file))).mode & 0o777).toBe(0o600);
+		await fileSystem.rename(path(file), path('moved'));
+		await write(file, 'of somebody else');
+		await release();
+		expect((await dump).success).toBe(true);
+		expect(await records('out.csv')).toEqual(['1', '2', 'id']);
+		expect(await read('moved')).toBe(await read('out.csv'));
+	}, 60_000);
 
 	it('keeps the first of two failures', async () => {
 		const { command } = await project(
@@ -5999,9 +6171,12 @@ describe('.dump and .load', () => {
 				() => 'CREATE TABLE notes (id integer, body text)',
 			);
 			// The answer of the ROLLBACK TO SAVEPOINT never comes.
-			const { port } = await relay(
-				(bytes) => !bytes.includes('ROLLBACK TO SAVEPOINT'),
-			);
+			let dropped = 0;
+			const { port } = await relay((bytes) => {
+				if (!bytes.includes('ROLLBACK TO SAVEPOINT')) return true;
+				dropped += 1;
+				return false;
+			});
 			const { submit } = await session({ port, timeout: '1000' });
 			await submit('.begin');
 			// Nothing is at the address 0: the first read fails.
@@ -6009,6 +6184,7 @@ describe('.dump and .load', () => {
 			expect(failed.error).toBe(
 				"❌ .load failed: EIO: i/o error, '/proc/self/mem'",
 			);
+			expect(dropped).toBe(1);
 			expect(failed).not.toHaveProperty('dbSuccess');
 			expect(await rows('notes')).toEqual([]);
 		},
@@ -6060,10 +6236,9 @@ describe('.dump and .load', () => {
 			const { submit } = await session();
 			const refused = await submit(`.load child ${path('one.csv')}`);
 			expect(refused).toMatchObject({ success: false, dbSuccess: false });
-			expect(refused.error).toContain(
-				'.load failed: insert or update on table "child" violates foreign key constraint "child_parent"',
+			expect(refused.error).toBe(
+				'❌ .load failed: insert or update on table "child" violates foreign key constraint "child_parent"',
 			);
-			expect(refused.error).not.toContain(DOUBT);
 			expect(await rows('child')).toEqual([]);
 		});
 
@@ -6071,7 +6246,7 @@ describe('.dump and .load', () => {
 			['before the last byte', undefined],
 			['after the last byte, in a transaction', '.begin'],
 		])('not when the server ends the connection %s', async (_, begin) => {
-			const { write, path, session, holdTable, holdGate, rows, query } =
+			const { scope, write, path, session, holdTable, holdGate, rows, query } =
 				await project(definition, ddl);
 			await write('one.csv', 'id\n1\n');
 			const release = await (begin ? holdGate() : holdTable('slow'));
@@ -6081,8 +6256,18 @@ describe('.dump and .load', () => {
 			await query(`SELECT pg_terminate_backend(${await waiting()})`);
 			const refused = await load;
 			expect(refused).toMatchObject({ success: false, dbSuccess: false });
-			expect(refused.error).toContain('terminating connection');
-			expect(refused.error).not.toContain(DOUBT);
+			expect(refused.error).toBe(
+				begin
+					? [
+							'❌ .load failed: terminating connection due to administrator command. The transaction is lost: no statement runs before .rollback.',
+							`SQL statement "SELECT pg_advisory_xact_lock_shared(hashtext('${scope}'))"`,
+							`PL/pgSQL function ${scope}.gate(integer,integer) line 2 at PERFORM`,
+							`SQL statement "SELECT ${scope}.gate(1, 1)"`,
+							`PL/pgSQL function ${scope}.wait() line 2 at PERFORM`,
+							'Any COPY line number above is counted after the header.',
+						].join('\n')
+					: '❌ .load failed: terminating connection due to administrator command',
+			);
 			await release();
 			expect(await rows('slow')).toEqual([]);
 		});
@@ -6106,6 +6291,32 @@ describe('.dump and .load', () => {
 		});
 		expect(await rows('picky')).toEqual(['(1)', '(3)']);
 	});
+
+	it.skipIf(process.platform !== 'linux')(
+		'shows both commands in the help of the terminal',
+		async () => {
+			const { folder } = await project(notes, () => 'SELECT 1');
+			const { submit, waitForText, end } = openTerminal(
+				folder,
+				process.env.DATABASE_URL as string,
+			);
+			undo.push(end);
+			await waitForText('Connected to database');
+			await submit('.help');
+			for (const shown of [
+				'.dump [options] <table>',
+				'Write the rows of a table to a CSV file',
+				'(--delimiter <character>, --quote <character>,',
+				'--null-text <text>, --no-header)',
+				'.load [options] <table>',
+				'Insert the rows of a CSV file into a table',
+				'(--delimiter <character>, --quote <character>,',
+				'--null-text <text>, --no-header)',
+			])
+				await waitForText(shown);
+		},
+		60_000,
+	);
 
 	describe.skipIf(process.platform !== 'linux')(
 		'ends the terminal during a dump',
@@ -6195,33 +6406,40 @@ describe('.dump and .load', () => {
 	});
 
 	it('takes the declared tables only', async () => {
+		const table = `notes_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 		const { scope, session, write, path, rows, folder } = await project(
-			notes,
+			{ [table]: { id: 'integer', body: text } },
 			() => `
-				CREATE TABLE notes (id integer, body text);
+				CREATE TABLE ${table} (id integer, body text);
 				CREATE TABLE undeclared (id integer, body text)`,
+		);
+		const pool = await getTestPool();
+		undo.push(() => pool.query(`DROP TABLE IF EXISTS public.${table}`));
+		await pool.query(
+			`CREATE TABLE public.${table} (id integer, body text); INSERT INTO public.${table} VALUES (5, 'there')`,
 		);
 		await write('in.csv', 'id,body\n1,a\n');
 		const before = await readdir(folder);
 		const { submit } = await session();
-		for (const table of [
+		for (const name of [
 			'undeclared',
-			`${scope}.notes`,
-			'public.notes',
-			'"notes"',
+			`${scope}.${table}`,
+			`public.${table}`,
+			`"${table}"`,
 		])
 			for (const command of ['.load', '.dump'])
 				expect
 					.soft(
 						(
 							await submit(
-								`${command} ${table} ${path(command === '.load' ? 'in.csv' : 'out.csv')}`,
+								`${command} ${name} ${path(command === '.load' ? 'in.csv' : 'out.csv')}`,
 							)
 						).error,
 					)
-					.toBe(`❌ Table not found: ${table}`);
+					.toBe(`❌ Table not found: ${name}`);
 		expect.soft(await rows('undeclared')).toEqual([]);
-		expect.soft(await rows('notes')).toEqual([]);
+		expect.soft(await rows(table)).toEqual([]);
+		expect.soft(await rows(table, 'public')).toEqual(['(5,there)']);
 		expect.soft(await readdir(folder)).toEqual(before);
 	});
 
@@ -6235,24 +6453,28 @@ describe('.dump and .load', () => {
 		const { submit } = await session();
 		for (const command of ['.dump', '.load'] as const) {
 			const file = path(command === '.load' ? 'in.csv' : 'out.csv');
-			for (const [line, reason] of [
+			const refused: [line: string, reason: string][] = [
 				[`--header notes ${file}`, 'Unknown option: --header'],
-				[
-					`--delimiter ; --delimiter , notes ${file}`,
-					'--delimiter is given twice',
-				],
 				[`--no-header --no-header notes ${file}`, '--no-header is given twice'],
-				['--delimiter', '--delimiter needs a value'],
-				[`--delimiter --no-header notes ${file}`, '--delimiter needs a value'],
-			])
+			];
+			for (const option of ['--delimiter', '--quote', '--null-text'])
+				refused.push(
+					[`${option} ; ${option} x notes ${file}`, `${option} is given twice`],
+					[option, `${option} needs a value`],
+					[`${option} --no-header notes ${file}`, `${option} needs a value`],
+				);
+			for (const [line, reason] of refused)
 				expect
 					.soft((await submit(`${command} ${line}`)).error)
 					.toBe(`❌ ${reason}\n${OPTIONS}`);
-			const bad = await submit(`${command} --delimiter ;; notes ${file}`);
+			const accepted =
+				'the option delimiter must be one ASCII character that is not NUL, a line end, the quote, a dot or a backslash.';
 			expect
-				.soft(bad.error)
-				.toContain(
-					'the option delimiter must be one ASCII character that is not NUL, a line end, the quote, a dot or a backslash.',
+				.soft((await submit(`${command} --delimiter ;; notes ${file}`)).error)
+				.toBe(
+					command === '.load'
+						? `❌ .load failed: Invalid importCsv: ${accepted}\nColumns of notes: id, body\n${OPTIONS}`
+						: `❌ .dump failed: Invalid exportCsv: ${accepted}`,
 				);
 		}
 		expect.soft(await readdir(folder)).toEqual(before);
@@ -6262,7 +6484,7 @@ describe('.dump and .load', () => {
 	it.skipIf(process.platform !== 'linux')(
 		'refuses a target that it cannot write',
 		async () => {
-			const { scope, session, write, read, path, query, temporary } =
+			const { scope, command, session, write, read, path, query, temporary } =
 				await project(
 					{ watched: { id: 'integer' } },
 					(scope) => `
@@ -6295,10 +6517,6 @@ describe('.dump and .load', () => {
 				],
 				['/dev/null', (file: string) => `'${file}' is not a file`],
 				[
-					path('pipe'),
-					(file: string) => `ENXIO: no such device or address, '${file}'`,
-				],
-				[
 					path('read-only'),
 					(file: string) => `EACCES: permission denied, '${file}'`,
 				],
@@ -6324,6 +6542,14 @@ describe('.dump and .load', () => {
 				const refused = await submit(`.dump watched ${target}`);
 				expect.soft(refused.error).toBe(`❌ .dump failed: ${reason(target)}`);
 			}
+			// In a process of its own, which a wait for a reader would hold.
+			const [pipe] = command(['.dump watched pipe'], {
+				status: 1,
+				timeout: 20_000,
+			});
+			expect
+				.soft(pipe?.error)
+				.toBe("❌ .dump failed: ENXIO: no such device or address, 'pipe'");
 			expect.soft((await stat(path('pipe'))).isFIFO()).toBe(true);
 			expect.soft(await read('read-only')).toBe('earlier');
 			expect.soft(await readlink(path('dangling'))).toBe('nothing');

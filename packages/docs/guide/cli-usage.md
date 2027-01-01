@@ -441,8 +441,10 @@ In a terminal, and with `--input /dev/stdin`, the standard input carries the com
 
 ### When a command fails
 
-`.load` inserts all the rows or none. When PostgreSQL refuses a row, the message has the place that PostgreSQL gives, such
-as `COPY employees, line 151`: with a header, this line is counted after the header, so it is line 152 of the file.
+A `.load` that PostgreSQL refuses leaves no row of the file in the table. When it succeeds, the message has the number of
+rows that PostgreSQL inserted: a trigger can skip some ([triggers and defaults](./ddl-helpers.md#known-limits)). When
+PostgreSQL refuses a row, the message has the place that PostgreSQL gives, such as `COPY employees, line 151`: with a
+header, this line is counted after the header, so it is line 152 of the file.
 
 One case is open. Outside a transaction, when the connection is lost after the last row was sent, the message says that
 PostgreSQL did not confirm the load: its rows may be in the table. Look at the table before you load the file again.
@@ -466,15 +468,16 @@ the file system stopped the command first.
 
 Both commands run in the open transaction of the session, after `.begin` or `!BEGIN`. The rows of a `.load` stay only if
 you commit. After a command that fails, a transaction that was usable stays usable with its earlier writes. When the
-connection is lost, or the transaction cannot be restored, only `.rollback` works. A file that `.dump` writes in a transaction has its uncommitted rows, and stays after
-`.rollback`.
+connection is lost, or the transaction cannot be restored, only `.rollback` works. A file that `.dump` writes in a
+transaction has its uncommitted rows, and stays after `.rollback`.
 
 ### Ctrl-C
 
 Ctrl-C in the terminal closes the connection of a transfer at once. The open transaction is never committed.
 
-- `.dump`: the target is as it was, and the temporary file is removed. When the copy into the target has begun, it ends as
-  usual before the process does.
+- `.dump`: the target is as it was, and the temporary file is removed. If it cannot be removed, its path is shown. When the
+  copy into the target has begun, it ends as usual before the process does. A second Ctrl-C ends the process at once: it
+  can leave an incomplete target and the temporary file, without a message.
 - `.load`: look at the table. Without a transaction, PostgreSQL may have inserted the rows just before.
 
 PostgreSQL frees the locks of the session when it notices the end of the connection, which can be after a lock that it
