@@ -1638,6 +1638,32 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 
 ## What later releases changed
 
+### The next major release: columns the role cannot read
+
+`migratePg()` compared a table with the columns and the key members `information_schema` shows the role that runs it. It
+now compares every column and the whole primary key
+([#2161](https://github.com/oorabona/db-semantic-planner/issues/2161)). You are concerned if that role neither owns a
+declared table nor is a member of its owner, and the schema leaves out a column or a key member of it.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `migratePg()` adopting a table, when the schema leaves out a column the role holds no privilege on, or declares only the key members it sees | `adopt_table` | refused `adoption-refused`, `declared adoption for <table> refuses live shape mismatch`; declare the column and the whole key | `adopt: true`, `initialize: 'adopt-existing'` |
+| `migratePg()` on a table it manages, adopted that way or not, when the schema leaves out such a column or key member | `no-drift` | refused `unsupported-change`, `converge refuses change drop_column`, or `drop_primary_key, add_primary_key` for a key; declare the column and the whole key, and the answer is `no-drift` again | the query below |
+| `migratePg()` when the schema declares a column the role holds no privilege on | refused, as a column to add | accepted | |
+
+Run this query as the role that runs `migratePg()`. It gives the columns that role could not see; each one must be in the
+schema. Replace `app` with your PostgreSQL schema.
+
+```sql
+SELECT c.relname AS table_name, a.attname AS column_name
+FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+WHERE c.relnamespace = 'app'::regnamespace AND c.relkind IN ('r', 'p')
+  AND a.attnum > 0 AND NOT a.attisdropped
+  AND NOT pg_has_role(c.relowner, 'USAGE')
+  AND NOT has_column_privilege(c.oid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES')
+ORDER BY c.relname, a.attnum;
+```
+
 ### `@dbsp/adapter-pgsql` 14.1.1
 
 | Change | Before | Now | Find it |

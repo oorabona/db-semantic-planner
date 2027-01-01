@@ -171,13 +171,15 @@ A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges
 
 ## What converge applies
 
-Converge compares the live tables as `information_schema` shows them to the role: the columns it holds a privilege on,
-every column to a member of the role that owns the table, and the key members `key_column_usage` gives. A column or key
-member it does not show is missing from them, so a declaration that names one gives a difference.
-`dbsp introspect`, `verify`, `plan` and `apply` read every column and the whole key. `getSchemaFromDb()` and
-`adapter.introspect()` give the columns `information_schema` shows the role, and no primary key that it does not show
-whole, with a warning that names the table; `introspect()` passed `allColumns: true` reads every column and the whole
-key.
+Converge compares every column of a live table and its whole primary key, whatever privileges the role holds on its
+columns, as `dbsp introspect`, `verify`, `plan` and `apply` do. A declaration that leaves out a live column is refused,
+also when the role cannot read that column: declare it. A table on which the role holds none of `SELECT`, `INSERT`,
+`UPDATE` and `REFERENCES`, and whose owning role it is not a member of, stays out of the comparison, as if it did not
+exist.
+
+`getSchemaFromDb()` and `adapter.introspect()` give the columns `information_schema` shows the role, and no primary key
+that it does not show whole, with a warning that names the table; `introspect()` passed `allColumns: true` reads every
+column and the whole key.
 
 - **New tables**, with the indexes, CHECK constraints, UNIQUE constraints and foreign keys declared on them, except that
   [owned CHECKs and indexes](#owned-surfaces) are left to their assertion.
