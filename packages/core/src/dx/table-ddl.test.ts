@@ -17,7 +17,7 @@ import type {
 	VacuumOptions,
 } from '../adapter.js';
 import { createOrmInstance, wrapTablesProxyWithDDL } from './orm-instance.js';
-import type { TableIndexes } from './table-ddl-types.js';
+import type { TableDDL, TableIndexes } from './table-ddl-types.js';
 import { createMockAdapter } from './test-utils.js';
 
 /** The model of the calling ORM, which every helper hands to the adapter. */
@@ -995,5 +995,37 @@ describe('orm.tables.X.storageSize()', () => {
 		await expect(getTable(adapter).storageSize()).rejects.toThrow(
 			'storageSize() requires an adapter that implements storageSize()',
 		);
+	});
+});
+
+describe('ports that write under a live check', () => {
+	it('receive the model, and the generators are not used', async () => {
+		const { adapter, generateTruncate, generateAlterColumn } = makeDDLAdapter();
+		const truncateTable = vi.fn().mockResolvedValue(undefined);
+		const alterTableColumn = vi.fn().mockResolvedValue(undefined);
+		Object.assign(adapter, { truncateTable, alterTableColumn });
+		const { users } = wrapTablesProxyWithDDL(
+			{ users: {} },
+			adapter,
+			undefined,
+			MODEL,
+		) as { users: TableDDL };
+		await users.truncate({ restartIdentity: true });
+		await users.alterColumn('email', { setNotNull: true });
+		expect(truncateTable).toHaveBeenCalledExactlyOnceWith(
+			'users',
+			'public',
+			{ restartIdentity: true },
+			MODEL,
+		);
+		expect(alterTableColumn).toHaveBeenCalledExactlyOnceWith(
+			'users',
+			'public',
+			'email',
+			{ setNotNull: true },
+			MODEL,
+		);
+		expect(generateTruncate).not.toHaveBeenCalled();
+		expect(generateAlterColumn).not.toHaveBeenCalled();
 	});
 });

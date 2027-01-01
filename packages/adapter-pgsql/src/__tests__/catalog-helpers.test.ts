@@ -113,6 +113,32 @@ describe('#762 physical names through public ORM helpers', () => {
 		expect(
 			adapter.generateTruncate('userProfiles', 'public', undefined, model),
 		).toBe('TRUNCATE "public"."user_profiles"');
+		expect(
+			adapter.generateCreateIndex('userProfiles', 'public', {
+				name: 'LegacyIdx',
+				columns: ['displayName'],
+			}),
+		).toBe(
+			'CREATE INDEX "LegacyIdx" ON "public"."userProfiles" ("displayName")',
+		);
+		expect(
+			adapter.generateCreateIndex(
+				'userProfiles',
+				'public',
+				{
+					name: 'LegacyIdx',
+					columns: ['displayName'],
+					dialectOptions: {
+						opclass: { displayName: 'text_pattern_ops' },
+						include: ['displayName'],
+					},
+				},
+				undefined,
+				model,
+			),
+		).toBe(
+			'CREATE INDEX "LegacyIdx" ON "public"."user_profiles" ("display_name" text_pattern_ops) INCLUDE ("display_name")',
+		);
 		const alter = (column: string) =>
 			adapter.generateAlterColumn(
 				'userProfiles',
@@ -124,8 +150,8 @@ describe('#762 physical names through public ORM helpers', () => {
 		expect(alter('displayName')).toBe(
 			'ALTER TABLE "public"."user_profiles" ALTER COLUMN "display_name" SET NOT NULL',
 		);
-		expect(alter('archived_at')).toBe(
-			'ALTER TABLE "public"."user_profiles" ALTER COLUMN "archived_at" SET NOT NULL',
+		expect(alter('archivedAt')).toBe(
+			'ALTER TABLE "public"."user_profiles" ALTER COLUMN "archivedAt" SET NOT NULL',
 		);
 	});
 

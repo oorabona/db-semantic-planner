@@ -1123,8 +1123,8 @@ export type IndexInfo = {
  * to these methods instead of generating SQL inline.
  *
  * Each method takes an optional last `model`: the model of the calling ORM, which
- * declares the names in the other arguments. It takes precedence over a model of
- * the adapter, as `CompileOptions.model` does. A direct call can omit it.
+ * declares the names in the other arguments. An adapter that has a model of its
+ * own can resolve them with that one. A direct call can omit it.
  */
 export interface TableDDLGeneratorAdapter {
 	/** Truncate a table when the adapter must check live state within the write. */

@@ -302,21 +302,6 @@ describe('Issue #762 — query-local names', () => {
 			expect(await counts()).toEqual({ read: 0, other: 1 });
 		});
 
-		it('follows the ORM when the adapter has the model of another schema', async () => {
-			const { pool, counts } = await notesFixture();
-			const orm = createOrm({
-				schema: notesSchema,
-				adapter: createPgAdapter(pool, {
-					schemaName: NOTES_SCHEMA,
-					dbCasing: 'snake_case',
-					model: issue762Schema.model,
-				}),
-			});
-			expect(await orm.select('userNotes').all()).toHaveLength(1000);
-			await orm.tables.userNotes.truncate();
-			expect(await counts()).toEqual({ read: 0, other: 1 });
-		});
-
 		it('storageSize(), vacuum() and alterColumn() reach that table', async () => {
 			const { pool, orm } = await notesFixture();
 			const notes = orm.tables.userNotes;
@@ -371,8 +356,9 @@ describe('Issue #762 — query-local names', () => {
 				'user_notes.user_notes_created_at_idx',
 			];
 			expect((await indexes()).sort()).toEqual(created);
-			expect((await helpers.list()).map((index) => index.name)).toEqual([
-				'user_notes_created_at_idx',
+			const listed = await helpers.list();
+			expect(listed.map((index) => index.definition)).toEqual([
+				`CREATE INDEX user_notes_created_at_idx ON ${NOTES_SCHEMA}.user_notes USING btree (created_at)`,
 			]);
 			expect(await helpers.exists('userNotesCreatedAtIdx')).toBe(true);
 			expect(await helpers.exists('unrelated')).toBe(false);
@@ -381,20 +367,26 @@ describe('Issue #762 — query-local names', () => {
 			expect(await indexes()).toEqual(['userNotes.unrelated']);
 
 			await create();
+			const [entry] = await helpers.list();
+			await helpers.drop(entry!);
+			expect(await indexes()).toEqual(['userNotes.unrelated']);
+
+			await create();
 			await orm.ddl.dropIndex('userNotesCreatedAtIdx');
 			expect(await indexes()).toEqual(['userNotes.unrelated']);
 		});
 
 		it('keeps taking the database name of a column that the schema does not declare', async () => {
-			const { pool, orm, indexes } = await notesFixture();
+			const { pool, orm } = await notesFixture();
 			await pool.query(
-				`ALTER TABLE "${NOTES_SCHEMA}".user_notes ADD COLUMN archived_at date`,
+				`ALTER TABLE "${NOTES_SCHEMA}".user_notes ADD COLUMN archived_at date, ADD COLUMN "archivedAt" date`,
 			);
-			await orm.tables.userNotes.indexes.create({
-				name: 'archived_idx',
-				columns: ['archived_at'],
-			});
-			expect(await indexes()).toEqual(['user_notes.archived_idx']);
+			const { indexes: helpers } = orm.tables.userNotes;
+			await helpers.create({ name: 'ArchivedIdx', columns: ['archivedAt'] });
+			expect(await helpers.exists('ArchivedIdx')).toBe(true);
+			expect((await helpers.list()).map((index) => index.definition)).toEqual([
+				`CREATE INDEX "ArchivedIdx" ON ${NOTES_SCHEMA}.user_notes USING btree ("archivedAt")`,
+			]);
 		});
 	});
 

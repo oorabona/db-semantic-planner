@@ -18,8 +18,9 @@ Helper arguments use the names declared by your schema. With PostgreSQL
 `alterColumn('displayName', ...)` address `user_profiles.display_name`.
 `indexes.create()` gives a declared index its database name and uses any other
 name as given.
-The helpers use the schema given to `createOrm()`, like a query, so they reach the
-table that the same ORM reads; the adapter needs no `model` of its own.
+The names come from the schema given to `createOrm()`, as in a query, unless the
+adapter was created with a `model` of its own, which then gives them. The
+PostgreSQL schema is chosen separately: see [Schema Scoping](#schema-scoping).
 
 On PostgreSQL, `indexes.drop()`, `indexes.exists()` and `orm.ddl.dropIndex()` read the live
 indexes first. The table helpers look at the indexes of their table, and
@@ -133,7 +134,10 @@ orm.ddl.dropIndex(name, options)  // name: string, options?: DropIndexOptions â†
 ### Schema Scoping
 
 PostgreSQL DDL methods use the adapter's configured schema.
-`orm.withSchema('public')` or a tenant schema overrides it. The default is `public`.
+`orm.withSchema('public')` or a tenant schema overrides it. The default is `public`,
+whatever the `search_path`. A query without a configured schema follows the
+`search_path` instead: configure the schema when the two differ, so that queries
+and helpers reach the same table.
 
 ```typescript
 // doctest: skip â€” exec-only DDL operation; requires a real PostgreSQL connection and table bootstrap

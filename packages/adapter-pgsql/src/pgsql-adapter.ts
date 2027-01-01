@@ -10550,13 +10550,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/**
 	 * DDL helpers are invoked by core with declared logical names.  Keep the
 	 * model-to-physical boundary here: core deliberately does not know about the
-	 * PostgreSQL physical model.  Core passes the model of the ORM, which wins over
-	 * the configured one as it does for a compilation.  Direct adapter calls
-	 * without either remain catalog-level operations and therefore keep their
-	 * supplied names.
+	 * PostgreSQL physical model.  A configured model resolves the names; without one,
+	 * the model of the ORM, which core passes, does.  Direct adapter calls without
+	 * either remain catalog-level operations and therefore keep their supplied
+	 * names.
 	 */
 	private helperDeclaredNames(schema?: string, callModel?: ModelIR) {
-		const model = callModel ?? this.model;
+		const model = this.model ?? callModel;
 		if (model === undefined) return undefined;
 		return createDeclaredNameResolver(
 			getCachedPgPhysicalModel(
