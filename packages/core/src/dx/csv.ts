@@ -105,7 +105,14 @@ export function resolveCsvFormat(
 }
 
 function quoted(text: string, quote: string): string {
-	return quote + text.replaceAll(quote, () => quote + quote) + quote;
+	let written = quote;
+	// In parts: to double the quotes of a large text at once can fill the memory.
+	for (let start = 0; start < text.length; start += 65_536)
+		written += text
+			.slice(start, start + 65_536)
+			.split(quote)
+			.join(quote + quote);
+	return written + quote;
 }
 
 /** The header record of a file, with its line end. */
@@ -253,4 +260,229 @@ export async function readCsvHeader(
 	}
 	endCell();
 	return { columns: [...columns], rest: new Uint8Array(0) };
+}
+
+/** The longest cell of a file, in bytes and with its quotes: Node has no longer text. */
+export const MAX_CSV_CELL_BYTES = 536_870_888;
+
+/**
+ * A cell as the file writes it. `null` is a NULL. `alone` says that the record
+ * has no other cell.
+ *
+ * @throws RangeError when the cell is longer than `MAX_CSV_CELL_BYTES`.
+ */
+export function csvField(
+	cell: string | null,
+	{ delimiter, quote, nullText }: CsvFormat,
+	alone: boolean,
+): string {
+	if (cell === null) return nullText;
+	const needsQuotes =
+		cell === nullText ||
+		(alone && cell === '\\.') ||
+		cell.includes(delimiter) ||
+		cell.includes(quote) ||
+		cell.includes('\n') ||
+		cell.includes('\r');
+	// A character has at most three bytes. Count before the text is built.
+	if (cell.length * 3 + 2 > MAX_CSV_CELL_BYTES) {
+		let size = Buffer.byteLength(cell);
+		if (needsQuotes) {
+			size += 2;
+			for (
+				let index = cell.indexOf(quote);
+				index !== -1;
+				index = cell.indexOf(quote, index + 1)
+			)
+				size += 1;
+		}
+		if (size > MAX_CSV_CELL_BYTES)
+			throw new RangeError(
+				`A cell of ${size} bytes is longer than the ${MAX_CSV_CELL_BYTES} bytes that a file can hold.`,
+			);
+	}
+	return needsQuotes ? quoted(cell, quote) : cell;
+}
+
+export interface CsvRecordReader {
+	/** The number of the record that is being read, from 1. */
+	readonly record: number;
+	/** Read the next bytes, which can be cut anywhere. */
+	write(bytes: Uint8Array): void;
+	/** Read the end of the file. */
+	end(): void;
+}
+
+/**
+ * Read the records that follow the header. Each one is given to `onRecord` with
+ * a cell for each of the `width` columns, and `null` for a NULL.
+ *
+ * @throws InvalidOperationError when the file is not well formed.
+ */
+export function csvRecordReader(
+	{ delimiter, quote, nullText }: CsvFormat,
+	width: number,
+	onRecord: (cells: readonly (string | null)[]) => void,
+): CsvRecordReader {
+	const delimiterCode = delimiter.charCodeAt(0);
+	const quoteCode = quote.charCodeAt(0);
+	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+	let record = 1;
+	let lineEnd: 'LF' | 'CRLF' | undefined;
+	let cells: (string | null)[] = [];
+	// The bytes of the cell, one character for each. The special ones are ASCII,
+	// so no part of a longer character of UTF-8 is taken for one.
+	let cell = '';
+	let size = 0;
+	let isQuoted = false;
+	let inQuotes = false;
+	// A quote or a carriage return, whose sense the next byte gives.
+	let afterQuote = false;
+	let afterCr = false;
+	// Whether the record has a byte: the last one can have no line end.
+	let begun = false;
+
+	function refuse(reason: string): never {
+		throw new InvalidOperationError('importCsv', `the file ${reason}`);
+	}
+
+	function grow(bytes: number): void {
+		size += bytes;
+		if (size > MAX_CSV_CELL_BYTES)
+			refuse(`has a cell of more than ${MAX_CSV_CELL_BYTES} bytes.`);
+	}
+
+	function decode(): string {
+		if (!/[\x80-\xff]/.test(cell)) return cell;
+		try {
+			return decoder.decode(Buffer.from(cell, 'latin1'));
+		} catch {
+			return refuse('has a cell that is not valid UTF-8.');
+		}
+	}
+
+	function endCell(): void {
+		if (cells.length === width)
+			refuse(`has a record of more than ${width} cells.`);
+		cells.push(!isQuoted && cell === nullText ? null : decode());
+		cell = '';
+		size = 0;
+		isQuoted = false;
+	}
+
+	function endRecord(end: 'LF' | 'CRLF'): void {
+		lineEnd ??= end;
+		if (end !== lineEnd) refuse('has two kinds of line ends.');
+		endCell();
+		if (cells.length < width)
+			refuse(`has a record of ${cells.length} cells in place of ${width}.`);
+		onRecord(cells);
+		cells = [];
+		begun = false;
+		record += 1;
+	}
+
+	/** Read on between quotes, from `start`. Returns where it stopped. */
+	function readQuoted(text: string, start: number): number {
+		let end = text.indexOf(quote, start);
+		let doubled = false;
+		while (end !== -1 && text.charCodeAt(end + 1) === quoteCode) {
+			doubled = true;
+			end = text.indexOf(quote, end + 2);
+		}
+		const next = end === -1 ? text.length : end + 1;
+		grow(next - start);
+		const part = text.slice(start, end === -1 ? undefined : end);
+		cell += doubled ? part.split(quote + quote).join(quote) : part;
+		if (end !== -1) {
+			inQuotes = false;
+			afterQuote = true;
+		}
+		return next;
+	}
+
+	/** Read on without quotes, from `start`. Returns where it stopped. */
+	function readBare(text: string, start: number): number {
+		let end = start + 1;
+		for (; end < text.length; end++) {
+			const code = text.charCodeAt(end);
+			if (
+				code === delimiterCode ||
+				code === LF ||
+				code === CR ||
+				code === quoteCode
+			)
+				break;
+		}
+		grow(end - start);
+		cell += text.slice(start, end);
+		return end;
+	}
+
+	function read(text: string): void {
+		let index = 0;
+		while (index < text.length) {
+			if (inQuotes) {
+				index = readQuoted(text, index);
+				continue;
+			}
+			const code = text.charCodeAt(index);
+			if (afterQuote) {
+				afterQuote = false;
+				// The chunk was cut between two quotes that stand for one.
+				if (code === quoteCode) {
+					grow(1);
+					cell += quote;
+					inQuotes = true;
+					index += 1;
+					continue;
+				}
+			}
+			if (afterCr && code !== LF)
+				refuse('has a carriage return without a line feed.');
+			if (code === LF) {
+				endRecord(afterCr ? 'CRLF' : 'LF');
+				afterCr = false;
+				index += 1;
+				continue;
+			}
+			begun = true;
+			if (code === CR) {
+				afterCr = true;
+				index += 1;
+			} else if (code === delimiterCode) {
+				endCell();
+				index += 1;
+			} else if (isQuoted) {
+				refuse('has a cell that goes on after its closing quote.');
+			} else if (code !== quoteCode) {
+				index = readBare(text, index);
+			} else if (cell === '') {
+				grow(1);
+				isQuoted = true;
+				inQuotes = true;
+				index += 1;
+			} else {
+				refuse('has a quote in the middle of a cell.');
+			}
+		}
+	}
+
+	return {
+		get record() {
+			return record;
+		},
+		write(bytes) {
+			read(
+				Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+					'latin1',
+				),
+			);
+		},
+		end() {
+			if (inQuotes) refuse('has a quote that is not closed.');
+			if (afterCr) refuse('has a carriage return without a line feed.');
+			if (begun) endRecord(lineEnd ?? 'LF');
+		},
+	};
 }

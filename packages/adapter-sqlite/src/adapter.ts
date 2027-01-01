@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { isUint8Array } from 'node:util/types';
+import { InvalidOperationError } from '@dbsp/core';
 import {
 	assertNqlDefaultFilters,
 	compileNqlRead,
@@ -16,6 +17,9 @@ import type {
 	CompiledQuery,
 	CompileOptions,
 	CreateIndexOptions,
+	CsvExport,
+	CsvFormat,
+	CsvSource,
 	CteQueryIntent,
 	DeleteIntent,
 	DialectCapabilities,
@@ -79,6 +83,11 @@ import type { SqliteTableWrite } from './schema/table-operations.js';
 import { compileSqliteSetOperation } from './set-operations.js';
 import type { SqliteStatement, SqliteStatementResult } from './statement.js';
 import { streamSqliteRows, validateSqliteStreamOptions } from './stream.js';
+import {
+	exportSqliteCsv,
+	importSqliteCsv,
+	sqliteCsvTarget,
+} from './transfer.js';
 import type { SqliteValue } from './values/encode.js';
 import { SqliteWorkerPort } from './worker-port.js';
 import {
@@ -181,10 +190,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return this.connection !== undefined;
 	}
 
-	private requireConnection(): SqliteConnection {
+	private requireConnection(operation = 'execute'): SqliteConnection {
 		if (this.connection) return this.connection;
 		throw new Error(
-			`Cannot execute: ${compileOnly.reason}. ${compileOnly.fix}`,
+			`Cannot ${operation}: ${compileOnly.reason}. ${compileOnly.fix}`,
 		);
 	}
 
@@ -193,6 +202,20 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		if (!this.allowRaw)
 			throw new Error(
 				'Native SQL is unavailable in SQLite migration callbacks. Use typed ORM operations.',
+			);
+		return connection;
+	}
+
+	private requireTransfer(
+		operation: 'exportCsv' | 'importCsv',
+		schema: string,
+	): SqliteConnection {
+		requireMain({ schema });
+		const connection = this.requireConnection(operation);
+		if (!this.allowRaw)
+			throw new InvalidOperationError(
+				operation,
+				'a SQLite migration callback cannot run a transfer. Use typed ORM operations.',
 			);
 		return connection;
 	}
@@ -734,6 +757,37 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return connection.execute(this.scope, () =>
 			connection.port.call('storageSize', table),
 		);
+	}
+
+	exportCsv(
+		table: string,
+		schemaName: string,
+		format: CsvFormat,
+		model: ModelIR,
+	): CsvExport {
+		return exportSqliteCsv(this.scope, () => ({
+			connection: this.requireTransfer('exportCsv', schemaName),
+			target: sqliteCsvTarget(table, model, format),
+		}));
+	}
+
+	importCsv(
+		table: string,
+		schemaName: string,
+		source: CsvSource,
+		format: CsvFormat,
+		model: ModelIR,
+	): Promise<number> {
+		const imported = (async () =>
+			importSqliteCsv(
+				this.requireTransfer('importCsv', schemaName),
+				this.scope,
+				sqliteCsvTarget(table, model, format),
+				source,
+				// The scope that ended reports an import that nobody awaits.
+				() => void imported.catch(() => undefined),
+			))();
+		return imported;
 	}
 
 	private checkedTableWrite(action: SqliteTableWrite): Promise<void> {

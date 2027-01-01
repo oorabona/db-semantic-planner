@@ -1,5 +1,8 @@
 import {
+	CsvSourceFailure,
+	CsvSourceReader,
 	csvHeaderRecord,
+	Interruption,
 	includeStrategyOf,
 	planInScope,
 	readCsvHeader,
@@ -221,14 +224,11 @@ import {
 	assertExportSettings,
 	type CopyOut,
 	type CsvCopyTarget,
-	CsvSourceFailure,
-	CsvSourceReader,
 	copyFromSql,
 	copyIn,
 	copyOut,
 	copyToSql,
 	EXPORT_SETTINGS_SQL,
-	Interruption,
 } from './csv-copy.js';
 import {
 	dbTypeCastTarget,

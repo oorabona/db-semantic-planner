@@ -325,7 +325,10 @@ function readValue(
 				return decodeSqliteJson(value, type.kind === 'jsonb');
 			case 'list': {
 				const data: unknown = JSON.parse(value);
-				if (!Array.isArray(data) || encodeSqliteValue(column, data) !== value)
+				if (
+					!Array.isArray(data) ||
+					encodeSqliteValue(column, data, type) !== value
+				)
 					return fail();
 				if (type.element.kind === 'integer' && type.element.bits === 64) {
 					return data.map((item) => (item === null ? null : BigInt(item)));
@@ -333,7 +336,7 @@ function readValue(
 				return data;
 			}
 			default:
-				if (encodeSqliteValue(column, value) !== value) return fail();
+				if (encodeSqliteValue(column, value, type) !== value) return fail();
 		}
 	} catch (error) {
 		return fail(error);
@@ -414,7 +417,7 @@ export function verifySqliteStorage(
 	table: string,
 	column: ColumnIR,
 	type: SqliteColumnType,
-	value: SQLOutputValue,
+	value: unknown,
 ): void {
 	readValue(table, column, type, column.name, undefined, value);
 }

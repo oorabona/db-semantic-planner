@@ -1,6 +1,6 @@
 import { runInNewContext } from 'node:vm';
 import { schema } from '@dbsp/core';
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import { classifySqliteColumn } from './column-type.js';
 import { encodeSqliteValue } from './encode.js';
 
@@ -370,4 +370,26 @@ it('stores civil dates and times, and shifts instants through UTC without losing
 	expect(() => encode('instant', '2026-03-08T02:00:00-16:00')).toThrow(
 		'instant: expected a valid',
 	);
+});
+
+it('reads an offset with seconds', () => {
+	const previousZone = process.env.TZ;
+	process.env.TZ = 'Asia/Tokyo';
+	onTestFinished(() => {
+		if (previousZone === undefined) delete process.env.TZ;
+		else process.env.TZ = previousZone;
+	});
+	expect(new Date(0).getTimezoneOffset()).toBe(-540);
+	for (const [text, stored] of [
+		['1900-01-01 00:00:00+00:09:21', '1899-12-31T23:50:39.000000Z'],
+		['1900-01-01 00:00:00-00:09:21', '1900-01-01T00:09:21.000000Z'],
+		['1900-01-01 00:00:00', '1900-01-01T00:00:00.000000Z'],
+	])
+		expect(encode('instant', text)).toBe(stored);
+	for (const text of [
+		'1900-01-01 00:00:00+00:00:60',
+		'9999-12-31 23:00:00-02',
+		'0001-01-01 00:00:00+01',
+	])
+		expect(() => encode('instant', text)).toThrow(TypeError);
 });
