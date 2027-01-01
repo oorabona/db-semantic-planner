@@ -55,6 +55,13 @@ export interface ColumnValidatorTableColumn {
 	readonly originalDbTypeSchemaScope?: 'target' | 'absolute';
 }
 
+/** What a binding says of its relations, with what only an error message needs. */
+export interface BindingRelationFilters
+	extends NqlBindingRelationFilterMetadata {
+	/** The generic words that are refused, each with the roles it may mean. */
+	readonly sharedWords?: ReadonlyMap<string, readonly string[]>;
+}
+
 export interface ColumnValidatorSchema {
 	getTable(name: string):
 		| {

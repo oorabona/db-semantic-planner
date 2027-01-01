@@ -307,6 +307,9 @@ describe('NQL binding over a table with several hierarchies', () => {
 	const code = { type: 'integer', unique: true } as const;
 	const managerFirst = schema({ employees: { id, manager_id, mentor_id } });
 	const mentorFirst = schema({ employees: { id, mentor_id, manager_id } });
+	const threeHierarchies = schema({
+		employees: { id, code, manager_id, mentor_id, lead_code },
+	});
 	const managerOnly = schema({ employees: { id, manager_id } });
 	const leadOnly = schema({ employees: { id, code, lead_code } });
 
@@ -396,20 +399,83 @@ describe('NQL binding over a table with several hierarchies', () => {
 	});
 
 	it.each([
-		['manager_id first', managerFirst, [2, 4], [2, 1]],
-		['mentor_id first', mentorFirst, [3, 5], []],
+		['descendant', managerFirst, "'manager_descendants', 'mentor_descendants'"],
+		['ascendant', mentorFirst, "'mentor_ancestors', 'manager_ancestors'"],
+		[
+			'descendant',
+			threeHierarchies,
+			"'manager_descendants', 'mentor_descendants', 'lead_descendants'",
+		],
+		[
+			'ascendant',
+			threeHierarchies,
+			"'manager_ancestors', 'mentor_ancestors', 'lead_ancestors'",
+		],
 	])(
-		'reads the generic words as the first hierarchy, with %s',
-		async (_, db, below, above) => {
-			const columns = 'id, manager_id, mentor_id';
-			expect(
-				await read(db, columns, 'where id = 1 | select descendant.id as below'),
-			).toEqual([{ below }]);
-			expect(
-				await read(db, columns, 'where id = 4 | select ascendant.id as above'),
-			).toEqual([{ above }]);
+		'refuses %s, which may mean several hierarchies',
+		async (word, db, names) => {
+			for (const columns of [
+				'id, manager_id, mentor_id',
+				'id, manager_id',
+				'manager_id',
+				'id',
+				'*',
+			]) {
+				for (const column of ['.id', '.*', '[1].id']) {
+					await expect(
+						read(db, columns, `select ${word}${column}`),
+					).rejects.toMatchObject({
+						message: expect.stringMatching(
+							new RegExp(
+								`'${word}' may mean several roles of table 'employees'\\. Read a column of one of them by its name: ${names}\\.$`,
+							),
+						),
+					});
+				}
+			}
 		},
 	);
+
+	it.each([
+		['ascendant', "'manager_ancestors', 'mentor_ancestors'"],
+		['descendant', "'manager_descendants', 'mentor_descendants'"],
+		['Descendant', "'manager_descendants', 'mentor_descendants'"],
+	])(
+		'selects no other relation for %s, which is refused',
+		async (word, names) => {
+			const team = schema({
+				units: { id },
+				teams: { id, unit_id: ref('units', { as: 'unit', nullable: true }) },
+				employees: {
+					id,
+					manager_id,
+					mentor_id,
+					lead_code: ref('teams', { as: word, nullable: true }),
+				},
+			});
+			for (const columns of ['id, lead_code', 'lead_code']) {
+				for (const column of ['id', '*', 'unit.*']) {
+					await expect(
+						read(team, columns, `select ${word}.${column}`),
+					).rejects.toMatchObject({
+						message: expect.stringMatching(
+							new RegExp(
+								`'${word}' may mean several roles of table 'employees'\\. Read a column of one of them by its name: ${names}\\.$`,
+							),
+						),
+					});
+				}
+			}
+		},
+	);
+
+	it('refuses descendant where the binding selects the key of one hierarchy', async () => {
+		await expect(
+			read(threeHierarchies, 'code', 'select descendant.id'),
+		).rejects.toThrow(
+			"'descendant' may mean several roles of table 'employees'. Read a column of one of them by its name: 'manager_descendants', 'mentor_descendants', 'lead_descendants'.",
+		);
+	});
 
 	it('reads one role to a depth of its own in each column', async () => {
 		expect(
@@ -419,24 +485,6 @@ describe('NQL binding over a table with several hierarchies', () => {
 				'where id = 1 | select mentor_descendants[1].id as near, mentor_descendants.id as far',
 			),
 		).toEqual([{ near: [3], far: [3, 5] }]);
-	});
-
-	it('gives the generic words to the first hierarchy whose column is selected', async () => {
-		expect(
-			await read(
-				managerFirst,
-				'id, mentor_id',
-				'where id = 5 | select ascendant.id as above',
-			),
-		).toEqual([{ above: [3, 1] }]);
-		const mixed = schema({ employees: { id, code, manager_id, lead_code } });
-		expect(
-			await read(
-				mixed,
-				'code',
-				'where code = 10 | select descendant.id as below',
-			),
-		).toEqual([{ below: [5] }]);
 	});
 
 	it('reads a role whose name another table gives to a parent', async () => {
@@ -537,6 +585,40 @@ describe('NQL binding over a table with several hierarchies', () => {
 				'where id = 1 | select descendant.id as below',
 			),
 		).toEqual([{ below: [3, 5] }]);
+		const raised = schema({
+			employees: {
+				id,
+				manager_id,
+				mentor_id: ref('employees', {
+					nullable: true,
+					roles: { ...roles('mentor'), descendants: 'ascendant' },
+				}),
+			},
+		});
+		expect(
+			await read(
+				raised,
+				'id, manager_id, mentor_id',
+				'where id = 1 | select ascendant.id as below',
+			),
+		).toEqual([{ below: [3, 5] }]);
+		const risen = schema({
+			employees: {
+				id,
+				manager_id,
+				mentor_id: ref('employees', {
+					nullable: true,
+					roles: { ...roles('mentor'), ancestors: 'descendant' },
+				}),
+			},
+		});
+		expect(
+			await read(
+				risen,
+				'id, manager_id, mentor_id',
+				'where id = 5 | select descendant.id as above',
+			),
+		).toEqual([{ above: [3, 1] }]);
 		const upward = schema({
 			employees: {
 				id,
@@ -591,7 +673,7 @@ describe('NQL binding over a table with several hierarchies', () => {
 			employees: {
 				id,
 				manager_id,
-				team_id: ref('teams', { nullable: true, as: 'descendant' }),
+				lead_code: ref('teams', { nullable: true, as: 'descendant' }),
 			},
 			teams: {
 				id,
@@ -601,13 +683,15 @@ describe('NQL binding over a table with several hierarchies', () => {
 				}),
 			},
 		});
-		expect(
-			await read(
-				shared,
-				'id, manager_id',
-				'where id = 2 | select descendant.id as below, ascendant.id as above',
-			),
-		).toEqual([{ below: [4], above: [1] }]);
+		for (const columns of ['id, manager_id', 'id, manager_id, lead_code']) {
+			expect(
+				await read(
+					shared,
+					columns,
+					'where id = 2 | select descendant.id as below, ascendant.id as above',
+				),
+			).toEqual([{ below: [4], above: [1] }]);
+		}
 	});
 
 	it('refuses the name of a role in a condition or an order', async () => {

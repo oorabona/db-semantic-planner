@@ -1619,7 +1619,26 @@ try {
 | `dbsp introspect` when the casing gives two names of the database one name, such as columns `"userName"` and `user_name` ([#1946](https://github.com/oorabona/db-semantic-planner/pull/1946)) | wrote the file | exits 1 before writing and names both; an existing file stays as it was; use `--db-casing preserve`, or rename one of them | scripts that run `dbsp introspect` |
 | `dbsp apply` removing a partitioned table whose partition the schema keeps ([#2118](https://github.com/oorabona/db-semantic-planner/pull/2118)) | PostgreSQL removed the partition with its table, rows included: `completed`, exit 0, when the partition was still declared, and `destructive-authority-refused`, exit 59, when dbsp did not manage it, with both tables gone either way | `destructive-authority-refused`, exit 59, before the first statement, and both tables stay; the `detail:` line names the partition and the `ALTER TABLE … DETACH PARTITION …` that keeps it; otherwise remove the partition from the schema too | look in the database for the partitioned table and its partitions, not at the code or the exit code: exit 59 also answers a plan that is not accepted |
 
+## Node.js 24 or later
+
+The next major release of each package declares `"node": ">=24"` in `engines` and build for Node.js 24.
+Node.js 22 leaves maintenance on 2027-04-30. The 24 line has no lower bound inside it: no dependency asks for more than
+22.12, and the code of the published packages uses nothing newer than Node.js 24.0.0, on which the unit suites run.
+
+On Node.js 22 nothing in the packages stops by itself, but the combination is no longer tested:
+
+| Installing with | On Node.js 22 |
+|---|---|
+| `npm install` | succeeds, with an `EBADENGINE` warning for each `@dbsp/*` package |
+| `pnpm add` | succeeds without a message |
+| `npm install --engine-strict`, `engine-strict=true` in `.npmrc`, or pnpm with `engine-strict` | refuses: `EBADENGINE` (npm) or `ERR_PNPM_UNSUPPORTED_ENGINE` (pnpm) |
+
+Move your runtime, your CI and your `engines` field to Node.js 24 or later before you upgrade. On the 26 line, use 26.15.1
+or later: earlier releases have a [critical vulnerability in `JSON.parse`](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability).
+
 ## The order to follow
+
+Run [Node.js 24 or later](#node-js-24-or-later) first, then:
 
 1. Upgrade every `@dbsp/*` package at once, so that one copy of `@dbsp/types` is loaded.
 2. Run the type check. It finds the renamed and removed names, the column names of each query, the row types of
@@ -1654,6 +1673,13 @@ declared name, `pk_<table>`. The name now counts only when dbsp creates the obje
 | `dbsp apply <run-id>`, when the stored run creates a CHECK that exists already, and one of the two was planned by an earlier version and the other by this one | the two creations were compared | their records have different formats, so the identity and the definition of the CHECK decide; when they match, the output names the skipped creation, and `--format json` lists it in `result.unverified` with the reason `format-differs`; a run or a record that has [nothing to compare](./cli-usage.md) keeps its own reason | scripts that read `result.unverified` |
 | `PG_CREATION_DIGEST_FORMAT` | the format of every result of `pgCreationDigest()` | the format for every object but a CHECK, which has 2; read `format` in the result | `PG_CREATION_DIGEST_FORMAT` |
 | `SchemaTranslationAnswers` | `primaryKeyName`, `uniqueConstraintName` | removed; nothing reads them | adapters that implement `schemaTranslation` |
+
+### `@dbsp/nql` 7.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A column of `ascendant` or `descendant` in the `select` after a `bind`, where several hierarchies of the table share the word; with `schema()`, all of them do ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | read the first hierarchy of the schema whose column the binding selects | refused; the message lists the roles to write, for example `manager_descendants.id` in place of `descendant.id`. The key in the row changes with it, unless the column has an alias. A word that means one role still works, and so does a role that has the word for its own name | `ascendant` and `descendant`, also with a depth such as `descendant[1]`, in NQL that reads a `bind` |
+| On such a table, a relation to another table that is itself named `ascendant` or `descendant`, read in the `select` after a `bind` by a column or by `*` ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | could read the other table | refused; give the relation another name in the schema, for example `as: 'team'`, and read `team.*` | relations declared with one of these two names |
 
 ### `@dbsp/adapter-pgsql` 14.1.1
 
