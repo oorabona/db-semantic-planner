@@ -2496,7 +2496,8 @@ export class UpsertBuilder<
 	 * an undeclared name is rejected at compilation. `pk_<table>` is also accepted
 	 * when no constraint is declared under that name: it stands for the name that
 	 * is computed for the primary key of the table. `<table>_<column>_key` stands
-	 * in the same way for the UNIQUE constraint of a `unique: true` column.
+	 * in the same way for the UNIQUE constraint of a `unique: true` column. Both
+	 * are refused when another constraint of the table has the computed name.
 	 */
 	onConflictConstraint(
 		constraintName: string,

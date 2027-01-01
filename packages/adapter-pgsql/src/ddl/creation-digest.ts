@@ -6,14 +6,27 @@ import type {
 } from '@dbsp/types';
 
 /**
- * The format of {@link pgCreationDigest}. Change it in the same commit as any
- * change to the statements or the declaration produced for one intent. Two
+ * The format of {@link pgCreationDigest}, by kind of object: a CHECK has its
+ * own, every other creation has the other one. Change it in the same commit as
+ * any change to the statements or the declaration produced for one intent, and
+ * for the kinds of that change only: the others then stay comparable. Two
  * digests are compared only when the stored step and the ledger record carry
  * the same format: a step and a record of different formats are decided by
  * their catalogue checks alone, and named as unverified when those let the
  * step skip.
  */
-export const PG_CREATION_DIGEST_FORMAT = 2;
+export const PG_CREATION_DIGEST_FORMAT = 1;
+export const PG_CHECK_CREATION_DIGEST_FORMAT = 2;
+
+function creationDigestFormat(step: NormalizedManagedStep): number {
+	const expected = step.expectedDeclaration?.value as
+		| { declaration?: { kind?: unknown } }
+		| null
+		| undefined;
+	return expected?.declaration?.kind === 'check'
+		? PG_CHECK_CREATION_DIGEST_FORMAT
+		: PG_CREATION_DIGEST_FORMAT;
+}
 
 /**
  * A standalone automatic foreign key index step: it records no creation digest,
@@ -48,10 +61,11 @@ export function pgCreationDigest(
 		isStandaloneAutomaticForeignKeyIndex(step)
 	)
 		return undefined;
+	const format = creationDigestFormat(step);
 	return {
-		format: PG_CREATION_DIGEST_FORMAT,
+		format,
 		digest: canonicalJsonDigest({
-			format: PG_CREATION_DIGEST_FORMAT,
+			format,
 			kind: address.kind,
 			schema: address.schema ?? null,
 			parent:

@@ -433,12 +433,14 @@ comparison finds no difference.
 What is refused is to create the primary key or the column's constraint while another object of the schema has its name.
 `generateDDL()` refuses it. A comparison refuses it when it creates the table, adds the primary key or makes the column
 unique, also when the other object exists already. Rename the declared one. One case is left to PostgreSQL, which refuses
-the second object: the other object is a UNIQUE constraint of several columns that the schema declares on another table. A new column is not refused: PostgreSQL gives
-its constraint a free name. If that name is the one of an object that the migration creates later, PostgreSQL refuses that
-object. Give the declared object another name, or, when it does not use the new column, add it in a first migration.
+the second object: the other object is a UNIQUE constraint of several columns that the schema declares on another table.
+A new column is not refused: PostgreSQL gives its constraint a free name. If that name is the one of an object that the
+migration creates later, PostgreSQL refuses that object. Give the declared object another name, or, when it does not use
+the new column, add it in a first migration.
 
-`.onConflictConstraint()` finds a declared constraint by its name. It does not accept a computed name that two constraints
-of the table have in the schema: use the columns.
+`.onConflictConstraint()` finds a declared constraint by the exact name of its declaration, also when that name is a computed
+one. It refuses any other spelling of a computed name that two constraints of the table have in the schema, and a computed
+name that no constraint declares and that two columns share: use the columns.
 
 A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
 that names both sides and plans nothing:

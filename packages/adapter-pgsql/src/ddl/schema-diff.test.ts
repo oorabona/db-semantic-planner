@@ -6922,6 +6922,14 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 					'PostgreSQL physical name collision in constraint schema "app" table "employees": "employees_area_code_key" is claimed by column-UNIQUE employees.area_code and primary key employees',
 			},
 			{
+				holder: 'an index',
+				table: {
+					indexes: [{ name: 'employees_area_code_key', columns: ['area'] }],
+				},
+				message:
+					'PostgreSQL physical name collision in pg_class schema "app": "employees_area_code_key" is claimed by column-UNIQUE backing index employees.area_code and declared index employees.employees_area_code_key',
+			},
+			{
 				holder: 'another table',
 				table: {},
 				other: 'employees_area_code_key',
@@ -6955,6 +6963,22 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 				);
 			},
 		);
+
+		it('lists both objects of a collision in the claims of the model', () => {
+			expect(
+				physical(
+					employees({
+						columns: [...columns, unique('area_code')],
+						uniqueConstraints: taken,
+					}),
+				)
+					.claims.filter(({ namespace }) => namespace === 'constraint')
+					.map(({ logicalOrigin }) => logicalOrigin),
+			).toEqual([
+				'column-UNIQUE employees.area_code',
+				'UNIQUE constraint employees.employees_area_code_key',
+			]);
+		});
 
 		it('refuses a model whose named primary key and UNIQUE constraint have one name', () => {
 			expect(() =>
@@ -7041,6 +7065,20 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			expect(() =>
 				comparePhysicalSchemata(both, catalogue(employees({}))),
 			).toThrow(COLUMN);
+			const checkConstraints = [
+				{ name: 'employees_area_code_key', expression: 'area > 0' },
+			];
+			expect(() =>
+				comparePhysicalSchemata(
+					physical(
+						employees({
+							columns: [...columns, unique('area_code')],
+							checkConstraints,
+						}),
+					),
+					catalogue(employees({ checkConstraints })),
+				),
+			).toThrow('and CHECK employees.employees_area_code_key');
 		});
 
 		it('keeps the constraints of a table that gets another address', () => {

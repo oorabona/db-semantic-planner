@@ -1597,6 +1597,7 @@ class ClaimCollector {
 		const owners = [first.owner, owner].filter((item) => item !== undefined);
 		if (owners.length === 0)
 			throw new PgPhysicalNameCollisionError(collision, remedy);
+		this.values.push(claim);
 		this.computedCollisions.push(
 			Object.freeze({
 				collision,

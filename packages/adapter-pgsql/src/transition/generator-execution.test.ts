@@ -2492,6 +2492,12 @@ describe('generator execution fixture shim', () => {
 				'record-without-digest',
 			],
 			[
+				'AC4/format-differs, a plan older than the record',
+				chainOf({ format: 2, digest: 'b'.repeat(64) }),
+				intentA,
+				'format-differs',
+			],
+			[
 				'AC4/format-differs with another digest',
 				chainOf(intentA),
 				{ format: 2, digest: 'b'.repeat(64) },
