@@ -3,7 +3,7 @@
  * returns, whatever strategy carries the row.
  */
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { createOrm, eq, ref, schema } from '@dbsp/core';
+import { createOrm, eq, manyToMany, ref, schema } from '@dbsp/core';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -264,6 +264,38 @@ const TYPES = {
 		{ type: 'decimal', dbType: 'numeric[][]' },
 		`'{{0.10},{2}}'`,
 		[['0.10'], ['2']],
+	],
+	big_words: [
+		'bigint[]',
+		{ type: 'bigint', dbType: 'bigint ARRAY' },
+		`'{${WIDE}}'`,
+		[WIDE],
+	],
+	big_spaced: [
+		'bigint[]',
+		{ type: 'bigint', dbType: 'bigint [ 2 ]' },
+		`'{${WIDE}}'`,
+		[WIDE],
+	],
+	rate_words: [
+		'numeric(24,2)[]',
+		{ type: 'decimal', dbType: 'numeric(24,2) ARRAY[4]' },
+		`'{0.10}'`,
+		['0.10'],
+	],
+	// The stored type decides, not the logical one.
+	big_stored_int: ['integer', { type: 'bigint', dbType: 'integer' }, '7', 7],
+	big_stored_catalog_int: [
+		'integer',
+		{ type: 'bigint', dbType: 'pg_catalog.int4' },
+		'7',
+		7,
+	],
+	date_stored_text: [
+		'text',
+		{ type: 'date', dbType: 'text' },
+		`'2026-01-02'`,
+		'2026-01-02',
 	],
 } as const;
 const NAMES = Object.keys(TYPES) as (keyof typeof TYPES)[];
@@ -1157,14 +1189,18 @@ s | select id, sales.amount as v`;
 	});
 
 	it.each([
-		['alone', 'doc'],
-		['beside a list', 'doc, mids.big as v'],
-	])(
+		['alone', 'doc', {}],
+		['beside a list', 'doc, mids.big as v', {}],
+		['after a list that is refused too', 'mids.date as v, doc', {}, true],
+		['alone on a binary pool', 'doc', { binary: true }],
+		['beside a list on a binary pool', 'doc, mids.big as v', { binary: true }],
+	] as [string, string, pg.PoolConfig, boolean?][])(
 		'aborts the transaction of a document that the parser refuses, %s',
-		async (_name, outputs) => {
+		async (_name, outputs, config, refusesList = false) => {
 			const pool = new pg.Pool({
 				connectionString: process.env.DATABASE_URL,
 				max: 1,
+				...config,
 			});
 			const program = `tops | select id, doc | bind t\nt | where id = 1 | select ${outputs}`;
 			const thrown = new TypeError('refused');
@@ -1173,6 +1209,10 @@ s | select id, sales.amount as v`;
 				client.setTypeParser(3802, 'text', () => {
 					throw thrown;
 				});
+				if (refusesList)
+					client.setTypeParser(1082, 'text', () => {
+						throw new Error('list refused');
+					});
 				client.release();
 				// The callback catches the failure: the transaction must not commit.
 				const error = await ormOn(pool)
@@ -1243,6 +1283,79 @@ s | select id, sales.amount as v`;
 					'sales | where id = 2 | select id, amount as v | union all (sales | where id = 2 | select id, id as v)',
 				),
 			).toEqual([2n, 2n]);
+		} finally {
+			await pool.query(`ALTER TABLE ${SCOPE}.sales ALTER id TYPE integer`);
+		}
+	});
+
+	it('reads a list through a junction table', async () => {
+		const linked = schema(
+			{
+				shops: { id, ...arrays },
+				sales: { id, amount: 'bigint' },
+				links: {
+					shopId: ref('shops', { inverse: 'shopLinks' }),
+					saleId: ref('sales', { inverse: 'saleLinks' }),
+				},
+			},
+			undefined,
+			{
+				relations: {
+					shops: {
+						offers: manyToMany('sales', {
+							through: 'links',
+							sourceForeignKey: ['shopId'],
+							targetForeignKey: ['saleId'],
+							inverse: 'sellers',
+						}),
+					},
+				},
+			},
+		);
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCOPE}.links (
+				"shopId" integer, "saleId" integer, PRIMARY KEY ("shopId", "saleId")
+			);
+			INSERT INTO ${SCOPE}.links VALUES (2, 1);
+		`);
+		try {
+			const program =
+				'shops | select id | bind s\ns | where id = 2 | select offers.amount as v';
+			const query = (
+				createOrm({
+					schema: linked,
+					adapter: createPgAdapter(pool, { schemaName: SCOPE }),
+				}) as any
+			).nql(Object.assign([program], { raw: [program] }));
+			expect(await query.all()).toEqual([{ v: [WIDE] }]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCOPE}.links`);
+		}
+	});
+
+	it('ignores a js option that only the second branch has', async () => {
+		const mixed = schema({
+			shops: { id },
+			sales: {
+				id: { type: 'bigint', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				amount: { type: 'bigint', js: 'number' },
+				at: 'timestamp',
+			},
+		});
+		const pool = await getTestPool();
+		await pool.query(`ALTER TABLE ${SCOPE}.sales ALTER id TYPE bigint`);
+		try {
+			expect(
+				valuesOf(
+					await nqlOn(
+						pool,
+						's | select id, sales.id as v | union all (s | select id, sales.amount as v)',
+						mixed,
+					).all(),
+				),
+			).toEqual([[1n, 2n], first, second, [3n, 4n]]);
 		} finally {
 			await pool.query(`ALTER TABLE ${SCOPE}.sales ALTER id TYPE integer`);
 		}

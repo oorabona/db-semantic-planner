@@ -430,7 +430,7 @@ Inside a list, some values differ from a direct select even when dbsp knows the 
 - PostgreSQL writes the dates of a JSON value in the ISO style. A session with another `DateStyle` changes a direct select and not a list.
 - A composite value is an object with its fields.
 - An array of an enum is an array and not text, and an array loses its lower bounds.
-- A type that dbsp does not know keeps its JSON form: a type of an extension, or an array of `bit`, `xml`, `name` or a range, which is an array here and text in a direct select. So does a domain, unless its column is declared `bigint`, `decimal` or `date`.
+- A type that dbsp does not know keeps its JSON form: a type of an extension, or an array of `bit`, `xml`, `name` or a range, which is an array here and text in a direct select. So does a domain, unless it is a domain over `bigint`, `numeric` or `date` and its column is declared with the same type: `bigint`, `decimal` or `date`. An array of a domain, and a domain over an array, always keep their JSON form.
 - A parser that your connection replaces for a type that JSON keeps, such as `text` or `integer`, does not apply.
 
 A binding that holds such a list cannot be read after a write of the same program: the compiler refuses it. Build the list after the write.

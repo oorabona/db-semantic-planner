@@ -613,13 +613,16 @@ function readResultLists(
 	lists: ReadonlyMap<number, { readonly key: string; readonly list: ListRead }>,
 	parserOf: TextParserOf,
 ): void {
-	for (const row of result.rows as unknown[][])
-		for (const [position, cell] of row.entries()) {
-			const read = lists.get(position);
-			if (read === undefined) {
-				if (cell instanceof UnreadJson) row[position] = cell.parse();
-				continue;
-			}
+	const rows = result.rows as unknown[][];
+	// A failure of the client's own parser fails the statement, so it comes
+	// before the failure of a list, which leaves the statement executed.
+	for (const row of rows)
+		for (const [position, cell] of row.entries())
+			if (cell instanceof UnreadJson && !lists.has(position))
+				row[position] = cell.parse();
+	for (const row of rows)
+		for (const [position, { key, list }] of lists) {
+			const cell = row[position];
 			if (cell === null || cell === undefined) continue;
 			const json =
 				cell instanceof UnreadJson
@@ -627,7 +630,7 @@ function readResultLists(
 					: typeof cell === 'string' || Buffer.isBuffer(cell)
 						? jsonText(cell)
 						: JSON.stringify(cell);
-			row[position] = readList(json, read.list, read.key, parserOf);
+			row[position] = readList(json, list, key, parserOf);
 		}
 }
 

@@ -17,6 +17,7 @@ import {
 	canonicalDbTypeParts,
 	isDeclaredEnumType,
 	isIntervalTypeName,
+	isPgBuiltInTypeName,
 	renderColumnDbType,
 } from './db-type.js';
 import type { TextParserOf } from './included-values.js';
@@ -67,26 +68,50 @@ const EXACT_LOGICAL_TYPES: ReadonlySet<string> = new Set([
 	'date',
 ]);
 
-function knownType(
-	declaration: string,
-): { readonly typeOid: number; readonly array: boolean } | undefined {
-	// PostgreSQL has one array type, whatever the number of dimensions.
+/** A declared type, as PostgreSQL's catalog or its grammar names it. */
+function namedType(declaration: string): {
+	readonly name: string;
+	readonly isArray: boolean;
+	readonly quoted: boolean;
+} {
+	// PostgreSQL has one array type, whatever the spelling and the dimensions.
 	const { base, isArray } = canonicalDbTypeParts(
-		declaration.replace(/(?:\[\d*\]\s*)+$/, '[]'),
+		declaration.replace(
+			/(?:\s+array(?:\s*\[\s*\d+\s*\])?|(?:\s*\[\s*\d*\s*\])+)\s*$/i,
+			'[]',
+		),
 	);
 	const plain = base.replace(/^pg_catalog\./, '');
 	const quoted = /^"([^"]+)"$/.exec(plain)?.[1];
-	const name = isIntervalTypeName(plain)
-		? 'interval'
-		: (quoted ?? plain.toLowerCase());
+	return {
+		name: isIntervalTypeName(plain)
+			? 'interval'
+			: (quoted ?? plain.toLowerCase()),
+		isArray,
+		quoted: quoted !== undefined,
+	};
+}
+
+function knownType(
+	declaration: string,
+): { readonly typeOid: number; readonly array: boolean } | undefined {
+	const { name, isArray, quoted } = namedType(declaration);
 	// PostgreSQL names the array of `int8` `_int8`.
 	const element = name.startsWith('_') ? name.slice(1) : undefined;
 	for (const [spelling, catalogName, typeOid, arrayOid] of TYPES) {
 		if (element === catalogName) return { typeOid: arrayOid, array: true };
-		if (name === catalogName || (quoted === undefined && name === spelling))
+		if (name === catalogName || (!quoted && name === spelling))
 			return { typeOid: isArray ? arrayOid : typeOid, array: isArray };
 	}
 	return undefined;
+}
+
+/** The declaration names a type of PostgreSQL, so the column is no domain. */
+function isPostgresType(declaration: string): boolean {
+	const { name } = namedType(declaration);
+	return (
+		name === name.toLowerCase() && isPgBuiltInTypeName(name.replace(/^_/, ''))
+	);
 }
 
 /** How a list of this column's values is read, unless its JSON is the value. */
@@ -96,9 +121,10 @@ export function columnListRead(
 ): ListRead | undefined {
 	// An enum can have the name of a type of PostgreSQL.
 	if (isDeclaredEnumType(column)) return undefined;
+	const declaration = renderColumnDbType(column);
 	const type =
-		knownType(renderColumnDbType(column)) ??
-		(EXACT_LOGICAL_TYPES.has(column.type)
+		knownType(declaration) ??
+		(EXACT_LOGICAL_TYPES.has(column.type) && !isPostgresType(declaration)
 			? knownType(renderColumnDbType({ type: column.type } as ColumnIR))
 			: undefined);
 	if (type === undefined) return undefined;
