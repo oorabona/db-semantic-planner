@@ -11,7 +11,7 @@ import {
 	type TransactionOptions,
 	validateAdapterIdentifier,
 } from '../adapter.js';
-import { copyDefaultFilters } from '../default-filter-map.js';
+import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
 import type { DialectCapabilities } from '../dialects/index.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
@@ -19,6 +19,7 @@ import type { BatchValuesOptions, BatchValuesRef } from './batch-values.js';
 import { batchValues } from './batch-values.js';
 import { coerceReference, type ReferenceLeaf } from './coerce.js';
 import type { OrmCompilation } from './compile-cache.js';
+import { resolveCsvFormat } from './csv.js';
 import {
 	CteBuilder,
 	type CteOptions,
@@ -61,6 +62,9 @@ import { TABLE_META } from './symbols.js';
 import type {
 	AlterColumnOptions,
 	CreateIndexOptions,
+	CsvExport,
+	CsvOptions,
+	CsvSource,
 	DropIndexOptions,
 	IndexInfo,
 	TableDDL,
@@ -322,6 +326,7 @@ function buildTableDDL(
 	schemaName: string | undefined,
 	adapter: Adapter<unknown> | undefined,
 	model: ModelIR,
+	defaultFilters: DefaultFilters | undefined,
 ): TableDDL {
 	function requireAdapter(): Adapter<unknown> {
 		if (!adapter?.executeDDL) {
@@ -332,6 +337,15 @@ function buildTableDDL(
 			);
 		}
 		return adapter;
+	}
+
+	function assertDeclaredColumns(operation: string): void {
+		if (!model.getTable(tableName)?.columns.length) {
+			throw new InvalidOperationError(
+				operation,
+				`the table '${tableName}' declares no column.`,
+			);
+		}
 	}
 
 	return {
@@ -423,6 +437,54 @@ function buildTableDDL(
 				model,
 			);
 		},
+
+		exportCsv(options?: CsvOptions): CsvExport {
+			const format = resolveCsvFormat('exportCsv', options);
+			if (getDefaultFilter(defaultFilters, tableName)) {
+				throw new InvalidOperationError(
+					'exportCsv',
+					`the table '${tableName}' has a default filter, and the file would miss rows. ` +
+						'Use orm.withoutDefaultFilters() to export all of them.',
+				);
+			}
+			assertDeclaredColumns('exportCsv');
+			if (!adapter?.exportCsv) {
+				throw new InvalidOperationError(
+					'exportCsv',
+					'exportCsv() requires an adapter that implements exportCsv().',
+				);
+			}
+			return adapter.exportCsv(
+				tableName,
+				resolveDDLSchemaName(schemaName, adapter),
+				format,
+				model,
+			);
+		},
+
+		// Not async: a transaction that ends first has reported the failure of an
+		// import that nobody awaits, and only the promise of the adapter knows it.
+		importCsv(source: CsvSource, options?: CsvOptions): Promise<number> {
+			try {
+				const format = resolveCsvFormat('importCsv', options);
+				assertDeclaredColumns('importCsv');
+				if (!adapter?.importCsv) {
+					throw new InvalidOperationError(
+						'importCsv',
+						'importCsv() requires an adapter that implements importCsv().',
+					);
+				}
+				return adapter.importCsv(
+					tableName,
+					resolveDDLSchemaName(schemaName, adapter),
+					source,
+					format,
+					model,
+				);
+			} catch (error) {
+				return Promise.reject(error);
+			}
+		},
 	};
 }
 
@@ -436,6 +498,7 @@ export function wrapTablesProxyWithDDL(
 	adapter: Adapter<unknown> | undefined,
 	schemaName: string | undefined,
 	model: ModelIR,
+	defaultFilters?: DefaultFilters,
 ): object {
 	// Cache augmented table objects to preserve referential equality
 	const cache = new Map<string, object>();
@@ -457,7 +520,13 @@ export function wrapTablesProxyWithDDL(
 			}
 
 			// Augment the TableRef with DDL methods
-			const ddl = buildTableDDL(prop, schemaName, adapter, model);
+			const ddl = buildTableDDL(
+				prop,
+				schemaName,
+				adapter,
+				model,
+				defaultFilters,
+			);
 			const augmented = Object.assign(Object.create(null), tableRef, ddl);
 			cache.set(prop, augmented);
 			return augmented;
@@ -570,6 +639,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		adapter as Adapter<unknown> | undefined,
 		schemaName,
 		model,
+		defaultFilters,
 	);
 
 	return {

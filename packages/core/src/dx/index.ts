@@ -379,6 +379,9 @@ export {
 export type {
 	AlterColumnOptions,
 	CreateIndexOptions,
+	CsvExport,
+	CsvOptions,
+	CsvSource,
 	DropIndexOptions,
 	IndexColumnDef,
 	IndexInfo,

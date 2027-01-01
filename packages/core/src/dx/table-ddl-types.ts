@@ -10,6 +10,9 @@
 export type {
 	AlterColumnOptions,
 	CreateIndexOptions,
+	CsvExport,
+	CsvOptions,
+	CsvSource,
 	DropIndexOptions,
 	IndexColumnDef,
 	IndexInfo,
@@ -22,6 +25,9 @@ export type {
 import type {
 	AlterColumnOptions,
 	CreateIndexOptions,
+	CsvExport,
+	CsvOptions,
+	CsvSource,
 	DropIndexOptions,
 	IndexInfo,
 	TruncateOptions,
@@ -52,4 +58,15 @@ export type TableDDL = {
 	indexes: TableIndexes;
 	/** Return the total storage size of the table (in bytes). Requires a live adapter connection. */
 	storageSize(): Promise<number>;
+	/**
+	 * Give the rows of the table as the bytes of a CSV file in UTF-8, which can be
+	 * read once. Nothing is sent before the first read. A table with a default
+	 * filter is refused: export it from `orm.withoutDefaultFilters()`.
+	 */
+	exportCsv(options?: CsvOptions): CsvExport;
+	/**
+	 * Insert all the rows of a CSV file in UTF-8, or none, and return their
+	 * number. With a header, its declared column names say where the cells go.
+	 */
+	importCsv(source: CsvSource, options?: CsvOptions): Promise<number>;
 };

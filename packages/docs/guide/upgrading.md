@@ -1576,7 +1576,7 @@ try {
 | A `beforeQuery` hook that turns the `paginate()` count into an exists read ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | no check | refused | hooks that set `existsWrap` |
 | `js: 'number'` on a value it cannot hold exactly ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | no such option | throws `RangeError` | `js: 'number'` |
 | `outerRef()` beside a relation path ([#2030](https://github.com/oorabona/db-semantic-planner/pull/2030)) | read the related row | with no query around it: `outerRef() requires an enclosing query range.`, write `ref()`; `outerRef('profile.id')` where `profile` is only included: `outerRef qualifier 'profile' is not visible in an enclosing query.`, write `exists('posts', { where: eq('id', outerRef('profile.id')) })`; a typed column of a table around the body: `WHERE qualifier '…' is not visible in this query.`, as beside a plain column | `outerRef(` beside a dotted first argument |
-| An include that is not recursive, with the `cte` strategy from a relation hint or from `defaultIncludeStrategy` ([#1989](https://github.com/oorabona/db-semantic-planner/pull/1989)) | rows without the relation, a to-many root row repeated per related row; an NQL composed write wrote them as such | throws `InvalidOperationError` at planning, in a builder read, an NQL read, and the final read or source of an NQL composed write, which writes nothing; the message names the hint or the default to change. Remove it: `json_agg` is the default; `join` or `lateral` only for a to-one relation, since a nested `lateral` to-many include repeats the root row ([#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)); a recursive include keeps `cte`. `ResolvedIncludeNode.cteRange` is removed | `includeStrategy: 'cte'`, `defaultIncludeStrategy: 'cte'` |
+| An include that is not recursive, with the `cte` strategy from a relation hint or from `defaultIncludeStrategy` ([#1989](https://github.com/oorabona/db-semantic-planner/pull/1989)) | rows without the relation, a to-many root row repeated per related row; an NQL composed write wrote them as such | throws `InvalidOperationError` at planning, in a builder read, an NQL read, and the final read or source of an NQL composed write, which writes nothing; the message names the hint or the default to change. Remove it: `json_agg` is the default; `join` or `lateral` only for a to-one relation, since a nested `lateral` to-many include repeats the root row, and is refused from `@dbsp/core` 13.0.0 on ([#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)); a recursive include keeps `cte`. `ResolvedIncludeNode.cteRange` is removed | `includeStrategy: 'cte'`, `defaultIncludeStrategy: 'cte'` |
 
 ### `@dbsp/nql`
 
@@ -1657,12 +1657,48 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 
 ## What later releases changed
 
+### `@dbsp/core` 13.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A nested include of a to-many relation with the `lateral` strategy, from `defaultIncludeStrategy` or from the hint of the relation ([#2109](https://github.com/oorabona/db-semantic-planner/pull/2109)) | on PostgreSQL, the root row repeated for each related row, and the relation read as one object, or `null`; on SQLite, refused with `NotYetSupportedError` | throws `InvalidOperationError` at planning on both, and the message names the default or the hint to change; an include has one strategy at every level, so check the default and each hint on the path. With `json_agg`, which PostgreSQL takes when nothing asks for another, the root row comes once and the relation is an array, so a loop over the rows that reads `row.employees.id` becomes a loop over `row.employees`. To-one relations and `\| flat` are not concerned | `'lateral'` in `defaultIncludeStrategy` and in relation hints |
+
 ### `@dbsp/nql` 7.0.0
 
 | Change | Before | Now | Find it |
 |---|---|---|---|
 | A column of `ascendant` or `descendant` in the `select` after a `bind`, where several hierarchies of the table share the word; with `schema()`, all of them do ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | read the first hierarchy of the schema whose column the binding selects | refused; the message lists the roles to write, for example `manager_descendants.id` in place of `descendant.id`. The key in the row changes with it, unless the column has an alias. A word that means one role still works, and so does a role that has the word for its own name | `ascendant` and `descendant`, also with a depth such as `descendant[1]`, in NQL that reads a `bind` |
 | On such a table, a relation to another table that is itself named `ascendant` or `descendant`, read in the `select` after a `bind` by a column or by `*` ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | could read the other table | refused; give the relation another name in the schema, for example `as: 'team'`, and read `team.*` | relations declared with one of these two names |
+
+### The next major release: columns the role cannot read
+
+`migratePg()` compared a table with the columns and the key members `information_schema` shows the role that runs it. It
+now compares every column and the whole primary key
+([#2161](https://github.com/oorabona/db-semantic-planner/issues/2161)). You are concerned if that role does not have the
+privileges of the owner of a declared table, and the schema leaves out a column or the key of that table, or a part of
+the key.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `migratePg()` adopting a table, when the schema leaves out a column, a key or a key member that `information_schema` does not show the role | `adopt_table`, when the schema matched what the role could see | refused `adoption-refused`, `declared adoption for <table> refuses live shape mismatch`; declare the column and the whole key | `adopt: true`, `initialize: 'adopt-existing'` |
+| `migratePg()` on a table it manages, adopted that way or not, with the same omission | `no-drift`, when the schema matched what the role could see | refused `unsupported-change`, `converge refuses change` with `drop_column`, `drop_primary_key` or `add_primary_key`; declare the column and the whole key, and the difference is gone | `migratePg(` |
+| `migratePg()` when the schema declares a column or a key that `information_schema` does not show the role | a difference, as if the table lacked it | no difference when the definition matches | |
+
+A managed partition can still leave out the primary key that it inherits from a declared table.
+
+To find what to declare, run `migratePg()` with `mode: 'check'`, as the role that migrates, on a schema that has its
+ledger. The `changes` of the refusal name the columns and the keys. A refused adoption names those of one table: correct it
+and run the check again until no refusal is left. Without `SELECT` on the whole table, write a default that is an
+expression as the refusal shows it (`abs(1)`, not `ABS(1)`).
+
+### `@dbsp/adapter-pgsql` 15.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A column of a to-many relation or of a hierarchy selected after a `bind` in NQL, which is a list ([#2145](https://github.com/oorabona/db-semantic-planner/pull/2145)) | the values of the JSON that PostgreSQL sends: `9007199254740992` for the `bigint` 9007199254740993, `0.1` for the `decimal` 0.10, a string for a date or a `bytea`, the string `'NaN'` | the values that a direct select of the column returns: `9007199254740993n`, `'0.10'`, a `Date`, a `Buffer`, `NaN` | NQL programs with `bind` and a selected `relation.column`; `JSON.stringify()` of their rows, which refuses a `bigint`; the type given to `orm.nql<T>`, which the compiler cannot check |
+| The same list of a `bigint` column declared `js: 'number'`, when a value does not fit in a number | rounded, without an error | refused, as a direct select of the column does | columns declared `js: 'number'` in such a list |
+
+[Lists after a `bind`](./includes.md#lists-after-a-bind) says which lists keep their JSON values.
 
 ### `@dbsp/adapter-pgsql` 14.1.1
 
@@ -1682,11 +1718,32 @@ foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it re
 | The same program, when a later statement reads a bind that has an `aclitem[]`, an array that contains NULL under `array_nulls = off`, a date in a `DateStyle` other than ISO, or more than about 536 million UTF-16 code units | ran | refused, and the program is rolled back | programs with such a column in a bind |
 | The same program, when a later statement reads a bind that is read before the write with an array column, `order by` and a row lock such as `for update` together, also with the default settings | ran | refused with `cannot preserve the result order of a row-locking producer`, and rolled back; bind only the key and read the array from the table afterwards, as in [this example](./cli-usage.md#an-array-in-an-ordered-and-locked-bind) | programs with `for update` and `order by` in a bind |
 
-### `@dbsp/adapter-pgsql` 15.0.0
+## The next major release
 
-| Change | Before | Now | Find it |
-|---|---|---|---|
-| A column of a to-many relation or of a hierarchy selected after a `bind` in NQL, which is a list ([#2145](https://github.com/oorabona/db-semantic-planner/pull/2145)) | the values of the JSON that PostgreSQL sends: `9007199254740992` for the `bigint` 9007199254740993, `0.1` for the `decimal` 0.10, a string for a date or a `bytea`, the string `'NaN'` | the values that a direct select of the column returns: `9007199254740993n`, `'0.10'`, a `Date`, a `Buffer`, `NaN` | NQL programs with `bind` and a selected `relation.column`; `JSON.stringify()` of their rows, which refuses a `bigint`; the type given to `orm.nql<T>`, which the compiler cannot check |
-| The same list of a `bigint` column declared `js: 'number'`, when a value does not fit in a number | rounded, without an error | refused, as a direct select of the column does | columns declared `js: 'number'` in such a list |
+### `exportCsv` and `importCsv` are reserved relation names
 
-[Lists after a `bind`](./includes.md#lists-after-a-bind) says which lists keep their JSON values.
+`orm.tables.<name>` now has the helpers `exportCsv()` and `importCsv()` (see [table transfer](./ddl-helpers.md#table-transfer-csv)), like `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. So `schema()` refuses `exportCsv` and `importCsv` as the declared name of a relation.
+
+| You are concerned if your schema… | What you see | What to write |
+|---|---|---|
+| names a relation `exportCsv` or `importCsv` with `as`, with `inverse`, as a role of a table that refers to itself, or as the key of a many-to-many relation | `schema()` throws a `SchemaValidationError` whose message starts `Duplicate or invalid relation name <table>.exportCsv: the declared name is reserved.` | another name. Change it in every call that names the relation: `include()`, `join()`, `exists()` and dotted paths. |
+| has a foreign key `exportCsvId` or `importCsvId` without `as`, so that the relation takes its name from the column | nothing at `schema()`. Queries keep working. On `orm.tables.<name>`, `exportCsv` is now the helper, not the relation. | the same name if you only use it in queries. To reach the relation as a reference, use `schema.tables.<name>` (below). Or give the foreign key an `as` with another name. |
+| has a column named `exportCsv` or `importCsv` | nothing at `schema()`. Queries keep working. On `orm.tables.<name>`, `exportCsv` is now the helper, not the column. | the same name if you only use it in queries. To reach the column as a reference, use `schema.tables.<name>` (below). |
+
+Search your code for `exportCsv` and `importCsv`.
+
+### A column or a relation that a helper hides
+
+A helper name hides a column or a derived relation of the same name on `orm.tables.<name>` only. This was already so for `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. `schema.tables.<name>` still gives the reference to it, where `schema` is the value that `schema()` returned:
+
+```typescript
+// doctest: skip — illustrates a table that has a column named like a helper
+import { eq, schema } from '@dbsp/core';
+
+const db = schema({
+  reports: { id: 'integer', exportCsv: { type: 'boolean', nullable: true } },
+});
+
+// `orm.tables.reports.exportCsv` is the helper. The column is here:
+const flagged = eq(db.tables.reports.exportCsv, true);
+```

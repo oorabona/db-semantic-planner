@@ -18,14 +18,14 @@ for (const relation of ['r'.repeat(62)])
 					children: {
 						id: { type: 'integer', primaryKey: true },
 						rootId: ref('roots', {
-							unique: strategy === 'join',
+							unique: strategy !== 'json_agg',
 							inverse: relation,
 						}),
 					},
 					leaves: {
 						id: { type: 'integer', primaryKey: true },
 						childId: ref('children', {
-							unique: strategy === 'join',
+							unique: strategy !== 'json_agg',
 							inverse: 'leaves',
 						}),
 					},

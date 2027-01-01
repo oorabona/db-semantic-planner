@@ -1238,6 +1238,63 @@ export interface TableDDLGeneratorAdapter {
 }
 
 // ============================================================================
+// Table Transfer Adapter
+// ============================================================================
+
+/** Format of the CSV file of `exportCsv()` and `importCsv()`. */
+export type CsvOptions = {
+	/** Character between two cells. Default: `,`. */
+	readonly delimiter?: string;
+	/** Character around a cell. Default: `"`. */
+	readonly quote?: string;
+	/** Text of a NULL, written without quotes. Default: empty. */
+	readonly nullText?: string;
+	/** Whether the first record holds the declared column names. Default: `true`. */
+	readonly header?: boolean;
+};
+
+/** CSV options that core has checked and completed with their defaults. */
+export type CsvFormat = Required<CsvOptions>;
+
+/** Bytes of an export. They can be read once. */
+export interface CsvExport extends AsyncIterable<Uint8Array> {
+	/**
+	 * Number of rows, once the iteration has ended normally and the database has
+	 * confirmed the export. `undefined` in every other state.
+	 */
+	readonly rowCount: number | undefined;
+}
+
+/** Bytes of a CSV file. */
+export type CsvSource = Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+
+/**
+ * Mixin for adapters that can write a table to CSV and read it back.
+ *
+ * `table` and the names of a header are declared names, which `model`, the model
+ * of the calling ORM, resolves. Core has checked `format`, and that the table has
+ * at least one declared column.
+ */
+export interface TableTransferAdapter {
+	/** Sends nothing and takes no connection before the first read. */
+	exportCsv?(
+		table: string,
+		schemaName: string,
+		format: CsvFormat,
+		model: ModelIR,
+	): CsvExport;
+
+	/** Insert all the rows of `source`, or none, and return their number. */
+	importCsv?(
+		table: string,
+		schemaName: string,
+		source: CsvSource,
+		format: CsvFormat,
+		model: ModelIR,
+	): Promise<number>;
+}
+
+// ============================================================================
 // Convenience Composed Types (DX-104)
 // ============================================================================
 
@@ -1257,7 +1314,8 @@ export interface Adapter<DB = unknown>
 		IntrospectingAdapter,
 		TransactionalAdapter<DB>,
 		RawSqlAdapter,
-		TableDDLGeneratorAdapter {
+		TableDDLGeneratorAdapter,
+		TableTransferAdapter {
 	/**
 	 * Naming convention used by this adapter.
 	 *

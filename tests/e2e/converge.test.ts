@@ -5941,6 +5941,278 @@ describe('PostgreSQL schema migration', () => {
 			},
 		);
 
+		it('compares every column and the whole key, whatever the privileges of the role (#2161)', async () => {
+			const admin = removalPool;
+			const database = `${schema}_privileges`;
+			const role = `${schema}_partial`;
+			const group = `${schema}_group`;
+			const password = 'privilege-fixture';
+			await admin.query(`CREATE ROLE ${quoteIdent(role)} LOGIN PASSWORD '${password}';
+				CREATE ROLE ${quoteIdent(group)}`);
+			await admin.query(
+				`CREATE DATABASE ${quoteIdent(database)} TEMPLATE template0 OWNER ${quoteIdent(role)}`,
+			);
+			const rootUrl = new URL(removalUrl);
+			rootUrl.pathname = `/${database}`;
+			const roleUrl = new URL(rootUrl);
+			roleUrl.username = role;
+			roleUrl.password = password;
+			const root = new pg.Pool({ connectionString: rootUrl.toString() });
+			const deployment = new pg.Pool({ connectionString: roleUrl.toString() });
+			const assignments = (
+				name: string,
+				columns: readonly string[],
+				primaryKey: readonly string[] | undefined,
+				adopt = true,
+				noteType: TableIR['columns'][number]['type'] = 'integer',
+			): TableIR => ({
+				name,
+				...(adopt ? { adopt: true as const } : {}),
+				columns: columns.map((column) => ({
+					name: column,
+					type: column === 'note' ? noteType : 'integer',
+					nullable: column === 'note',
+				})),
+				...(primaryKey === undefined ? {} : { primaryKey }),
+				foreignKeys: [],
+				indexes: [],
+			});
+			const every = ['employee_id', 'project_id', 'note'];
+			const key = ['employee_id', 'project_id'];
+			const migrate = (
+				tables: readonly TableIR[],
+				mode: 'check' | 'apply',
+				initialize?: 'adopt-existing',
+			) =>
+				migratePg(
+					deployment,
+					{ physical: physical(tables, 'managed') },
+					{ mode, ...(initialize === undefined ? {} : { initialize }) },
+				);
+			const refusedChanges = async (
+				tables: readonly TableIR[],
+				mode: 'check' | 'apply',
+				initialize?: 'adopt-existing',
+			) => {
+				const error = await migrate(tables, mode, initialize).then(
+					(result) => {
+						throw new Error(`accepted: ${JSON.stringify(result)}`);
+					},
+					(reason: unknown) => reason,
+				);
+				if (!(error instanceof PgMigrateRefusalError)) throw error;
+				return {
+					refusal: error.refusal,
+					detail: error.detail,
+					changes: error.changes.map(({ kind, column, details }) =>
+						column === undefined ? details : `${kind} ${column}`,
+					),
+				};
+			};
+			try {
+				await root.query(
+					`CREATE SCHEMA managed AUTHORIZATION ${quoteIdent(role)};
+					GRANT USAGE ON SCHEMA managed TO ${quoteIdent(group)}`,
+				);
+				await migratePg(
+					deployment,
+					{
+						physical: physical(
+							[assignments('assignments_managed', every, key, false)],
+							'managed',
+						),
+					},
+					{ initialize: 'pristine' },
+				);
+				// Grants on the table, after every privilege of the role is removed.
+				const access = {
+					part_of_key: `GRANT TRUNCATE, SELECT (employee_id) ON managed.$table TO ${quoteIdent(role)}`,
+					whole_key: `GRANT TRUNCATE, SELECT (employee_id, project_id) ON managed.$table TO ${quoteIdent(role)}`,
+					member: `ALTER TABLE managed.$table OWNER TO ${quoteIdent(group)}`,
+					owner: `ALTER TABLE managed.$table OWNER TO ${quoteIdent(role)}`,
+				};
+				await root.query(`GRANT ${quoteIdent(group)} TO ${quoteIdent(role)}`);
+				for (const [holder, grant] of Object.entries(access)) {
+					const name = `assignments_${holder}`;
+					await root.query(`CREATE TABLE managed.${name} (employee_id integer NOT NULL,
+							project_id integer NOT NULL, note integer, PRIMARY KEY (employee_id, project_id));
+						${grant.replace('$table', name)}`);
+					const before = await ledgerRowCounts(root, 'managed');
+					for (const mode of ['check', 'apply'] as const) {
+						const mismatch = {
+							refusal: 'adoption-refused',
+							detail: `declared adoption for ${name} refuses live shape mismatch`,
+						};
+						expect(
+							await refusedChanges([assignments(name, key, key)], mode),
+							`${holder} ${mode} without a column`,
+						).toStrictEqual({ ...mismatch, changes: ['drop_column note'] });
+						expect(
+							await refusedChanges(
+								[assignments(name, ['employee_id'], ['employee_id'])],
+								mode,
+							),
+							`${holder} ${mode} with a part of the key`,
+						).toStrictEqual({
+							...mismatch,
+							changes: [
+								'drop_column project_id',
+								'drop_column note',
+								'Drop primary key (employee_id, project_id)',
+								'Add primary key (employee_id)',
+							],
+						});
+						expect(
+							await refusedChanges([assignments(name, every, undefined)], mode),
+							`${holder} ${mode} without the key`,
+						).toStrictEqual({
+							...mismatch,
+							changes: ['Drop primary key (employee_id, project_id)'],
+						});
+						expect(
+							await refusedChanges(
+								[assignments(name, every, key, true, 'text')],
+								mode,
+							),
+							`${holder} ${mode} with another type`,
+						).toStrictEqual({
+							...mismatch,
+							changes: ['alter_column_type note'],
+						});
+						expect(
+							await refusedChanges(
+								[
+									assignments('assignments_managed', every, key, false),
+									assignments(name, key, key, false),
+								],
+								mode,
+								'adopt-existing',
+							),
+							`${holder} ${mode} of every existing table`,
+						).toStrictEqual({ ...mismatch, changes: ['drop_column note'] });
+					}
+					expect(await ledgerRowCounts(root, 'managed')).toStrictEqual(before);
+					const whole = [assignments(name, every, key)];
+					expect(await migrate(whole, 'check')).toMatchObject({
+						kind: 'would-apply',
+						steps: [{ kind: 'adopt_table', address: { name } }],
+					});
+					expect(await migrate(whole, 'apply')).toStrictEqual({
+						kind: 'applied',
+						applied: ['adopt_table'],
+					});
+					expect(await migrate(whole, 'check')).toStrictEqual({
+						kind: 'no-drift',
+					});
+					const adopted = await readPgLedgerAddressChain(
+						root,
+						{ scope: 'schema', schema: 'managed' },
+						{
+							scope: 'schema',
+							engine: 'postgresql',
+							database,
+							schema: 'managed',
+							kind: 'table',
+							name,
+						},
+					);
+					expect(adopted.terminalMember?.observed?.value).toMatchObject({
+						verifiedColumnPositions: [
+							{ name: 'employee_id', position: 1 },
+							{ name: 'project_id', position: 2 },
+							{ name: 'note', position: 3 },
+						],
+					});
+				}
+				const name = 'assignments_managed';
+				await root.query(`ALTER TABLE managed.${name} OWNER TO CURRENT_USER;
+					REVOKE ALL ON managed.${name} FROM ${quoteIdent(role)};
+					${access.whole_key.replace('$table', name)}`);
+				for (const mode of ['check', 'apply'] as const) {
+					expect(
+						await migrate([assignments(name, every, key, false)], mode),
+					).toMatchObject({ kind: 'no-drift' });
+					expect(
+						await refusedChanges([assignments(name, key, key, false)], mode),
+					).toStrictEqual({
+						refusal: 'unsupported-change',
+						detail: 'converge refuses change drop_column',
+						changes: ['drop_column note'],
+					});
+				}
+				// The key of a managed table, for a role that sees one member, or no member.
+				const unsupported = {
+					refusal: 'unsupported-change',
+					detail: 'converge refuses change drop_primary_key, add_primary_key',
+				};
+				for (const mode of ['check', 'apply'] as const)
+					expect(
+						await refusedChanges(
+							[assignments('assignments_part_of_key', every, ['employee_id'])],
+							mode,
+						),
+					).toStrictEqual({
+						...unsupported,
+						changes: [
+							'Drop primary key (employee_id, project_id)',
+							'Add primary key (employee_id)',
+						],
+					});
+				await root.query(
+					`GRANT SELECT ON managed.${name} TO ${quoteIdent(role)};
+					REVOKE TRUNCATE ON managed.${name} FROM ${quoteIdent(role)}`,
+				);
+				for (const mode of ['check', 'apply'] as const)
+					expect(
+						await refusedChanges(
+							[assignments(name, every, undefined, false)],
+							mode,
+						),
+					).toStrictEqual({
+						refusal: 'unsupported-change',
+						detail: 'converge refuses change drop_primary_key',
+						changes: ['Drop primary key (employee_id, project_id)'],
+					});
+				// The catalogue read leaves out a table the role holds nothing on.
+				await root.query(`CREATE TABLE managed.assignments_closed (employee_id integer NOT NULL,
+					project_id integer NOT NULL, note integer, PRIMARY KEY (employee_id, project_id))`);
+				for (const mode of ['check', 'apply'] as const)
+					await expect(
+						migrate([assignments('assignments_closed', every, key)], mode),
+					).rejects.toMatchObject({
+						refusal: 'adoption-refused',
+						detail:
+							'declared adoption for assignments_closed refuses live shape mismatch',
+					});
+				await root.query(
+					`REVOKE ALL ON managed.${name} FROM ${quoteIdent(role)};
+					REVOKE ALL (employee_id, project_id) ON managed.${name} FROM ${quoteIdent(role)}`,
+				);
+				for (const mode of ['check', 'apply'] as const)
+					await expect(
+						migratePg(
+							deployment,
+							{
+								physical: physical(
+									[assignments(name, key, key, false)],
+									'managed',
+								),
+							},
+							{ mode, allowDropColumns: [{ table: name, column: 'note' }] },
+						),
+					).rejects.toMatchObject({
+						refusal: 'unmanaged-object',
+						detail: `converge refuses drop_column ${name}.note: the live column was not visible to convergence comparison`,
+					});
+			} finally {
+				await Promise.all([root.end(), deployment.end()]);
+				await admin.query(`DROP DATABASE ${quoteIdent(database)}`);
+				await admin.query(
+					`DROP ROLE ${quoteIdent(role)}; DROP ROLE ${quoteIdent(group)}`,
+				);
+			}
+		});
+
 		it('refuses missing ALTER TABLE authority before backfill', async () => {
 			const admin = removalPool;
 			const name = 'drop_privilege_files';
@@ -6047,54 +6319,12 @@ describe('PostgreSQL schema migration', () => {
 					(await root.query(`SELECT * FROM managed.${name}`)).rows,
 				).toStrictEqual([{ id: 1, nickname: 'original', counter: null }]);
 				expect(await ledgerRowCounts(root, 'managed')).toStrictEqual(before);
-				const partiallyVisible = 'drop_partially_visible_adoption';
-				await root.query(`CREATE TABLE managed.${partiallyVisible} (id integer NOT NULL, nickname integer);
-					INSERT INTO managed.${partiallyVisible} VALUES (1, 47);
-					GRANT TRUNCATE, SELECT(id) ON managed.${partiallyVisible} TO ${quoteIdent(role)}`);
-				const partiallyDeclared = physical(
-					[
-						{
-							name: partiallyVisible,
-							adopt: true,
-							columns: [{ name: 'id', type: 'integer', nullable: false }],
-							indexes: [],
-							foreignKeys: [],
-						},
-					],
-					'managed',
-				);
-				await expect(
-					migratePg(deployment, { physical: partiallyDeclared }),
-				).resolves.toStrictEqual({ kind: 'applied', applied: ['adopt_table'] });
-				const adopted = await readPgLedgerAddressChain(
-					root,
-					{ scope: 'schema', schema: 'managed' },
-					{
-						scope: 'schema',
-						engine: 'postgresql',
-						database,
-						schema: 'managed',
-						kind: 'table',
-						name: partiallyVisible,
-					},
-				);
-				expect(adopted.terminalMember?.observed?.value).toMatchObject({
-					columnPositions: [
-						{ name: 'id', position: 1 },
-						{ name: 'nickname', position: 2 },
-					],
-				});
-				expect(adopted.terminalMember?.observed?.value).not.toHaveProperty(
-					'verifiedColumnPositions',
-				);
-				const hiddenBefore = await ledgerRowCounts(root, 'managed');
+				// The comparison sees the column without a privilege on it.
 				await root.query(`REVOKE SELECT, UPDATE ON managed.${name} FROM ${quoteIdent(role)};
 					GRANT SELECT (id, counter), UPDATE (id, counter) ON managed.${name} TO ${quoteIdent(role)}`);
-				const hidden = {
-					refusal: 'unmanaged-object',
-					detail: expect.stringContaining(
-						'was not visible to convergence comparison',
-					),
+				const noAuthority = {
+					refusal: 'unmanaged-parent',
+					detail: expect.stringContaining('ALTER TABLE'),
 				};
 				await expect(
 					migratePg(
@@ -6102,21 +6332,19 @@ describe('PostgreSQL schema migration', () => {
 						{ physical: desired, steps: options.steps },
 						{ allowDropColumns: options.allowDropColumns, mode: 'check' },
 					),
-				).rejects.toMatchObject(hidden);
+				).rejects.toMatchObject(noAuthority);
 				await expect(
 					migratePg(
 						deployment,
 						{ physical: desired, steps: options.steps },
 						{ allowDropColumns: options.allowDropColumns },
 					),
-				).rejects.toMatchObject(hidden);
+				).rejects.toMatchObject(noAuthority);
 				expect(apply).not.toHaveBeenCalled();
 				expect(
 					(await root.query(`SELECT * FROM managed.${name}`)).rows,
 				).toStrictEqual([{ id: 1, nickname: 'original', counter: null }]);
-				expect(await ledgerRowCounts(root, 'managed')).toStrictEqual(
-					hiddenBefore,
-				);
+				expect(await ledgerRowCounts(root, 'managed')).toStrictEqual(before);
 				const version = Number(
 					(await root.query('SHOW server_version_num')).rows[0]
 						.server_version_num,
@@ -6166,9 +6394,7 @@ describe('PostgreSQL schema migration', () => {
 				expect(
 					(await root.query(`SELECT * FROM managed.${name}`)).rows,
 				).toStrictEqual([{ id: 1, nickname: 'original', counter: null }]);
-				expect(await ledgerRowCounts(root, 'managed')).toStrictEqual(
-					hiddenBefore,
-				);
+				expect(await ledgerRowCounts(root, 'managed')).toStrictEqual(before);
 			} finally {
 				await Promise.all([root.end(), deployment.end()]);
 				await admin.query(`DROP DATABASE ${quoteIdent(database)}`);

@@ -21,5 +21,6 @@ export default defineConfig({
 		'pg',
 		'pg-pool',
 		'pg-cursor',
+		'pg-copy-streams',
 	],
 });

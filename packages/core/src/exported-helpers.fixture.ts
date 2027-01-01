@@ -343,6 +343,7 @@ export function activeEmployees(o: Orm) {
 // Writes and the rest of the ORM.
 export const statements = {
 	tables: (o: Orm) => o.tables,
+	exportCsv: (o: Orm) => o.tables.employees.exportCsv(),
 	insert: (o: Orm) => o.insert('employees').values({ id: 1 } as never),
 	update: (o: Orm) =>
 		o.update('employees').set({ name: 'Ada' }).where(eq('id', 1)),

@@ -30,8 +30,6 @@ import {
 	it,
 	vi,
 } from 'vitest';
-import { informationSchemaModelOf } from '../../packages/adapter-pgsql/src/introspection.js';
-import { createPgAdapter as createSourcePgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
 	closeTestDb,
 	createBlogSchema,
@@ -167,8 +165,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				END $$;
 				SET LOCAL ROLE partial_reader;
 			`);
-			// The source adapter, so that its model carries the view this module reads.
-			const model = await createSourcePgAdapter(client, {
+			const model = await createPgAdapter(client, {
 				borrowedClient: true,
 			}).introspect({ schema: 'partial_privileges', allColumns: true });
 			expect(
@@ -245,63 +242,12 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				'Table "kept" has columns this role cannot select: "secret"',
 				'Table "writers" has columns this role cannot select: "id", "note", "region"',
 			]);
-			// Convergence reads the tables as information_schema shows them to the role.
-			const view = (table: string) => {
-				const read = informationSchemaModelOf(model).tables.get(table);
-				const key = read?.primaryKey;
-				return {
-					columns: read?.columns.map((column) => column.name),
-					primaryKey: key === undefined ? [] : [key].flat(),
-				};
-			};
-			const shown = await client.query<{
-				table_name: string;
-				column_name: string;
-			}>(`SELECT table_name, column_name FROM information_schema.columns
-				WHERE table_schema = 'partial_privileges' ORDER BY table_name, ordinal_position`);
-			const keys = await client.query<{
-				table_name: string;
-				column_name: string;
-			}>(`SELECT constraints.table_name, usage.column_name
-				FROM information_schema.table_constraints constraints
-				JOIN information_schema.key_column_usage usage
-					USING (constraint_schema, constraint_name, table_name)
-				WHERE constraints.table_schema = 'partial_privileges'
-					AND constraints.constraint_type = 'PRIMARY KEY'
-				ORDER BY constraints.table_name, usage.ordinal_position`);
-			const information = Object.fromEntries(
-				[...model.tables.keys()].map((table) => [
-					table,
-					{
-						columns: shown.rows
-							.filter((row) => row.table_name === table)
-							.map((row) => row.column_name),
-						primaryKey: keys.rows
-							.filter((row) => row.table_name === table)
-							.map((row) => row.column_name),
-					},
-				]),
-			);
-			expect(
-				Object.fromEntries(
-					[...model.tables.keys()].map((table) => [table, view(table)]),
-				),
-			).toEqual(information);
-			expect(information).toEqual({
-				WorkItems: { columns: ['a'], primaryKey: ['a'] },
-				assignments: { columns: ['employee_id'], primaryKey: ['employee_id'] },
-				child: { columns: ['id', 'parentId'], primaryKey: [] },
-				departments: { columns: ['id', 'code'], primaryKey: [] },
-				kept: { columns: ['id'], primaryKey: ['id'] },
-				parent: { columns: ['id'], primaryKey: [] },
-				writers: { columns: ['note'], primaryKey: [] },
-			});
 			// A model that runs queries gives no key that it cannot read whole (#2162),
 			// and keeps a key it reads whole beside a column it cannot.
-			const runtime = await createSourcePgAdapter(client, {
+			const runtime = await createPgAdapter(client, {
 				borrowedClient: true,
 			}).introspect({ schema: 'partial_privileges' });
-			const declined = await createSourcePgAdapter(client, {
+			const declined = await createPgAdapter(client, {
 				borrowedClient: true,
 			}).introspect({ schema: 'partial_privileges', allColumns: false });
 			const shape = (read: typeof runtime) =>

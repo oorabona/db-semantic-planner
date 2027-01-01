@@ -2716,7 +2716,6 @@ async function readIntrospectionCatalog(
 	const unsaid = options?.unsaid
 		? await queryUnsaidFacts(pool, schema)
 		: undefined;
-	const visible = informationSchemaRows(raw);
 	if (options?.allColumns !== true) {
 		const runtime = runtimeRows(raw);
 		return buildIntrospectedModel(
@@ -2730,7 +2729,7 @@ async function readIntrospectionCatalog(
 			runtime.unreadKeys,
 		);
 	}
-	const model = buildIntrospectedModel(
+	return buildIntrospectedModel(
 		raw,
 		logicalIdentities,
 		schema,
@@ -2738,39 +2737,6 @@ async function readIntrospectionCatalog(
 		catalogNames,
 		unsaid,
 		true,
-	);
-	return visible === undefined
-		? model
-		: Object.assign(model, {
-				[pgInformationSchemaModel]: buildIntrospectedModel(
-					visible,
-					logicalIdentities,
-					schema,
-					options,
-					catalogNames,
-					unsaid,
-					false,
-				),
-			});
-}
-
-/**
- * The model of what information_schema shows the role: only the columns it holds a
- * privilege on, and the key members key_column_usage gives. Built from the same read,
- * and only when it differs from the model.
- */
-export const pgInformationSchemaModel = Symbol(
-	'PostgreSQL information_schema model',
-);
-
-/** The model information_schema shows the role, or the model itself when it shows every column. */
-export function informationSchemaModelOf(
-	model: IntrospectedModelIR,
-): IntrospectedModelIR {
-	return (
-		(model as { [pgInformationSchemaModel]?: IntrospectedModelIR })[
-			pgInformationSchemaModel
-		] ?? model
 	);
 }
 
@@ -2795,22 +2761,6 @@ function runtimeRows(raw: CatalogResults): {
 			pks: raw.pks.filter((row) => !unreadKeys.has(row.table_name)),
 		},
 		unreadKeys,
-	};
-}
-
-/** The rows information_schema shows the role, or undefined when they are all of them. */
-function informationSchemaRows(
-	raw: CatalogResults,
-): CatalogResults | undefined {
-	if (
-		raw.columns.every((row) => row.visible) &&
-		raw.pks.every((row) => row.visible)
-	)
-		return undefined;
-	return {
-		...raw,
-		columns: raw.columns.filter((row) => row.visible),
-		pks: raw.pks.filter((row) => row.visible),
 	};
 }
 
