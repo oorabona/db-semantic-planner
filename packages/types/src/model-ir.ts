@@ -726,6 +726,7 @@ export type SchemaUse = {
 	| { /** The column whose type is one of them. */ readonly type: string }
 	| { /** The CHECK constraint that uses them. */ readonly check: string }
 	| { /** The index that uses them. */ readonly index: string }
+	| { /** The RLS policy that uses them. */ readonly policy: string }
 );
 
 /** What a model that was read from a database still takes from its schema. */
