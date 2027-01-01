@@ -137,7 +137,7 @@ PostgreSQL DDL methods use the adapter's configured schema.
 `orm.withSchema('public')` or a tenant schema overrides it. The default is `public`,
 whatever the `search_path`. A query without a configured schema follows the
 `search_path` instead: configure the schema when the two differ, so that queries
-and helpers reach the same table.
+and helpers use the same one.
 
 ```typescript
 // doctest: skip — exec-only DDL operation; requires a real PostgreSQL connection and table bootstrap
