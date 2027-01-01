@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import {
 	createOrm,
 	eq,
@@ -309,6 +310,19 @@ describe('withRowSecurity', () => {
 			return 'false';
 		}
 	}
+	/** Its prototype has a method of `Object.prototype`, and hides values. */
+	class Lookalike {
+		readonly name = 'p';
+		get enabled() {
+			return false;
+		}
+		get check() {
+			return 'false';
+		}
+		isPrototypeOf() {
+			return true;
+		}
+	}
 	/** An object without values of its own: they are on a prototype without a prototype. */
 	const inheriting = (values: object) =>
 		Object.create(Object.assign(Object.create(null), values));
@@ -459,6 +473,11 @@ describe('withRowSecurity', () => {
 			`${ofEntry} must be a plain object, not one of a class`,
 		],
 		[
+			'an entry of a class that defines isPrototypeOf',
+			Object.assign(Object.create(Lookalike.prototype), { policies: [] }),
+			`${ofEntry} must be a plain object, not one of a class`,
+		],
+		[
 			'an unknown key that is not enumerable',
 			{ policies: [hidden({ name: 'p' }, 'check', 'false')] },
 			`${ofPolicy} has an unknown key "check"`,
@@ -473,6 +492,11 @@ describe('withRowSecurity', () => {
 			{ policies: [new Closed()] },
 			`${ofPolicy} must be a plain object, not one of a class`,
 		],
+		[
+			'a policy of a class that defines isPrototypeOf',
+			{ policies: [new Lookalike()] },
+			`${ofPolicy} must be a plain object, not one of a class`,
+		],
 	])(
 		'refuses %s, also in a model that a program wrote',
 		(_case, rowSecurity, message) => {
@@ -484,6 +508,42 @@ describe('withRowSecurity', () => {
 			);
 		},
 	);
+
+	it.each<[string, (values: object) => object]>([
+		['literals', (values) => values],
+		[
+			'objects without a prototype',
+			(values) => Object.assign(Object.create(null), values),
+		],
+		['spreads', (values) => ({ ...values })],
+		['parsed JSON', (values) => JSON.parse(JSON.stringify(values))],
+		[
+			'objects of another realm',
+			(values) => runInNewContext(`(${JSON.stringify(values)})`),
+		],
+	])('accepts %s', (_case, make) => {
+		const boundTo = make({ schema: 'app', objects: ['teams'] });
+		const entry = make({
+			policies: [make({ name: 'p', using: 'true', boundTo })],
+			enabled: false,
+		});
+		expect(
+			rowSecurityOf(
+				withRowSecurity(given, make({ employees: entry })).model.getTable(
+					'employees',
+				),
+			),
+		).toEqual({
+			policies: [
+				{
+					name: 'p',
+					using: 'true',
+					boundTo: { schema: 'app', objects: ['teams'] },
+				},
+			],
+			enabled: false,
+		});
+	});
 
 	it('keeps an entry that is not enumerable', () => {
 		const entries = hidden({}, 'employees', { policies: [tenantRows] });

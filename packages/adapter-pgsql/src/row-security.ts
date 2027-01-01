@@ -100,14 +100,14 @@ function isObject(value: unknown): value is object {
 }
 
 /**
- * An object of a class, or one with `__proto__: …`, has values that its own
- * keys do not show. `Object.prototype`, also the one of another realm, is the
- * only prototype with its own `isPrototypeOf`.
+ * The prototype is null, or has no prototype and no enumerable key itself, like
+ * `Object.prototype` of any realm. That of an ordinary class has a prototype.
  */
 function isPlainObject(value: unknown): value is object {
 	if (!isObject(value)) return false;
 	const prototype = Object.getPrototypeOf(value);
-	return prototype === null || Object.hasOwn(prototype, 'isPrototypeOf');
+	if (prototype === null) return true;
+	return !Object.getPrototypeOf(prototype) && !Object.keys(prototype).length;
 }
 
 /** A frozen copy with the known keys that have a value; the others are refused. */
