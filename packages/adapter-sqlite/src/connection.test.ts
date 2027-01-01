@@ -24,6 +24,7 @@ import {
 	fn,
 	gt,
 	gte,
+	InvalidOperationError,
 	inSubquery,
 	isNull,
 	literal,
@@ -1867,9 +1868,10 @@ test.each(['direct', 'worker'] as const)(
 				.include('employees')
 				.all(),
 		).rejects.toMatchObject({
-			constructor: NotYetSupportedError,
-			issue: 2222,
-			construct: 'LATERAL include "employees"',
+			constructor: InvalidOperationError,
+			message: expect.stringContaining(
+				"Include include[0](employees) cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Remove that default.",
+			),
 		});
 		const folded = root
 			.join('audit', { as: 'PROFILE', on: eq('PROFILE.id', 1) })

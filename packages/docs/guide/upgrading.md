@@ -1576,7 +1576,7 @@ try {
 | A `beforeQuery` hook that turns the `paginate()` count into an exists read ([#1956](https://github.com/oorabona/db-semantic-planner/pull/1956)) | no check | refused | hooks that set `existsWrap` |
 | `js: 'number'` on a value it cannot hold exactly ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | no such option | throws `RangeError` | `js: 'number'` |
 | `outerRef()` beside a relation path ([#2030](https://github.com/oorabona/db-semantic-planner/pull/2030)) | read the related row | with no query around it: `outerRef() requires an enclosing query range.`, write `ref()`; `outerRef('profile.id')` where `profile` is only included: `outerRef qualifier 'profile' is not visible in an enclosing query.`, write `exists('posts', { where: eq('id', outerRef('profile.id')) })`; a typed column of a table around the body: `WHERE qualifier '…' is not visible in this query.`, as beside a plain column | `outerRef(` beside a dotted first argument |
-| An include that is not recursive, with the `cte` strategy from a relation hint or from `defaultIncludeStrategy` ([#1989](https://github.com/oorabona/db-semantic-planner/pull/1989)) | rows without the relation, a to-many root row repeated per related row; an NQL composed write wrote them as such | throws `InvalidOperationError` at planning, in a builder read, an NQL read, and the final read or source of an NQL composed write, which writes nothing; the message names the hint or the default to change. Remove it: `json_agg` is the default; `join` or `lateral` only for a to-one relation, since a nested `lateral` to-many include repeats the root row ([#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)); a recursive include keeps `cte`. `ResolvedIncludeNode.cteRange` is removed | `includeStrategy: 'cte'`, `defaultIncludeStrategy: 'cte'` |
+| An include that is not recursive, with the `cte` strategy from a relation hint or from `defaultIncludeStrategy` ([#1989](https://github.com/oorabona/db-semantic-planner/pull/1989)) | rows without the relation, a to-many root row repeated per related row; an NQL composed write wrote them as such | throws `InvalidOperationError` at planning, in a builder read, an NQL read, and the final read or source of an NQL composed write, which writes nothing; the message names the hint or the default to change. Remove it: `json_agg` is the default; `join` or `lateral` only for a to-one relation, since a nested `lateral` to-many include repeats the root row, and is refused from `@dbsp/core` 13.0.0 on ([#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)); a recursive include keeps `cte`. `ResolvedIncludeNode.cteRange` is removed | `includeStrategy: 'cte'`, `defaultIncludeStrategy: 'cte'` |
 
 ### `@dbsp/nql`
 
@@ -1656,6 +1656,12 @@ model written for 13.2. Finish any interrupted migration or stored plan first. I
 foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it reports no drift on them.
 
 ## What later releases changed
+
+### `@dbsp/core` 13.0.0
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A nested include of a to-many relation with the `lateral` strategy, from `defaultIncludeStrategy` or from the hint of the relation ([#2109](https://github.com/oorabona/db-semantic-planner/pull/2109)) | on PostgreSQL, the root row repeated for each related row, and the relation read as one object, or `null`; on SQLite, refused with `NotYetSupportedError` | throws `InvalidOperationError` at planning on both, and the message names the default or the hint to change; an include has one strategy at every level, so check the default and each hint on the path. With `json_agg`, which PostgreSQL takes when nothing asks for another, the root row comes once and the relation is an array, so a loop over the rows that reads `row.employees.id` becomes a loop over `row.employees`. To-one relations and `\| flat` are not concerned | `'lateral'` in `defaultIncludeStrategy` and in relation hints |
 
 ### `@dbsp/nql` 7.0.0
 

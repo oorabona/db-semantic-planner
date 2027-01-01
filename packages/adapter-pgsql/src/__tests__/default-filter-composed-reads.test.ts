@@ -540,7 +540,7 @@ describe('a name reads the visible CTE of that name', () => {
 		['no schema', undefined, ''],
 		['a schema', 'probe', 'probe.'],
 	])(
-		'reads the CTE for a lateral include of a to-many relation, without the key of the table: %s',
+		'reads the CTE for a lateral include of a hasOne relation, without the key of the table: %s',
 		(_, name, prefix) => {
 			const base = createOrm({
 				schema: schema(
@@ -548,7 +548,11 @@ describe('a name reads the visible CTE of that name', () => {
 						users: { id: { type: 'integer', primaryKey: true } },
 						posts: {
 							id: { type: 'integer', primaryKey: true },
-							authorId: ref('users', { as: 'author', inverse: 'posts' }),
+							authorId: ref('users', {
+								as: 'author',
+								inverse: 'post',
+								unique: true,
+							}),
 							live: 'boolean',
 						},
 					},
@@ -569,12 +573,12 @@ describe('a name reads the visible CTE of that name', () => {
 						.query(
 							o
 								.select('users')
-								.include('posts')
+								.include('post')
 								.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
 						),
 				),
 			).toEqual({
-				sql: `WITH posts AS (SELECT t."authorId" AS "authorId", t.live AS live FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS "authorId", pg_catalog.unnest(CAST($2 AS bool[])) AS live) AS t) SELECT users.*, posts_lat_0."authorId" AS "posts.authorId", posts_lat_0.live AS "posts.live", posts_lat_0.__dbsp_presence_posts AS __dbsp_presence_posts FROM ${prefix}users LEFT JOIN LATERAL (SELECT posts_inner_0."authorId", posts_inner_0.live, posts_inner_0."authorId" AS __dbsp_presence_posts FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id) AS posts_lat_0 ON true`,
+				sql: `WITH posts AS (SELECT t."authorId" AS "authorId", t.live AS live FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS "authorId", pg_catalog.unnest(CAST($2 AS bool[])) AS live) AS t) SELECT users.*, posts_lat_0."authorId" AS "post.authorId", posts_lat_0.live AS "post.live", posts_lat_0.__dbsp_presence_post AS __dbsp_presence_post FROM ${prefix}users LEFT JOIN LATERAL (SELECT posts_inner_0."authorId", posts_inner_0.live, posts_inner_0."authorId" AS __dbsp_presence_post FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id) AS posts_lat_0 ON true`,
 				params: [[1], [false]],
 			});
 		},
