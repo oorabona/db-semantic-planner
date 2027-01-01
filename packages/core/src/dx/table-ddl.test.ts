@@ -16,8 +16,13 @@ import type {
 	TruncateOptions,
 	VacuumOptions,
 } from '../adapter.js';
+import { InvalidOperationError } from './errors.js';
+import { eq } from './filters.js';
+import { createHookManager } from './hooks.js';
+import { createOrm } from './orm.js';
 import { createOrmInstance, wrapTablesProxyWithDDL } from './orm-instance.js';
-import type { TableDDL, TableIndexes } from './table-ddl-types.js';
+import { schema } from './schema.js';
+import type { CsvOptions, TableDDL, TableIndexes } from './table-ddl-types.js';
 import { createMockAdapter } from './test-utils.js';
 
 /** The model of the calling ORM, which every helper hands to the adapter. */
@@ -1027,5 +1032,267 @@ describe('ports that write under a live check', () => {
 		);
 		expect(generateTruncate).not.toHaveBeenCalled();
 		expect(generateAlterColumn).not.toHaveBeenCalled();
+	});
+});
+
+// -----------------------------------------------------------------------
+// exportCsv / importCsv
+// -----------------------------------------------------------------------
+
+describe('orm.tables.X.exportCsv() and importCsv()', () => {
+	const db = schema({ users: { id: 'integer', body: 'text' } });
+	const SOURCE = [new TextEncoder().encode('id\n1\n')];
+	const DEFAULTS = { delimiter: ',', quote: '"', nullText: '', header: true };
+
+	function makeTransferAdapter() {
+		const file = {
+			rowCount: undefined,
+			async *[Symbol.asyncIterator]() {},
+		};
+		const exportCsv = vi.fn().mockReturnValue(file);
+		const importCsv = vi.fn().mockResolvedValue(3);
+		const adapter: Adapter = {
+			...createMockAdapter(),
+			exportCsv,
+			importCsv,
+			withSchema: () => adapter,
+		};
+		return { adapter, file, exportCsv, importCsv };
+	}
+
+	/** What `exportCsv()` throws at the call, and what `importCsv()` rejects with. */
+	async function refusals(
+		call: {
+			exportCsv(): unknown;
+			importCsv(): Promise<number>;
+		},
+		...mentions: string[]
+	) {
+		let thrown: unknown;
+		try {
+			call.exportCsv();
+		} catch (error) {
+			thrown = error;
+		}
+		// A synchronous throw of importCsv() fails here, outside its promise.
+		const promise = call.importCsv();
+		const rejected = await promise.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		for (const [error, name] of [
+			[thrown, 'exportCsv'],
+			[rejected, 'importCsv'],
+		] as const) {
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			for (const mention of [`Invalid ${name}:`, ...mentions])
+				expect((error as Error).message).toContain(mention);
+		}
+	}
+
+	it('hands the table, the schema, the format and the model to the adapter', async () => {
+		const { adapter, file, exportCsv, importCsv } = makeTransferAdapter();
+		const orm = createOrm({ schema: db, adapter });
+		const options = { delimiter: ';', quote: "'", nullText: 'NULL' };
+
+		expect(orm.tables.users.exportCsv()).toBe(file);
+		expect(await orm.tables.users.importCsv(SOURCE, options)).toBe(3);
+		const { users } = orm.withSchema('tenant_42').tables;
+		users.exportCsv(options);
+		await users.importCsv(SOURCE, { header: false });
+
+		const format = { ...options, header: true };
+		expect(exportCsv.mock.calls).toEqual([
+			['users', 'public', DEFAULTS, db.model],
+			['users', 'tenant_42', format, db.model],
+		]);
+		expect(importCsv.mock.calls).toEqual([
+			['users', 'public', SOURCE, format, db.model],
+			['users', 'tenant_42', SOURCE, { ...DEFAULTS, header: false }, db.model],
+		]);
+		expect(exportCsv.mock.calls[0]?.[3]).toBe(db.model);
+		expect(importCsv.mock.calls[0]?.[2]).toBe(SOURCE);
+		expect(importCsv.mock.calls[0]?.[4]).toBe(db.model);
+	});
+
+	it('uses the schema of the adapter when the ORM has none', async () => {
+		const { adapter, exportCsv, importCsv } = makeTransferAdapter();
+		const orm = createOrm({
+			schema: db,
+			adapter: { ...adapter, getSchemaName: () => 'app' } as Adapter,
+		});
+		orm.tables.users.exportCsv();
+		await orm.tables.users.importCsv(SOURCE);
+		expect(exportCsv.mock.calls[0]?.[1]).toBe('app');
+		expect(importCsv.mock.calls[0]?.[1]).toBe('app');
+	});
+
+	it('needs an adapter that transfers', async () => {
+		const orm = createOrm({ schema: db, adapter: createMockAdapter() });
+		await refusals(
+			{
+				exportCsv: () => orm.tables.users.exportCsv(),
+				importCsv: () => orm.tables.users.importCsv(SOURCE),
+			},
+			'requires an adapter that implements',
+		);
+	});
+
+	it('refuses an export under a default filter', async () => {
+		const { adapter, file, exportCsv, importCsv } = makeTransferAdapter();
+		const orm = createOrm({
+			schema: schema(
+				{ users: { id: 'integer' }, notes: { id: 'integer' } },
+				undefined,
+				{ defaultFilters: { users: eq('id', 1) } },
+			),
+			adapter,
+		});
+		for (const scoped of [orm, orm.withSchema('tenant_42')]) {
+			expect(() => scoped.tables.users.exportCsv()).toThrow(
+				/^Invalid exportCsv: the table 'users' .*orm\.withoutDefaultFilters\(\)/,
+			);
+		}
+		expect(exportCsv).not.toHaveBeenCalled();
+
+		// The filter concerns this table, its export and this ORM only.
+		expect(orm.tables.notes.exportCsv()).toBe(file);
+		expect(orm.withoutDefaultFilters().tables.users.exportCsv()).toBe(file);
+		expect(await orm.tables.users.importCsv(SOURCE)).toBe(3);
+		expect(importCsv).toHaveBeenCalledTimes(1);
+	});
+
+	it('refuses a table without columns', async () => {
+		const { adapter, exportCsv, importCsv } = makeTransferAdapter();
+		const { empty } = createOrm({
+			schema: schema({ empty: {} }),
+			adapter,
+		}).tables;
+		await refusals(
+			{
+				exportCsv: () => empty.exportCsv(),
+				importCsv: () => empty.importCsv(SOURCE),
+			},
+			"the table 'empty'",
+		);
+		expect(exportCsv).not.toHaveBeenCalled();
+		expect(importCsv).not.toHaveBeenCalled();
+	});
+
+	it.each<[keyof CsvOptions, unknown, CsvOptions?]>([
+		...['', ';;', 'é', '\n', '\r', '\0', '.', '\\', '"'].map(
+			(value) => ['delimiter', value] as [keyof CsvOptions, unknown],
+		),
+		['delimiter', "'", { quote: "'" }],
+		['delimiter', [';']],
+		['delimiter', 1],
+		['delimiter', null],
+		...['', "''", 'é', '\n', '\r', '\0', '\\'].map(
+			(value) => ['quote', value] as [keyof CsvOptions, unknown],
+		),
+		['quote', ["'"]],
+		['quote', 1],
+		['quote', null],
+		...['a,b', 'a"b', '\n', '\r', '\0', 'é', '\\.'].map(
+			(value) => ['nullText', value] as [keyof CsvOptions, unknown],
+		),
+		['nullText', 'a;b', { delimiter: ';' }],
+		['nullText', "a'b", { quote: "'" }],
+		['nullText', ['NULL']],
+		['nullText', 0],
+		['nullText', null],
+		...['no', '', 0, 1, null].map(
+			(value) => ['header', value] as [keyof CsvOptions, unknown],
+		),
+	])(
+		'refuses a format that it cannot write: %s %j',
+		async (option, value, others) => {
+			const { adapter, exportCsv, importCsv } = makeTransferAdapter();
+			const { users } = createOrm({ schema: db, adapter }).tables;
+			const options = { ...others, [option]: value } as CsvOptions;
+			await refusals(
+				{
+					exportCsv: () => users.exportCsv(options),
+					importCsv: () => users.importCsv(SOURCE, options),
+				},
+				`the option ${option} `,
+			);
+			expect(exportCsv).not.toHaveBeenCalled();
+			expect(importCsv).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each([null, ';', 1])(
+		'refuses a format that it cannot write: options %j',
+		async (options) => {
+			const { adapter } = makeTransferAdapter();
+			const { users } = createOrm({ schema: db, adapter }).tables;
+			await refusals(
+				{
+					exportCsv: () => users.exportCsv(options as never),
+					importCsv: () => users.importCsv(SOURCE, options as never),
+				},
+				'the options must be an object',
+			);
+		},
+	);
+
+	it('keeps the options of the call when they change later', async () => {
+		const { adapter, exportCsv, importCsv } = makeTransferAdapter();
+		const { users } = createOrm({ schema: db, adapter }).tables;
+		const options = {
+			delimiter: ';',
+			quote: "'",
+			nullText: 'N',
+			header: false,
+		};
+		const expected = { ...options };
+		users.exportCsv(options);
+		const imported = users.importCsv(SOURCE, options);
+		Object.assign(options, {
+			delimiter: 'é',
+			quote: '|',
+			nullText: '-',
+			header: true,
+		});
+		await imported;
+		expect(exportCsv.mock.calls[0]?.[2]).toEqual(expected);
+		expect(importCsv.mock.calls[0]?.[3]).toEqual(expected);
+	});
+
+	it('calls no hook', async () => {
+		const { adapter, exportCsv, importCsv } = makeTransferAdapter();
+		const compiled = { sql: 'SELECT 1', parameters: [] };
+		Object.assign(adapter, {
+			compile: () => compiled,
+			compileInsert: () => compiled,
+			execute: async () => [],
+			executeWithMeta: async () => ({ rows: [], rowCount: 0 }),
+		});
+		const called: string[] = [];
+		const record =
+			(name: string) =>
+			<T>(context: T, result?: unknown) => {
+				called.push(name);
+				return (name.startsWith('after') ? result : context) as T;
+			};
+		const hooks = createHookManager()
+			.beforeQuery(record('beforeQuery') as never)
+			.afterQuery(record('afterQuery') as never)
+			.beforeMutation(record('beforeMutation') as never)
+			.afterMutation(record('afterMutation') as never);
+		const orm = createOrm({ schema: db, adapter, hooks });
+
+		orm.tables.users.exportCsv();
+		await orm.tables.users.importCsv(SOURCE);
+		expect(exportCsv).toHaveBeenCalledTimes(1);
+		expect(importCsv).toHaveBeenCalledTimes(1);
+		expect(called).toEqual([]);
+
+		await orm.select('users').execute();
+		expect(called).toEqual(['beforeQuery', 'afterQuery']);
+		called.length = 0;
+		await orm.insert('users').values({ id: 1, body: 'a' }).execute();
+		expect(called).toEqual(['beforeMutation', 'afterMutation']);
 	});
 });

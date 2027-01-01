@@ -640,6 +640,8 @@ void dbSchema.tables.parents.child;
 		['truncate_id', 'truncate_id', 'integer CONSTRAINT truncate_owner'],
 		['vacuum_id', 'vacuum_id', 'integer CONSTRAINT vacuum_owner'],
 		['storageSize_id', 'storageSize_id', 'integer CONSTRAINT storage_owner'],
+		['exportCsv_id', 'exportCsv_id', 'integer CONSTRAINT export_owner'],
+		['importCsv_id', 'importCsv_id', 'integer CONSTRAINT import_owner'],
 		['alterColumn_id', 'alterColumn_id', 'integer CONSTRAINT alter_owner'],
 		['indexes_id', 'indexes_id', 'integer CONSTRAINT indexes_owner'],
 		['part.owner_id', 'part.owner_id', 'integer CONSTRAINT part_owner'],
@@ -677,7 +679,9 @@ void dbSchema.tables.parents.child;
 				type: 'hasMany',
 			});
 			for (const relation of [local, inverse]) {
-				expect(relation.name).not.toMatch(/^$|\.|^truncate$/);
+				expect(relation.name).not.toMatch(
+					/^$|\.|^(truncate|exportCsv|importCsv)$/,
+				);
 				expect(
 					dbSchema.tables[relation.source][relation.name][RELATION_META],
 				).toEqual({
