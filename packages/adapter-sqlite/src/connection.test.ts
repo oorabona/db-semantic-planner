@@ -6169,10 +6169,13 @@ function openReader(file: AsyncIterable<Uint8Array>) {
 function expectRecords(file: string, header: string, records: string[]): void {
 	expect(file.slice(0, header.length)).toBe(header);
 	let rest = file.slice(header.length);
-	// The longest first: a record can be the end of another one.
-	for (const record of [...records].sort((a, b) => b.length - a.length)) {
-		expect(rest).toContain(record);
-		rest = rest.replace(record, () => '');
+	// The longest first: a record with a line end can start with another one.
+	const left = [...records].sort((a, b) => b.length - a.length);
+	while (left.length > 0) {
+		const next = left.findIndex((record) => rest.startsWith(record));
+		expect(next, `no record expected at ${rest.slice(0, 80)}`).not.toBe(-1);
+		rest = rest.slice(left[next]?.length);
+		left.splice(next, 1);
 	}
 	expect(rest).toBe('');
 }
@@ -8021,7 +8024,7 @@ test('refuses a missing column where SQLite takes a text between double quotes',
 	expect(ids(database)).toEqual([1n]);
 });
 
-test('needs no right to create, drop or read a table, and leaves no trace on the connection', async () => {
+test('needs no right to create or drop a table, nor to read one whose values it stores as they are, and leaves no trace on the connection', async () => {
 	const database = openSqliteDatabase();
 	onTestFinished(() => database.close());
 	database.exec(`

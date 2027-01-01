@@ -330,8 +330,9 @@ function storageClasses(names: readonly string[]): string {
 
 /**
  * Inserts the records of a file. `names` are the columns of the file, in the
- * order of its cells, when it has a header. Once `cancellation` is not 0, no more
- * row is inserted: the caller that set it undoes the others.
+ * order of its cells, when it has a header. `cancellation` is read before each
+ * record: once it is not 0, no other record is started, and the caller that set it
+ * undoes the rows that are in.
  */
 export function sqliteCsvImport(
 	database: DatabaseSync,
