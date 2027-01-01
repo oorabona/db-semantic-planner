@@ -7,7 +7,11 @@
  * not proven neutral; a query that fails on it is proven not to be.
  *
  * A query stands in one of three lists: same rows as PostgreSQL, other rows, or
- * refused. When a test fails because a query changed list, move the query.
+ * refused. The test fails when DuckDB's answer changes; then check the query on
+ * PostgreSQL and move it if needed. This test does not connect to PostgreSQL:
+ * its rows were read on PostgreSQL 18 when the lists were written. Rows are
+ * written as the DuckDB client returns them: `bigint` for a count, text for
+ * JSON, a UTC `Date` for a timestamp.
  */
 
 import {
@@ -79,7 +83,8 @@ INSERT INTO departments VALUES (1, 'Sales'), (2, 'Ops');
 INSERT INTO employees VALUES
 	(1, 'Ann', 10, true, '2026-01-01', '{"a":1}', 1, NULL),
 	(2, 'Bob', 20, false, '2026-01-02', NULL, 1, 1),
-	(3, 'Cid', 30, true, '2026-01-03', NULL, 2, 1);
+	(3, 'Cid', 30, true, '2026-01-03', NULL, 2, 1),
+	(4, 'ada', 5, true, '2026-01-04', '{"a":2}', 2, 2);
 INSERT INTO tasks VALUES (1, 't1', 1), (2, 't2', 1), (3, 't3', 2);
 `;
 
@@ -129,13 +134,27 @@ const cid = {
 	departmentId: 2,
 	managerId: 1,
 };
+const ada = {
+	id: 4,
+	name: 'ada',
+	salary: 5,
+	active: true,
+	hiredAt: new Date('2026-01-04T00:00:00Z'),
+	meta: '{"a":2}',
+	departmentId: 2,
+	managerId: 2,
+};
+const managerColumns = (row: Row): Row =>
+	Object.fromEntries(
+		Object.entries(row).map(([name, value]) => [`manager.${name}`, value]),
+	);
 const DEPARTMENTS = 'SELECT id, name FROM departments';
 
 const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 	{
 		name: 'every column',
 		query: () => orm.select('employees'),
-		rows: [ann, bob, cid],
+		rows: [ann, bob, cid, ada],
 	},
 	{
 		name: 'chosen columns',
@@ -150,15 +169,20 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 	{
 		name: 'Boolean equality',
 		query: () => orm.select('employees').where(eq('active', true)),
-		rows: [ann, cid],
+		rows: [ann, cid, ada],
 	},
 	{
 		name: 'AND, OR, NOT',
 		query: () =>
 			orm
 				.select('employees')
-				.where(and(gt('salary', 5), or(eq('name', 'Ann'), not(eq('id', 2))))),
-		rows: [ann, cid],
+				.where(
+					and(
+						gt('salary', 7),
+						or(eq('name', 'Bob'), not(eq('departmentId', 1))),
+					),
+				),
+		rows: [bob, cid],
 	},
 	{
 		name: 'IS NULL',
@@ -168,7 +192,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 	{
 		name: 'LIKE is case-sensitive',
 		query: () => orm.select('employees').where(like('name', 'a%')),
-		rows: [],
+		rows: [ada],
 	},
 	{
 		name: 'LIKE without case',
@@ -176,7 +200,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 			orm
 				.select('employees')
 				.where(like('name', 'a%', { caseInsensitive: true })),
-		rows: [ann],
+		rows: [ann, ada],
 	},
 	{
 		name: 'IN a list',
@@ -204,7 +228,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 	{
 		name: 'ORDER BY, LIMIT, OFFSET',
 		query: () =>
-			orm.select('employees').orderBy('name', 'desc').limit(2).offset(1),
+			orm.select('employees').orderBy('salary', 'desc').limit(2).offset(1),
 		ordered: true,
 		rows: [bob, ann],
 	},
@@ -217,7 +241,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 				.orderBy('managerId')
 				.orderBy('id'),
 		ordered: true,
-		rows: [{ id: 2 }, { id: 3 }, { id: 1 }],
+		rows: [{ id: 2 }, { id: 3 }, { id: 4 }, { id: 1 }],
 	},
 	{
 		name: 'descending order with the place of nulls given',
@@ -228,7 +252,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 				.orderBy('managerId', 'desc', { nulls: 'first' })
 				.orderBy('id'),
 		ordered: true,
-		rows: [{ id: 1 }, { id: 2 }, { id: 3 }],
+		rows: [{ id: 1 }, { id: 4 }, { id: 2 }, { id: 3 }],
 	},
 	{
 		name: 'DISTINCT',
@@ -244,16 +268,12 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 				.orderBy('departmentId')
 				.orderBy('id', 'desc'),
 		ordered: true,
-		rows: [bob, cid],
+		rows: [bob, ada],
 	},
 	{
 		name: 'flat join',
-		query: () => orm.select('tasks').join('employee'),
-		rows: [
-			{ id: 1, title: 't1', employeeId: 1 },
-			{ id: 2, title: 't2', employeeId: 1 },
-			{ id: 3, title: 't3', employeeId: 2 },
-		],
+		query: () => orm.select('employees').join('manager'),
+		rows: [bob, cid, ada],
 	},
 	{
 		name: 'relation included by an inner join',
@@ -261,26 +281,11 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 			orm
 				.select('employees')
 				.columns(['id'])
-				.include('department', { join: 'inner' }),
+				.include('manager', { join: 'inner' }),
 		rows: [
-			{
-				id: 1,
-				'department.id': 1,
-				'department.name': 'Sales',
-				__dbsp_presence_department: 1,
-			},
-			{
-				id: 2,
-				'department.id': 1,
-				'department.name': 'Sales',
-				__dbsp_presence_department: 1,
-			},
-			{
-				id: 3,
-				'department.id': 2,
-				'department.name': 'Ops',
-				__dbsp_presence_department: 2,
-			},
+			{ id: 2, ...managerColumns(ann), __dbsp_presence_manager: 1 },
+			{ id: 3, ...managerColumns(ann), __dbsp_presence_manager: 1 },
+			{ id: 4, ...managerColumns(bob), __dbsp_presence_manager: 2 },
 		],
 	},
 	{
@@ -291,25 +296,26 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 			{ name: 'Ann', 'tasks.title': 't2' },
 			{ name: 'Bob', 'tasks.title': 't3' },
 			{ name: 'Cid', 'tasks.title': null },
+			{ name: 'ada', 'tasks.title': null },
 		],
 	},
 	{
 		name: 'ordered UNION',
 		query: () =>
 			orm
-				.select('employees')
+				.select('departments')
 				.columns(['id'])
-				.union(orm.select('tasks').columns(['id']))
-				.orderBy('id')
-				.limit(2),
+				.where(eq('id', 2))
+				.union(orm.select('tasks').columns(['employeeId']))
+				.orderBy('id'),
 		ordered: true,
 		rows: [{ id: 1 }, { id: 2 }],
 	},
 	{
 		name: 'aggregates',
 		query: () =>
-			orm.nql`employees | select count(*) as n, sum(salary) as s, avg(salary) as a, max(name) as m`,
-		rows: [{ n: 3n, s: 60n, a: 20, m: 'Cid' }],
+			orm.nql`employees | select count(*) as n, sum(salary) as s, avg(salary) as a, max(salary) as m`,
+		rows: [{ n: 4n, s: 65n, a: 16.25, m: 30 }],
 	},
 	{
 		name: 'GROUP BY',
@@ -317,7 +323,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 			orm.nql`employees | group by departmentId | select departmentId, count(*) as n`,
 		rows: [
 			{ departmentId: 1, n: 2n },
-			{ departmentId: 2, n: 1n },
+			{ departmentId: 2, n: 2n },
 		],
 	},
 	{
@@ -336,6 +342,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 			{ id: 1, rn: 2n },
 			{ id: 2, rn: 1n },
 			{ id: 3, rn: 1n },
+			{ id: 4, rn: 2n },
 		],
 	},
 	{
@@ -353,6 +360,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 			{ id: 1, level: 'lo' },
 			{ id: 2, level: 'hi' },
 			{ id: 3, level: 'hi' },
+			{ id: 4, level: 'lo' },
 		],
 	},
 	{
@@ -370,6 +378,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 			{ lower: 'ann', joined: 'Ann!', rest: 3, text: '10' },
 			{ lower: 'bob', joined: 'Bob!', rest: 6, text: '20' },
 			{ lower: 'cid', joined: 'Cid!', rest: 2, text: '30' },
+			{ lower: 'ada', joined: 'ada!', rest: 5, text: '5' },
 		],
 	},
 	{
@@ -403,6 +412,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 			{ id: 1, depth: 0 },
 			{ id: 2, depth: 1 },
 			{ id: 3, depth: 1 },
+			{ id: 4, depth: 2 },
 		],
 	},
 	{
@@ -424,7 +434,7 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 		name: 'INSERT of a Boolean, a date, JSON and a null',
 		query: () =>
 			orm.insert('employees').values({
-				id: 4,
+				id: 5,
 				name: 'Dan',
 				salary: 40,
 				active: false,
@@ -433,10 +443,10 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 				departmentId: 2,
 				managerId: null,
 			}),
-		after: 'SELECT * FROM employees WHERE id = 4',
+		after: 'SELECT * FROM employees WHERE id = 5',
 		rows: [
 			{
-				id: 4,
+				id: 5,
 				name: 'Dan',
 				salary: 40,
 				active: false,
@@ -445,6 +455,16 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 				departmentId: 2,
 				managerId: null,
 			},
+		],
+	},
+	{
+		name: 'UPDATE',
+		query: () =>
+			orm.update('departments').set({ name: 'X' }).where(eq('id', 1)),
+		after: DEPARTMENTS,
+		rows: [
+			{ id: 1, name: 'X' },
+			{ id: 2, name: 'Ops' },
 		],
 	},
 	{
@@ -482,13 +502,17 @@ const SAME_ROWS: readonly (Case & { readonly rows: readonly Row[] })[] = [
 		query: () =>
 			orm
 				.upsert('departments')
-				.values({ id: 1, name: 'X' })
+				.values([
+					{ id: 1, name: 'X' },
+					{ id: 3, name: 'Y' },
+				])
 				.onConflict(['id'])
 				.doNothing(),
 		after: DEPARTMENTS,
 		rows: [
 			{ id: 1, name: 'Sales' },
 			{ id: 2, name: 'Ops' },
+			{ id: 3, name: 'Y' },
 		],
 	},
 ];
@@ -507,11 +531,13 @@ const OTHER_ROWS: readonly (Case & {
 			{ id: 1, q: 2 },
 			{ id: 2, q: 5 },
 			{ id: 3, q: 7 },
+			{ id: 4, q: 1 },
 		],
 		duckdb: [
 			{ id: 1, q: 2.5 },
 			{ id: 2, q: 5 },
 			{ id: 3, q: 7.5 },
+			{ id: 4, q: 1.25 },
 		],
 	},
 	{
@@ -524,8 +550,8 @@ const OTHER_ROWS: readonly (Case & {
 				.orderBy('managerId', 'desc')
 				.orderBy('id'),
 		ordered: true,
-		postgresql: [{ id: 1 }, { id: 2 }, { id: 3 }],
-		duckdb: [{ id: 2 }, { id: 3 }, { id: 1 }],
+		postgresql: [{ id: 1 }, { id: 4 }, { id: 2 }, { id: 3 }],
+		duckdb: [{ id: 4 }, { id: 2 }, { id: 3 }, { id: 1 }],
 	},
 	{
 		name: 'numeric quotient cast to an integer',
@@ -545,16 +571,18 @@ const OTHER_ROWS: readonly (Case & {
 			{ id: 1, q: 3 },
 			{ id: 2, q: 5 },
 			{ id: 3, q: 8 },
+			{ id: 4, q: 1 },
 		],
 		duckdb: [
 			{ id: 1, q: 2 },
 			{ id: 2, q: 5 },
 			{ id: 3, q: 8 },
+			{ id: 4, q: 1 },
 		],
 	},
 ];
 
-/** DuckDB refuses the SQL; `error` is the start of its message. */
+/** DuckDB refuses the SQL; `error` is a part of its message. */
 const REFUSED: readonly (Case & { readonly error: string })[] = [
 	{
 		name: 'to-one relation included as JSON',
@@ -652,10 +680,9 @@ it.each(SAME_ROWS)('same rows as PostgreSQL: $name', async (entry) => {
 });
 
 it.each(OTHER_ROWS)('other rows than PostgreSQL: $name', async (entry) => {
-	expect(
-		comparable(entry, await run(entry)),
-		`${entry.reason}; PostgreSQL gives ${JSON.stringify(entry.postgresql)}`,
-	).toEqual(comparable(entry, entry.duckdb));
+	expect(comparable(entry, await run(entry)), entry.reason).toEqual(
+		comparable(entry, entry.duckdb),
+	);
 });
 
 it.each(REFUSED)('refused by DuckDB: $name', async (entry) => {

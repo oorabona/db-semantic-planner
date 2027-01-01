@@ -201,7 +201,7 @@ test('refuses a git shorthand in a catalog specifier', () => {
 });
 
 test('accepts every catalog specifier admitted by the closed release policy', () => {
-	for (const specifier of ['1.2.3', '~1.2.3', '^1.2.3', '1.2.3-r.1']) {
+	for (const specifier of ['1.2.3', '~1.2.3', '^1.2.3']) {
 		const fixture = baseline();
 		fixture.workspace.catalog.pg = specifier;
 		fixture.catalogs.default.pg.specifier = specifier;
@@ -210,8 +210,19 @@ test('accepts every catalog specifier admitted by the closed release policy', ()
 	}
 });
 
+test('accepts a DuckDB client release as an exact version only', () => {
+	for (const [specifier, accepted] of [['2.0.1-r.1', true], ['2.0.1-r.10', true], ['^2.0.1-r.1', false], ['2.0.1-r.beta', false]]) {
+		const fixture = baseline();
+		fixture.workspace.catalog['@duckdb/node-api'] = specifier;
+		if (accepted) {
+			const { code, output } = run(fixture);
+			assert.equal(code, 0, `${specifier}: ${output}`);
+		} else refuses(fixture, /catalog entry @duckdb\/node-api has disallowed specifier/);
+	}
+});
+
 test('refuses catalog specifiers outside the closed release policy', () => {
-	for (const specifier of ['*', '1beta', '1.2.3-beta.1', '^1.2.3-r.1', '~1.2.3-r.1', 'latest', '1.2.3 || 2.0.0', 'npm:pg@1.2.3', '>=8.0.0 <9.0.0']) {
+	for (const specifier of ['*', '1beta', '1.2.3-beta.1', '1.2.3-r.1', 'latest', '1.2.3 || 2.0.0', 'npm:pg@1.2.3', '>=8.0.0 <9.0.0']) {
 		const fixture = baseline();
 		fixture.workspace.catalog.pg = specifier;
 		refuses(fixture, /disallowed specifier/);
