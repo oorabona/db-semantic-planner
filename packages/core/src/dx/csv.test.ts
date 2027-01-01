@@ -1,6 +1,12 @@
 import type { CsvFormat } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
-import { csvHeaderRecord, readCsvHeader, resolveCsvFormat } from './csv.js';
+import {
+	csvField,
+	csvHeaderRecord,
+	csvRecordReader,
+	readCsvHeader,
+	resolveCsvFormat,
+} from './csv.js';
 import { InvalidOperationError } from './errors.js';
 
 const DEFAULTS: CsvFormat = {
@@ -260,5 +266,161 @@ describe('readCsvHeader()', () => {
 		await expect(
 			readCsvHeader(() => Promise.reject(failure), DEFAULTS, ['id']),
 		).rejects.toBe(failure);
+	});
+});
+
+/** Read the chunks of a file without its header. */
+function records(
+	chunks: readonly Uint8Array[],
+	width: number,
+	format: CsvFormat = DEFAULTS,
+) {
+	const read: (readonly (string | null)[])[] = [];
+	const reader = csvRecordReader(format, width, (cells) => read.push(cells));
+	let error: unknown;
+	try {
+		for (const chunk of chunks) reader.write(chunk);
+		reader.end();
+	} catch (reason) {
+		error = reason;
+	}
+	return { read, error, record: reader.record };
+}
+
+describe('csvField()', () => {
+	it.each<[string, string | null, Partial<CsvFormat>, string]>([
+		['a NULL', null, {}, ''],
+		['an empty text', '', {}, '""'],
+		['a plain text', 'a b', {}, 'a b'],
+		['the quote', 'say "hi"', {}, '"say ""hi"""'],
+		['the delimiter', 'a,b', {}, '"a,b"'],
+		['line ends', 'a\nb\rc', {}, '"a\nb\rc"'],
+		['a NULL with its text', null, { nullText: 'NULL' }, 'NULL'],
+		['the null text', 'NULL', { nullText: 'NULL' }, '"NULL"'],
+		['an empty text beside a null text', '', { nullText: 'NULL' }, ''],
+		['a quote that is a pattern', 'a$b', { quote: '$' }, '$a$$b$'],
+	])('writes %s', (_case, cell, options, expected) => {
+		expect(csvField(cell, { ...DEFAULTS, ...options }, false)).toBe(expected);
+	});
+
+	it('writes the end of data of PostgreSQL between quotes when it is alone', () => {
+		expect(csvField('\\.', DEFAULTS, true)).toBe('"\\."');
+		expect(csvField('\\.', DEFAULTS, false)).toBe('\\.');
+	});
+
+	it('doubles each quote of a text that is written in parts', () => {
+		const field = csvField('"'.repeat(200_000), DEFAULTS, false);
+		expect(field === '"'.repeat(400_002)).toBe(true);
+	});
+});
+
+describe('csvRecordReader()', () => {
+	describe('reads records wherever they are cut', () => {
+		const file = bytes('1,"a\r\n""b"""\r\n"",é\r\n,"say ""hi"""');
+		const expected = [
+			['1', 'a\r\n"b"'],
+			['', 'é'],
+			[null, 'say "hi"'],
+		];
+		it.each([
+			['one chunk', file.length],
+			['chunks of two bytes', 2],
+			['chunks of one byte', 1],
+		])('%s', (_case, size) => {
+			const { read, error } = records(cut(file, size), 2);
+			expect(error).toBeUndefined();
+			expect(read).toEqual(expected);
+		});
+	});
+
+	describe('reads an empty line', () => {
+		it.each<[string, string, string, (string | null)[][]]>([
+			['as a NULL', '', '\n""\n', [[null], ['']]],
+			[
+				'as an empty text when a NULL has a text',
+				'NULL',
+				'\nNULL\n""\n',
+				[[''], [null], ['']],
+			],
+		])('%s', (_case, nullText, file, expected) => {
+			const format = { ...DEFAULTS, nullText };
+			const { read, error } = records([bytes(file)], 1, format);
+			expect(error).toBeUndefined();
+			expect(read).toEqual(expected);
+		});
+	});
+
+	it('takes the delimiter and the quote of the format', () => {
+		const format = { ...DEFAULTS, delimiter: ';', quote: "'" };
+		expect(records([bytes("'it''s';a,b\n")], 2, format).read).toEqual([
+			["it's", 'a,b'],
+		]);
+	});
+
+	const badText = Uint8Array.of(...bytes('1,a\n2,b\n3,'), 0xff, 0x0a);
+	it.each<[string, string | Uint8Array, number, string]>([
+		[
+			'a cell too many',
+			'1,a\n2,b,c\n',
+			2,
+			'has a record of more than 2 cells.',
+		],
+		['a cell too few', '1,a\n2\n', 2, 'has a record of 1 cells in place of 2.'],
+		[
+			'a quote in the middle of a cell',
+			'1,a\n2,b"\n',
+			2,
+			'has a quote in the middle of a cell.',
+		],
+		[
+			'a text after a closing quote',
+			'1,a\n2,"b"c\n',
+			2,
+			'has a cell that goes on after its closing quote.',
+		],
+		[
+			'a quote that is not closed',
+			'1,a\n2,b\n3,"c\n4,d\n',
+			3,
+			'has a quote that is not closed.',
+		],
+		[
+			'a carriage return alone',
+			'1,a\n2,b\rc\n',
+			2,
+			'has a carriage return without a line feed.',
+		],
+		[
+			'a carriage return at the end',
+			'1,a\r\n2,b\r',
+			2,
+			'has a carriage return without a line feed.',
+		],
+		[
+			'two kinds of line ends',
+			'1,a\r\n2,b\n',
+			2,
+			'has two kinds of line ends.',
+		],
+		[
+			'bytes that are not UTF-8',
+			badText,
+			3,
+			'has a cell that is not valid UTF-8.',
+		],
+	])('refuses %s', (_case, file, number, reason) => {
+		const whole = typeof file === 'string' ? bytes(file) : file;
+		for (const chunks of [
+			[whole],
+			[whole.subarray(0, 8), whole.subarray(8)],
+			cut(whole, 1),
+		]) {
+			const { error, record } = records(chunks, 2);
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			expect((error as InvalidOperationError).reason).toBe(
+				`the file ${reason}`,
+			);
+			expect(record).toBe(number);
+		}
 	});
 });

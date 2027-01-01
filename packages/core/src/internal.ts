@@ -65,10 +65,19 @@ export {
 } from './dx/compile-cache-observation.js';
 export {
 	type CsvHeader,
+	type CsvRecordReader,
+	csvField,
 	csvHeaderRecord,
+	csvRecordReader,
+	MAX_CSV_CELL_BYTES,
 	readCsvHeader,
 	resolveCsvFormat,
 } from './dx/csv.js';
+export {
+	CsvSourceFailure,
+	CsvSourceReader,
+	Interruption,
+} from './dx/csv-transfer.js';
 export { assertNoOperandReadType } from './dx/expression-read-options.js';
 export { DEFAULT_FEATURE_CHECKERS } from './dx/feature-checkers.js';
 export { hydratedResultColumns } from './dx/include-payload-hydration.js';
