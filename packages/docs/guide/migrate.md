@@ -172,10 +172,11 @@ A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges
 ## What converge applies
 
 Converge compares every column of a live table and its whole primary key, whatever privileges the role holds on its
-columns, as `dbsp introspect`, `verify`, `plan` and `apply` do. A declaration that leaves out a live column is refused,
-also when the role cannot read that column: declare it. A table on which the role holds none of `SELECT`, `INSERT`,
-`UPDATE` and `REFERENCES`, and whose owning role it is not a member of, stays out of the comparison, as if it did not
-exist.
+columns, as `dbsp introspect`, `verify`, `plan` and `apply` do. Declare every live column, also one the role cannot read:
+an adoption that leaves one out is refused, and so is a later call, unless it
+[approves the removal](#removing-a-column). A table stays out of the comparison when the role
+holds none of `SELECT`, `INSERT`, `UPDATE` and `REFERENCES` on it or on one of its columns, and does not have the
+privileges of its owner (`pg_has_role(owner, 'USAGE')`); the checks of adoption and removal can still find it.
 
 `getSchemaFromDb()` and `adapter.introspect()` give the columns `information_schema` shows the role, and no primary key
 that it does not show whole, with a warning that names the table; `introspect()` passed `allColumns: true` reads every
