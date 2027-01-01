@@ -59,6 +59,7 @@ function createMockDbConnection(
 			executionTimeMs: 1,
 		}),
 		executeProgram: vi.fn(),
+		runTransfer: vi.fn(),
 		ping: vi.fn().mockResolvedValue(true),
 		close: vi.fn().mockResolvedValue(undefined),
 		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
@@ -236,6 +237,24 @@ describe('processDotCommand', () => {
 
 			expect(result.output).toContain('.import <file>');
 			expect(result.output).toContain('Execute SQL file');
+		});
+
+		it('should include .load, .dump and their options in help text', async () => {
+			const result = await processDotCommand(
+				'.help',
+				mockSchema,
+				createBatchState(),
+			);
+
+			expect(
+				result.output
+					.split('\n')
+					.filter((line) => /\.load|\.dump|options:/.test(line)),
+			).toEqual([
+				'  .load [options] <table> <file> - Insert the rows of a CSV file into a table',
+				'  .dump [options] <table> <file> - Write the rows of a table to a CSV file',
+				'                      (options: --delimiter <character>, --quote <character>, --null-text <text>, --no-header)',
+			]);
 		});
 
 		it('should include .explain in help text', async () => {

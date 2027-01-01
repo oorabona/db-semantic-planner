@@ -1836,3 +1836,28 @@ const db = schema({
 // `orm.tables.reports.exportCsv` is the helper. The column is here:
 const flagged = eq(db.tables.reports.exportCsv, true);
 ```
+
+### `.dump` and `.load` of `dbsp repl`
+
+Both commands now use [`exportCsv()` and `importCsv()`](./ddl-helpers.md#table-transfer-csv), and a dump comes back as the
+same rows ([#2047](https://github.com/oorabona/db-semantic-planner/issues/2047),
+[#2048](https://github.com/oorabona/db-semantic-planner/issues/2048),
+[#2049](https://github.com/oorabona/db-semantic-planner/issues/2049)). Files that `.dump` wrote before are not read the same
+way: dump the table again. [The guide of the two commands](./cli-usage.md#dump-and-load-a-table-to-a-file-and-back) has the
+options.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| An empty cell in a file for `.load` | an empty text | `NULL`, and `""` is an empty text; `--null-text \N` keeps the former reading | `.load` of files with empty cells |
+| A file with `;`, tabs, apostrophes around the texts, or without names | the format was guessed | give `--delimiter`, `--quote` or `--no-header` | `.load` of files of other tools |
+| A column of the file that the table does not declare | left out without a message | refused, and so is a file without a byte, unless `--no-header` is given; correct the file | `.load` of files with more columns |
+| `.load` into a table that the schema file does not declare | accepted | refused: `Table not found`; declare the table | `.load` in `--input` files |
+| `.load` into a plain view, with a value for a generated column, or into a table whose row-level security applies to the role | an `INSERT` | refused by PostgreSQL | the same |
+| A `.load` that PostgreSQL refuses | the batches of 100 rows before the error stayed | no row stays. When the message says that PostgreSQL did not confirm, look at the table before you load again | scripts that load the rest of a file after an error |
+| Both commands without `.use` or `--use` | the table that the `search_path` of the session gives | the table of `public`; write `.use <schema>` | `search_path` in the role, the database or the connection string |
+| The columns of a dump | those of the database | the declared ones, under their declared names, in the order of the schema file | programs that read the files |
+| `.dump` in a session whose `DateStyle`, `IntervalStyle`, `bytea_output` or `extra_float_digits` writes other texts | accepted | refused; the message has the `SET` to run ([the settings](./ddl-helpers.md#settings-that-an-export-refuses)) | these settings |
+| The target of `.dump` | a pipe, a device, a link to nothing, or a file in a folder that takes no new file was accepted | refused; the disk needs room for two files | `/dev/stdout` and pipes after `.dump` |
+| A schema file that the adapter does not accept as a whole for the `--casing` in use, such as one with a table `user-tags` | both commands worked for the other tables | both refuse every table, as NQL does; take the table out of the schema file | table names that are not SQL identifiers |
+| The messages | `Loaded 4 rows into notes (separator: ',', header: yes)` | `Loaded 4 rows into public.notes`, `Dumped 4 rows, 2 columns from public.notes to notes.csv` | `output.contains` in assertion files |
+| A `DbConnection` that a program gives to `processDotCommand` of `@dbsp/cli/batch` | no `runTransfer()` | a new operation, `runTransfer()`, which both commands need: without it, they refuse | objects typed `DbConnection` |

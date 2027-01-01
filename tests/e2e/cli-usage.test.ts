@@ -1,16 +1,23 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import {
+import { once } from 'node:events';
+import { existsSync, writeFileSync } from 'node:fs';
+import fileSystem, {
+	chmod,
 	link,
+	lstat,
 	mkdir,
 	mkdtemp,
+	readdir,
 	readFile,
+	readlink,
 	rm,
 	stat,
 	symlink,
 	writeFile,
 } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { type AddressInfo, connect, createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,6 +32,10 @@ import {
 	migrateSqlite,
 	openSqliteDatabase,
 } from '../../packages/adapter-sqlite/src/index.js';
+import {
+	type BatchResult,
+	mapEventsToBatchResult,
+} from '../../packages/cli/src/repl/batch.js';
 import {
 	createDbConnection,
 	type ExecutionResult,
@@ -73,6 +84,95 @@ function execute(
 			},
 		},
 	);
+}
+
+/** `dbsp repl` in a terminal of its own. Its home is the directory. */
+function openTerminal(directory: string, database: string) {
+	const preload = `data:text/javascript,${encodeURIComponent(`
+		import os from 'node:os';
+		import { syncBuiltinESMExports } from 'node:module';
+		os.homedir = () => process.env.DBSP_REPL_TEST_HOME;
+		syncBuiltinESMExports();
+	`)}`;
+	const terminal = spawn(
+		'script',
+		[
+			'--quiet',
+			'--return',
+			'--flush',
+			'--command',
+			`stty cols 150 rows 40 || exit 1
+				initial_mode=$(stty -g) || exit 1
+				"$DBSP_REPL_TEST_NODE" --import tsx --import "$DBSP_REPL_TEST_PRELOAD" "$DBSP_REPL_TEST_CLI" repl --db "$DBSP_REPL_TEST_DATABASE"
+				status=$?
+				current_mode=$(stty -g) || exit 1
+				test "$initial_mode" = "$current_mode" || exit 1
+				echo 'Terminal input mode restored'
+				exit "$status"`,
+			'/dev/null',
+		],
+		{
+			cwd: directory,
+			env: {
+				...process.env,
+				CI: undefined,
+				GITHUB_ACTIONS: undefined,
+				DBSP_REPL_TEST_NODE: process.execPath,
+				DBSP_REPL_TEST_CLI: fileURLToPath(
+					new URL('../../packages/cli/src/index.ts', import.meta.url),
+				),
+				DBSP_REPL_TEST_PRELOAD: preload,
+				DBSP_REPL_TEST_DATABASE: database,
+				DBSP_REPL_TEST_HOME: directory,
+			},
+		},
+	);
+	let output = '';
+	let consumed = 0;
+	let spawnError: Error | undefined;
+	const closed = new Promise<void>((resolve) =>
+		terminal.once('close', () => resolve()),
+	);
+	terminal.on('error', (error) => {
+		spawnError = error;
+	});
+	for (const stream of [terminal.stdout, terminal.stderr]) {
+		stream.setEncoding('utf8');
+		stream.on('data', (data: string) => {
+			output += data;
+		});
+	}
+	const waitForText = async (value: string) => {
+		await vi.waitFor(
+			() => {
+				if (spawnError) throw spawnError;
+				const plain = stripVTControlCharacters(output).replaceAll('\r', '');
+				const index = plain.indexOf(value, consumed);
+				expect(index, plain.slice(-8000)).toBeGreaterThanOrEqual(0);
+				consumed = index + value.length;
+			},
+			{ timeout: 8000, interval: 30 },
+		);
+	};
+	const submit = async (value: string) => {
+		const paste = value.startsWith('\x1b[200~')
+			? value
+			: `\x1b[200~${value}\x1b[201~`;
+		terminal.stdin.write(paste);
+		await delay(60);
+		terminal.stdin.write('\r');
+	};
+	return {
+		terminal,
+		waitForText,
+		submit,
+		shown: () => output,
+		async end() {
+			if (terminal.exitCode === null && terminal.signalCode === null)
+				terminal.kill('SIGTERM');
+			await closed;
+		},
+	};
 }
 
 afterEach(async () => {
@@ -478,7 +578,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		};
 
 		expect(await run([`.use ${schema}`, '.dump employees rows.csv'])).toContain(
-			'✅ Dumped 150 rows from employees to rows.csv',
+			`✅ Dumped 150 rows, 1 columns from ${schema}.employees to rows.csv`,
 		);
 		const csv = await readFile(join(directory, 'rows.csv'), 'utf8');
 		const [header, ...exported] = csv.trimEnd().split('\n');
@@ -1287,7 +1387,9 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 		);
 		expect(rows).toEqual([1, 2, 3, 4, 5].map((id) => ({ id })));
 		expect(result.stdout).toContain('Imported: by  command.sql');
-		expect(result.stdout).toContain('rows from employees to all  rows.csv');
+		expect(result.stdout).toContain(
+			`✅ Dumped 5 rows, 1 columns from ${schema}.employees to all  rows.csv`,
+		);
 		const [header, ...exported] = (
 			await readFile(join(directory, 'all  rows.csv'), 'utf8')
 		)
@@ -1626,80 +1728,8 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		'drives SQLite preview, execution, and Ctrl-C through the interactive CLI',
 		async () => {
 			const { directory, file } = await fixture();
-			const preload = `data:text/javascript,${encodeURIComponent(`
-			import os from 'node:os';
-			import { syncBuiltinESMExports } from 'node:module';
-			os.homedir = () => process.env.DBSP_REPL_TEST_HOME;
-			syncBuiltinESMExports();
-		`)}`;
-			const terminal = spawn(
-				'script',
-				[
-					'--quiet',
-					'--return',
-					'--flush',
-					'--command',
-					`stty cols 150 rows 40 || exit 1
-					initial_mode=$(stty -g) || exit 1
-					"$DBSP_REPL_TEST_NODE" --import tsx --import "$DBSP_REPL_TEST_PRELOAD" "$DBSP_REPL_TEST_CLI" repl --db "$DBSP_REPL_TEST_DATABASE"
-					status=$?
-					current_mode=$(stty -g) || exit 1
-					test "$initial_mode" = "$current_mode" || exit 1
-					echo 'Terminal input mode restored'
-					exit "$status"`,
-					'/dev/null',
-				],
-				{
-					cwd: directory,
-					env: {
-						...process.env,
-						CI: undefined,
-						GITHUB_ACTIONS: undefined,
-						DBSP_REPL_TEST_NODE: process.execPath,
-						DBSP_REPL_TEST_CLI: fileURLToPath(
-							new URL('../../packages/cli/src/index.ts', import.meta.url),
-						),
-						DBSP_REPL_TEST_PRELOAD: preload,
-						DBSP_REPL_TEST_DATABASE: `sqlite:${filename}`,
-						DBSP_REPL_TEST_HOME: directory,
-					},
-				},
-			);
-			let output = '';
-			let consumed = 0;
-			let spawnError: Error | undefined;
-			const closed = new Promise<void>((resolve) =>
-				terminal.once('close', () => resolve()),
-			);
-			terminal.on('error', (error) => {
-				spawnError = error;
-			});
-			for (const stream of [terminal.stdout, terminal.stderr]) {
-				stream.setEncoding('utf8');
-				stream.on('data', (data: string) => {
-					output += data;
-				});
-			}
-			const waitForText = async (value: string) => {
-				await vi.waitFor(
-					() => {
-						if (spawnError) throw spawnError;
-						const plain = stripVTControlCharacters(output).replaceAll('\r', '');
-						const index = plain.indexOf(value, consumed);
-						expect(index, plain.slice(-8000)).toBeGreaterThanOrEqual(0);
-						consumed = index + value.length;
-					},
-					{ timeout: 8000, interval: 30 },
-				);
-			};
-			const submit = async (value: string) => {
-				const paste = value.startsWith('\x1b[200~')
-					? value
-					: `\x1b[200~${value}\x1b[201~`;
-				terminal.stdin.write(paste);
-				await delay(60);
-				terminal.stdin.write('\r');
-			};
+			const fixtureTerminal = openTerminal(directory, `sqlite:${filename}`);
+			const { terminal, waitForText, submit, shown } = fixtureTerminal;
 			const readRows = (database: DatabaseSync) =>
 				database
 					.prepare('SELECT id, name FROM employees ORDER BY id')
@@ -1714,11 +1744,16 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				"insert into employees set id = 3, name = 'Cy', active = false";
 			try {
 				await waitForText('Connected to SQLite: Project #%.db');
+				await submit('.help');
+				await waitForText('.tables');
+				await waitForText('.exit / .quit');
+				for (const absent of ['.dump', '.load', '--null-text'])
+					expect(stripVTControlCharacters(shown())).not.toContain(absent);
 				await submit('employees | select wide');
 				await waitForText('SELECT "employees"."wide" FROM "main"."employees"');
 				await submit('.exec on');
 				await waitForText('Execution mode: ON');
-				expect(output).not.toContain('9007199254740993');
+				expect(shown()).not.toContain('9007199254740993');
 				await submit('employees | select wide');
 				await waitForText('9007199254740993');
 				await submit(mutation);
@@ -1762,14 +1797,14 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				await waitForText('4115');
 				await submit('\x1b[200~.sql\nSELECT 112000 + 23\x1b[201~');
 				await waitForText('Submit SQLite terminal commands one at a time.');
-				expect(output).not.toContain('112023');
+				expect(shown()).not.toContain('112023');
 				await submit('.sql');
 				await waitForText('Switched to SQL mode');
 				terminal.stdin.write(
 					'\x1b[200~SELECT 314000\n+ 159 AS result -- trailing \\\x1b[201~',
 				);
 				await waitForText('+ 159 AS result -- trailing');
-				expect(output).not.toContain('314159');
+				expect(shown()).not.toContain('314159');
 				terminal.stdin.write('\r');
 				await waitForText('314159');
 				await submit("UPDATE employees SET name = 'absent' WHERE id = 999");
@@ -1820,7 +1855,7 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				terminal.stdin.write('x\x03');
 				await waitForText('Terminal input mode restored');
 				await vi.waitFor(
-					() => expect(terminal.exitCode, output.slice(-8000)).toBe(130),
+					() => expect(terminal.exitCode, shown().slice(-8000)).toBe(130),
 					{ timeout: 1800, interval: 30 },
 				);
 				const reopened = new DatabaseSync(file);
@@ -1833,9 +1868,7 @@ describe('SQLite NQL batches in dbsp repl', () => {
 					reopened.close();
 				}
 			} finally {
-				if (terminal.exitCode === null && terminal.signalCode === null)
-					terminal.kill('SIGTERM');
-				await closed;
+				await fixtureTerminal.end();
 			}
 		},
 		60_000,
@@ -5135,4 +5168,1484 @@ id,doc_n
 			expect(await read(`SELECT id FROM ${scope}.rights`)).toEqual([[1]]);
 		},
 	);
+});
+
+describe('.dump and .load', () => {
+	type Definition = Record<string, Record<string, unknown>>;
+	const text = { type: 'text', nullable: true };
+	const notes: Definition = { notes: { id: 'integer', body: text } };
+	const OPTIONS =
+		'Options: --delimiter <character>, --quote <character>, --null-text <text>, --no-header';
+	const undo: (() => Promise<unknown>)[] = [];
+
+	afterEach(async () => {
+		for (const step of undo.splice(0).reverse()) await step();
+	});
+
+	/** A folder, a schema file and the tables that it declares, and more. */
+	async function project(
+		definition: Definition,
+		ddl: (scope: string) => string,
+		source = `import { schema } from '@dbsp/core';\nexport default schema(${JSON.stringify(definition)});\n`,
+	) {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const pool = await getTestPool();
+		const scope = testSchema();
+		schemas.push(scope);
+		await createSchema(scope);
+		await pool.query(
+			`BEGIN; SET LOCAL search_path TO ${scope}; ${ddl(scope)}; COMMIT`,
+		);
+		const folder = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(folder);
+		await writeFile(join(folder, 'dbsp.schema.ts'), source);
+		const path = (name: string) => join(folder, name);
+		const write = (name: string, content: string) =>
+			writeFile(path(name), content);
+		const read = (name: string) => readFile(path(name), 'utf8');
+		/** The records of a file, in order: a dump promises none. */
+		const records = async (name: string) => {
+			const lines = (await read(name)).split('\n');
+			expect(lines.pop()).toBe('');
+			return lines.sort();
+		};
+
+		/** Run lines in the real command, after a `.use`, and give their results. */
+		function command(
+			lines: readonly string[],
+			options: {
+				/** What gives the lines to the command, and its other options. */
+				args?: string[];
+				use?: boolean;
+				settings?: string;
+				/** Shell commands that run before it, in its process. */
+				shell?: string;
+				status?: number;
+				/** Stop the command after this time. */
+				timeout?: number;
+			} = {},
+		) {
+			const url = new URL(databaseUrl as string);
+			if (options.settings) url.searchParams.set('options', options.settings);
+			const use = options.use === false ? [] : [`.use ${scope}`];
+			writeFileSync(path('input.dbsp'), [...use, ...lines].join('\n'));
+			const child = spawnSync(
+				'bash',
+				[
+					'-c',
+					`${options.shell ?? ':'}; exec "$@"`,
+					'bash',
+					process.execPath,
+					'--import',
+					'tsx',
+					join(repositoryRoot, 'packages/cli/src/index.ts'),
+					'repl',
+					'--db',
+					url.href,
+					'--format',
+					'json',
+					...(options.args ?? ['--input', 'input.dbsp']),
+				],
+				{
+					cwd: folder,
+					encoding: 'utf8',
+					env: { ...process.env, TZ: 'Europe/Paris' },
+					...(options.timeout && {
+						timeout: options.timeout,
+						killSignal: 'SIGKILL' as const,
+					}),
+				},
+			);
+			expect(child.status, child.stderr + child.stdout).toBe(
+				options.status ?? 0,
+			);
+			return (JSON.parse(child.stdout).queries as BatchResult[]).slice(
+				use.length,
+			);
+		}
+
+		/** A session in this process, which a test can close. */
+		async function session({
+			port,
+			timeout,
+		}: {
+			port?: number;
+			timeout?: string;
+		} = {}) {
+			const name = `transfer_${randomUUID()}`;
+			const url = new URL(databaseUrl as string);
+			url.searchParams.set('application_name', name);
+			if (port !== undefined) {
+				url.hostname = '127.0.0.1';
+				url.port = String(port);
+			}
+			if (timeout) url.searchParams.set('query_timeout', timeout);
+			const engine = new ReplEngine({
+				schema: {
+					definition,
+					model: schema(definition as never).model,
+					tableNames: Object.keys(definition),
+				},
+				schemaPath: 'dbsp.schema.ts',
+				databaseUrl: url.href,
+				initialExecMode: true,
+				initialSchemaName: scope,
+			});
+			// Closed last: a lock that a failed test still holds could stop it.
+			undo.unshift(() => engine.destroy());
+			await engine.init();
+			return {
+				engine,
+				async submit(input: string) {
+					const events: EngineEvent[] = [];
+					const stop = engine.on((event) => events.push(event));
+					await engine.submit(input);
+					stop();
+					return mapEventsToBatchResult(input, events, 'json');
+				},
+				/** Wait until PostgreSQL has ended the session. */
+				ended: () =>
+					vi.waitFor(
+						async () => {
+							const { rows } = await pool.query(
+								'SELECT pid FROM pg_stat_activity WHERE application_name = $1',
+								[name],
+							);
+							expect(rows).toEqual([]);
+						},
+						{ timeout: 5_000, interval: 50 },
+					),
+				/** Wait until the session waits for a lock. Gives its process. */
+				waiting: () =>
+					vi.waitFor(
+						async () => {
+							const { rows } = await pool.query<{ pid: number }>(
+								"SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'",
+								[name],
+							);
+							expect(rows).toHaveLength(1);
+							return rows[0]?.pid as number;
+						},
+						{ timeout: 20_000, interval: 20 },
+					),
+			};
+		}
+
+		/** Another session that holds a lock, until the answer is called. */
+		async function hold(...statements: string[]) {
+			const client = await pool.connect();
+			let held = true;
+			const release = async () => {
+				if (!held) return;
+				held = false;
+				await client.query('ROLLBACK');
+				client.release();
+			};
+			undo.push(release);
+			await client.query('BEGIN');
+			for (const statement of statements) await client.query(statement);
+			return release;
+		}
+
+		return {
+			scope,
+			folder,
+			path,
+			write,
+			read,
+			records,
+			command,
+			session,
+			hold,
+			holdTable: (table: string) =>
+				hold(`LOCK TABLE ${scope}.${table} IN ACCESS EXCLUSIVE MODE`),
+			/** Hold what waits in `gate()`. */
+			holdGate: () =>
+				hold(`SELECT pg_advisory_xact_lock(hashtext('${scope}'))`),
+			query: async (sql: string) =>
+				(await pool.query({ text: sql, rowMode: 'array' })).rows,
+			/** The sorted rows of a table, each as one text. */
+			rows: async (table: string, from = scope): Promise<string[]> =>
+				(
+					await pool.query(
+						`SELECT t::text AS row FROM ${from}.${table} t ORDER BY t::text COLLATE "C"`,
+					)
+				).rows.map(({ row }) => row),
+			/** The temporary files of a folder of the project. */
+			temporary: async (name = '.') =>
+				(await readdir(path(name))).filter((file) => file.startsWith('.dbsp-')),
+		};
+	}
+
+	/** Replace functions of `node:fs/promises`, until the end of the test. */
+	function replaceFileCalls(changes: Partial<typeof fileSystem>) {
+		const before = { ...fileSystem };
+		undo.push(async () => {
+			Object.assign(fileSystem, before);
+			syncBuiltinESMExports();
+		});
+		Object.assign(fileSystem, changes);
+		syncBuiltinESMExports();
+	}
+
+	/** Make a folder refuse a new file, until the end of the test. */
+	async function shut(folder: string) {
+		undo.push(() => chmod(folder, 0o700));
+		await chmod(folder, 0o500);
+		await expect(writeFile(join(folder, 'probe'), '')).rejects.toMatchObject({
+			code: 'EACCES',
+		});
+	}
+
+	/**
+	 * A way to the database that `cut()` closes on the side of the session. It
+	 * loses what the session sends when `forward` is false.
+	 */
+	async function relay(forward = (_: Buffer) => true) {
+		const url = new URL(process.env.DATABASE_URL as string);
+		const clients: Socket[] = [];
+		const servers: Socket[] = [];
+		const listener = createServer((client) => {
+			const server = connect(Number(url.port || 5432), url.hostname);
+			clients.push(client);
+			servers.push(server);
+			client.on('data', (bytes: Buffer) => {
+				if (forward(bytes)) server.write(bytes);
+			});
+			server.on('data', (bytes) => {
+				if (!client.destroyed) client.write(bytes);
+			});
+			for (const side of [client, server]) side.on('error', () => {});
+		});
+		undo.push(async () => {
+			for (const side of [...clients, ...servers]) side.destroy();
+			listener.close();
+		});
+		listener.listen(0, '127.0.0.1');
+		await once(listener, 'listening');
+		return {
+			port: (listener.address() as AddressInfo).port,
+			cut: () => {
+				for (const client of clients) client.destroy();
+			},
+		};
+	}
+
+	/** `gate(i, at)` gives i, and waits for the lock of `holdGate()` when i = at. */
+	const gate = (scope: string) => `
+		CREATE FUNCTION gate(i integer, at integer) RETURNS integer LANGUAGE plpgsql AS $$ BEGIN
+			IF i = at THEN PERFORM pg_advisory_xact_lock_shared(hashtext('${scope}')); END IF;
+			RETURN i;
+		END $$`;
+
+	it('gives every row back', async () => {
+		const kinds = {
+			nothing: text,
+			empty: text,
+			apostrophe: text,
+			apostrophes: text,
+			quote: text,
+			lines: text,
+			day: { type: 'date', nullable: true },
+			forever: { type: 'timestamp', nullable: true },
+			bytes: { type: 'text', dbType: 'bytea', nullable: true },
+			span: { type: 'text', dbType: 'interval', nullable: true },
+			place: { type: 'text', dbType: 'point', nullable: true },
+			list: { type: 'text', dbType: 'integer[]', nullable: true },
+			doc: { type: 'json', nullable: true },
+		};
+		const { command, rows, read } = await project(
+			{
+				kinds,
+				kinds_copy: kinds,
+				words: { body: text },
+				words_copy: { body: text },
+			},
+			() => `
+				CREATE TABLE kinds (nothing text, empty text, apostrophe text, apostrophes text, quote text, lines text,
+					day date, forever timestamp, bytes bytea, span interval, place point, list integer[], doc json);
+				CREATE TABLE kinds_copy (LIKE kinds);
+				INSERT INTO kinds VALUES (NULL, '', 'it''s', '''a''', 'a "b"', E'one\\ntwo', '2026-01-02', 'infinity',
+					'\\x00ff', '1 mon 2 days 03:04:05', '(1.5,-2)', '{1,NULL,3}', '{"n": 9007199254740993}');
+				CREATE TABLE words (body text);
+				CREATE TABLE words_copy (LIKE words);
+				INSERT INTO words VALUES ('1'), (NULL), (''), ('  '), ('3')`,
+		);
+		const results = command([
+			'.dump kinds kinds.csv',
+			'.load kinds_copy kinds.csv',
+			'.dump words words.csv',
+			'.load words_copy words.csv',
+		]);
+		expect(results.map(({ success }) => success)).toEqual([
+			true,
+			true,
+			true,
+			true,
+		]);
+		const expected = [
+			`(,"",it's,'a',"a ""b""","one\ntwo",2026-01-02,infinity,"\\\\x00ff","1 mon 2 days 03:04:05","(1.5,-2)","{1,NULL,3}","{""n"": 9007199254740993}")`,
+		];
+		expect(await rows('kinds')).toEqual(expected);
+		expect(await rows('kinds_copy')).toEqual(expected);
+		expect(await rows('words_copy')).toEqual([
+			'("  ")',
+			'("")',
+			'()',
+			'(1)',
+			'(3)',
+		]);
+		expect((await read('words.csv')).split('\n').sort()).toEqual([
+			'',
+			'',
+			'  ',
+			'""',
+			'1',
+			'3',
+			'body',
+		]);
+	}, 60_000);
+
+	it('writes and reads the format that is asked for', async () => {
+		const { command, rows, records } = await project(
+			{
+				...notes,
+				notes_copy: notes.notes as never,
+				tabs: notes.notes as never,
+			},
+			() => `
+				CREATE TABLE notes (id integer, body text);
+				CREATE TABLE notes_copy (LIKE notes);
+				CREATE TABLE tabs (LIKE notes);
+				INSERT INTO notes VALUES (1, NULL), (2, ''), (3, 'it''s')`,
+		);
+		const format = "--delimiter ; --quote ' --null-text \\N --no-header";
+		const results = command([
+			`.dump ${format} notes semicolon.csv`,
+			`.load ${format} notes_copy semicolon.csv`,
+			'.dump --delimiter \\t notes tab.csv',
+			'.load --delimiter \\t tabs tab.csv',
+		]);
+		expect(results.map(({ success }) => success)).toEqual([
+			true,
+			true,
+			true,
+			true,
+		]);
+		expect(await records('semicolon.csv')).toEqual([
+			'1;\\N',
+			'2;',
+			"3;'it''s'",
+		]);
+		expect(await records('tab.csv')).toEqual([
+			'1\t',
+			'2\t""',
+			"3\tit's",
+			'id\tbody',
+		]);
+		const expected = ['(1,)', '(2,"")', "(3,it's)"];
+		expect(await rows('notes_copy')).toEqual(expected);
+		expect(await rows('tabs')).toEqual(expected);
+	}, 60_000);
+
+	it('uses the declared names and the chosen schema', async () => {
+		const named = { id: 'integer', displayName: 'text' };
+		const table = `notes_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		const { scope, command, rows, read, records, write } = await project(
+			{ userNotes: named, [table]: { id: 'integer' } },
+			() => `
+				CREATE TABLE user_notes (id integer, display_name text, extra text DEFAULT 'kept');
+				INSERT INTO user_notes VALUES (1, 'Ada', 'only here');
+				CREATE TABLE ${table} (id integer);
+				INSERT INTO ${table} VALUES (1)`,
+		);
+		const casing = command(
+			['.dump userNotes names.csv', '.load userNotes names.csv'],
+			{ args: ['--casing', 'snake', '--input', 'input.dbsp'] },
+		);
+		expect
+			.soft(casing.map(({ output }) => output))
+			.toEqual([
+				`✅ Dumped 1 rows, 2 columns from ${scope}.userNotes to names.csv`,
+				`✅ Loaded 1 rows into ${scope}.userNotes`,
+			]);
+		expect.soft(await read('names.csv')).toBe('id,displayName\n1,Ada\n');
+		expect
+			.soft(await rows('user_notes'))
+			.toEqual(['(1,Ada,"only here")', '(1,Ada,kept)']);
+
+		const pool = await getTestPool();
+		undo.push(() => pool.query(`DROP TABLE IF EXISTS public.${table}`));
+		await pool.query(
+			`CREATE TABLE public.${table} (id integer); INSERT INTO public.${table} VALUES (100), (101)`,
+		);
+		await write('more.csv', 'id\n7\n');
+		const lines = [`.dump ${table} out.csv`, `.load ${table} more.csv`];
+		const settings = `-c search_path=${scope}`;
+		const found = command([`!SELECT id FROM ${table}`, ...lines], {
+			use: false,
+			settings,
+		});
+		// The session finds the table of the other schema.
+		expect.soft(found[0]?.rows).toEqual([{ id: 1 }]);
+		expect
+			.soft(found.slice(1).map(({ output }) => output))
+			.toEqual([
+				`✅ Dumped 2 rows, 1 columns from public.${table} to out.csv`,
+				`✅ Loaded 1 rows into public.${table}`,
+			]);
+		expect.soft(await records('out.csv')).toEqual(['100', '101', 'id']);
+		expect.soft(await rows(table, 'public')).toEqual(['(100)', '(101)', '(7)']);
+		expect.soft(await rows(table)).toEqual(['(1)']);
+
+		const used = command(lines, { settings });
+		expect
+			.soft(used.map(({ output }) => output))
+			.toEqual([
+				`✅ Dumped 1 rows, 1 columns from ${scope}.${table} to out.csv`,
+				`✅ Loaded 1 rows into ${scope}.${table}`,
+			]);
+		expect.soft(await read('out.csv')).toBe('id\n1\n');
+		expect.soft(await rows(table, 'public')).toEqual(['(100)', '(101)', '(7)']);
+		expect.soft(await rows(table)).toEqual(['(1)', '(7)']);
+	}, 120_000);
+
+	it('keeps the target when an export fails', async () => {
+		const { command, session, write, read, folder } = await project(
+			{ failing: { id: 'integer' }, big: { id: 'integer' } },
+			() => `
+				CREATE VIEW failing AS SELECT 1 / (400001 - i) AS id FROM generate_series(1, 400001) i;
+				CREATE VIEW big AS SELECT i + 1000000 AS id FROM generate_series(1, 400000) i`,
+		);
+		await write('existing.csv', 'earlier');
+		await write('input.dbsp', '');
+		const before = (await readdir(folder)).sort();
+		const { submit } = await session();
+		for (const target of ['existing.csv', 'new.csv']) {
+			const failed = await submit(`.dump failing ${join(folder, target)}`);
+			expect(failed.error).toContain('.dump failed: division by zero');
+			expect((await submit('!SELECT 1 AS one')).rows).toEqual([{ one: 1 }]);
+		}
+		// The dump has 3.2 MB, and the limit is 1 MiB.
+		const limited = command(
+			['.dump big existing.csv', '.dump big new.csv', '!SELECT 1 AS one'],
+			{ shell: 'ulimit -f 1024', status: 1 },
+		);
+		expect(limited.map(({ error }) => error)).toEqual([
+			"❌ .dump failed: EFBIG: file too large, 'existing.csv'",
+			"❌ .dump failed: EFBIG: file too large, 'new.csv'",
+			undefined,
+		]);
+		expect(limited[2]?.rows).toEqual([{ one: 1 }]);
+		const missing = join(folder, 'missing', 'out.csv');
+		expect((await submit(`.dump big ${missing}`)).error).toBe(
+			`❌ .dump failed: the folder of '${missing}' takes no new file (ENOENT: no such file or directory)`,
+		);
+		expect(await read('existing.csv')).toBe('earlier');
+		expect((await readdir(folder)).sort()).toEqual(before);
+	}, 60_000);
+
+	it('writes the target in one place', async () => {
+		const {
+			command,
+			session,
+			write,
+			read,
+			records,
+			path,
+			holdGate,
+			temporary,
+		} = await project(
+			{ ...notes, held: { id: 'integer' } },
+			(scope) => `
+					CREATE TABLE notes (id integer, body text);
+					INSERT INTO notes VALUES (1, 'a');
+					${gate(scope)};
+					CREATE VIEW held AS SELECT ${scope}.gate(i, 3) AS id FROM generate_series(1, 3) i`,
+		);
+		await write('real.csv', 'a longer content than the one of the dump');
+		await chmod(path('real.csv'), 0o640);
+		await link(path('real.csv'), path('second.csv'));
+		await symlink('real.csv', path('linked.csv'));
+		const { ino } = await stat(path('real.csv'));
+		for (const target of ['real.csv', 'linked.csv']) {
+			await write('real.csv', 'a longer content than the one of the dump');
+			const results = command(
+				[`.dump notes ${target}`, '.dump notes fresh.csv'],
+				{ shell: 'umask 027' },
+			);
+			expect(results.map(({ success }) => success)).toEqual([true, true]);
+			expect(await read('real.csv')).toBe('id,body\n1,a\n');
+			expect(await read('second.csv')).toBe('id,body\n1,a\n');
+			const after = await stat(path('real.csv'));
+			expect([after.ino, after.mode & 0o777]).toEqual([ino, 0o640]);
+			expect((await lstat(path('linked.csv'))).isSymbolicLink()).toBe(true);
+			expect((await stat(path('fresh.csv'))).mode & 0o777).toBe(0o640);
+			await rm(path('fresh.csv'));
+		}
+
+		const release = await holdGate();
+		const { submit, waiting } = await session();
+		const dump = submit(`.dump held ${path('appears.csv')}`);
+		await waiting();
+		const [file = ''] = await temporary();
+		expect((await stat(path(file))).mode & 0o777).toBe(0o600);
+		await write('appears.csv', 'of somebody else');
+		await release();
+		const failed = await dump;
+		expect(failed).toMatchObject({ success: false, status: 'failed' });
+		expect(failed.error).toBe(
+			`❌ .dump failed: EEXIST: file already exists, '${path('appears.csv')}'\nThe whole dump is in ${path(file)}`,
+		);
+		expect(await read('appears.csv')).toBe('of somebody else');
+		expect(await records(file)).toEqual(['1', '2', '3', 'id']);
+		expect((await stat(path(file))).mode & 0o777).toBe(0o600);
+
+		// The file that was opened is written, whatever has its name since.
+		const letGo = await holdGate();
+		const again = submit(`.dump held ${path('real.csv')}`);
+		await waiting();
+		await fileSystem.rename(path('real.csv'), path('moved.csv'));
+		await write('real.csv', 'of somebody else');
+		await letGo();
+		expect((await again).success).toBe(true);
+		expect(await read('real.csv')).toBe('of somebody else');
+		expect(await records('moved.csv')).toEqual(['1', '2', '3', 'id']);
+		expect((await stat(path('moved.csv'))).ino).toBe(ino);
+	}, 120_000);
+
+	it('keeps the whole dump when the target cannot be closed', async () => {
+		const { session, write, read, path, temporary } = await project(
+			{ one: { id: 'integer' } },
+			() => 'CREATE VIEW one AS SELECT 1 AS id',
+		);
+		await write('out.csv', 'earlier');
+		const { open } = fileSystem;
+		replaceFileCalls({
+			open: async (...args) => {
+				const handle = await open(...args);
+				if (args[0] !== path('out.csv')) return handle;
+				const close = handle.close.bind(handle);
+				handle.close = async () => {
+					await close();
+					throw Object.assign(new Error('late'), { code: 'EIO', errno: -5 });
+				};
+				return handle;
+			},
+		});
+		const { submit } = await session();
+		const failed = await submit(`.dump one ${path('out.csv')}`);
+		const [file = ''] = await temporary();
+		expect(failed).toMatchObject({
+			status: 'failed',
+			success: false,
+			dbSuccess: true,
+			error: `❌ .dump failed: EIO: i/o error, '${path('out.csv')}'\nThe whole dump is in ${path(file)}`,
+		});
+		expect(await read(file)).toBe('id\n1\n');
+	});
+
+	it('writes the rows that a default filter hides', async () => {
+		const { command, records } = await project(
+			notes,
+			() =>
+				"CREATE TABLE notes (id integer, body text); INSERT INTO notes VALUES (1, 'shown'), (2, 'hidden')",
+			"import { eq, schema } from '@dbsp/core';\nexport default schema({ notes: { id: 'integer', body: 'text' } }, undefined, { defaultFilters: { notes: eq('id', 1) } });\n",
+		);
+		expect(command(['.dump notes out.csv'])[0]?.success).toBe(true);
+		expect(await records('out.csv')).toEqual([
+			'1,shown',
+			'2,hidden',
+			'id,body',
+		]);
+	}, 60_000);
+
+	it('loads all the rows or none', async () => {
+		const { command, write, rows } = await project(
+			{ strict: { id: 'integer' } },
+			() =>
+				'CREATE TABLE strict (id integer CONSTRAINT strict_key PRIMARY KEY)',
+		);
+		const ids = Array.from({ length: 150 }, (_, index) => index + 1);
+		await write('rows.csv', `id\n${[...ids, 1].join('\n')}\n`);
+		const [result] = command(['.load strict rows.csv'], { status: 1 });
+		expect(result).toMatchObject({
+			status: 'failed',
+			success: false,
+			dbSuccess: false,
+			error:
+				'❌ .load failed: duplicate key value violates unique constraint "strict_key"\n' +
+				'COPY strict, line 151\n' +
+				'Any COPY line number above is counted after the header.',
+		});
+		await write('bare.csv', `${[...ids, 1].join('\n')}\n`);
+		const [bare] = command(['.load --no-header strict bare.csv'], {
+			status: 1,
+		});
+		expect(bare?.error).toBe(
+			'❌ .load failed: duplicate key value violates unique constraint "strict_key"\nCOPY strict, line 151',
+		);
+		expect(await rows('strict')).toEqual([]);
+		// A failure without an outcome on the database also ends with 1.
+		const [missing] = command(['.load strict missing.csv'], { status: 1 });
+		expect(missing).toMatchObject({ status: 'failed', success: false });
+		expect(missing).not.toHaveProperty('dbSuccess');
+	}, 60_000);
+
+	it.each(['.begin', '!BEGIN'])(
+		'follows the transaction of the session (%s)',
+		async (begin) => {
+			const { scope, session, write, read, records, path, rows } =
+				await project(
+					{ ...notes, absent: { id: 'integer' } },
+					() => 'CREATE TABLE notes (id integer PRIMARY KEY, body text)',
+				);
+			await write('twice.csv', 'id,body\n5,a\n5,b\n');
+			await write('wrong.csv', 'id,team\n6,a\n');
+			await write('good.csv', 'id,body\n7,g\n');
+			const { submit } = await session();
+			await submit(begin);
+			await submit(`!INSERT INTO ${scope}.notes VALUES (1, 'kept')`);
+			expect(await submit(`.load notes ${path('twice.csv')}`)).toMatchObject({
+				success: false,
+				dbSuccess: false,
+			});
+			const wrong = await submit(`.load notes ${path('wrong.csv')}`);
+			expect(wrong.error).toContain('has the name "team"');
+			expect(await submit(`.dump absent ${path('no.csv')}`)).toMatchObject({
+				success: false,
+				dbSuccess: false,
+			});
+			expect((await submit(`.dump notes ${path('in.csv')}`)).success).toBe(
+				true,
+			);
+			expect(await read('in.csv')).toBe('id,body\n1,kept\n');
+			// The dump ran in the transaction, which nobody else sees yet.
+			expect(await rows('notes')).toEqual([]);
+			expect((await submit('.commit')).success).toBe(true);
+			expect(await rows('notes')).toEqual(['(1,kept)']);
+
+			await submit(begin);
+			expect((await submit(`.load notes ${path('good.csv')}`)).success).toBe(
+				true,
+			);
+			expect((await submit(`.dump notes ${path('back.csv')}`)).success).toBe(
+				true,
+			);
+			expect((await submit('.rollback')).success).toBe(true);
+			expect(await rows('notes')).toEqual(['(1,kept)']);
+			expect(await records('back.csv')).toEqual(['1,kept', '7,g', 'id,body']);
+		},
+		60_000,
+	);
+
+	describe('stops a transfer when the session ends', () => {
+		const definition: Definition = {
+			sink: { id: 'integer' },
+			held: { id: 'integer' },
+			big: { id: 'integer' },
+		};
+		const ddl = (scope: string) => `
+			CREATE TABLE sink (id integer);
+			CREATE TABLE witness (id integer);
+			${gate(scope)};
+			CREATE VIEW held AS SELECT ${scope}.gate(i, 200000) AS id FROM generate_series(1, 200000) i;
+			CREATE VIEW big AS SELECT i + 10000000 AS id FROM generate_series(1, 1000000) i`;
+		/** Close the session, and fail when this waits for the lock. */
+		const close = (engine: ReplEngine) =>
+			Promise.race([
+				engine.destroy().then(() => 'closed'),
+				delay(10_000, 'still open', { ref: false }),
+			]);
+
+		it.each([undefined, '.begin'])('a .load (%s)', async (begin) => {
+			const { write, path, session, holdTable, rows } = await project(
+				definition,
+				ddl,
+			);
+			await write('one.csv', 'id\n1\n');
+			const release = await holdTable('sink');
+			const { engine, submit, waiting, ended } = await session();
+			if (begin) await submit(begin);
+			const load = submit(`.load sink ${path('one.csv')}`);
+			await waiting();
+			expect(await close(engine)).toBe('closed');
+			const stopped = await load;
+			expect(stopped.error).toBe('❌ .load failed: The connection is closed');
+			expect(stopped).not.toHaveProperty('dbSuccess');
+			await release();
+			await ended();
+			expect(await rows('sink')).toEqual([]);
+		});
+
+		it.each([undefined, '.begin'])('a .dump (%s)', async (begin) => {
+			const { write, read, path, folder, session, holdGate, temporary } =
+				await project(definition, ddl);
+			await write('out.csv', 'earlier');
+			const before = (await readdir(folder)).sort();
+			await holdGate();
+			const { engine, submit, waiting } = await session();
+			if (begin) await submit(begin);
+			const dump = submit(`.dump held ${path('out.csv')}`);
+			await waiting();
+			const [file = ''] = await temporary();
+			await vi.waitFor(async () =>
+				expect((await stat(path(file))).size).toBeGreaterThan(100_000),
+			);
+			expect(await close(engine)).toBe('closed');
+			expect((await readdir(folder)).sort()).toEqual(before);
+			expect(await read('out.csv')).toBe('earlier');
+			expect((await dump).error).toBe(
+				'❌ .dump failed: The connection is closed',
+			);
+		});
+
+		it('with a temporary file that cannot be removed', async () => {
+			const { path, session, holdGate, temporary } = await project(
+				definition,
+				ddl,
+			);
+			await mkdir(path('shut'));
+			await holdGate();
+			const { engine, submit, waiting } = await session();
+			const dump = submit(`.dump held ${path('shut/out.csv')}`);
+			await waiting();
+			await shut(path('shut'));
+			expect(await close(engine)).toBe('closed');
+			const [file] = await temporary('shut');
+			expect((await dump).error).toBe(
+				`❌ .dump failed: The connection is closed\nThe temporary file ${path(`shut/${file}`)} could not be removed (EACCES: permission denied)`,
+			);
+		});
+
+		it('after the last copy of a .dump', async () => {
+			const { write, read, path, session, temporary } = await project(
+				definition,
+				ddl,
+			);
+			const { engine, submit } = await session();
+			await submit(`.dump big ${path('reference.csv')}`);
+			const reference = await read('reference.csv');
+			expect(reference).toHaveLength(9 * 1_000_000 + 'id\n'.length);
+			await write('out.csv', 'earlier');
+			// The removal of the temporary file waits for the test.
+			const { rm: remove } = fileSystem;
+			let letGo = (): void => {};
+			const allowed = new Promise<void>((resolve) => {
+				letGo = resolve;
+			});
+			undo.push(async () => letGo());
+			let asked = false;
+			replaceFileCalls({
+				rm: async (...args) => {
+					asked = true;
+					await allowed;
+					return remove(...args);
+				},
+			});
+			const dump = submit(`.dump big ${path('out.csv')}`);
+			const size = async () => (await stat(path('out.csv'))).size;
+			while ((await size()) < 60_000) await delay(1);
+			const closing = engine.destroy();
+			expect(await size()).toBeLessThan(reference.length);
+			await vi.waitFor(() => expect(asked).toBe(true), { timeout: 10_000 });
+			expect(
+				await Promise.race([
+					closing.then(() => 'closed'),
+					delay(300, 'waits for the removal'),
+				]),
+			).toBe('waits for the removal');
+			expect(await temporary()).toHaveLength(1);
+			letGo();
+			await closing;
+			expect(await temporary()).toEqual([]);
+			expect((await read('out.csv')) === reference).toBe(true);
+			expect((await dump).success).toBe(true);
+		});
+
+		it('and does not commit the earlier writes of a raw BEGIN', async () => {
+			const { scope, write, path, session, holdTable, rows } = await project(
+				definition,
+				ddl,
+			);
+			await write('one.csv', 'id\n1\n');
+			const release = await holdTable('sink');
+			const { engine, submit, waiting, ended } = await session();
+			await submit('!BEGIN');
+			await submit(`!INSERT INTO ${scope}.witness VALUES (1)`);
+			expect((await submit(`!SELECT id FROM ${scope}.witness`)).rows).toEqual([
+				{ id: 1 },
+			]);
+			const load = submit(`.load sink ${path('one.csv')}`);
+			await waiting();
+			expect(await close(engine)).toBe('closed');
+			expect((await load).success).toBe(false);
+			expect(await rows('witness')).toEqual([]);
+			await release();
+			await ended();
+			expect(await rows('witness')).toEqual([]);
+			expect(await rows('sink')).toEqual([]);
+		});
+
+		it('once, for every call of destroy()', async () => {
+			const { write, path, session, holdTable } = await project(
+				definition,
+				ddl,
+			);
+			await write('one.csv', 'id\n1\n');
+			await holdTable('sink');
+			const { engine, submit, waiting } = await session();
+			const load = submit(`.load sink ${path('one.csv')}`);
+			await waiting();
+			expect(await Promise.all([close(engine), close(engine)])).toEqual([
+				'closed',
+				'closed',
+			]);
+			expect((await load).success).toBe(false);
+			// What comes after the end opens no file and starts nothing.
+			expect((await submit(`.load sink ${path('one.csv')}`)).success).toBe(
+				false,
+			);
+		});
+	});
+
+	it('loads a file of another tool', async () => {
+		const people = { name: 'text', id: 'integer', team: text };
+		const { scope, command, write, rows } = await project(
+			{ people },
+			() =>
+				"CREATE TABLE people (id integer, team text DEFAULT 'none', name text)",
+		);
+		await write('semicolon.csv', "id;name;team\n1;'O''Brien';x\n");
+		// In the order of the schema file: name, id, team.
+		await write('bare.csv', 'Bob,2,x\n');
+		await write('empty.csv', 'id,name,team\n3,Cy,\n');
+		await write('partial.csv', 'id,name\n4,Dee\n');
+		await write('piped.csv', 'id,name,team\n5,Eve,y\n');
+		const results = command([
+			".load --delimiter ; --quote ' people semicolon.csv",
+			'.load --no-header people bare.csv',
+			'.load --null-text \\N people empty.csv',
+			'.load people partial.csv',
+		]);
+		expect(results.map(({ output }) => output?.slice(0, 16))).toEqual([
+			'✅ Loaded 1 rows ',
+			'✅ Loaded 1 rows ',
+			'✅ Loaded 1 rows ',
+			'✅ Loaded 1 rows ',
+		]);
+		const [piped] = command([], {
+			args: ['--use', scope, '--eval', '.load people /dev/stdin'],
+			shell: 'exec < <(cat piped.csv)',
+		});
+		expect(piped?.success, piped?.error).toBe(true);
+		expect(await rows('people')).toEqual([
+			"(1,x,O'Brien)",
+			'(2,x,Bob)',
+			'(3,"",Cy)',
+			'(4,none,Dee)',
+			'(5,y,Eve)',
+		]);
+	}, 60_000);
+
+	it('keeps the role of the session after a refusal', async () => {
+		const role = `transfer_${randomUUID().replaceAll('-', '')}`;
+		const { scope, session, write, path, rows } = await project(
+			{
+				signed: { id: 'integer' },
+				signed_view: { id: 'integer' },
+				failing: { id: 'integer' },
+			},
+			() => `
+				CREATE TABLE signed (id integer, by_role text DEFAULT current_user);
+				CREATE VIEW signed_view AS SELECT id FROM signed;
+				CREATE VIEW failing AS SELECT 1 / (3 - i) AS id FROM generate_series(1, 3) i`,
+		);
+		const pool = await getTestPool();
+		undo.push(() => pool.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`));
+		await pool.query(
+			`CREATE ROLE ${role}; GRANT USAGE ON SCHEMA ${scope} TO ${role}; GRANT SELECT, INSERT ON ${scope}.signed, ${scope}.signed_view, ${scope}.failing TO ${role}`,
+		);
+		await write('wrong.csv', 'team\n1\n');
+		await write('text.csv', 'id\nx\n');
+		await write('good.csv', 'id\n1\n');
+		const { submit } = await session();
+		await submit(`!SET ROLE ${role}`);
+		for (const refused of [
+			`.load signed ${path('missing.csv')}`,
+			`.load signed ${path('wrong.csv')}`,
+			`.dump --delimiter ;; signed ${path('out.csv')}`,
+			// PostgreSQL refuses these ones.
+			`.load signed ${path('text.csv')}`,
+			`.load signed_view ${path('good.csv')}`,
+			`.dump failing ${path('out.csv')}`,
+		])
+			expect((await submit(refused)).success).toBe(false);
+		// So does it for a raw statement, and for a commit.
+		expect((await submit('!SELECT 1/0')).error).toBe(
+			'Database error: division by zero',
+		);
+		await submit('.begin');
+		await submit('!SELECT 1/0');
+		expect((await submit('.commit')).error).toContain('Commit failed');
+		expect((await submit(`.load signed ${path('good.csv')}`)).success).toBe(
+			true,
+		);
+		expect(await rows('signed')).toEqual([`(1,${role})`]);
+	}, 60_000);
+
+	it('refuses a schema file that the adapter does not accept', async () => {
+		const { session, write, path, rows } = await project(
+			{ ...notes, 'user-tags': { id: 'integer' } },
+			() => 'CREATE TABLE notes (id integer, body text)',
+		);
+		await write('in.csv', 'id,body\n1,a\n');
+		const { submit } = await session();
+		await submit("!SET application_name = 'kept'");
+		for (const command of [
+			`.load notes ${path('in.csv')}`,
+			`.dump notes ${path('out.csv')}`,
+		]) {
+			const refused = await submit(command);
+			expect(refused.error).toContain('"user-tags"');
+			expect(refused).not.toHaveProperty('dbSuccess');
+		}
+		// The session keeps its settings.
+		expect(
+			(await submit("!SELECT current_setting('application_name') AS name"))
+				.rows,
+		).toEqual([{ name: 'kept' }]);
+		expect(await rows('notes')).toEqual([]);
+	});
+
+	it('keeps the settings of the session after a model that it refuses', async () => {
+		const { command } = await project(
+			{ ...notes, userNotes: { id: 'integer' }, user_notes: { id: 'integer' } },
+			() => 'CREATE TABLE notes (id integer, body text)',
+		);
+		const results = command(
+			[
+				"!SET application_name = 'kept'",
+				'.dump notes out.csv',
+				"!SELECT current_setting('application_name') AS name",
+			],
+			{ args: ['--casing', 'snake', '--input', 'input.dbsp'], status: 1 },
+		);
+		expect(results[1]?.error).toContain('"user_notes"');
+		expect(results[2]?.rows).toEqual([{ name: 'kept' }]);
+	}, 60_000);
+
+	it('leaves a connection whose transaction is still open', async () => {
+		const { session, path } = await project(
+			{ failing: { id: 'integer' } },
+			() =>
+				'CREATE VIEW failing AS SELECT 1 / (3 - i) AS id FROM generate_series(1, 3) i',
+		);
+		let dropped = 0;
+		const { port } = await relay((bytes) => {
+			if (!bytes.includes('ROLLBACK')) return true;
+			dropped += 1;
+			return false;
+		});
+		const { submit } = await session({ port, timeout: '1000' });
+		const failed = await submit(`.dump failing ${path('out.csv')}`);
+		expect(failed.error?.split('\n')[0]).toBe(
+			'❌ .dump failed: division by zero',
+		);
+		expect(dropped).toBe(1);
+		expect((await submit('!SELECT 1 AS one')).rows).toEqual([{ one: 1 }]);
+	});
+
+	it('reads the dump back from the file that it wrote', async () => {
+		const {
+			command,
+			session,
+			write,
+			read,
+			records,
+			path,
+			holdGate,
+			temporary,
+		} = await project(
+			{ held: { id: 'integer' } },
+			(scope) => `
+					${gate(scope)};
+					CREATE VIEW held AS SELECT ${scope}.gate(i, 2) AS id FROM generate_series(1, 2) i`,
+		);
+		// The umask takes away the right to read a new file.
+		expect(
+			command(['.dump held masked.csv'], { shell: 'umask 0400' })[0]?.output,
+		).toContain('Dumped 2 rows');
+		await chmod(path('masked.csv'), 0o600);
+		expect(await records('masked.csv')).toEqual(['1', '2', 'id']);
+
+		const release = await holdGate();
+		const { submit, waiting } = await session();
+		await write('out.csv', 'earlier');
+		const umask = process.umask(0o400);
+		undo.push(async () => process.umask(umask));
+		const dump = submit(`.dump held ${path('out.csv')}`);
+		await waiting();
+		process.umask(umask);
+		const [file = ''] = await temporary();
+		expect((await stat(path(file))).mode & 0o777).toBe(0o600);
+		await fileSystem.rename(path(file), path('moved'));
+		await write(file, 'of somebody else');
+		await release();
+		expect((await dump).success).toBe(true);
+		expect(await records('out.csv')).toEqual(['1', '2', 'id']);
+		expect(await read('moved')).toBe(await read('out.csv'));
+	}, 60_000);
+
+	it('keeps the first of two failures', async () => {
+		const { command } = await project(
+			{ failing: { id: 'integer' }, lost: { id: 'integer' } },
+			() => `
+				CREATE VIEW failing AS SELECT 1000000 + 1 / (2000001 - i) AS id FROM generate_series(1, 2000001) i;
+				CREATE VIEW lost AS SELECT CASE WHEN i < 2000001 THEN i + 1000000 ELSE pg_terminate_backend(pg_backend_pid())::integer END AS id
+					FROM generate_series(1, 2000001) i`,
+		);
+		const results = command(
+			[
+				'.begin',
+				'.dump failing out.csv',
+				'!SELECT 1 AS one',
+				'.dump lost out.csv',
+				'.rollback',
+			],
+			{ shell: 'ulimit -f 1024', status: 1 },
+		);
+		expect(results[1]?.error).toBe(
+			"❌ .dump failed: EFBIG: file too large, 'out.csv'",
+		);
+		expect(results[1]).not.toHaveProperty('dbSuccess');
+		expect(results[2]?.rows).toEqual([{ one: 1 }]);
+		expect(results[3]?.error).toBe(
+			"❌ .dump failed: EFBIG: file too large, 'out.csv'. The transaction is lost: no statement runs before .rollback.",
+		);
+		expect(results[3]).not.toHaveProperty('dbSuccess');
+	}, 60_000);
+
+	it.skipIf(process.platform !== 'linux')(
+		'keeps the failure of a file when the recovery fails too',
+		async () => {
+			const { session, rows } = await project(
+				notes,
+				() => 'CREATE TABLE notes (id integer, body text)',
+			);
+			// The answer of the ROLLBACK TO SAVEPOINT never comes.
+			let dropped = 0;
+			const { port } = await relay((bytes) => {
+				if (!bytes.includes('ROLLBACK TO SAVEPOINT')) return true;
+				dropped += 1;
+				return false;
+			});
+			const { submit } = await session({ port, timeout: '1000' });
+			await submit('.begin');
+			// Nothing is at the address 0: the first read fails.
+			const failed = await submit('.load --no-header notes /proc/self/mem');
+			expect(failed.error).toBe(
+				"❌ .load failed: EIO: i/o error, '/proc/self/mem'",
+			);
+			expect(dropped).toBe(1);
+			expect(failed).not.toHaveProperty('dbSuccess');
+			expect(await rows('notes')).toEqual([]);
+		},
+	);
+
+	describe('says when a load is not confirmed', () => {
+		const definition: Definition = {
+			late: { id: 'integer' },
+			child: { id: 'integer' },
+			slow: { id: 'integer' },
+		};
+		const ddl = (scope: string) => `
+			${gate(scope)};
+			CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+				PERFORM ${scope}.gate(1, 1); RETURN NULL;
+			END $$;
+			CREATE TABLE late (id integer);
+			CREATE CONSTRAINT TRIGGER late AFTER INSERT ON late DEFERRABLE INITIALLY DEFERRED
+				FOR EACH ROW EXECUTE FUNCTION wait();
+			CREATE TABLE slow (id integer);
+			CREATE TRIGGER slow AFTER INSERT ON slow FOR EACH STATEMENT EXECUTE FUNCTION wait();
+			CREATE TABLE parent (id integer PRIMARY KEY);
+			CREATE TABLE child (id integer CONSTRAINT child_parent REFERENCES parent DEFERRABLE INITIALLY DEFERRED)`;
+		const DOUBT =
+			'PostgreSQL did not confirm the load: its rows may be in the table. Look at the table before you load the file again.';
+
+		it('when the connection is lost during the commit', async () => {
+			const { write, path, session, holdGate, rows } = await project(
+				definition,
+				ddl,
+			);
+			await write('one.csv', 'id\n1\n');
+			const { port, cut } = await relay();
+			const release = await holdGate();
+			const { submit, waiting } = await session({ port });
+			const load = submit(`.load late ${path('one.csv')}`);
+			await waiting();
+			cut();
+			const doubtful = await load;
+			expect(doubtful).toMatchObject({ success: false, dbSuccess: false });
+			expect(doubtful.error?.split('\n').at(-1)).toBe(DOUBT);
+			await release();
+			await vi.waitFor(async () => expect(await rows('late')).toEqual(['(1)']));
+		});
+
+		it('not when PostgreSQL refuses it at the commit', async () => {
+			const { write, path, session, rows } = await project(definition, ddl);
+			await write('one.csv', 'id\n1\n');
+			const { submit } = await session();
+			const refused = await submit(`.load child ${path('one.csv')}`);
+			expect(refused).toMatchObject({ success: false, dbSuccess: false });
+			expect(refused.error).toBe(
+				'❌ .load failed: insert or update on table "child" violates foreign key constraint "child_parent"',
+			);
+			expect(await rows('child')).toEqual([]);
+		});
+
+		it.each([
+			['before the last byte', undefined],
+			['after the last byte, in a transaction', '.begin'],
+		])('not when the server ends the connection %s', async (_, begin) => {
+			const { scope, write, path, session, holdTable, holdGate, rows, query } =
+				await project(definition, ddl);
+			await write('one.csv', 'id\n1\n');
+			const release = await (begin ? holdGate() : holdTable('slow'));
+			const { submit, waiting } = await session();
+			if (begin) await submit(begin);
+			const load = submit(`.load slow ${path('one.csv')}`);
+			await query(`SELECT pg_terminate_backend(${await waiting()})`);
+			const refused = await load;
+			expect(refused).toMatchObject({ success: false, dbSuccess: false });
+			expect(refused.error).toBe(
+				begin
+					? [
+							'❌ .load failed: terminating connection due to administrator command. The transaction is lost: no statement runs before .rollback.',
+							`SQL statement "SELECT pg_advisory_xact_lock_shared(hashtext('${scope}'))"`,
+							`PL/pgSQL function ${scope}.gate(integer,integer) line 2 at PERFORM`,
+							`SQL statement "SELECT ${scope}.gate(1, 1)"`,
+							`PL/pgSQL function ${scope}.wait() line 2 at PERFORM`,
+							'Any COPY line number above is counted after the header.',
+						].join('\n')
+					: '❌ .load failed: terminating connection due to administrator command',
+			);
+			await release();
+			expect(await rows('slow')).toEqual([]);
+		});
+	});
+
+	it('tells the rows that PostgreSQL inserted', async () => {
+		const { scope, session, write, path, rows } = await project(
+			{ picky: { id: 'integer' } },
+			() => `
+				CREATE TABLE picky (id integer);
+				CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+					RETURN CASE WHEN NEW.id <> 2 THEN NEW END;
+				END $$;
+				CREATE TRIGGER skip BEFORE INSERT ON picky FOR EACH ROW EXECUTE FUNCTION skip()`,
+		);
+		await write('three.csv', 'id\n1\n2\n3\n');
+		const { submit } = await session();
+		expect(await submit(`.load picky ${path('three.csv')}`)).toMatchObject({
+			success: true,
+			output: `✅ Loaded 2 rows into ${scope}.picky`,
+		});
+		expect(await rows('picky')).toEqual(['(1)', '(3)']);
+	});
+
+	it.skipIf(process.platform !== 'linux')(
+		'shows both commands in the help of the terminal',
+		async () => {
+			const { folder } = await project(notes, () => 'SELECT 1');
+			const { submit, waitForText, end } = openTerminal(
+				folder,
+				process.env.DATABASE_URL as string,
+			);
+			undo.push(end);
+			await waitForText('Connected to database');
+			await submit('.help');
+			for (const shown of [
+				'.dump [options] <table>',
+				'Write the rows of a table to a CSV file',
+				'(--delimiter <character>, --quote <character>,',
+				'--null-text <text>, --no-header)',
+				'.load [options] <table>',
+				'Insert the rows of a CSV file into a table',
+				'(--delimiter <character>, --quote <character>,',
+				'--null-text <text>, --no-header)',
+			])
+				await waitForText(shown);
+		},
+		60_000,
+	);
+
+	describe.skipIf(process.platform !== 'linux')(
+		'ends the terminal during a dump',
+		() => {
+			async function dumping() {
+				const fixture = await project(
+					{ held: { id: 'integer' } },
+					(scope) => `
+						${gate(scope)};
+						CREATE VIEW held AS SELECT ${scope}.gate(i, 200000) AS id FROM generate_series(1, 200000) i`,
+				);
+				const { scope, folder, path, holdGate, temporary } = fixture;
+				await mkdir(path('dumps'));
+				await holdGate();
+				const terminal = openTerminal(
+					folder,
+					process.env.DATABASE_URL as string,
+				);
+				undo.push(terminal.end);
+				await terminal.waitForText('Connected to database');
+				await terminal.submit(`.use ${scope}`);
+				await terminal.waitForText(`Using schema: ${scope}`);
+				await terminal.submit('.dump held dumps/out.csv');
+				const file = await vi.waitFor(
+					async () => {
+						const [name = ''] = await temporary('dumps');
+						const { size } = await stat(path(`dumps/${name}`));
+						expect(size).toBeGreaterThan(100_000);
+						return name;
+					},
+					{ timeout: 20_000 },
+				);
+				return { ...fixture, ...terminal, file };
+			}
+
+			it('without a file', async () => {
+				const { path, terminal, waitForText } = await dumping();
+				terminal.stdin.write('\x03');
+				await waitForText('Terminal input mode restored');
+				expect(await readdir(path('dumps'))).toEqual([]);
+			}, 60_000);
+
+			it('with the path of a temporary file that stays', async () => {
+				const { path, terminal, waitForText, file } = await dumping();
+				await shut(path('dumps'));
+				terminal.stdin.write('\x03');
+				await waitForText(
+					`The temporary file ${path(`dumps/${file}`)} could not be removed (EACCES: permission denied)`,
+				);
+				await waitForText('Terminal input mode restored');
+				expect(await readdir(path('dumps'))).toEqual([file]);
+			}, 60_000);
+		},
+	);
+
+	it('refuses a header that the table does not declare', async () => {
+		const { session, write, path, rows } = await project(
+			notes,
+			() => 'CREATE TABLE notes (id integer, body text)',
+		);
+		const { submit } = await session();
+		for (const [content, reason] of [
+			[
+				'id;body\n1;a\n',
+				'has the name "id;body", which the table does not declare.',
+			],
+			[
+				'id,body,team\n1,a,x\n',
+				'has the name "team", which the table does not declare.',
+			],
+			[
+				'id,"body) SELECT 1; --"\n1,a\n',
+				'has the name "body) SELECT 1; --", which the table does not declare.',
+			],
+			['', 'is missing: the source is empty.'],
+		] as const) {
+			await write('in.csv', content);
+			const refused = await submit(`.load notes ${path('in.csv')}`);
+			expect
+				.soft(refused.error)
+				.toBe(
+					`❌ .load failed: Invalid importCsv: the header of the file ${reason}\nColumns of notes: id, body\n${OPTIONS}`,
+				);
+			expect.soft(refused.success).toBe(false);
+		}
+		expect.soft(await rows('notes')).toEqual([]);
+	});
+
+	it('takes the declared tables only', async () => {
+		const table = `notes_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		const { scope, session, write, path, rows, folder } = await project(
+			{ [table]: { id: 'integer', body: text } },
+			() => `
+				CREATE TABLE ${table} (id integer, body text);
+				CREATE TABLE undeclared (id integer, body text)`,
+		);
+		const pool = await getTestPool();
+		undo.push(() => pool.query(`DROP TABLE IF EXISTS public.${table}`));
+		await pool.query(
+			`CREATE TABLE public.${table} (id integer, body text); INSERT INTO public.${table} VALUES (5, 'there')`,
+		);
+		await write('in.csv', 'id,body\n1,a\n');
+		const before = await readdir(folder);
+		const { submit } = await session();
+		for (const name of [
+			'undeclared',
+			`${scope}.${table}`,
+			`public.${table}`,
+			`"${table}"`,
+		])
+			for (const command of ['.load', '.dump'])
+				expect
+					.soft(
+						(
+							await submit(
+								`${command} ${name} ${path(command === '.load' ? 'in.csv' : 'out.csv')}`,
+							)
+						).error,
+					)
+					.toBe(`❌ Table not found: ${name}`);
+		expect.soft(await rows('undeclared')).toEqual([]);
+		expect.soft(await rows(table)).toEqual([]);
+		expect.soft(await rows(table, 'public')).toEqual(['(5,there)']);
+		expect.soft(await readdir(folder)).toEqual(before);
+	});
+
+	it('refuses an option', async () => {
+		const { session, write, path, folder, rows } = await project(
+			notes,
+			() => 'CREATE TABLE notes (id integer, body text)',
+		);
+		await write('in.csv', 'id,body\n1,a\n');
+		const before = await readdir(folder);
+		const { submit } = await session();
+		for (const command of ['.dump', '.load'] as const) {
+			const file = path(command === '.load' ? 'in.csv' : 'out.csv');
+			const refused: [line: string, reason: string][] = [
+				[`--header notes ${file}`, 'Unknown option: --header'],
+				[`--no-header --no-header notes ${file}`, '--no-header is given twice'],
+			];
+			for (const option of ['--delimiter', '--quote', '--null-text'])
+				refused.push(
+					[`${option} ; ${option} x notes ${file}`, `${option} is given twice`],
+					[option, `${option} needs a value`],
+					[`${option} --no-header notes ${file}`, `${option} needs a value`],
+				);
+			for (const [line, reason] of refused)
+				expect
+					.soft((await submit(`${command} ${line}`)).error)
+					.toBe(`❌ ${reason}\n${OPTIONS}`);
+			const accepted =
+				'the option delimiter must be one ASCII character that is not NUL, a line end, the quote, a dot or a backslash.';
+			expect
+				.soft((await submit(`${command} --delimiter ;; notes ${file}`)).error)
+				.toBe(
+					command === '.load'
+						? `❌ .load failed: Invalid importCsv: ${accepted}\nColumns of notes: id, body\n${OPTIONS}`
+						: `❌ .dump failed: Invalid exportCsv: ${accepted}`,
+				);
+		}
+		expect.soft(await readdir(folder)).toEqual(before);
+		expect.soft(await rows('notes')).toEqual([]);
+	});
+
+	it.skipIf(process.platform !== 'linux')(
+		'refuses a target that it cannot write',
+		async () => {
+			const { scope, command, session, write, read, path, query, temporary } =
+				await project(
+					{ watched: { id: 'integer' } },
+					(scope) => `
+						CREATE SEQUENCE reads;
+						CREATE VIEW watched AS SELECT nextval('${scope}.reads')::integer AS id`,
+				);
+			const { submit } = await session();
+			await mkdir(path('folder'));
+			expect(spawnSync('mkfifo', [path('pipe')]).status).toBe(0);
+			await write('read-only', 'earlier');
+			await chmod(path('read-only'), 0o444);
+			await symlink('nothing', path('dangling'));
+			await symlink('loop', path('loop'));
+			await mkdir(path('closed'));
+			await write('closed/file', 'earlier');
+			await symlink('closed/file', path('into-closed'));
+			undo.push(() => chmod(path('closed'), 0o700));
+			await chmod(path('closed'), 0o000);
+			await expect(readFile(path('closed/file'))).rejects.toMatchObject({
+				code: 'EACCES',
+			});
+			await mkdir(path('full'));
+			await write('full/file', 'earlier');
+			await shut(path('full'));
+			for (const [target, reason] of [
+				[
+					path('folder'),
+					(file: string) =>
+						`EISDIR: illegal operation on a directory, '${file}'`,
+				],
+				['/dev/null', (file: string) => `'${file}' is not a file`],
+				[
+					path('read-only'),
+					(file: string) => `EACCES: permission denied, '${file}'`,
+				],
+				[
+					path('dangling'),
+					(file: string) => `'${file}' is a symbolic link to nothing`,
+				],
+				[
+					path('loop'),
+					(file: string) =>
+						`ELOOP: too many symbolic links encountered, '${file}'`,
+				],
+				[
+					path('into-closed'),
+					(file: string) => `EACCES: permission denied, '${file}'`,
+				],
+				[
+					path('full/file'),
+					(file: string) =>
+						`the folder of '${file}' takes no new file (EACCES: permission denied)`,
+				],
+			] as const) {
+				const refused = await submit(`.dump watched ${target}`);
+				expect.soft(refused.error).toBe(`❌ .dump failed: ${reason(target)}`);
+			}
+			// In a process of its own, which a wait for a reader would hold.
+			const [pipe] = command(['.dump watched pipe'], {
+				status: 1,
+				timeout: 20_000,
+			});
+			expect
+				.soft(pipe?.error)
+				.toBe("❌ .dump failed: ENXIO: no such device or address, 'pipe'");
+			expect.soft((await stat(path('pipe'))).isFIFO()).toBe(true);
+			expect.soft(await read('read-only')).toBe('earlier');
+			expect.soft(await readlink(path('dangling'))).toBe('nothing');
+			expect.soft(existsSync(path('nothing'))).toBe(false);
+			expect.soft(await readlink(path('loop'))).toBe('loop');
+			expect.soft(await readlink(path('into-closed'))).toBe('closed/file');
+			await chmod(path('closed'), 0o700);
+			expect.soft(await read('closed/file')).toBe('earlier');
+			expect.soft(await read('full/file')).toBe('earlier');
+			expect.soft(await readdir(path('folder'))).toEqual([]);
+			expect.soft(await temporary()).toEqual([]);
+			expect
+				.soft(await query(`SELECT is_called FROM ${scope}.reads`))
+				.toEqual([[false]]);
+		},
+	);
+
+	it('refuses a session that writes other texts', async () => {
+		const { session, write, read, path } = await project(
+			{ days: { day: 'date' } },
+			() =>
+				"CREATE TABLE days (day date); INSERT INTO days VALUES ('2026-01-02')",
+		);
+		await write('out.csv', 'earlier');
+		const { submit } = await session();
+		await submit("!SET DateStyle = 'German'");
+		const refused = await submit(`.dump days ${path('out.csv')}`);
+		expect(refused.error).toContain("Run SET DateStyle = 'ISO' in");
+		expect(refused).not.toHaveProperty('dbSuccess');
+		expect(await read('out.csv')).toBe('earlier');
+		await submit("!SET DateStyle = 'ISO'");
+		expect((await submit(`.dump days ${path('out.csv')}`)).success).toBe(true);
+		expect(await read('out.csv')).toBe('day\n2026-01-02\n');
+	});
 });
