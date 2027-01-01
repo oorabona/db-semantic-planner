@@ -1047,7 +1047,7 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			]);
 		});
 
-		it('warns table by table about UNIQUE constraints and indexes, then about names', () => {
+		it('keeps a UNIQUE constraint, and warns table by table about indexes, then about names', () => {
 			const model = Object.assign(
 				makeCodegenModel([
 					{

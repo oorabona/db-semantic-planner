@@ -5622,10 +5622,9 @@ describe('generateDownSQL — drop_check_constraint dollar-quoting (F-002 regres
 			},
 		]);
 		const sql = generateDownSQL(diff, { schemaName: 'catalog' });
-		expect(sql).toHaveLength(1);
-		expect(sql[0]).toContain('DO $$ BEGIN');
-		expect(sql[0]).toContain('END $$;');
-		expect(sql[0]).toContain('"catalog"."products"');
+		expect(sql).toEqual([
+			`DO $$ BEGIN ALTER TABLE "catalog"."products" ADD CONSTRAINT "products_price_check" CHECK ((price >= 0)); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"catalog"."products"'::pg_catalog.regclass AND conname = 'products_price_check' AND contype = 'c') THEN RAISE; END IF; END $$;`,
+		]);
 	});
 });
 

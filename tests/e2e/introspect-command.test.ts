@@ -3275,6 +3275,12 @@ void dbSchema.tables.parents.child;
 					{
 						holder: 'a primary key with the name of a column constraint',
 						sql: `CREATE TABLE $S.employees (id integer CONSTRAINT employees_code_key PRIMARY KEY, code integer CONSTRAINT c_uq UNIQUE);`,
+						key: 'employees_code_key',
+					},
+					{
+						holder: 'a CHECK with the name of a column constraint',
+						sql: `CREATE TABLE $S.employees (id integer PRIMARY KEY, area integer, code integer CONSTRAINT c_uq UNIQUE, CONSTRAINT employees_code_key CHECK (area > 0));`,
+						check: ['employees_code_key'],
 					},
 					{
 						holder: 'an index of the table',
@@ -3307,13 +3313,15 @@ void dbSchema.tables.parents.child;
 						changes: [] as string[],
 						unique: undefined as string[] | undefined,
 						foreignKey: undefined as string | undefined,
+						key: 'employees_pkey',
+						check: undefined as string[] | undefined,
 						...row,
 						casing,
 					})),
 				),
 			)(
 				'reads and compares $holder with $casing',
-				async ({ sql, unique, foreignKey, changes, casing }) => {
+				async ({ sql, unique, foreignKey, key, check, changes, casing }) => {
 					const db = await database(sql, casing);
 					const print = vi
 						.spyOn(console, 'log')
@@ -3326,6 +3334,12 @@ void dbSchema.tables.parents.child;
 								.getTable('employees')
 								?.uniqueConstraints?.map(({ name }) => name),
 						).toEqual(unique);
+						expect(model.getTable('employees')?.primaryKeyName).toBe(key);
+						expect(
+							model
+								.getTable('employees')
+								?.checkConstraints?.map(({ name }) => name),
+						).toEqual(check);
 						expect(
 							model
 								.getTable('employees')
@@ -3651,6 +3665,24 @@ void dbSchema.tables.parents.child;
 				expect(ddl).toContain(
 					'CONSTRAINT "fk_employees_department_id" FOREIGN KEY',
 				);
+			});
+
+			it('refuses a foreign key whose computed and derived names are both taken', async () => {
+				const { read, source } = await database(`
+					CREATE TABLE $S.departments (id integer PRIMARY KEY);
+					CREATE TABLE $S.employees (id integer PRIMARY KEY, code integer CONSTRAINT c_uq UNIQUE, department_id integer CONSTRAINT employees_code_key REFERENCES $S.departments,
+						CONSTRAINT fk_employees_department_id CHECK (code > 0));`);
+				const { model } = await read();
+				expect(() =>
+					generateDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							model,
+							schema: source,
+							dbCasing: 'snake_case',
+						}),
+					),
+				).toThrow('is claimed by');
 			});
 
 			it.each([
@@ -5726,6 +5758,20 @@ void dbSchema.tables.parents.child;
 				expect((await run(fixture, 'apply', source)).output).toContain(
 					'Database already matches the target',
 				);
+				// Written by hand, the schema does not name the primary key.
+				const names = before.map((line) => line.split(' | ')[0]);
+				const byHand = await run(
+					fixture,
+					'verify',
+					employees(
+						`uniqueConstraints: [{ name: '${names[0]}', columns: ['area', 'code'] }]`,
+					).replace(
+						"note: { type: 'text', nullable: true }",
+						`area_code: { type: 'integer', nullable: true${names.length > 1 ? ', unique: true' : ''} }`,
+					),
+				);
+				expect(byHand.output).toContain('Schema matches database');
+				expect(byHand.status).toBe(0);
 				expect(await definitions(fixture.schema)).toEqual(before);
 			},
 			120_000,
@@ -5812,6 +5858,27 @@ void dbSchema.tables.parents.child;
 			expect(`${badges.stdout}${badges.stderr}`).toContain(
 				'"pk_badges" is claimed by',
 			);
+			expect(
+				(
+					await fixture.pool.query('SELECT to_regclass($1) AS name', [
+						`"${fixture.schema}".badges`,
+					])
+				).rows,
+			).toEqual([{ name: null }]);
+			await fixture.pool.query(
+				`CREATE TABLE "${fixture.schema}".staff (id integer PRIMARY KEY, area integer, code integer, area_code integer, UNIQUE (area, code), UNIQUE (area_code))`,
+			);
+			const adopted = await migrate(
+				uniqueColumn(
+					`${named} }, staff: { adopt: true, uniqueConstraints: [{ name: 'staff_area_code_key', columns: ['area', 'code'] }]`,
+				).replace(
+					'}, { employees:',
+					"staff: { id: { type: 'integer', primaryKey: true }, area: { type: 'integer', nullable: true }, code: { type: 'integer', nullable: true }, area_code: { type: 'integer', nullable: true, unique: true } } }, { employees:",
+				),
+			);
+			expect(`${adopted.stdout}${adopted.stderr}`).toContain('adopt_table');
+			expect(adopted.status).toBe(0);
+			expect(await isManaged(fixture, 'table', 'staff')).toBe(true);
 		}, 120_000);
 
 		it('does not refuse a replacement for the names of another table (#1881)', async () => {
@@ -5830,13 +5897,39 @@ void dbSchema.tables.parents.child;
 					)
 				).rows,
 			).toEqual([{ tablename: 'employees' }]);
-			const replaced = await run(
-				fixture,
-				'apply',
-				employees(indexed, legacy, ', legacy: { replace: true }'),
+			const oid = async (table: string) =>
+				(
+					await fixture.pool.query<{ oid: string }>(
+						`SELECT '"${fixture.schema}".${table}'::regclass::oid AS oid`,
+					)
+				).rows[0]!.oid;
+			const legacyBefore = await oid('legacy');
+			const replace = (...accepted: string[]) =>
+				run(
+					fixture,
+					'apply',
+					employees(indexed, legacy, ', legacy: { replace: true }'),
+					'--replace',
+					'table:legacy',
+					'--format',
+					'json',
+					...accepted,
+				);
+			const { planDigest } = JSON.parse((await replace()).stdout);
+			expect(await oid('legacy')).toBe(legacyBefore);
+			const replaced = await replace(
+				'--accept',
+				`destructive-plan-accepted:${planDigest}`,
 			);
-			expect(replaced.output).not.toContain('collision');
-			expect(replaced.output).toContain('generator:0:replacement-create');
+			expect({
+				status: replaced.status,
+				outcome: JSON.parse(replaced.stdout).outcome,
+			}).toEqual({ status: 0, outcome: 'completed' });
+			expect(await oid('legacy')).not.toBe(legacyBefore);
+			await fixture.pool.query(
+				`INSERT INTO "${fixture.schema}".employees (id) VALUES (1)`,
+			);
+			const employeesBefore = await oid('employees');
 			// The replaced table is created again, so its own key needs a free name.
 			const refused = await run(
 				fixture,
@@ -5846,10 +5939,19 @@ void dbSchema.tables.parents.child;
 					legacy,
 					", legacy: { indexes: [{ name: 'pk_employees', columns: ['id'] }] }",
 				),
+				'--replace',
+				'table:employees',
 			);
 			expect(refused.status).not.toBe(0);
 			expect(refused.output).toContain('"pk_employees" is claimed by');
-			expect(refused.output).not.toContain('DROP TABLE');
+			expect(await oid('employees')).toBe(employeesBefore);
+			expect(
+				(
+					await fixture.pool.query(
+						`SELECT id FROM "${fixture.schema}".employees`,
+					)
+				).rows,
+			).toEqual([{ id: 1 }]);
 		}, 120_000);
 
 		it('leaves the constraint absent and unmanaged when duplicate rows refuse it, then adds it once repaired', async () => {

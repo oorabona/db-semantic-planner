@@ -1651,6 +1651,7 @@ declared name, `pk_<table>`. The name now counts only when dbsp creates the obje
 | `dbsp introspect` and `getSchemaFromDb()`, for a UNIQUE constraint over several columns with the computed name of a column | left out, with a warning | declared; export the schema again, or a comparison with the former file still proposes to drop the constraint | the warning `is left out of the schema: dbsp computes the same name` |
 | `.onConflictConstraint('pk_<table>')` when another constraint of the table has the computed name once `dbCasing` maps it | used that other constraint | refused: `is absent from the physical model`; write the real name, or the columns | `onConflictConstraint('pk_` |
 | The SQL that adds a CHECK constraint, when a constraint of another kind has its name | succeeded without creating the CHECK | PostgreSQL refuses it with `duplicate_object` | stored copies of this SQL, and snapshots: its text changed |
+| A run stored by an earlier version and applied again with `dbsp apply <run-id>`, when it creates an object that dbsp has created meanwhile | the two creations were compared | the two versions record creations in different formats, so only the identity and definition checks decide; the output names the creation, and `--format json` lists it in `result.unverified` | scripts that read `result.unverified`; plan again after the upgrade to compare |
 | `SchemaTranslationAnswers` | `primaryKeyName`, `uniqueConstraintName` | removed; nothing reads them | adapters that implement `schemaTranslation` |
 
 ### `@dbsp/adapter-pgsql` 14.1.1

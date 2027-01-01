@@ -6882,8 +6882,101 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			);
 		});
 
+		it.each([
+			{
+				holder: 'a UNIQUE constraint',
+				table: { uniqueConstraints: taken },
+				message:
+					'PostgreSQL physical name collision in constraint schema "app" table "employees": "employees_area_code_key" is claimed by column-UNIQUE employees.area_code and UNIQUE constraint employees.employees_area_code_key. Remove the declaration of UNIQUE constraint "employees_area_code_key", or rename it in the database and in the schema',
+			},
+			{
+				holder: 'a CHECK',
+				table: {
+					checkConstraints: [
+						{ name: 'employees_area_code_key', expression: 'area > 0' },
+					],
+				},
+				message:
+					'PostgreSQL physical name collision in constraint schema "app" table "employees": "employees_area_code_key" is claimed by column-UNIQUE employees.area_code and CHECK employees.employees_area_code_key',
+			},
+			{
+				holder: 'a foreign key',
+				table: {
+					foreignKeys: [
+						recordForeignKeyName(
+							{
+								columns: ['area'],
+								references: { table: 'departments', columns: ['id'] },
+							},
+							{ name: 'employees_area_code_key', source: 'declaration' },
+						),
+					],
+				},
+				message:
+					'PostgreSQL physical name collision in constraint schema "app" table "employees": "employees_area_code_key" is claimed by column-UNIQUE employees.area_code and foreign key employees.area to departments.id',
+			},
+			{
+				holder: 'a named primary key',
+				table: { primaryKey: 'id', primaryKeyName: 'employees_area_code_key' },
+				message:
+					'PostgreSQL physical name collision in constraint schema "app" table "employees": "employees_area_code_key" is claimed by column-UNIQUE employees.area_code and primary key employees',
+			},
+			{
+				holder: 'another table',
+				table: {},
+				other: 'employees_area_code_key',
+				message:
+					'PostgreSQL physical name collision in pg_class schema "app": "employees_area_code_key" is claimed by table employees_area_code_key and column-UNIQUE backing index employees.area_code',
+			},
+		] satisfies {
+			holder: string;
+			table: Partial<TableIR>;
+			other?: string;
+			message: string;
+		}[])(
+			'refuses in generateDDL() the name of a column constraint that $holder has',
+			({ table, other, message }) => {
+				const desired = physical(
+					makeTable({
+						name: other ?? 'departments',
+						columns: [makeCol({ name: 'id' })],
+						primaryKey: 'id',
+					}),
+					employees({
+						columns: [...columns, unique('area_code')],
+						...table,
+					}),
+				);
+				expect(() => generateDDL(desired)).toThrow(
+					expect.objectContaining({
+						name: 'PgPhysicalNameCollisionError',
+						message,
+					}),
+				);
+			},
+		);
+
+		it('refuses a model whose named primary key and UNIQUE constraint have one name', () => {
+			expect(() =>
+				physical(
+					employees({
+						primaryKey: 'id',
+						primaryKeyName: 'employees_area_code_key',
+						uniqueConstraints: taken,
+					}),
+				),
+			).toThrow('"employees_area_code_key" is claimed by');
+		});
+
 		it('refuses to add a primary key whose name is declared', () => {
 			const uniqueConstraints = named('pk_employees');
+			// The comparison adds both.
+			expect(() =>
+				comparePhysicalSchemata(
+					physical(employees({ primaryKey: 'id', uniqueConstraints })),
+					catalogue(employees({})),
+				),
+			).toThrow(KEY);
 			expect(() =>
 				comparePhysicalSchemata(
 					physical(employees({ primaryKey: 'id', uniqueConstraints })),
@@ -6943,6 +7036,10 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 					both,
 					catalogue(employees({ uniqueConstraints: taken })),
 				),
+			).toThrow(COLUMN);
+			// The comparison adds both.
+			expect(() =>
+				comparePhysicalSchemata(both, catalogue(employees({}))),
 			).toThrow(COLUMN);
 		});
 

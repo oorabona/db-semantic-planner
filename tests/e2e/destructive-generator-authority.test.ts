@@ -4466,7 +4466,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 				}
 				await pool.query(`DROP DATABASE ${quote(otherDatabase)}`);
 			}
-			// Recorded with format 1: a change to one rendering without a format
+			// Recorded with format 2: a change to one rendering without a format
 			// change fails here. Each row is planned on two databases.
 			const RECORDED_DIGESTS = {
 				'AC1/unique-include': [
@@ -4474,9 +4474,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_code_kind',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+									'b9382ccb1695442d496355fc56ba6e516d225cba8c8f75d35d23e00886d05125',
 							},
 						],
 					],
@@ -4484,9 +4484,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_code_kind',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+									'b9382ccb1695442d496355fc56ba6e516d225cba8c8f75d35d23e00886d05125',
 							},
 						],
 					],
@@ -4496,9 +4496,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_code_kind',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+									'65d808f1917836a76363890adf141afe11eef0c497688a62f390be63077af464',
 							},
 						],
 					],
@@ -4506,9 +4506,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_code_kind',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+									'65d808f1917836a76363890adf141afe11eef0c497688a62f390be63077af464',
 							},
 						],
 					],
@@ -4518,9 +4518,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_code_kind',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+									'1fc1495bd245f125b7a0e645f3a42b572c42bb15f61e6462a00dc0ccf3a603fb',
 							},
 						],
 					],
@@ -4528,9 +4528,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_code_kind',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+									'1fc1495bd245f125b7a0e645f3a42b572c42bb15f61e6462a00dc0ccf3a603fb',
 							},
 						],
 					],
@@ -4540,9 +4540,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'staff_dept',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+									'0bf11cb24b220552c676e39f85411d15e62c26126beb69a45c2950f032c868bb',
 							},
 						],
 					],
@@ -4550,9 +4550,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'staff_dept',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+									'0bf11cb24b220552c676e39f85411d15e62c26126beb69a45c2950f032c868bb',
 							},
 						],
 					],
@@ -4562,9 +4562,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'staff_dept',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+									'85ad89d21b14324c31e6036dc87dff24b0ef2f7e4baa266bc7b80de08e58ad78',
 							},
 						],
 					],
@@ -4572,9 +4572,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'staff_dept',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+									'85ad89d21b14324c31e6036dc87dff24b0ef2f7e4baa266bc7b80de08e58ad78',
 							},
 						],
 					],
@@ -4584,9 +4584,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'staff_dept',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+									'd83850151ba154a67534e7a338074f415dc343ec6f0006f47fdc5e1d8548d078',
 							},
 						],
 					],
@@ -4594,9 +4594,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'staff_dept',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+									'd83850151ba154a67534e7a338074f415dc343ec6f0006f47fdc5e1d8548d078',
 							},
 						],
 					],
@@ -4606,9 +4606,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							't',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+									'17ebd5a5843b9623f59fbdbef37a55b56cdca07c8c8a0c87432a19004fd30cac',
 							},
 						],
 					],
@@ -4616,9 +4616,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							't',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+									'17ebd5a5843b9623f59fbdbef37a55b56cdca07c8c8a0c87432a19004fd30cac',
 							},
 						],
 					],
@@ -4628,9 +4628,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							't',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+									'8b78cba1d25a196e2a9097132c90a072f2c49af4b18c1c8f3f3eb49ebde4a95c',
 							},
 						],
 					],
@@ -4638,9 +4638,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							't',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+									'8b78cba1d25a196e2a9097132c90a072f2c49af4b18c1c8f3f3eb49ebde4a95c',
 							},
 						],
 					],
@@ -4650,9 +4650,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'x',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+									'98bd4a5200bed5ed863c37f3c717513eac1049126627b9c7cf04e82e97e21d87',
 							},
 						],
 					],
@@ -4660,9 +4660,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'x',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+									'98bd4a5200bed5ed863c37f3c717513eac1049126627b9c7cf04e82e97e21d87',
 							},
 						],
 					],
@@ -4672,9 +4672,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							's',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+									'38dcc963c76d25ec391f1b1743921d93fce49739594b8408dce49604731b26f4',
 							},
 						],
 					],
@@ -4682,9 +4682,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							's',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+									'38dcc963c76d25ec391f1b1743921d93fce49739594b8408dce49604731b26f4',
 							},
 						],
 					],
@@ -4694,9 +4694,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'hstore',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+									'd4e0665847545ffaf7bd6039e72775c1c8c464318fa19383069123e89dd0995d',
 							},
 						],
 					],
@@ -4704,9 +4704,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'hstore',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+									'd4e0665847545ffaf7bd6039e72775c1c8c464318fa19383069123e89dd0995d',
 							},
 						],
 					],
@@ -4716,9 +4716,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'mood',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+									'c0597120c4bb8d463fe99600a712bc307dcba18db1d805df96d59fab7840bfee',
 							},
 						],
 					],
@@ -4726,9 +4726,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'mood',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+									'c0597120c4bb8d463fe99600a712bc307dcba18db1d805df96d59fab7840bfee',
 							},
 						],
 					],
@@ -4738,17 +4738,17 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'kids',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+									'661dd80dd88dc9aed67bf9c17e76e1a85573c8378aa6beea86424bfc9437aa7a',
 							},
 						],
 						[
 							'fk_kids_parentId',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+									'537039c284dd0444d0381dd7c76682bf498b91e834d61f64e184a307f0c3dc43',
 							},
 						],
 					],
@@ -4756,17 +4756,17 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'kids',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+									'661dd80dd88dc9aed67bf9c17e76e1a85573c8378aa6beea86424bfc9437aa7a',
 							},
 						],
 						[
 							'fk_kids_parentId',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+									'537039c284dd0444d0381dd7c76682bf498b91e834d61f64e184a307f0c3dc43',
 							},
 						],
 					],
@@ -4776,9 +4776,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_code',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+									'0b0043cf9a1493a70f92ac4539e9eb14238bca187aa9827302fb2764d6d09be0',
 							},
 						],
 					],
@@ -4786,9 +4786,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_code',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+									'0b0043cf9a1493a70f92ac4539e9eb14238bca187aa9827302fb2764d6d09be0',
 							},
 						],
 					],
@@ -4798,9 +4798,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_id_positive',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+									'19450a36be115a041f3fd57b81d99ffa74bf76a3b5a0e9838cd2a1105050647b',
 							},
 						],
 					],
@@ -4808,9 +4808,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'employees_id_positive',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+									'19450a36be115a041f3fd57b81d99ffa74bf76a3b5a0e9838cd2a1105050647b',
 							},
 						],
 					],
@@ -4820,9 +4820,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'pk_t',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+									'52b63289f0a6467b9e539f6caf701775375cc5226b0bc23833281981c7266534',
 							},
 						],
 					],
@@ -4830,9 +4830,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'pk_t',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+									'52b63289f0a6467b9e539f6caf701775375cc5226b0bc23833281981c7266534',
 							},
 						],
 					],
@@ -4842,9 +4842,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'parts',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'8b139f3c2a3a260b9e1dc713bb5feb331ab034293dc74a39ed8d8a7051622791',
+									'7802528568c415575af4bdc2c151f51d0450f8f0a7211a47d39879c83794fff4',
 							},
 						],
 					],
@@ -4852,9 +4852,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'parts',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'8b139f3c2a3a260b9e1dc713bb5feb331ab034293dc74a39ed8d8a7051622791',
+									'7802528568c415575af4bdc2c151f51d0450f8f0a7211a47d39879c83794fff4',
 							},
 						],
 					],
@@ -4864,33 +4864,33 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'hstore',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'729ff5fa48281691b884aa0e774b5e552f929ebe6c5c6c4475f2bcc8359e233e',
+									'8dabdde10d5ee0b41ce21490d5cc1f01f7a5c617b993ba2dea3aaf9484cee920',
 							},
 						],
 						[
 							'extra',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'8b60b1dda9abec48933bc8d376d05b2615f3ddae3a0b6a113d5b575d17e36282',
+									'cebc68b7646e6fc5d374999bafb8690773b70368e20adb6a7f3fbced0cf30a62',
 							},
 						],
 						[
 							'z',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'81be0efecb26fe3c971099b83cf69134c060716cfe688c4fd2dae7399df3c7a0',
+									'd7d2292f99287396ef3a1f1bfb01f09c72033de63201df343ddb5181812f9072',
 							},
 						],
 						[
 							'staff_dept',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'1ae01d42a19ee6898384eaecdbf53235d65521465feca1107632419f20c0f262',
+									'c80becb6aaad97fe0ae3dad7eec509144cbe30de23105347994584a4539d5f03',
 							},
 						],
 					],
@@ -4898,33 +4898,33 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							'hstore',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'729ff5fa48281691b884aa0e774b5e552f929ebe6c5c6c4475f2bcc8359e233e',
+									'8dabdde10d5ee0b41ce21490d5cc1f01f7a5c617b993ba2dea3aaf9484cee920',
 							},
 						],
 						[
 							'extra',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'8b60b1dda9abec48933bc8d376d05b2615f3ddae3a0b6a113d5b575d17e36282',
+									'cebc68b7646e6fc5d374999bafb8690773b70368e20adb6a7f3fbced0cf30a62',
 							},
 						],
 						[
 							'z',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'81be0efecb26fe3c971099b83cf69134c060716cfe688c4fd2dae7399df3c7a0',
+									'd7d2292f99287396ef3a1f1bfb01f09c72033de63201df343ddb5181812f9072',
 							},
 						],
 						[
 							'staff_dept',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'1ae01d42a19ee6898384eaecdbf53235d65521465feca1107632419f20c0f262',
+									'c80becb6aaad97fe0ae3dad7eec509144cbe30de23105347994584a4539d5f03',
 							},
 						],
 					],
@@ -4934,9 +4934,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							't_b_key',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'cef5a7fbc6adbd7af1d93038cd12df4dd30fc2e7f41a253639582b2050c871d6',
+									'bd92919ae80cb30963bd84157135e442b0c3bf96b68201e82aef26d11ce4ee32',
 							},
 						],
 					],
@@ -4944,9 +4944,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						[
 							't_b_key',
 							{
-								format: 1,
+								format: 2,
 								digest:
-									'cef5a7fbc6adbd7af1d93038cd12df4dd30fc2e7f41a253639582b2050c871d6',
+									'bd92919ae80cb30963bd84157135e442b0c3bf96b68201e82aef26d11ce4ee32',
 							},
 						],
 					],
@@ -5194,7 +5194,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 			expect(stored.rows).toEqual([
 				{
 					digest: {
-						format: 1,
+						format: 2,
 						digest: expect.stringMatching(/^[0-9a-f]{64}$/),
 					},
 				},

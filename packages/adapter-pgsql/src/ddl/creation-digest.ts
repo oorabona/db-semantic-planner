@@ -13,7 +13,7 @@ import type {
  * their catalogue checks alone, and named as unverified when those let the
  * step skip.
  */
-export const PG_CREATION_DIGEST_FORMAT = 1;
+export const PG_CREATION_DIGEST_FORMAT = 2;
 
 /**
  * A standalone automatic foreign key index step: it records no creation digest,

@@ -432,7 +432,8 @@ comparison finds no difference.
 
 What is refused is to create the primary key or the column's constraint while another object of the schema has its name.
 `generateDDL()` refuses it. A comparison refuses it when it creates the table, adds the primary key or makes the column
-unique, also when the other object exists already. Rename the declared one. A new column is not refused: PostgreSQL gives
+unique, also when the other object exists already. Rename the declared one. One case is left to PostgreSQL, which refuses
+the second object: the other object is a UNIQUE constraint of several columns that the schema declares on another table. A new column is not refused: PostgreSQL gives
 its constraint a free name. If that name is the one of an object that the migration creates later, PostgreSQL refuses that
 object. Give the declared object another name, or, when it does not use the new column, add it in a first migration.
 
