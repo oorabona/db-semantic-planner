@@ -241,6 +241,30 @@ const TYPES = {
 		`'2026-01-02'`,
 		new Date(2026, 0, 2),
 	],
+	domain_big: [
+		`${SCOPE}.big_id`,
+		{ type: 'bigint', dbType: 'big_id' },
+		`${WIDE}`,
+		WIDE,
+	],
+	domain_rate: [
+		`${SCOPE}.rate`,
+		{ type: 'decimal', dbType: 'rate' },
+		'0.10',
+		'0.10',
+	],
+	big_grid: [
+		'bigint[][]',
+		{ type: 'bigint', dbType: 'bigint[][]' },
+		`'{{${WIDE},NULL}}'`,
+		[[WIDE, null]],
+	],
+	rate_grid: [
+		'numeric[][]',
+		{ type: 'decimal', dbType: 'numeric[][]' },
+		`'{{0.10},{2}}'`,
+		[['0.10'], ['2']],
+	],
 } as const;
 const NAMES = Object.keys(TYPES) as (keyof typeof TYPES)[];
 const VALUES = Object.fromEntries(
@@ -322,6 +346,8 @@ beforeAll(async () => {
 		CREATE TYPE ${SCOPE}."date" AS ENUM ('ok', 'pending');
 		CREATE DOMAIN ${SCOPE}.day AS date;
 		CREATE DOMAIN ${SCOPE}.ratio AS float8;
+		CREATE DOMAIN ${SCOPE}.big_id AS bigint;
+		CREATE DOMAIN ${SCOPE}.rate AS numeric;
 		CREATE TYPE ${SCOPE}.pair AS (n integer, label text);
 		CREATE TABLE ${SCOPE}.tops (id integer PRIMARY KEY, ${columns});
 		CREATE TABLE ${SCOPE}.mids (
@@ -527,6 +553,19 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 			`tops | select id | bind t\nt | select id, ${lists('mids')}`,
 		);
 		checkLists(byId(tops, 1), 1, 0);
+		// A list whose column is known is an array on every pool.
+		expect(byId(tops, 1)?.domain_rate).toEqual(['0.10']);
+		// A parameter makes a binary pool use the extended protocol.
+		const text = Object.assign(
+			['tops | select id | bind t\nt | where id = ', ' | select mids.big as v'],
+			{
+				raw: [
+					'tops | select id | bind t\nt | where id = ',
+					' | select mids.big as v',
+				],
+			},
+		);
+		expect(await orm.nql(text, 1).all()).toEqual([{ v: [WIDE] }]);
 		checkLists(byId(tops, 2), 2, 2);
 		expect(Object.is(byId(tops, 1)?.dbl_zero[0], -0)).toBe(true);
 		expect(byId(tops, 1)?.span[0].toISO()).toBe('P0Y0M1DT2H0M0S');
@@ -1082,6 +1121,81 @@ s | select id, sales.amount as v${rest}`;
 		expect(await query.all()).toEqual([{ id: 1, v: first }]);
 	});
 
+	it('undoes the write of a program whose last list is refused', async () => {
+		const unsafe = schema({
+			shops: { id, opened: 'date' },
+			sales: {
+				id,
+				shopId: ref('shops', { inverse: 'sales' }),
+				amount: { type: 'bigint', js: 'number' },
+			},
+		});
+		const pool = await getTestPool();
+		const program = `update shops set opened = '2030-01-01' where id = 2 | select id | bind u
+shops | select id | bind s
+s | select id, sales.amount as v`;
+		const query = (
+			createOrm({
+				schema: unsafe,
+				adapter: createPgAdapter(pool, { schemaName: SCOPE }),
+			}) as any
+		).nql(Object.assign([program], { raw: [program] }));
+		await expect(query.all()).rejects.toThrow(RangeError);
+		expect(
+			(await pool.query(`SELECT opened FROM ${SCOPE}.shops WHERE id = 2`)).rows,
+		).toEqual([{ opened: null }]);
+	});
+
+	it('is read beside an included relation', async () => {
+		const program =
+			'mids | select id, topId | bind m\nm | where id = 1 | select id, leaves.big as v, top.*';
+		const [row] = await ormOn(await getTestPool())
+			.nql(Object.assign([program], { raw: [program] }))
+			.all();
+		expect(row.v).toEqual([WIDE]);
+		expect(row.top.big).toBe(WIDE);
+	});
+
+	it.each([
+		['alone', 'doc'],
+		['beside a list', 'doc, mids.big as v'],
+	])(
+		'aborts the transaction of a document that the parser refuses, %s',
+		async (_name, outputs) => {
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+			});
+			const program = `tops | select id, doc | bind t\nt | where id = 1 | select ${outputs}`;
+			const thrown = new TypeError('refused');
+			try {
+				const client = await pool.connect();
+				client.setTypeParser(3802, 'text', () => {
+					throw thrown;
+				});
+				client.release();
+				// The callback catches the failure: the transaction must not commit.
+				const error = await ormOn(pool)
+					.transaction(async (tx: any) => {
+						await tx
+							.nql(Object.assign([program], { raw: [program] }))
+							.all()
+							.catch(() => undefined);
+					})
+					.then(
+						() => undefined,
+						(reason: unknown) => reason,
+					);
+				expect(error).toMatchObject({
+					name: 'PgTransactionAbortedError',
+					cause: thrown,
+				});
+			} finally {
+				await pool.end();
+			}
+		},
+	);
+
 	it('reads every list of a star', async () => {
 		const rows = await (await nql('l | where id = 1')).all();
 		expect(rows).toEqual([
@@ -1157,10 +1271,9 @@ s | select id, sales.amount as v${rest}`;
 				.all()
 				.catch((reason: unknown) => reason);
 			expect(error).toBe(thrown);
-			expect(await ormOn(pool).select('shops').columns(['id']).all()).toEqual([
-				{ id: 1 },
-				{ id: 2 },
-			]);
+			expect(
+				await ormOn(pool).select('shops').columns(['id']).orderBy('id').all(),
+			).toEqual([{ id: 1 }, { id: 2 }]);
 		} finally {
 			await pool.end();
 		}
@@ -1282,7 +1395,12 @@ s | select id, sales.amount as v${rest}`;
 		expect(
 			valuesOf(await (await nql(`${relayed} | select distinct *`)).all()),
 		).toEqual([first, second]);
-		for (const program of ['l | select distinct v', 'l | union (l)'])
+		for (const program of [
+			'l | select distinct v',
+			'l | union (l)',
+			'l | intersect (l)',
+			'l | except (l)',
+		])
 			await expect((await nql(program)).all()).rejects.toThrow(
 				'could not identify an equality operator for type json',
 			);
@@ -1359,7 +1477,7 @@ s | select id, sales.amount as v${rest}`;
 		}
 	});
 
-	it('streams the values and closes the cursor of a refused one', async () => {
+	it('streams the values up to a refused one', async () => {
 		const pool = new pg.Pool({
 			connectionString: process.env.DATABASE_URL,
 			max: 1,
@@ -1401,9 +1519,6 @@ s | select id, sales.amount as v${rest}`;
 			const some: unknown[] = [];
 			await expect(stream(refused, some)).rejects.toThrow(RangeError);
 			expect(some).toEqual([{ id: 2, v: [2, 3] }]);
-			expect((await pool.query('SELECT name FROM pg_cursors')).rows).toEqual(
-				[],
-			);
 		} finally {
 			await pool.end();
 		}

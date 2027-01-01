@@ -411,7 +411,7 @@ shops | select id | bind s
 s | select id, sales.amount as amounts
 ```
 
-PostgreSQL sends this list as JSON. dbsp reads each value as a direct select of `sales.amount` returns it: a `bigint`, the exact text of a `decimal`, a `Date`. The `js` option of the column applies. This holds when the list is selected by its name, by `*`, under another name, through other bindings and `with` queries, and through a to-one relation whose table is a binding that holds the list. It also holds in a `union all` whose branches all have a list of the same type at that position; when their `js` options differ, the values are read as if none had this option, as for plain columns.
+PostgreSQL sends this list as JSON. dbsp reads each value as a direct select of `sales.amount` returns it: a `bigint`, the exact text of a `decimal`, a `Date`. The `js` option of the column applies. This holds when the list is selected by its name, by `*`, under another name, through other bindings and `with` queries, and through a to-one relation of a binding, when the table of the relation is a binding that holds the list (`q | select id, shop.amounts`). It also holds in a `union all` whose branches all have a list of the same type at that position; when their `js` options differ, the values are read as if none had this option, as for plain columns.
 
 The list is a `json` value. PostgreSQL cannot compare such values, so it refuses `distinct`, `union`, `intersect` and `except` on a list that a binding holds. A select that builds the list can itself be `distinct`: the list is then `jsonb`, and PostgreSQL can compare it there and after a `bind`. `jsonb` writes numbers in its own form, so the `-0` of a `double precision` becomes `0`, and it refuses a native `json` document that holds `\u0000`.
 
@@ -430,8 +430,10 @@ Inside a list, some values differ from a direct select even when dbsp knows the 
 - PostgreSQL writes the dates of a JSON value in the ISO style. A session with another `DateStyle` changes a direct select and not a list.
 - A composite value is an object with its fields.
 - An array of an enum is an array and not text, and an array loses its lower bounds.
-- A type that dbsp does not know, such as one of an extension, keeps its JSON form. So does a domain, unless its column is declared `bigint`, `decimal` or `date`.
+- A type that dbsp does not know keeps its JSON form: a type of an extension, or an array of `bit`, `xml`, `name` or a range, which is an array here and text in a direct select. So does a domain, unless its column is declared `bigint`, `decimal` or `date`.
 - A parser that your connection replaces for a type that JSON keeps, such as `text` or `integer`, does not apply.
+
+A binding that holds such a list cannot be read after a write of the same program: the compiler refuses it. Build the list after the write.
 
 SQL reads the list as JSON: a function in the query, or a write that stores the list, gets the JSON that PostgreSQL built, with every digit. `dbsp repl` also shows that JSON.
 

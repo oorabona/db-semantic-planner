@@ -631,7 +631,7 @@ function readResultLists(
 		}
 }
 
-/** Runs while the statement holds its client; the failure is raised after it. */
+/** Runs while the statement holds its client; its own failure is raised after it. */
 function readResultIncludes(
 	result: QueryResult,
 	{ includes, lists }: JsonValues,
@@ -661,16 +661,15 @@ function readResultIncludes(
 		if (deferredParsers !== undefined)
 			for (const position of positions) deferredParsers[position] = asReceived;
 	} catch (error) {
+		// The client's own parser fails the statement, as inside the driver.
+		if (error instanceof JsonParserFailure) throw error.thrown;
 		failedIncludedReads.set(result, { error });
 	}
 }
 
 function assertIncludesRead(result: QueryResult): void {
 	const failed = failedIncludedReads.get(result);
-	if (failed === undefined) return;
-	// The error of the client's own parser stays as the driver raises it.
-	if (failed.error instanceof JsonParserFailure) throw failed.error.thrown;
-	markCompletedStatementError(failed.error);
+	if (failed !== undefined) markCompletedStatementError(failed.error);
 }
 
 function markCompletedStatementError(error: unknown): never {
@@ -10353,7 +10352,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									lastQueryResult(result as MaybeMultipleQueryResults<T>),
 									arrayRows,
 								);
-							completeQuery(complete(result as MaybeMultipleQueryResults<T>));
+							try {
+								completeQuery(complete(result as MaybeMultipleQueryResults<T>));
+							} catch (failure) {
+								reject(failure);
+							}
 						});
 						const observedArrays =
 							nqlArrayCapture === undefined

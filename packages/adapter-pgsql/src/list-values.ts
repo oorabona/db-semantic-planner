@@ -70,7 +70,10 @@ const EXACT_LOGICAL_TYPES: ReadonlySet<string> = new Set([
 function knownType(
 	declaration: string,
 ): { readonly typeOid: number; readonly array: boolean } | undefined {
-	const { base, isArray } = canonicalDbTypeParts(declaration);
+	// PostgreSQL has one array type, whatever the number of dimensions.
+	const { base, isArray } = canonicalDbTypeParts(
+		declaration.replace(/(?:\[\d*\]\s*)+$/, '[]'),
+	);
 	const plain = base.replace(/^pg_catalog\./, '');
 	const quoted = /^"([^"]+)"$/.exec(plain)?.[1];
 	const name = isIntervalTypeName(plain)
