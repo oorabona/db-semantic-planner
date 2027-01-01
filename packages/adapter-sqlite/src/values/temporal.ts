@@ -2,7 +2,7 @@ import { types } from 'node:util';
 
 const dayPattern = /^(\d{4})-(\d{2})-(\d{2})$/;
 const timePattern =
-	/^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(Z|([+-])(\d{2})(?::?(\d{2}))?)?$/;
+	/^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(Z|([+-])(\d{2})(?::?(\d{2})(?::?(\d{2}))?)?)?$/;
 
 function parseDay(input: string): Date | undefined {
 	if (!dayPattern.test(input) || input.startsWith('0000-')) return;
@@ -28,6 +28,7 @@ function parseTime(input: string) {
 		sign,
 		offsetH = '0',
 		offsetM = '0',
+		offsetS = '0',
 	] = match;
 	const hour = Number(h);
 	const minute = Number(m);
@@ -39,17 +40,19 @@ function parseTime(input: string) {
 		second > 59 ||
 		(hour === 24 && (minute || second || Number(fraction))) ||
 		Number(offsetH) > 15 ||
-		Number(offsetM) > 59
+		Number(offsetM) > 59 ||
+		Number(offsetS) > 59
 	)
 		return;
-	const offsetMinutes =
-		(Number(offsetH) * 60 + Number(offsetM)) * (sign === '-' ? -1 : 1);
+	const offsetSeconds =
+		(Number(offsetH) * 3600 + Number(offsetM) * 60 + Number(offsetS)) *
+		(sign === '-' ? -1 : 1);
 	return {
 		hour,
 		minute,
 		second,
 		fraction,
-		offsetMinutes,
+		offsetSeconds,
 		text: `${h}:${m}:${s}.${fraction}`,
 	};
 }
@@ -104,8 +107,8 @@ export function encodeTemporal(
 	if (!day || !/^[T ]$/.test(value.charAt(10))) return;
 	const time = parseTime(value.slice(11));
 	if (!time) return;
-	const offset = kind === 'timestamptz' ? time.offsetMinutes : 0;
-	day.setUTCHours(time.hour, time.minute - offset, time.second);
+	const offset = kind === 'timestamptz' ? time.offsetSeconds : 0;
+	day.setUTCHours(time.hour, time.minute, time.second - offset);
 	if (day.getUTCFullYear() < 1 || day.getUTCFullYear() > 9999) return;
 	return (
 		day.toISOString().slice(0, 20) +

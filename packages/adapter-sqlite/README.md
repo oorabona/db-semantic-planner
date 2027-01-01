@@ -539,6 +539,7 @@ positive zero. Typed reads return the sign already stored by SQLite.
 Dates use `YYYY-MM-DD`. An explicit `timestamp` stores
 civil time. The `timestamp` shorthand and explicit `timestamptz` store UTC
 instants. The codec preserves fractional seconds up to six digits in text.
+The offset of an instant can have seconds, such as `+00:09:21`.
 
 JSON document text keeps its original bytes. Use `'null'` for a JSON null and
 `null` for SQL NULL. Lists keep null elements and store 64-bit integer elements
@@ -581,7 +582,9 @@ progress. Use the callback's `tx` and await its operations.
 The adapter reads its own metadata independently of the connection's
 `readBigInts` default. Your statements retain the mode you chose.
 An authorizer installed on that handle must allow the adapter's transaction
-statements and PRAGMAs.
+statements and PRAGMAs. One that ignores them (`SQLITE_IGNORE`) makes SQLite
+report as done what it did not do: a transaction, or an `importCsv()`, can then
+leave a part of its writes.
 Two transactions on the same connection run one at a time, and nested
 transactions use savepoints.
 
@@ -1787,8 +1790,8 @@ when you catch that error inside a transaction.
 ## Stream typed rows
 
 Use `.stream()` on a typed read to process rows as they arrive. The adapter
-buffers one block of at most 512 rows. Pass a smaller `chunkSize` for smaller
-blocks. SQLite can allocate additional memory for a large row, a sort or
+buffers one block, which ends at 512 rows, or at the end of the row that
+brings it to 64 KB. Pass a smaller `chunkSize` for blocks of fewer rows. SQLite can allocate additional memory for a large row, a sort or
 another query operation.
 The stream holds its adapter connection until iteration ends or you close
 it. Finish the stream before issuing another command on the same connection.
@@ -1837,7 +1840,8 @@ Streaming uses `StatementSync.close()`, available on Node
 
 On 2026-12-28, a read of 100,000 ordered IDs and 256-byte labels gave the
 medians below across five runs after discarding the first run in each
-configuration. Each cell shows `.all()` / `.stream()` with 512-row blocks.
+configuration. Each cell shows `.all()` / `.stream()`, whose blocks had 512
+rows then, without the limit of 64 KB.
 Memory is the sampled peak RSS increase during the read.
 
 | Node | Connection | Total time (ms) | First row (ms) | Added peak RSS (MiB) |
@@ -1846,6 +1850,72 @@ Memory is the sampled peak RSS increase during the read.
 | 24.22.3 | Worker | 267 / 270 | 227 / 15 | 125.3 / 11.5 |
 | 26.15.1 | Borrowed | 222 / 258 | 174 / 14 | 105.1 / 13.1 |
 | 26.15.1 | Worker | 275 / 310 | 211 / 15 | 134.0 / 17.5 |
+
+## Transfer a table as CSV
+
+`exportCsv()` writes the rows of a table as a stream of CSV bytes, and
+`importCsv()` inserts the rows of such a stream, all of them or none. The
+options and the file are the ones of the PostgreSQL adapter, described in
+[Table Transfer (CSV)](../docs/guide/ddl-helpers.md#table-transfer-csv). The
+guide also lists [the differences](../docs/guide/ddl-helpers.md#transfers-with-sqlite).
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, migrateSqlite } from '@dbsp/adapter-sqlite';
+
+const definition = schema({
+  notes: {
+    id: { type: 'integer', primaryKey: true },
+    body: { type: 'text', nullable: true },
+  },
+});
+const adapter = createSqliteAdapter(':memory:');
+try {
+  await migrateSqlite(adapter, { schema: definition });
+  const orm = createOrm({ schema: definition, adapter });
+  await orm.insert('notes').values([{ id: 1, body: 'a,b' }, { id: 2, body: null }]).execute();
+
+  const file = orm.tables.notes.exportCsv();
+  const chunks = [];
+  for await (const chunk of file) chunks.push(chunk);
+  console.log(Buffer.concat(chunks).toString()); // 'id,body\n1,"a,b"\n2,\n'
+  console.log(file.rowCount); // 2
+
+  await orm.transaction(async (tx) => {
+    await tx.tables.notes.truncate();
+    console.log(await tx.tables.notes.importCsv(chunks)); // 2
+  });
+
+  try {
+    await orm.tables.notes.importCsv([Buffer.from('id\n3\nthree\n')]);
+    throw new Error('Expected a refusal');
+  } catch (error) {
+    if (!error.where) throw error;
+    console.log(error.where); // 'importCsv notes, record 2, column id'
+  }
+} finally {
+  await adapter.close();
+}
+```
+
+A transfer holds the connection of its adapter until it ends, and other
+operations are refused meanwhile. Open a second adapter on the same file to
+keep answering requests.
+
+What differs from PostgreSQL:
+
+- `NaN`, infinite numbers and dates, dates out of years 1 to 9999 and
+  PostgreSQL arrays are refused by an import. A float `-0` becomes `0`.
+- Other connections can only read during an import. In a journal mode other
+  than `wal`, they cannot read either once the import is large.
+- An import fed by an export needs two connections on one file, in `wal` mode.
+- In a `transaction()`, a refused import leaves the earlier writes usable,
+  unless SQLite ended the transaction. A row that comes before the row that it
+  refers to is refused there, unless you run
+  `PRAGMA defer_foreign_keys = ON` first.
+- For several tables that agree, export them in one
+  `transaction(..., { readOnly: true })`.
+- An import does not reset the counter of generated keys.
 
 ## Run raw SQL, inspect plans and compile offline
 
@@ -2111,6 +2181,8 @@ try {
 | `orm.tables.x.truncate()` | `TRUNCATE`, identity and cascade options | Clears an ordinary table in a writer transaction. Refuses cascading, incoming keys and DELETE triggers. A self-referencing `SET NULL` or `SET DEFAULT` requires explicit DELETE if an UPDATE trigger can fire. `restartIdentity` resets AUTOINCREMENT. | Available for admitted tables |
 | `orm.tables.x.vacuum()` | `VACUUM` / `VACUUM FULL`, optionally `ANALYZE` | Native `VACUUM` is file-scoped. `ANALYZE` or `PRAGMA optimize` covers planning statistics | File-level alternative, helper refused |
 | `orm.tables.x.storageSize()` | PostgreSQL relation size functions | Reports table and index B-tree bytes using DBSTAT. | Available when DBSTAT is accessible |
+| `orm.tables.x.exportCsv()` | `COPY ... TO STDOUT` | Writes the same file. Checks each stored value as a typed read does. | Available for ordinary tables |
+| `orm.tables.x.importCsv()` | `COPY ... FROM STDIN` | Inserts the rows of the file in one transaction or savepoint. Refuses a value that the column would change. | Available for ordinary tables |
 | `orm.tables.x.alterColumn()` | `ALTER TABLE … ALTER COLUMN` | `setNotNull: true` or `false`. Use `migrateSqlite()` for other changes. | Available for nullability |
 | `orm.tables.x.indexes.create()` | `CREATE INDEX`, including PostgreSQL-only options | Ordinary column and expression indexes with optional `unique` and `ifNotExists`. | Available for SQLite options |
 | `orm.tables.x.indexes.drop()` and `orm.ddl.dropIndex()` | `DROP INDEX` and PostgreSQL concurrency options | Resolves the live index under a writer transaction. A listed entry must still match its table and definition. Change implicit indexes through their owning constraints. | Available for ordinary indexes |

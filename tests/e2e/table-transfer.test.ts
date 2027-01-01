@@ -22,8 +22,14 @@ import {
 	describe,
 	expect,
 	it,
+	onTestFinished,
 	vi,
 } from 'vitest';
+import {
+	createSqliteAdapter,
+	generateDDL,
+	openSqliteDatabase,
+} from '../../packages/adapter-sqlite/src/index.js';
 
 /** Names of this run only: the database can be one that others use. */
 const RUN = randomUUID().slice(0, 8);
@@ -91,6 +97,33 @@ const casedDb = schema({
 	userNotes: { id: 'integer', createdAt: { type: 'date', nullable: true } },
 });
 
+/** The kinds of value that the file carries between PostgreSQL and SQLite. */
+const sharedDb = schema(
+	{
+		shared: {
+			id: { type: 'integer', primaryKey: true },
+			whole: { type: 'bigint', nullable: true },
+			price: { type: 'decimal', dbType: 'numeric(12,2)', nullable: true },
+			ratio: { type: 'number', dbType: 'double precision', nullable: true },
+			ok: { type: 'boolean', nullable: true },
+			word: optionalText,
+			code: { type: 'string', dbType: 'varchar(20)', nullable: true },
+			ident: { type: 'uuid', nullable: true },
+			mood: { type: 'text', dbType: { enum: 'mood' }, nullable: true },
+			day: { type: 'date', nullable: true },
+			at_time: { type: 'time', nullable: true },
+			seen: { type: 'timestamp', dbType: 'timestamp', nullable: true },
+			seen_tz: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
+			raw: { type: 'json', dbType: 'json', nullable: true },
+			doc: { type: 'json', dbType: 'jsonb', nullable: true },
+			payload: { type: 'text', dbType: 'bytea', nullable: true },
+		},
+	},
+	undefined,
+	undefined,
+	{ enums: { mood: ['sad', 'glad'] } },
+);
+
 const TABLES = `
 	CREATE TABLE notes (id integer, body text);
 	CREATE TABLE words (id integer, body text);
@@ -137,12 +170,17 @@ const TABLES = `
 		ratio double precision, ok boolean, code varchar(20), mood mood,
 		ident uuid, day date, at_time time, seen timestamp, seen_tz timestamptz,
 		raw json, doc jsonb, payload bytea, span interval, tags text[], word text);
+	CREATE TABLE shared (
+		id integer PRIMARY KEY, whole bigint, price numeric(12, 2),
+		ratio double precision, ok boolean, word text, code varchar(20),
+		ident uuid, mood mood, day date, at_time time, seen timestamp,
+		seen_tz timestamptz, raw json, doc jsonb, payload bytea);
 `;
 
 const EMPTY = `
 	TRUNCATE notes, words, lines, layout, stocked, events, animals, dogs, guarded,
 		picky, observed, keyed, parents, children, ${PLACES},
-		user_notes, "userNotes", kinds;
+		user_notes, "userNotes", kinds, shared;
 `;
 
 const ROWS = `
@@ -1447,6 +1485,93 @@ describe('table transfer', () => {
 			expect(copied.find((row) => row.startsWith('(7,'))).toBe(
 				'(7,,,,,,,,,infinity,,-infinity,infinity,,,,"30 days",{},)',
 			);
+		});
+	});
+
+	describe('goes through SQLite and back', () => {
+		/** An ORM on a new database in memory, and what it has in `shared`. */
+		function onSqlite() {
+			const database = openSqliteDatabase();
+			onTestFinished(() => database.close());
+			for (const statement of generateDDL(sharedDb.model))
+				database.exec(statement);
+			return {
+				database,
+				orm: createOrm({
+					schema: sharedDb,
+					adapter: createSqliteAdapter(database),
+				}),
+			};
+		}
+		const onPostgres = <T>(
+			schemaName: string,
+			settings: string,
+			run: (orm: ReturnType<typeof onSqlite>['orm']) => Promise<T>,
+		): Promise<T> =>
+			onPool(settings, ({ pool }) =>
+				run(
+					createOrm({
+						schema: sharedDb,
+						adapter: createPgAdapter(pool, { schemaName }),
+					}),
+				),
+			);
+
+		it('the rows of PostgreSQL, with their microseconds and an offset with seconds', async () => {
+			await admin.query(
+				`INSERT INTO "${SCHEMA}".shared VALUES
+					(1, 9007199254740993, 1.50, 0.1::float8 + 0.2::float8, true, 'say "hi"',
+						'B-7', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'glad', '2026-02-01',
+						'10:00:00.123456', '2026-02-01 10:00:00.123456',
+						'2026-02-01 10:00:00.123456+00',
+						'{"a": 1,  "a": 12345678901234567890.10}',
+						'{"b": 12345678901234567890.10}', '\\x00ff');
+				INSERT INTO "${SCHEMA}".shared (id, ok, word, seen_tz) VALUES
+					(2, false, '', '1900-01-01 00:00:00+00');`,
+			);
+			const file = await onPostgres(
+				SCHEMA,
+				"SET TimeZone = 'Europe/Paris'",
+				(orm) => collect(orm.tables.shared.exportCsv()),
+			);
+			expect(textOf(file)).toContain(',1900-01-01 00:09:21+00:09:21,');
+			const { database, orm } = onSqlite();
+			expect(await orm.tables.shared.importCsv([file])).toBe(2);
+			expect(
+				database.prepare('SELECT seen_tz FROM shared ORDER BY id').all(),
+			).toEqual([
+				{ seen_tz: '2026-02-01T10:00:00.123456Z' },
+				{ seen_tz: '1900-01-01T00:00:00.000000Z' },
+			]);
+			const back = await collect(orm.tables.shared.exportCsv());
+			expect(
+				await onPostgres(COPY, "SET TimeZone = 'America/New_York'", (copy) =>
+					copy.tables.shared.importCsv([back]),
+				),
+			).toBe(2);
+			const copied = await rows('shared', COPY);
+			expect(copied).toEqual(await rows('shared'));
+			expect(copied).toHaveLength(2);
+			expect(copied[0]).toContain('"2026-02-01 10:00:00.123456+00"');
+			expect(copied[1]).toContain('"1900-01-01 00:00:00+00"');
+		});
+
+		it('the json of SQLite, its text kept in a json and written by PostgreSQL in a jsonb', async () => {
+			const from = onSqlite();
+			const text = '{"b":1,"a":[2]}';
+			from.database
+				.prepare('INSERT INTO shared (id, raw, doc) VALUES (1, ?, ?)')
+				.run(text, text);
+			const file = await collect(from.orm.tables.shared.exportCsv());
+			const back = await onPostgres(COPY, '', async (orm) => {
+				await orm.tables.shared.importCsv([file]);
+				return collect(orm.tables.shared.exportCsv());
+			});
+			const to = onSqlite();
+			expect(await to.orm.tables.shared.importCsv([back])).toBe(1);
+			expect(to.database.prepare('SELECT raw, doc FROM shared').all()).toEqual([
+				{ raw: '{"b":1,"a":[2]}', doc: '{"a": [2], "b": 1}' },
+			]);
 		});
 	});
 

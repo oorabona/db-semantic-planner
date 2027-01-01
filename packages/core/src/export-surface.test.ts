@@ -208,6 +208,13 @@ const internalAdditions = [
 	'csvHeaderRecord',
 	'readCsvHeader',
 	'resolveCsvFormat',
+	'MAX_CSV_CELL_BYTES',
+	'csvField',
+	'csvRecordReader',
+	// What the transfers of every adapter share.
+	'CsvSourceFailure',
+	'CsvSourceReader',
+	'Interruption',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = [
@@ -218,6 +225,7 @@ const internalTypeAdditions = [
 	// How the CLI follows the run of a program (#2174).
 	'NqlProgramWatch',
 	'CsvHeader',
+	'CsvRecordReader',
 ];
 const rootNames = [
 	'NotYetSupportedError',
