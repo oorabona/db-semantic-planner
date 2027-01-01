@@ -98,6 +98,11 @@ export class Interruption {
 		this.#steps.clear();
 	}
 
+	/** Throw the reason of the interruption, if there was one. */
+	check(): void {
+		if (this.#failure !== undefined) throw this.#failure.reason;
+	}
+
 	/** Wait for a step, unless the transfer is interrupted before its end. */
 	until<T>(step: Promise<T>): Promise<T> {
 		return new Promise<T>((settle, reject) => {
@@ -117,6 +122,20 @@ export class Interruption {
 	}
 }
 
+/**
+ * Keep the `query_timeout` of the driver from a `COPY`. When it ends, the driver
+ * forgets the command while PostgreSQL still runs it, and the connection is lost.
+ * The `statement_timeout` of PostgreSQL applies. Returns what ends the timer.
+ */
+function withoutReadTimeout(client: PoolClient, stream: object): () => void {
+	const { connectionParameters } = client as {
+		readonly connectionParameters?: { readonly query_timeout?: unknown };
+	};
+	if (!connectionParameters?.query_timeout) return () => undefined;
+	Object.assign(stream, { query_timeout: 2 ** 31 - 1 });
+	return () => (stream as { callback?: () => void }).callback?.();
+}
+
 /** Rows that PostgreSQL sends for a `COPY ... TO STDOUT`. */
 export interface CopyOut {
 	/** The next bytes, or `undefined` after the last ones. */
@@ -133,6 +152,7 @@ export function copyOut(
 	interruption: Interruption,
 ): CopyOut {
 	const stream = to(sql);
+	const endTimer = withoutReadTimeout(client, stream);
 	let discarding = false;
 	let wake: (() => void) | undefined;
 	let ended = false;
@@ -144,6 +164,7 @@ export function copyOut(
 	};
 	stream.on('error', (error) => {
 		over = true;
+		endTimer();
 		interruption.fail(error);
 	});
 	stream.on('readable', notify);
@@ -155,7 +176,10 @@ export function copyOut(
 	const confirmed = interruption.until(
 		new Promise<number>((confirm) => {
 			Object.assign(stream, {
-				handleReadyForQuery: () => confirm(stream.rowCount),
+				handleReadyForQuery: () => {
+					endTimer();
+					confirm(stream.rowCount);
+				},
 			});
 		}),
 	);
@@ -163,7 +187,8 @@ export function copyOut(
 	return {
 		confirmed,
 		async read() {
-			while (!over) {
+			for (;;) {
+				interruption.check();
 				const chunk: Uint8Array | null = stream.read();
 				if (chunk !== null) return chunk;
 				if (ended) return undefined;
@@ -173,7 +198,6 @@ export function copyOut(
 					}),
 				);
 			}
-			return interruption.until(new Promise<never>(() => undefined));
 		},
 		discard() {
 			discarding = true;
@@ -199,6 +223,7 @@ export function copyIn(
 	interruption: Interruption,
 ): CopyIn {
 	const stream = from(sql);
+	withoutReadTimeout(client, stream);
 	let over = false;
 	stream.on('error', (error) => {
 		over = true;
@@ -247,13 +272,7 @@ export class CsvSourceReader {
 
 	/** The next bytes, or `undefined` at the end. A copy: the source can reuse its own. */
 	async next(): Promise<Uint8Array | undefined> {
-		let result: IteratorResult<Uint8Array>;
-		try {
-			result = await this.#iterator.next();
-		} catch (error) {
-			this.#finished = true;
-			throw error;
-		}
+		const result = await this.#iterator.next();
 		if (result.done) {
 			this.#finished = true;
 			return undefined;
