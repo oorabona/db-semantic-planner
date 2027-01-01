@@ -2751,7 +2751,8 @@ export function physicalConvergeOptions(
  * the ledger projects its address as unknown (the only state a table adoption
  * claim opens from), and it matches the declaration exactly after `externalIndexes`
  * and application ownership masking. A mismatch found while planning refuses
- * `adoption-refused` before anything is written. A table that changes while
+ * `adoption-refused` before any adoption is written; a ledger that the call
+ * initialized stays. A table that changes while
  * its adoption runs is refused under its claim and the ledger records that
  * refused adoption; tables adopted earlier in the same call stay adopted.
  * Tables a run creates and every change on those tables commit together or not

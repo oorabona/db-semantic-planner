@@ -1648,12 +1648,16 @@ the key.
 
 | Change | Before | Now | Find it |
 |---|---|---|---|
-| `migratePg()` adopting a table, when the schema leaves out a column or a key member that `information_schema` does not show the role | `adopt_table` | refused `adoption-refused`, `declared adoption for <table> refuses live shape mismatch`; declare the column and the whole key | `adopt: true`, `initialize: 'adopt-existing'` |
-| `migratePg()` on a table it manages, adopted that way or not, with the same omission | `no-drift` | refused `unsupported-change`, `converge refuses change` with `drop_column`, `drop_primary_key` or `add_primary_key`; declare the column and the whole key, and the difference is gone | `migratePg(` |
+| `migratePg()` adopting a table, when the schema leaves out a column, a key or a key member that `information_schema` does not show the role | `adopt_table`, when the schema matched what the role could see | refused `adoption-refused`, `declared adoption for <table> refuses live shape mismatch`; declare the column and the whole key | `adopt: true`, `initialize: 'adopt-existing'` |
+| `migratePg()` on a table it manages, adopted that way or not, with the same omission | `no-drift`, when the schema matched what the role could see | refused `unsupported-change`, `converge refuses change` with `drop_column`, `drop_primary_key` or `add_primary_key`; declare the column and the whole key, and the difference is gone | `migratePg(` |
 | `migratePg()` when the schema declares a column or a key that `information_schema` does not show the role | a difference, as if the table lacked it | no difference when the definition matches | |
 
-Run `migratePg()` with `mode: 'check'` as the role that migrates: it writes nothing, and the `changes` of the refusal name
-each column and key to declare.
+A managed partition can still leave out the primary key that it inherits from a declared table.
+
+To find what to declare, run `migratePg()` with `mode: 'check'`, as the role that migrates, on a schema that has its
+ledger. The `changes` of the refusal name the columns and the keys. A refused adoption names those of one table: correct it
+and run the check again until no refusal is left. Without `SELECT` on the whole table, write a default that is an
+expression as the refusal shows it (`abs(1)`, not `ABS(1)`).
 
 ### `@dbsp/adapter-pgsql` 14.1.1
 

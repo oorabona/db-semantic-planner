@@ -6104,6 +6104,25 @@ describe('PostgreSQL schema migration', () => {
 					expect(await migrate(whole, 'check')).toStrictEqual({
 						kind: 'no-drift',
 					});
+					const adopted = await readPgLedgerAddressChain(
+						root,
+						{ scope: 'schema', schema: 'managed' },
+						{
+							scope: 'schema',
+							engine: 'postgresql',
+							database,
+							schema: 'managed',
+							kind: 'table',
+							name,
+						},
+					);
+					expect(adopted.terminalMember?.observed?.value).toMatchObject({
+						verifiedColumnPositions: [
+							{ name: 'employee_id', position: 1 },
+							{ name: 'project_id', position: 2 },
+							{ name: 'note', position: 3 },
+						],
+					});
 				}
 				const name = 'assignments_managed';
 				await root.query(`ALTER TABLE managed.${name} OWNER TO CURRENT_USER;
@@ -6155,6 +6174,16 @@ describe('PostgreSQL schema migration', () => {
 						changes: ['Drop primary key (employee_id, project_id)'],
 					});
 				// The catalogue read leaves out a table the role holds nothing on.
+				await root.query(`CREATE TABLE managed.assignments_closed (employee_id integer NOT NULL,
+					project_id integer NOT NULL, note integer, PRIMARY KEY (employee_id, project_id))`);
+				for (const mode of ['check', 'apply'] as const)
+					await expect(
+						migrate([assignments('assignments_closed', every, key)], mode),
+					).rejects.toMatchObject({
+						refusal: 'adoption-refused',
+						detail:
+							'declared adoption for assignments_closed refuses live shape mismatch',
+					});
 				await root.query(
 					`REVOKE ALL ON managed.${name} FROM ${quoteIdent(role)};
 					REVOKE ALL (employee_id, project_id) ON managed.${name} FROM ${quoteIdent(role)}`,
