@@ -521,18 +521,22 @@ describe('Database execution assertions in a connected batch', () => {
 		const directory = resolve(fixtureDir!, 'directory');
 		mkdirSync(directory);
 		const missing = resolve(fixtureDir!, 'missing.csv');
-		const ran = outcomes(
-			await submit([
-				'.exec off',
-				[`.load users ${input}`, 'db.success: true'],
-				[`.load users ${header}`, 'db.success: true'],
-				[`.load --no-header users ${nothing}`, 'db.success: true'],
-				[`.load users ${duplicate}`, 'db.success: false'],
-				'.exec on',
-				`!DROP VIEW ${schemaName}.posts`,
-				[`.load posts ${post}`, 'db.success: false'],
-			]),
-		);
+		const batch = await submit([
+			'.exec off',
+			[`.load users ${input}`, 'db.success: true'],
+			[`.load users ${header}`, 'db.success: true'],
+			[`.load --no-header users ${nothing}`, 'db.success: true'],
+			[`.load users ${duplicate}`, 'db.success: false'],
+			'.exec on',
+			`!DROP VIEW ${schemaName}.posts`,
+			[`.load posts ${post}`, 'db.success: false'],
+		]);
+		const ran = outcomes(batch);
+		const none = `✅ Loaded 0 rows into ${schemaName}.users`;
+		expect(batch.results.slice(2, 4).map(({ output }) => output)).toEqual([
+			none,
+			none,
+		]);
 		expect(ran.results).toEqual([
 			[true, undefined],
 			[true, true],
@@ -545,17 +549,19 @@ describe('Database execution assertions in a connected batch', () => {
 		]);
 		expect(ran.assertions).toEqual([true, true, true, true, true]);
 
-		const stopped = outcomes(
-			await submit(
-				[
-					`.load users ${unknown}`,
-					`.load --delimiter ;; users ${input}`,
-					`.load users ${directory}`,
-					`.load users ${unreadable}`,
-					`.load absent_from_model ${input}`,
-					`.load --no-header posts ${missing}`,
-				].map((command) => [command, 'db.success: false'] as const),
-			),
+		const refused = await submit(
+			[
+				`.load users ${unknown}`,
+				`.load --delimiter ;; users ${input}`,
+				`.load users ${directory}`,
+				`.load users ${unreadable}`,
+				`.load absent_from_model ${input}`,
+				`.load --no-header posts ${missing}`,
+			].map((command) => [command, 'db.success: false'] as const),
+		);
+		const stopped = outcomes(refused);
+		expect(refused.results.map(({ status }) => status)).toEqual(
+			Array(6).fill('failed'),
 		);
 		expect(stopped.results).toEqual(Array(6).fill([false, undefined]));
 		expect(stopped.assertions).toEqual(Array(6).fill(false));
@@ -569,10 +575,13 @@ describe('Database execution assertions in a connected batch', () => {
 					.filter((sql) => sql.startsWith('COPY '));
 			const { results: absent } = await submit([
 				`.load --no-header posts ${missing}`,
-				'.tables',
+				`.load --no-header posts ${directory}`,
 			]);
 			expect(absent[0]?.error).toBe(
 				`❌ .load failed: ENOENT: no such file or directory, '${missing}'`,
+			);
+			expect(absent[1]?.error).toBe(
+				`❌ .load failed: '${directory}' is a folder`,
 			);
 			expect(copies()).toEqual([]);
 			await submit([`.load posts ${post}`]);
@@ -602,18 +611,20 @@ describe('Database execution assertions in a connected batch', () => {
 		const empty = resolve(fixtureDir!, 'empty.csv');
 		const directory = resolve(fixtureDir!, 'directory');
 		mkdirSync(directory);
-		const ran = outcomes(
-			await submit([
-				'.exec off',
-				[`.dump posts ${directory}`, 'db.success: false'],
-				[`.dump posts ${output}`, 'db.success: true'],
-				'.exec on',
-				`!DROP VIEW ${schemaName}.posts`,
-				[`.dump posts ${output}`, 'db.success: false'],
-				[`.dump absent_from_model ${output}`, 'db.success: false'],
-				`!CREATE VIEW ${schemaName}.posts AS SELECT 0 AS id, '' AS title, '' AS content, true AS published, 0 AS user_id WHERE false`,
-				[`.dump posts ${empty}`, 'db.success: true'],
-			]),
+		const batch = await submit([
+			'.exec off',
+			[`.dump posts ${directory}`, 'db.success: false'],
+			[`.dump posts ${output}`, 'db.success: true'],
+			'.exec on',
+			`!DROP VIEW ${schemaName}.posts`,
+			[`.dump posts ${output}`, 'db.success: false'],
+			[`.dump absent_from_model ${output}`, 'db.success: false'],
+			`!CREATE VIEW ${schemaName}.posts AS SELECT 0 AS id, '' AS title, '' AS content, true AS published, 0 AS user_id WHERE false`,
+			[`.dump posts ${empty}`, 'db.success: true'],
+		]);
+		const ran = outcomes(batch);
+		expect(batch.results.at(-1)?.output).toBe(
+			`✅ Dumped 0 rows, 5 columns from ${schemaName}.posts to ${empty}`,
 		);
 		expect(ran.results).toEqual([
 			[true, undefined],
@@ -642,6 +653,20 @@ describe('Database execution assertions in a connected batch', () => {
 		expect(readFileSync(output, 'utf8')).toBe(
 			'id,title,content,published,userId\n1,"",,f,1\n',
 		);
+
+		const kept = fixtureFile('kept.csv', 'earlier');
+		const pool = await getTestPool();
+		const ended = await whileHeld(
+			'users',
+			[[`.dump users ${kept}`, 'db.success: false']],
+			(pid) => pool.query('SELECT pg_terminate_backend($1)', [pid]),
+		);
+		expect(outcomes(ended)).toEqual({
+			results: [[false, false]],
+			assertions: [true],
+		});
+		expect(ended.results[0]?.status).toBe('failed');
+		expect(readFileSync(kept, 'utf8')).toBe('earlier');
 	});
 
 	it.each([

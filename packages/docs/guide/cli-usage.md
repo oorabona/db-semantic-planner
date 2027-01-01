@@ -328,9 +328,8 @@ A program is refused and rolled back when a later statement reads the rows of a 
 write, and these rows have one of the following, even in a column that the statement does not use:
 
 - a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO (NULL and `infinity`
-  are accepted); add
-  `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its connection closes,
-  after an error or a pause of 30 seconds;
+  are accepted); run `!SET datestyle = 'ISO'`, or add `options=-c%20datestyle%3DISO` to the connection URL. The session
+  keeps a `SET` after an error and during a pause, and loses it when its connection is lost;
 - an array that contains NULL, after `SET array_nulls = off`, but only when the statement uses it;
 - an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
 - a bind of more than about 536 million UTF-16 code units once written as JSON, the longest string of Node.js: bind
@@ -406,8 +405,9 @@ have the same values. The commands use `exportCsv()` and `importCsv()`, so the
   without `.use` follows the `search_path`, and can read another table. The messages name the schema.
 - **The schema file** must be accepted as a whole by the PostgreSQL adapter for the `--casing` in use, as for NQL: a table
   named `user-tags` in it stops both commands for every table.
-- **The path** is the rest of the line, with the spaces inside it. A relative one must stay in the working folder; an
-  absolute one may be anywhere.
+- **The path** is the rest of the line, with the spaces inside it. A relative one may not leave the working folder
+  as it is written (`../f.csv`); an absolute one may be anywhere. Symbolic links are followed, also out of the folder,
+  with the rights of the process.
 
 ### Load a file of another tool
 
@@ -421,10 +421,13 @@ have the same values. The commands use `exportCsv()` and `importCsv()`, so the
 | an empty cell that means an empty text | `.load --null-text \N employees f.csv`, or another accepted text that the data do not have |
 | other names in the header, or a column that the table does not have | correct the file |
 
-With the wrong `--quote`, a text column receives the quotes of the file without an error. Load in a transaction, look at
-the rows, then keep them or not:
+With the wrong `--quote`, the quotes of the file can come into a text column without an error, or the file is refused.
+Load in a transaction, look at the rows, then keep them or not. `.exec on` runs the query, and `.use` makes it read the
+table of the `.load`:
 
 ```text
+.exec on
+.use public
 .begin
 .load --delimiter ; employees f.csv
 employees | limit 5
@@ -441,6 +444,9 @@ In a terminal, and with `--input /dev/stdin`, the standard input carries the com
 
 ### When a command fails
 
+After an error, the session keeps its settings, such as the role of a `SET ROLE`. When the connection is lost, the next
+statement opens another one, with the role of `--db` and without these settings.
+
 A `.load` that PostgreSQL refuses leaves no row of the file in the table. When it succeeds, the message has the number of
 rows that PostgreSQL inserted: a trigger can skip some ([triggers and defaults](./ddl-helpers.md#known-limits)). When
 PostgreSQL refuses a row, the message has the place that PostgreSQL gives, such as `COPY employees, line 151`: with a
@@ -452,7 +458,8 @@ PostgreSQL did not confirm the load: its rows may be in the table. Look at the t
 `.dump` writes to a temporary file, `.dbsp-<id>.tmp`, in the folder of the target, and copies it into the target when the
 export is complete:
 
-- An existing target stays the same file, with its owner and its rights. Until the copy, its content does not change.
+- An existing target stays the same file, and its content does not change until the copy. The copy is an ordinary write:
+  the system can clear the set-user-ID and set-group-ID bits of the file.
 - The disk needs room for both files. When the copy fails, the message has the path of the temporary file, which has the
   whole dump; only you can read it. When a temporary file cannot be removed, the message has its path too.
 - A target that is not a file (a folder, a pipe, a device), a link to nothing, a file that you may not write, and a folder
@@ -462,7 +469,7 @@ export is complete:
 
 `db.success` in an assertion file is the outcome on the database: `true` when PostgreSQL confirmed the transfer, also if the
 file of `.dump` fails after it; `false` when PostgreSQL refused it or the connection failed. It has no value when dbsp or
-the file system stopped the command first.
+a file stopped the command; when PostgreSQL and the file fail at the same moment, the file can be the one that is told.
 
 ### In a transaction
 
@@ -482,7 +489,7 @@ Ctrl-C in the terminal closes the connection of a transfer at once. The open tra
 
 PostgreSQL frees the locks of the session when it notices the end of the connection, which can be after a lock that it
 waits for. A source that stays silent, such as a pipe that its producer keeps open, can hold the process until the
-producer closes it. A process that is killed leaves its temporary file.
+producer closes it; so can a named pipe that no producer has opened yet. A process that is killed leaves its temporary file.
 
 ## Published internal adapter export
 

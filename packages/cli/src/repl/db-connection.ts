@@ -166,8 +166,8 @@ function failedExecution(startTime: number, error: unknown): ExecutionResult {
 }
 
 /**
- * The failure that came first. The adapter adds the one of the recovery that
- * follows, and keeps an error of the source of an import apart.
+ * The failure that ended the transfer. The adapter adds the one of the recovery
+ * that follows, and keeps an error of the source of an import apart.
  */
 function firstFailure(error: unknown): unknown {
 	let first = error;
@@ -201,7 +201,8 @@ export async function createDbConnection(
 		connectionString,
 		max: 1, // Single connection for REPL
 		connectionTimeoutMillis: 10000,
-		idleTimeoutMillis: 30000,
+		// An idle client stays, with the settings of the session such as its role.
+		idleTimeoutMillis: 0,
 	});
 
 	// The pool drops an idle client whose connection is lost. The next query
@@ -218,8 +219,8 @@ export async function createDbConnection(
 	}
 
 	// The client of an open transaction, whether `.begin` or a raw BEGIN opened
-	// it. In the pool, a pause or a failed statement would close its connection,
-	// and the next write would be committed on another one. If the connection is
+	// it. From the pool, the next write could get another connection, once this
+	// one is lost, and be committed there. If the connection is
 	// lost once PostgreSQL has answered in the transaction, the client stays:
 	// every statement is refused until the user ends the transaction.
 	let txClient: pg.PoolClient | null = null;

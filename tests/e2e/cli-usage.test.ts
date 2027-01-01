@@ -439,6 +439,25 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}
 		});
 
+		it('keeps the settings of the session over a pause', async () => {
+			const { engine, submit } = await open();
+			try {
+				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+				try {
+					await submit("!SET application_name = 'kept'");
+					await vi.advanceTimersByTimeAsync(3_600_000);
+				} finally {
+					vi.useRealTimers();
+				}
+				expect(
+					(await submit("!SELECT current_setting('application_name') AS name"))
+						.rows,
+				).toEqual([{ name: 'kept' }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
 		it('says that a COMMIT after an error rolled the transaction back (#2188)', async () => {
 			const { engine, insert, submit, stored } = await open();
 			const reason =
@@ -5205,8 +5224,11 @@ describe('.dump and .load', () => {
 			writeFile(path(name), content);
 		const read = (name: string) => readFile(path(name), 'utf8');
 		/** The records of a file, in order: a dump promises none. */
-		const records = async (name: string) =>
-			(await read(name)).split('\n').slice(0, -1).sort();
+		const records = async (name: string) => {
+			const lines = (await read(name)).split('\n');
+			expect(lines.pop()).toBe('');
+			return lines.sort();
+		};
 
 		/** Run lines in the real command, after a `.use`, and give their results. */
 		function command(
@@ -5373,6 +5395,17 @@ describe('.dump and .load', () => {
 			temporary: async (name = '.') =>
 				(await readdir(path(name))).filter((file) => file.startsWith('.dbsp-')),
 		};
+	}
+
+	/** Replace functions of `node:fs/promises`, until the end of the test. */
+	function replaceFileCalls(changes: Partial<typeof fileSystem>) {
+		const before = { ...fileSystem };
+		undo.push(async () => {
+			Object.assign(fileSystem, before);
+			syncBuiltinESMExports();
+		});
+		Object.assign(fileSystem, changes);
+		syncBuiltinESMExports();
 	}
 
 	/** Make a folder refuse a new file, until the end of the test. */
@@ -5687,7 +5720,50 @@ describe('.dump and .load', () => {
 		expect(await read('appears.csv')).toBe('of somebody else');
 		expect(await records(file)).toEqual(['1', '2', '3', 'id']);
 		expect((await stat(path(file))).mode & 0o777).toBe(0o600);
+
+		// The file that was opened is written, whatever has its name since.
+		const letGo = await holdGate();
+		const again = submit(`.dump held ${path('real.csv')}`);
+		await waiting();
+		await fileSystem.rename(path('real.csv'), path('moved.csv'));
+		await write('real.csv', 'of somebody else');
+		await letGo();
+		expect((await again).success).toBe(true);
+		expect(await read('real.csv')).toBe('of somebody else');
+		expect(await records('moved.csv')).toEqual(['1', '2', '3', 'id']);
+		expect((await stat(path('moved.csv'))).ino).toBe(ino);
 	}, 120_000);
+
+	it('keeps the whole dump when the target cannot be closed', async () => {
+		const { session, write, read, path, temporary } = await project(
+			{ one: { id: 'integer' } },
+			() => 'CREATE VIEW one AS SELECT 1 AS id',
+		);
+		await write('out.csv', 'earlier');
+		const { open } = fileSystem;
+		replaceFileCalls({
+			open: async (...args) => {
+				const handle = await open(...args);
+				if (args[0] !== path('out.csv')) return handle;
+				const close = handle.close.bind(handle);
+				handle.close = async () => {
+					await close();
+					throw Object.assign(new Error('late'), { code: 'EIO', errno: -5 });
+				};
+				return handle;
+			},
+		});
+		const { submit } = await session();
+		const failed = await submit(`.dump one ${path('out.csv')}`);
+		const [file = ''] = await temporary();
+		expect(failed).toMatchObject({
+			status: 'failed',
+			success: false,
+			dbSuccess: true,
+			error: `❌ .dump failed: EIO: i/o error, '${path('out.csv')}'\nThe whole dump is in ${path(file)}`,
+		});
+		expect(await read(file)).toBe('id\n1\n');
+	});
 
 	it('writes the rows that a default filter hides', async () => {
 		const { command, records } = await project(
@@ -5722,7 +5798,18 @@ describe('.dump and .load', () => {
 				'COPY strict, line 151\n' +
 				'Any COPY line number above is counted after the header.',
 		});
+		await write('bare.csv', `${[...ids, 1].join('\n')}\n`);
+		const [bare] = command(['.load --no-header strict bare.csv'], {
+			status: 1,
+		});
+		expect(bare?.error).toBe(
+			'❌ .load failed: duplicate key value violates unique constraint "strict_key"\nCOPY strict, line 151',
+		);
 		expect(await rows('strict')).toEqual([]);
+		// A failure without an outcome on the database also ends with 1.
+		const [missing] = command(['.load strict missing.csv'], { status: 1 });
+		expect(missing).toMatchObject({ status: 'failed', success: false });
+		expect(missing).not.toHaveProperty('dbSuccess');
 	}, 60_000);
 
 	it.each(['.begin', '!BEGIN'])(
@@ -5863,23 +5950,19 @@ describe('.dump and .load', () => {
 			await write('out.csv', 'earlier');
 			// The removal of the temporary file waits for the test.
 			const { rm: remove } = fileSystem;
-			const restore = async () => {
-				fileSystem.rm = remove;
-				syncBuiltinESMExports();
-			};
-			undo.push(restore);
 			let letGo = (): void => {};
 			const allowed = new Promise<void>((resolve) => {
 				letGo = resolve;
 			});
 			undo.push(async () => letGo());
 			let asked = false;
-			fileSystem.rm = async (...args) => {
-				asked = true;
-				await allowed;
-				return remove(...args);
-			};
-			syncBuiltinESMExports();
+			replaceFileCalls({
+				rm: async (...args) => {
+					asked = true;
+					await allowed;
+					return remove(...args);
+				},
+			});
 			const dump = submit(`.dump big ${path('out.csv')}`);
 			const size = async () => (await stat(path('out.csv'))).size;
 			while ((await size()) < 60_000) await delay(1);
