@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Adapter } from '../adapter.js';
 import { wrapTablesProxyWithDDL } from './orm-instance.js';
 
+/** The model of the calling ORM, which every helper hands to the adapter. */
+const MODEL = { tables: {} } as never;
+
 describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 	function makeTxAdapter(inTransaction = true) {
 		const executeDDL = vi.fn().mockResolvedValue(undefined);
@@ -39,6 +42,7 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 			{ users: mockTable },
 			adapter,
 			undefined,
+			MODEL,
 		) as any;
 
 		await expect(tables.users.vacuum()).rejects.toThrow(
@@ -54,6 +58,7 @@ describe('Transaction Safety Checks (DDL-TABLE-001)', () => {
 			{ users: mockTable },
 			adapter,
 			undefined,
+			MODEL,
 		) as any;
 
 		await expect(

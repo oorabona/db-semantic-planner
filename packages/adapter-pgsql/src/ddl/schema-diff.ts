@@ -81,6 +81,7 @@ import {
 } from '../sequence-name.js';
 import { escapeDiagnosticText, validateIdentifier } from '../validate.js';
 import { canGenerateCreateIndex } from './ddl-generator.js';
+import { servesFkLookup } from './fk-index-coverage.js';
 import {
 	foreignKeyDifference,
 	foreignKeyLabel,
@@ -3380,10 +3381,7 @@ function compareIndexes(
 			const index = newCoverage.find(
 				(item) =>
 					indexReplacementKey(schema.name, item) !== drop.replacementKey &&
-					item.columns[0] === drop.lookupColumn &&
-					item.where === undefined &&
-					!item.expressions?.length &&
-					(item.method ?? 'btree') === 'btree',
+					servesFkLookup(schema, item, drop.lookupColumn!),
 			);
 			return index === undefined ? [] : [[drop, index] as const];
 		}),
