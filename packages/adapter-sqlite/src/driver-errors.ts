@@ -1,4 +1,5 @@
 import { InvalidOperationError } from '@dbsp/core';
+import { CsvSourceFailure } from '@dbsp/core/internal';
 import { SqliteMigrateRefusalError } from './schema/migration-types.js';
 
 type MigrationRefusal = Pick<SqliteMigrateRefusalError, 'address' | 'code'>;
@@ -7,6 +8,11 @@ export class SqliteConnectionCleanupError extends AggregateError {
 	constructor(errors: unknown[]) {
 		super(errors, 'SQLite connection settings could not be restored.');
 	}
+}
+
+/** What the source of an import failed with, or the error itself. */
+export function sourceReason(error: unknown): unknown {
+	return error instanceof CsvSourceFailure ? error.reason : error;
 }
 
 /** Say where in the file of an import an error comes from. */

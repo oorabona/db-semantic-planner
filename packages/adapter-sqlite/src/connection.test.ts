@@ -1,15 +1,19 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFileSync } from 'node:child_process';
 import {
 	copyFileSync,
 	existsSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { constants, DatabaseSync, StatementSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
 import { setImmediate, setTimeout } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { Worker } from 'node:worker_threads';
 import {
@@ -6171,6 +6175,13 @@ function heldSource(first: string[], last: string[]) {
 const ids = (database: DatabaseSync, table = 'notes') =>
 	nativeRows(database, `SELECT id FROM ${table} ORDER BY id`).flat();
 
+/** A value whose class cannot be asked for. */
+function unreadable(): unknown {
+	const { proxy, revoke } = Proxy.revocable({}, {});
+	revoke();
+	return proxy;
+}
+
 function transferError(work: Promise<unknown>) {
 	return work.then(
 		(value) => {
@@ -6212,6 +6223,7 @@ describe.each(['direct', 'worker'] as const)(
 				seen: { type: 'timestamp', dbType: 'timestamp' },
 				midnight: { type: 'timestamp', dbType: 'timestamp' },
 				instant: 'timestamp',
+				hour: 'timestamp',
 				raw: { type: 'json', dbType: 'json' },
 				doc: { type: 'json', dbType: 'jsonb' },
 				payload: { type: 'string', dbType: 'bytea' },
@@ -6250,6 +6262,7 @@ describe.each(['direct', 'worker'] as const)(
 						seen: '2026-02-01 10:00:00.123456',
 						midnight: '2026-02-01 00:00:00',
 						instant: '2026-02-01 10:00:00.123456+02',
+						hour: '2026-02-01 10:00:00+02',
 						raw: '{"a": 1,  "a": 12345678901234567890.10}',
 						doc: '{"b":12345678901234567890.10,"b":[2]}',
 						payload: Uint8Array.of(0, 255),
@@ -6277,6 +6290,7 @@ describe.each(['direct', 'worker'] as const)(
 						['text', '2026-02-01T10:00:00.123456'],
 						['text', '2026-02-01T00:00:00.000000'],
 						['text', '2026-02-01T08:00:00.123456Z'],
+						['text', '2026-02-01T08:00:00.000000Z'],
 						['text', '{"a": 1,  "a": 12345678901234567890.10}'],
 						['text', '{"b":12345678901234567890.10,"b":[2]}'],
 						['blob', '00FF'],
@@ -6287,9 +6301,9 @@ describe.each(['direct', 'worker'] as const)(
 				]);
 				const file = await csvText(orm.tables.kinds.exportCsv());
 				expect(file).toBe(
-					'id,whole,price,ratio,yes,no,word,code,ident,mood,day,clock,noon,seen,midnight,instant,raw,doc,payload,names,counts,place\n' +
+					'id,whole,price,ratio,yes,no,word,code,ident,mood,day,clock,noon,seen,midnight,instant,hour,raw,doc,payload,names,counts,place\n' +
 						'1,9007199254740993,1.50,0.30000000000000004,t,f,é,B-7,a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,glad,' +
-						'2026-02-01,10:00:00.123456,12:00:00,2026-02-01 10:00:00.123456,2026-02-01 00:00:00,2026-02-01 08:00:00.123456+00,' +
+						'2026-02-01,10:00:00.123456,12:00:00,2026-02-01 10:00:00.123456,2026-02-01 00:00:00,2026-02-01 08:00:00.123456+00,2026-02-01 08:00:00+00,' +
 						'"{""a"": 1,  ""a"": 12345678901234567890.10}","{""b"":12345678901234567890.10,""b"":[2]}",\\x00ff,' +
 						'"[""a"",null]","[""9007199254740993"",null]","[-0,1.5]"\n',
 				);
@@ -6306,14 +6320,12 @@ describe.each(['direct', 'worker'] as const)(
 				);
 				const orm = createOrm({ schema: floats, adapter });
 				database.prepare('INSERT INTO floats VALUES (?)').run(-0);
-				const read = () =>
-					database.prepare('SELECT value FROM floats').get()?.value;
-				expect(Object.is(read(), -0)).toBe(true);
+				expect(storedValues(database, 'floats')).toStrictEqual([['real', -0]]);
 				const file = await csvText(orm.tables.floats.exportCsv());
 				expect(file).toBe('value\n0\n');
 				database.exec('DELETE FROM floats');
 				await orm.tables.floats.importCsv(csvFile(file));
-				expect(Object.is(read(), 0)).toBe(true);
+				expect(storedValues(database, 'floats')).toStrictEqual([['real', 0]]);
 			});
 		});
 
@@ -6356,6 +6368,32 @@ describe.each(['direct', 'worker'] as const)(
 					nativeRows(database, 'SELECT word FROM words ORDER BY rowid').flat(),
 				).toStrictEqual(texts);
 			});
+
+			const pairs = schema({
+				pairs: { word: nullableText, note: nullableText },
+			});
+			test.each([
+				['the defaults', undefined, 'word,note\na;b,\nit\'s,""\n"c,d",NULL\n'],
+				[
+					'the four options',
+					{ delimiter: ';', quote: "'", nullText: 'NULL', header: false },
+					"'a;b';NULL\n'it''s';\nc,d;'NULL'\n",
+				],
+			])('in two columns, with %s', async (_case, options, expected) => {
+				const { database, adapter } = await opened(`
+					CREATE TABLE pairs (word TEXT, note TEXT);
+					INSERT INTO pairs VALUES ('a;b', NULL), ('it''s', ''), ('c,d', 'NULL');
+				`);
+				const orm = createOrm({ schema: pairs, adapter });
+				const before = storedValues(database, 'pairs');
+				const file = await csvText(orm.tables.pairs.exportCsv(options));
+				expect(file).toBe(expected);
+				database.exec('DELETE FROM pairs');
+				expect(await orm.tables.pairs.importCsv(csvFile(file), options)).toBe(
+					3,
+				);
+				expect(storedValues(database, 'pairs')).toStrictEqual(before);
+			});
 		});
 
 		describe('reads the columns by name', () => {
@@ -6374,13 +6412,16 @@ describe.each(['direct', 'worker'] as const)(
 			});
 
 			test.each([
-				['a table of generateDDL()', 'TEXT'],
-				['a table whose column can convert a value', 'NUMERIC'],
+				['a table of generateDDL()', generateDDL(notes.model).join(';\n')],
+				[
+					'a table whose column can convert a value',
+					'CREATE TABLE notes (id INTEGER PRIMARY KEY, body NUMERIC)',
+				],
 			])(
 				'the count is without the row that a trigger skips, in %s',
-				async (_case, type) => {
+				async (_case, tables) => {
 					const { database, orm } = await opened(`
-					CREATE TABLE notes (id INTEGER PRIMARY KEY, body ${type});
+					${tables};
 					CREATE TRIGGER skip BEFORE INSERT ON notes WHEN new.id = 2
 					BEGIN SELECT RAISE(IGNORE); END;
 				`);
@@ -6469,7 +6510,9 @@ describe.each(['direct', 'worker'] as const)(
 				for await (const _chunk of file) expect(file.rowCount).toBeUndefined();
 				expect(file.rowCount).toBe(1100);
 				const left = orm.tables.notes.exportCsv();
-				for await (const _chunk of left) break;
+				let chunks = 0;
+				for await (const _chunk of left) if (++chunks === 2) break;
+				expect(chunks).toBe(2);
 				expect(left.rowCount).toBeUndefined();
 				expect(() => file[Symbol.asyncIterator]()).toThrow(
 					'An export can be read once.',
@@ -6571,14 +6614,19 @@ describe.each(['direct', 'worker'] as const)(
 					database.exec('INSERT INTO notes VALUES (1, NULL)');
 					const other = notesOrm(createSqliteAdapter(database));
 					const reader = orm.tables.notes.exportCsv()[Symbol.asyncIterator]();
-					await reader.next();
+					const first = reader.next();
+					const early = refusedAtOnce(other);
+					await first;
+					await early;
 					await refusedAtOnce(other);
 					await reader.return?.();
-					const source = heldSource(['id\n'], ['2\n']);
+					const source = heldSource(['id\n', '2\n'], ['3\n']);
 					const imported = orm.tables.notes.importCsv(source);
 					await refusedAtOnce(other);
+					await source.waiting;
+					await refusedAtOnce(other);
 					source.release();
-					expect(await imported).toBe(1);
+					expect(await imported).toBe(2);
 				});
 		});
 
@@ -6596,18 +6644,36 @@ describe.each(['direct', 'worker'] as const)(
 						await tx.insert('notes').values({ id: 2 }).execute();
 					});
 					await inserted.ready;
-					const before = orm.select('notes').orderBy('id').all();
+					const order: string[] = [];
+					const before = orm
+						.select('notes')
+						.orderBy('id')
+						.all()
+						.finally(() => order.push('select'));
+					const begins = async function* (chunks: AsyncIterable<Uint8Array>) {
+						for await (const chunk of chunks) {
+							if (!order.includes(transfer)) order.push(transfer);
+							yield chunk;
+						}
+					};
 					const transferred =
 						transfer === 'import'
-							? orm.tables.notes.importCsv(csvFile('id\n3\n'))
-							: csvText(orm.tables.notes.exportCsv());
-					await expect(orm.select('notes').all()).rejects.toThrow(openTransfer);
-					free.release();
+							? orm.tables.notes.importCsv(
+									begins(Readable.from(csvFile('id\n', '3\n'))),
+								)
+							: csvText(begins(orm.tables.notes.exportCsv()));
+					try {
+						await expect(orm.select('notes').all()).rejects.toThrow(
+							openTransfer,
+						);
+					} finally {
+						free.release();
+					}
 					await owner;
 					expect((await before).map(({ id }) => id)).toEqual([1, 2]);
-					expect(await transferred).toBe(
-						transfer === 'import' ? 1 : 'id,body\n1,\n2,\n',
-					);
+					const result = await transferred;
+					expect(order).toEqual(['select', transfer]);
+					expect(result).toBe(transfer === 'import' ? 1 : 'id,body\n1,\n2,\n');
 					expect(ids(database)).toEqual(
 						transfer === 'import' ? [1n, 2n, 3n] : [1n, 2n],
 					);
@@ -6658,7 +6724,7 @@ describe.each(['direct', 'worker'] as const)(
 					true,
 				);
 				database.exec(
-					'INSERT INTO notes WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT i, NULL FROM n',
+					"INSERT INTO notes WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT i, printf('note %d %.*c', i, 200, 'x') FROM n",
 				);
 				const second = openSqliteDatabase(path);
 				onTestFinished(() => second.close());
@@ -6666,9 +6732,12 @@ describe.each(['direct', 'worker'] as const)(
 				expect(
 					await other.tables.kept.importCsv(orm.tables.notes.exportCsv()),
 				).toBe(2000);
-				expect(
-					nativeRows(database, 'SELECT count(*), sum(id) FROM kept'),
-				).toEqual([[2000n, 2001000n]]);
+				const copied = nativeRows(database, 'SELECT id, body FROM kept');
+				expect(copied).toHaveLength(2000);
+				expect(copied[1999]).toEqual([2000n, `note 2000 ${'x'.repeat(200)}`]);
+				expect(copied).toEqual(
+					nativeRows(database, 'SELECT id, body FROM notes'),
+				);
 			});
 		});
 
@@ -6698,13 +6767,19 @@ describe.each(['direct', 'worker'] as const)(
 				const { database, orm } = await opened(
 					`${createNotes} INSERT INTO notes VALUES (1, NULL), (2, NULL);`,
 				);
-				await orm
+				const outcome = await orm
 					.transaction(async (tx) => {
 						await tx.tables.notes.truncate();
 						const imported = tx.tables.notes.importCsv(csvFile(file));
 						await (caught ? transferError(imported) : imported);
+						return 'committed';
 					})
-					.catch((error) => expect(error.where).toContain('record 2'));
+					.catch((error) => error.where);
+				expect(outcome).toBe(
+					expected[0] === 1n
+						? 'importCsv notes, record 2, column id'
+						: 'committed',
+				);
 				expect(ids(database)).toEqual(expected);
 			});
 		});
@@ -6844,18 +6919,75 @@ describe.each(['direct', 'worker'] as const)(
 			test('when a nested callback returns, and the outer one goes on', async () => {
 				const { database, orm } = await opened(createNotes);
 				const source = silentSource('id\n', '3\n');
+				let imported: Promise<number> | undefined;
 				await orm.transaction(async (tx) => {
 					await tx.insert('notes').values({ id: 1 }).execute();
 					await expect(
 						tx.transaction(async (nested) => {
 							await nested.insert('notes').values({ id: 2 }).execute();
-							void nested.tables.notes.importCsv(source);
+							imported = nested.tables.notes.importCsv(source);
 							await source.silent;
 						}),
 					).rejects.toThrow(unawaited);
 				});
+				await expect(imported).rejects.toThrow(endedScope);
 				expect(source.returned).toBe(1);
 				expect(ids(database)).toEqual([1n]);
+			});
+
+			test('when the callback around a nested transaction returns', async () => {
+				const { database, orm } = await opened(createNotes);
+				const source = silentSource('id\n', '2\n');
+				const later = silentSource();
+				const errors: Promise<Error>[] = [];
+				await expect(
+					orm.transaction(async (tx) => {
+						await tx.insert('notes').values({ id: 1 }).execute();
+						void tx
+							.transaction(async (nested) => {
+								errors.push(
+									transferError(nested.tables.notes.importCsv(source)),
+								);
+								await errors[0];
+								errors.push(
+									transferError(nested.tables.notes.importCsv(later)),
+									transferError(csvText(nested.tables.notes.exportCsv())),
+								);
+								await Promise.all(errors);
+							})
+							.catch(() => undefined);
+						await source.silent;
+					}),
+				).rejects.toThrow(unawaited);
+				expect(
+					(await Promise.all(errors)).map(({ message }) => message),
+				).toEqual([endedScope, endedScope, endedScope]);
+				expect(source.returned).toBe(1);
+				expect(later.calls).toBe(0);
+				expect(await orm.select('notes').all()).toEqual([]);
+				expect(ids(database)).toEqual([]);
+			});
+
+			test('and ends an export of a nested transaction with the callback around it', async () => {
+				const { database, orm } = await opened(createNotes);
+				database.exec('INSERT INTO kept VALUES (1, NULL)');
+				const read = latch();
+				let reader: AsyncIterator<Uint8Array> | undefined;
+				await expect(
+					orm.transaction(async (tx) => {
+						void tx
+							.transaction(async (nested) => {
+								reader = nested.tables.kept.exportCsv()[Symbol.asyncIterator]();
+								await reader.next();
+								read.release();
+								await nested.select('notes').all();
+							})
+							.catch(() => undefined);
+						await read.ready;
+					}),
+				).rejects.toThrow(unawaited);
+				await expect(reader?.next()).rejects.toThrow(endedScope);
+				expect(await orm.select('notes').all()).toEqual([]);
 			});
 
 			test('when its first record is refused, and the connection is free', async () => {
@@ -6929,6 +7061,7 @@ describe.each(['direct', 'worker'] as const)(
 					let chunks = 0;
 					for await (const _chunk of tx.tables.notes.exportCsv())
 						if (++chunks === 2) break;
+					expect(chunks).toBe(2);
 					expect(await tx.select('kept').all()).toEqual([]);
 				});
 				expect(nativeRows(database, 'SELECT min(id) FROM notes')).toEqual([
@@ -7005,25 +7138,30 @@ describe.each(['direct', 'worker'] as const)(
 			test.each<[string, unknown]>([
 				['an error', Object.assign(new Error('source'), { where: 'its own' })],
 				['undefined', undefined],
-			])('a source that throws %s', async (_case, reason) => {
-				const { database, orm } = await opened(first);
-				let rejected: { readonly reason: unknown } | undefined;
-				await orm.tables.notes
-					.importCsv(
-						(async function* () {
-							yield* csvFile('id\n', '2\n');
-							throw reason;
-						})(),
-					)
-					.catch((error) => {
-						rejected = { reason: error };
-					});
-				expect(rejected).toBeDefined();
-				expect(rejected?.reason).toBe(reason);
-				if (reason) expect(reason).toMatchObject({ where: 'its own' });
-				expect(ids(database)).toEqual([1n]);
-				expect(await orm.select('kept').all()).toEqual([]);
-			});
+				['what no one can look at', unreadable()],
+			])(
+				'a source that throws %s after 20,000 records',
+				async (_case, reason) => {
+					const { database, orm } = await opened(first);
+					let rejected: { readonly reason: unknown } | undefined;
+					await orm.tables.notes
+						.importCsv(
+							(async function* () {
+								yield* csvFile('id,body\n', ...rows);
+								throw reason;
+							})(),
+						)
+						.catch((error) => {
+							rejected = { reason: error };
+						});
+					expect(rejected).toBeDefined();
+					expect(Object.is(rejected?.reason, reason)).toBe(true);
+					if (_case === 'an error')
+						expect(reason).toMatchObject({ where: 'its own' });
+					expect(ids(database)).toEqual([1n]);
+					expect(await orm.select('kept').all()).toEqual([]);
+				},
+			);
 
 			test('a source whose iterator cannot be made', async () => {
 				const { orm } = await opened(first);
@@ -7040,9 +7178,12 @@ describe.each(['direct', 'worker'] as const)(
 				expect(await orm.select('kept').all()).toEqual([]);
 			});
 
-			test('a chunk that is a text, after a good row', async () => {
+			test('a chunk that is a text, after 20,000 records', async () => {
 				const { database, orm } = await opened(first);
-				const chunks: unknown[] = [...csvFile('id\n', '2\n'), '3\n'];
+				const chunks: unknown[] = [
+					...csvFile('id,body\n', ...rows),
+					'30000,x\n',
+				];
 				let returned = 0;
 				const source = {
 					[Symbol.iterator]: () => ({
@@ -7085,9 +7226,14 @@ describe.each(['direct', 'worker'] as const)(
 			const cells =
 				'CREATE TABLE cells (whole BIGINT, ratio REAL, ok INTEGER, payload BLOB, word TEXT, day TEXT, mood TEXT)';
 
+			// A check that looks at each digit again would take a minute.
+			const endless = `${'1'.repeat(200_000)}x`;
 			test.each([
 				['whole', ['9223372036854775808', 'abc', '""']],
-				['ratio', ['NaN', 'Infinity', '1e400', '1e-400', '""', '0x10']],
+				[
+					'ratio',
+					['NaN', 'Infinity', '1e400', '1e-400', '""', '0x10', endless],
+				],
 				['ok', ['1', 'true']],
 				['payload', ['\\x0', '\\xzz', '00ff']],
 				['word', ['a\0b']],
@@ -7194,6 +7340,53 @@ describe.each(['direct', 'worker'] as const)(
 				expect(storedValues(database, 'cells')).toStrictEqual([
 					[...expected, 'text', 'fixed'],
 				]);
+			});
+		});
+
+		describe('asks SQLite what a column converts, whatever its declaration', () => {
+			const cells = schema({
+				cells: { word: nullableText, loose: nullableText },
+			});
+			test.each([
+				['"weird, type"', '', false],
+				['"a) INT"', '', false],
+				['"my ""text"""', '', true],
+				['', '', true],
+				['ANY', '', false],
+				['ANY', 'STRICT', true],
+				['BLOB', '', true],
+			])('%s %s', async (type, strict, keeps) => {
+				const { database, adapter } = await opened(
+					`CREATE TABLE cells (loose ${type}, word TEXT) ${strict}`,
+				);
+				const orm = createOrm({ schema: cells, adapter });
+				const imported = orm.tables.cells.importCsv(
+					csvFile('word,loose\n1,007\n'),
+				);
+				if (keeps) expect(await imported).toBe(1);
+				else
+					expect((await transferError(imported)).where).toBe(
+						'importCsv cells, record 1, column loose',
+					);
+				expect(storedValues(database, 'cells')).toEqual(
+					keeps ? [['text', '007', 'text', '1']] : [],
+				);
+			});
+
+			test('and gives the refusal of a STRICT column', async () => {
+				const { database, adapter } = await opened(
+					'CREATE TABLE cells (loose BLOB, word TEXT) STRICT',
+				);
+				const orm = createOrm({ schema: cells, adapter });
+				expect(
+					await transferError(
+						orm.tables.cells.importCsv(csvFile('loose\n\na\n')),
+					),
+				).toMatchObject({
+					errcode: 3091,
+					where: 'importCsv cells, record 2',
+				});
+				expect(storedValues(database, 'cells')).toEqual([]);
 			});
 		});
 
@@ -7313,14 +7506,18 @@ describe.each(['direct', 'worker'] as const)(
 				expect(
 					await transferError(csvText(orm.tables[table].exportCsv())),
 				).toMatchObject({ ...expected, operation: 'exportCsv' });
-				const imported = await transferError(
-					orm.tables[table].importCsv(csvFile(`${column}\n1\n`)),
-				);
-				expect(imported).toBeInstanceOf(InvalidOperationError);
-				expect(imported).toMatchObject({
-					...expected,
-					operation: 'importCsv',
-				});
+				const files = [`${column}\n1\n`];
+				if (table === 'computed') files.push('id,twice\n1,2\n');
+				for (const file of files) {
+					const imported = await transferError(
+						orm.tables[table].importCsv(csvFile(file)),
+					);
+					expect(imported).toBeInstanceOf(InvalidOperationError);
+					expect(imported).toMatchObject({
+						...expected,
+						operation: 'importCsv',
+					});
+				}
 			});
 		});
 
@@ -7399,13 +7596,16 @@ describe.each(['direct', 'worker'] as const)(
 				const row = stream.next();
 				await setTimeout(10);
 				const refused = 'active SQLite stream';
-				await expect(orm.tables.notes.importCsv(source)).rejects.toThrow(
-					refused,
-				);
-				await expect(csvText(orm.tables.notes.exportCsv())).rejects.toThrow(
-					refused,
-				);
-				free.release();
+				try {
+					await expect(orm.tables.notes.importCsv(source)).rejects.toThrow(
+						refused,
+					);
+					await expect(csvText(orm.tables.notes.exportCsv())).rejects.toThrow(
+						refused,
+					);
+				} finally {
+					free.release();
+				}
 				await owner;
 				expect((await row).value).toEqual({ id: 1, body: 'a' });
 				await stream.return?.();
@@ -7454,8 +7654,12 @@ test('cuts an export by size', async () => {
 		chunks.push(value);
 	}
 	expect(given.rows).toBe(40);
-	expect(Buffer.concat(chunks).toString()).toBe(
-		Array.from({ length: 40 }, (_, i) => `${i + 1},${wideBody}\n`).join(''),
+	// An export promises no order.
+	expect(Buffer.concat(chunks).toString().split('\n').sort()).toEqual(
+		[
+			'',
+			...Array.from({ length: 40 }, (_, i) => `${i + 1},${wideBody}`),
+		].sort(),
 	);
 });
 
@@ -7518,36 +7722,41 @@ describe('refuses where a transfer cannot run', () => {
 		expect(source.calls).toBe(0);
 	});
 
-	test('in a callback of migrateSqlite()', async () => {
-		const { createSqliteAdapter: openOwned, migrateSqlite } = await import(
-			'@dbsp/adapter-sqlite'
-		);
-		const adapter = openOwned(':memory:');
-		onTestFinished(() => adapter.close());
-		const source = silentSource();
-		for (const operation of ['exportCsv', 'importCsv'] as const)
-			await expect(
-				migrateSqlite(adapter, {
-					schema: notes,
-					steps: [
-						{
-							id: operation,
-							kind: 'once',
-							digest: 'v1',
-							phase: 'after-generated-ddl',
-							async apply(tx) {
-								await (operation === 'exportCsv'
-									? csvText(tx.tables.notes.exportCsv())
-									: tx.tables.notes.importCsv(source));
+	test.each(['direct', 'worker'] as const)(
+		'in a callback of migrateSqlite() on a %s connection',
+		async (mode) => {
+			const { createSqliteAdapter: openOwned, migrateSqlite } = await (mode ===
+			'direct'
+				? import('./index.js')
+				: import('@dbsp/adapter-sqlite'));
+			const database =
+				mode === 'direct' ? openSqliteDatabase() : openOwned(':memory:');
+			onTestFinished(() => database.close());
+			const source = silentSource();
+			for (const operation of ['exportCsv', 'importCsv'] as const)
+				await expect(
+					migrateSqlite(database, {
+						schema: notes,
+						steps: [
+							{
+								id: operation,
+								kind: 'once',
+								digest: 'v1',
+								phase: 'after-generated-ddl',
+								async apply(tx) {
+									await (operation === 'exportCsv'
+										? csvText(tx.tables.notes.exportCsv())
+										: tx.tables.notes.importCsv(source));
+								},
 							},
-						},
-					],
-				}),
-			).rejects.toThrow(
-				`Invalid ${operation}: a SQLite migration callback cannot run a transfer.`,
-			);
-		expect(source.calls).toBe(0);
-	});
+						],
+					}),
+				).rejects.toThrow(
+					`Invalid ${operation}: a SQLite migration callback cannot run a transfer.`,
+				);
+			expect(source.calls).toBe(0);
+		},
+	);
 
 	test('in a BEGIN of the caller, and under journal_mode off', async () => {
 		const database = new DatabaseSync(':memory:', { defensive: false });
@@ -7592,13 +7801,35 @@ test('refuses a missing column where SQLite takes a text between double quotes',
 	expect(ids(database)).toEqual([1n]);
 });
 
+test('needs no more rights than an insert, and leaves no trace on the connection', async () => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	database.exec(`
+		CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT DEFAULT (last_insert_rowid()));
+		CREATE TABLE kept (id INTEGER PRIMARY KEY, body TEXT);
+	`);
+	const orm = notesOrm(createSqliteAdapter(database));
+	database.exec('INSERT INTO kept VALUES (77, NULL)');
+	const other = new Set<number>([
+		constants.SQLITE_CREATE_TABLE,
+		constants.SQLITE_CREATE_TEMP_TABLE,
+		constants.SQLITE_DROP_TABLE,
+		constants.SQLITE_DROP_TEMP_TABLE,
+	]);
+	database.setAuthorizer((action) =>
+		other.has(action) ? constants.SQLITE_DENY : constants.SQLITE_OK,
+	);
+	expect(await orm.tables.notes.importCsv(csvFile('id\n'))).toBe(0);
+	expect(
+		nativeRows(database, 'SELECT last_insert_rowid(), total_changes()'),
+	).toEqual([[77n, 1n]]);
+	expect(await orm.tables.notes.importCsv(csvFile('id\n5\n'))).toBe(1);
+	expect(nativeRows(database, 'SELECT id, body FROM notes')).toEqual([
+		[5n, '77'],
+	]);
+});
+
 test.each([
-	[
-		'refuses the copy of the columns',
-		(action: number) => action === constants.SQLITE_CREATE_TEMP_TABLE,
-		constants.SQLITE_DENY,
-		'not authorized',
-	],
 	[
 		'hides the list of the tables',
 		(action: number, name: string | null) =>
@@ -7631,28 +7862,43 @@ test.each([
 	},
 );
 
-test('keeps both causes and the connection closed to work when a refused import cannot be undone', async () => {
-	const database = openSqliteDatabase();
-	onTestFinished(() => database.close());
-	database.exec(createNotes);
-	const orm = notesOrm(createSqliteAdapter(database));
-	database.setAuthorizer((action, name) =>
-		action === constants.SQLITE_TRANSACTION && name === 'ROLLBACK'
-			? constants.SQLITE_DENY
-			: constants.SQLITE_OK,
-	);
-	const failure = await transferError(
-		orm.tables.notes.importCsv(csvFile('id\nx\n')),
-	);
-	expect(failure).toBeInstanceOf(AggregateError);
-	expect(failure.errors).toMatchObject([
+test.each([
+	[
+		'a refused import',
+		() => csvFile('id\nx\n'),
 		{ where: 'importCsv notes, record 1, column id' },
-		{ message: 'not authorized' },
-	]);
-	await expect(orm.select('notes').all()).rejects.toBe(failure);
-	database.setAuthorizer(null);
-	database.exec('ROLLBACK');
-});
+	],
+	[
+		'an import whose source fails',
+		async function* () {
+			yield* csvFile('id\n');
+			throw new Error('of the source');
+		},
+		{ message: 'of the source' },
+	],
+])(
+	'keeps both causes and the connection closed to work when %s cannot be undone',
+	async (_case, source, cause) => {
+		const database = openSqliteDatabase();
+		onTestFinished(() => database.close());
+		database.exec(createNotes);
+		const orm = notesOrm(createSqliteAdapter(database));
+		database.setAuthorizer((action, name) =>
+			action === constants.SQLITE_TRANSACTION && name === 'ROLLBACK'
+				? constants.SQLITE_DENY
+				: constants.SQLITE_OK,
+		);
+		const failure = await transferError(orm.tables.notes.importCsv(source()));
+		expect(failure).toBeInstanceOf(AggregateError);
+		expect(failure.errors).toMatchObject([
+			cause,
+			{ message: 'not authorized' },
+		]);
+		await expect(orm.select('notes').all()).rejects.toBe(failure);
+		database.setAuthorizer(null);
+		database.exec('ROLLBACK');
+	},
+);
 
 test('loses the transaction when the savepoint of a refused import cannot be undone', async () => {
 	const database = openSqliteDatabase();
@@ -7686,13 +7932,17 @@ test('loses the transaction when the savepoint of a refused import cannot be und
 describe('reports the unknown outcome', () => {
 	/** Run `send` in place of the message of each command to the worker. */
 	function onCommand(
-		send: (worker: Worker, command: string, post: () => void) => void,
+		send: (
+			worker: Worker,
+			command: { readonly name: string; readonly args: readonly unknown[] },
+			post: () => void,
+		) => void,
 	) {
 		const nativeSend = Worker.prototype.postMessage;
 		const transport = vi
 			.spyOn(Worker.prototype, 'postMessage')
 			.mockImplementation(function (this: Worker, message, ...args) {
-				send(this, message.command, () =>
+				send(this, { name: message.command, args: message.args }, () =>
 					nativeSend.call(this, message, ...args),
 				);
 			});
@@ -7708,7 +7958,7 @@ describe('reports the unknown outcome', () => {
 	/** Stop the worker once it has committed, without its answer. */
 	function loseCommitAnswer() {
 		onCommand((worker, command, post) => {
-			if (command === 'commit') {
+			if (command.name === 'commit') {
 				worker.removeAllListeners('message');
 				worker.once('message', () => void worker.terminate());
 			}
@@ -7752,16 +8002,70 @@ describe('reports the unknown outcome', () => {
 		},
 	);
 
-	test('and a close waits for the answer to the commit', async () => {
-		const { database, orm, owned: adapter } = await owned();
-		const committed = latch();
+	test('and not of the operations behind it', async () => {
+		const { orm } = await owned();
+		loseCommitAnswer();
+		const entered = latch();
 		const free = latch();
+		const owner = transferError(
+			orm.transaction(async (tx) => {
+				entered.release();
+				await free.ready;
+				await tx.insert('notes').values({ id: 1 }).execute();
+			}),
+		);
+		await entered.ready;
+		const source = silentSource();
+		const behind = transferError(orm.tables.notes.importCsv(source));
+		free.release();
+		expect((await owner).outcomeUnknown).toBe(true);
+		const after = transferError(orm.tables.notes.importCsv(source));
+		for (const error of await Promise.all([behind, after])) {
+			expect(error.message).toContain('SQLite worker failed');
+			expect(error).not.toHaveProperty('outcomeUnknown');
+		}
+		expect(source.calls).toBe(0);
+	});
+
+	test('and a lost worker rejects an import that nobody awaits with its transaction', async () => {
+		const { orm } = await owned();
+		let worker: Worker | undefined;
+		onCommand((current, _command, post) => {
+			worker = current;
+			post();
+		});
+		const unhandled: unknown[] = [];
+		const listen = (reason: unknown) => unhandled.push(reason);
+		process.on('unhandledRejection', listen);
+		onTestFinished(() => void process.off('unhandledRejection', listen));
+		const source = silentSource('id\n', '1\n');
+		await expect(
+			orm.transaction(async (tx) => {
+				void tx.tables.notes.importCsv(source);
+				await source.silent;
+				await worker?.terminate();
+			}),
+		).rejects.toThrow('SQLite worker failed');
+		await setTimeout(20);
+		expect(unhandled).toEqual([]);
+	});
+
+	/** Hold the answer of the worker to one command. */
+	function holdAnswer(
+		matches: (command: {
+			readonly name: string;
+			readonly args: readonly unknown[];
+		}) => boolean,
+	) {
+		const answered = latch();
+		const free = latch();
+		onTestFinished(free.release);
 		onCommand((worker, command, post) => {
-			if (command === 'commit') {
+			if (matches(command)) {
 				const listeners = worker.rawListeners('message');
 				worker.removeAllListeners('message');
 				worker.once('message', async (reply) => {
-					committed.release();
+					answered.release();
 					await free.ready;
 					for (const listener of listeners) {
 						worker.on('message', listener as (value: unknown) => void);
@@ -7771,18 +8075,70 @@ describe('reports the unknown outcome', () => {
 			}
 			post();
 		});
+		return { answered: answered.ready, release: free.release };
+	}
+
+	test('and a close waits for the answer to the commit', async () => {
+		const { database, orm, owned: adapter } = await owned();
+		const commit = holdAnswer(({ name }) => name === 'commit');
 		const ends: string[] = [];
 		const imported = orm.tables.notes
 			.importCsv(csvFile('id\n1\n'))
 			.finally(() => ends.push('import'));
-		await committed.ready;
+		await commit.answered;
 		const closed = adapter?.close().finally(() => ends.push('close'));
-		await setTimeout(20);
-		expect(ends).toEqual([]);
-		free.release();
+		try {
+			await setTimeout(20);
+			expect(ends).toEqual([]);
+		} finally {
+			commit.release();
+		}
 		expect(await imported).toBe(1);
 		await closed;
 		expect(ends).toEqual(['import', 'close']);
 		expect(ids(database)).toEqual([1n]);
 	});
+
+	test.each([
+		['finishCsvImport', 'rejects', []],
+		['RELEASE', 'gives its count', [1n]],
+	] as const)(
+		'and an import in a transaction that is closed during %s %s',
+		async (held, _outcome, stored) => {
+			const { database, orm, owned: adapter } = await owned();
+			const answer = holdAnswer(
+				({ name, args }) => name === held || String(args[0]).startsWith(held),
+			);
+			let imported: Promise<unknown> | undefined;
+			const owner = orm.transaction(async (tx) => {
+				imported = tx.tables.notes
+					.importCsv(csvFile('id\n1\n'))
+					.catch((error) => error.message);
+				await imported;
+			});
+			await answer.answered;
+			const closed = adapter?.close();
+			answer.release();
+			expect(await imported).toBe(
+				held === 'RELEASE' ? 1 : 'This SQLite adapter is closing or closed.',
+			);
+			await owner;
+			await closed;
+			expect(ids(database)).toEqual(stored);
+		},
+	);
+});
+
+test('runs the CSV example of the README', () => {
+	const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+	const section = readme.slice(readme.indexOf('## Transfer a table as CSV'));
+	const example = /```js\n([\s\S]*?)```/.exec(section)?.[1] ?? '';
+	const output = execFileSync(
+		process.execPath,
+		['--input-type=module', '--eval', example],
+		{ cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' },
+	);
+	expect(output).toBe(
+		'id,body\n1,"a,b"\n2,\n\n2\n2\nimportCsv notes, record 2, column id\n',
+	);
 });

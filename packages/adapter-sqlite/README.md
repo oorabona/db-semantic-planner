@@ -581,7 +581,9 @@ progress. Use the callback's `tx` and await its operations.
 The adapter reads its own metadata independently of the connection's
 `readBigInts` default. Your statements retain the mode you chose.
 An authorizer installed on that handle must allow the adapter's transaction
-statements and PRAGMAs.
+statements and PRAGMAs. One that ignores them (`SQLITE_IGNORE`) makes SQLite
+report as done what it did not do: a transaction, or an `importCsv()`, can then
+leave a part of its writes.
 Two transactions on the same connection run one at a time, and nested
 transactions use savepoints.
 

@@ -13,6 +13,7 @@ import {
 } from '@dbsp/core/internal';
 import type { ColumnIR, CsvFormat } from '@dbsp/types';
 import { withPlace } from './driver-errors.js';
+import { openNativeDatabase } from './native-open.js';
 import { verifySqliteStorage } from './read.js';
 import { type ColumnRow, pragma, type TableRow } from './schema/introspect.js';
 import { quoteIdentifier, sqliteName } from './schema/sql.js';
@@ -20,12 +21,19 @@ import type { SqliteColumnType } from './values/column-type.js';
 import { encodeSqliteValue, type SqliteValue } from './values/encode.js';
 import { decodeSqliteVector } from './values/vector.js';
 
+const SQLITE_CONSTRAINT_DATATYPE = 3091;
+
 /** Bytes after which a block of rows ends, at the end of a row. */
 export const sqliteBlockBytes = 65_536;
 
 export interface SqliteCsvColumn {
 	readonly column: ColumnIR;
 	readonly type: SqliteColumnType;
+}
+
+/** A declared column, and what the real table says of it. */
+interface SqliteCsvPhysicalColumn extends SqliteCsvColumn {
+	readonly row: ColumnRow;
 }
 
 /** What a transfer needs of the model and of the options. Plain data, for the worker. */
@@ -50,7 +58,11 @@ export function checkSqliteCsvTable(
 	database: DatabaseSync,
 	operation: 'exportCsv' | 'importCsv',
 	{ table, columns }: SqliteCsvTarget,
-): ReadonlyMap<string, ColumnRow> {
+): {
+	readonly strict: boolean;
+	/** By declared name. */
+	readonly columns: ReadonlyMap<string, SqliteCsvPhysicalColumn>;
+} {
 	const refuse = (reason: string): never => {
 		throw new InvalidOperationError(
 			operation,
@@ -75,19 +87,22 @@ export function checkSqliteCsvTable(
 		throw new Error(
 			`SQLite did not expose columns of ${quoteIdentifier(table)}.`,
 		);
-	const physical = new Map<string, ColumnRow>();
-	for (const {
-		column: { name },
-	} of columns) {
-		const row = rows.find((item) => sqliteName(item.name) === sqliteName(name));
+	const physical = new Map(rows.map((row) => [sqliteName(row.name), row]));
+	/** The declared name that took each column. */
+	const taken = new Map<ColumnRow, string>();
+	const found = new Map<string, SqliteCsvPhysicalColumn>();
+	for (const { column, type } of columns) {
+		const { name } = column;
+		const row = physical.get(sqliteName(name));
 		if (!row) return refuse(`has no column "${name}".`);
 		if (row.hidden !== 0) return refuse(`generates its column "${name}".`);
-		for (const [other, { name: taken }] of physical)
-			if (taken === row.name)
-				return refuse(`has one column for "${other}" and "${name}".`);
-		physical.set(name, row);
+		const other = taken.get(row);
+		if (other !== undefined)
+			return refuse(`has one column for "${other}" and "${name}".`);
+		taken.set(row, name);
+		found.set(name, { column, type, row });
 	}
-	return physical;
+	return { strict: live.strict === 1, columns: found };
 }
 
 export function sqliteCsvSelect({ table, columns }: SqliteCsvTarget): string {
@@ -198,7 +213,7 @@ export function sqliteCsvWriter({ table, columns, format }: SqliteCsvTarget) {
 	};
 }
 
-const floatText = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+const floatText = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const bytesText = /^\\x(?:[\da-f]{2})*$/i;
 
 /** The value that the codec of an assignment takes for the text of a cell. */
@@ -255,32 +270,48 @@ function boundStorage({
 
 /**
  * Whether each column can store a bound value in another storage class. SQLite
- * answers, on a copy of the columns. A failure is undone with the transaction.
+ * answers, in a database of its own: on the connection of the import, the
+ * question would change what its triggers and defaults see.
  */
 function convertingColumns(
-	database: DatabaseSync,
-	table: string,
-	columns: readonly SqliteCsvColumn[],
+	columns: readonly SqliteCsvPhysicalColumn[],
+	strict: boolean,
 ): boolean[] {
-	const copy = '"dbsp_csv_columns"';
-	const names = columns.map(({ column }) => quoteIdentifier(column.name));
-	database.exec(
-		`CREATE TEMP TABLE ${copy} AS SELECT ${names.join(', ')} FROM "main".${quoteIdentifier(table)} LIMIT 0`,
-	);
-	const insert = database.prepare(
-		`INSERT INTO "temp".${copy} VALUES (${names.map(() => '?').join(', ')}) RETURNING ${storageClasses(names)}`,
-	);
-	insert.setReturnArrays(true);
-	const stored: unknown = insert.get(
-		...columns.map((column) => boundStorage(column)[1]),
-	);
-	database.exec(`DROP TABLE "temp".${copy}`);
-	if (!Array.isArray(stored))
-		throw new Error(
-			`SQLite did not say how ${quoteIdentifier(table)} stores a value.`,
+	const database = openNativeDatabase(':memory:');
+	try {
+		// Between quotes, a type can hold any character and keeps its affinity.
+		const declarations = columns.map(
+			({ row }, index) =>
+				`c${index}${row.type === '' ? '' : ` ${quoteIdentifier(row.type)}`}`,
 		);
-	return columns.map(
-		(column, index) => stored[index] !== boundStorage(column)[0],
+		database.exec(
+			`CREATE TABLE t (${declarations.join(', ')})${strict ? ' STRICT' : ''}`,
+		);
+		return columns.map((column, index) => {
+			const [given, value] = boundStorage(column);
+			try {
+				const stored = database
+					.prepare(
+						`INSERT INTO t (c${index}) VALUES (?) RETURNING typeof(c${index}) AS class`,
+					)
+					.get(value);
+				return stored?.class !== given;
+			} catch (error) {
+				// A STRICT column refuses this class, and will refuse it in the table.
+				if (strict && hasDatatypeCode(error)) return false;
+				throw error;
+			}
+		});
+	} finally {
+		database.close();
+	}
+}
+
+function hasDatatypeCode(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		'errcode' in error &&
+		error.errcode === SQLITE_CONSTRAINT_DATATYPE
 	);
 }
 
@@ -298,17 +329,15 @@ export function sqliteCsvImport(
 	names: readonly string[] | undefined,
 ) {
 	const { table, format } = target;
-	const physical = checkSqliteCsvTable(database, 'importCsv', target);
-	const columns =
-		names?.flatMap((name) =>
-			target.columns.filter(({ column }) => column.name === name),
-		) ?? target.columns;
-	const converts = convertingColumns(database, table, columns);
+	const real = checkSqliteCsvTable(database, 'importCsv', target);
+	const columns = names?.flatMap((name) => real.columns.get(name) ?? []) ?? [
+		...real.columns.values(),
+	];
+	const converts = convertingColumns(columns, real.strict);
 	// There, SQLite can store a new key or a default in place of a NULL.
-	const replacesNull = columns.map(({ column }) => {
-		const row = physical.get(column.name);
-		return row !== undefined && (row.notnull !== 0 || row.pk !== 0);
-	});
+	const replacesNull = columns.map(
+		({ row }) => row.notnull !== 0 || row.pk !== 0,
+	);
 	const quoted = columns.map(({ column }) => quoteIdentifier(column.name));
 	const sql = `INSERT INTO "main".${quoteIdentifier(table)} (${quoted.join(', ')}) VALUES (${quoted.map(() => '?').join(', ')})`;
 	const insert = database.prepare(sql);
