@@ -9841,7 +9841,7 @@ n | select code, ascendant.code as above`.all(),
 				try {
 					await client.connect();
 					await client.query(`CREATE SCHEMA "${source}"`);
-					await client.query(sql);
+					await client.query(schemaStatements(sql.split('\n')).join('\n'));
 					// PostgreSQL writes a literal as the setting of the reading session wants it.
 					await client.query('SET standard_conforming_strings = on');
 					return await rowSecurityIn(source, client);
