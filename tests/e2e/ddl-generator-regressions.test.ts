@@ -632,10 +632,19 @@ export default withRowSecurity(
 					reasons: ['unsupported-transition'],
 					steps: undefined,
 				};
-				/** `dbsp apply` of this entry, where nothing else differs. */
-				const refuses = async (entry: unknown, kind: string) => {
+				const columns = async () =>
+					(
+						await pool.query(
+							`SELECT column_name FROM information_schema.columns
+							 WHERE table_schema = $1 AND table_name = 'employees' ORDER BY ordinal_position`,
+							[schema],
+						)
+					).rows.map(({ column_name }) => column_name);
+				const withName = `${own}, name: { type: "text", dbType: "text", nullable: true }`;
+				/** `dbsp apply` of this entry, which changes nothing. */
+				const refuses = async (entry: unknown, kind: string, file = own) => {
 					const before = [await fixture.tables(), await fixture.policies()];
-					await fixture.write(source(entry));
+					await fixture.write(source(entry, file));
 					const applied = fixture.apply();
 					expect(applied.status).not.toBe(0);
 					expect(applied.stdout + applied.stderr).toContain(
@@ -644,6 +653,7 @@ export default withRowSecurity(
 					expect([await fixture.tables(), await fixture.policies()]).toEqual(
 						before,
 					);
+					expect(await columns()).toEqual(['badge']);
 				};
 				expect(await outcome(undefined)).toMatchObject(planned);
 				expect(await outcome({ policies: [same] })).toMatchObject(planned);
@@ -658,6 +668,13 @@ export default withRowSecurity(
 
 				await refuses({ policies: [other] }, 'drop_policy');
 				await refuses({ enabled: false, policies: [same] }, 'disable_rls');
+				// A column to add is added only beside the same policy.
+				await refuses({ policies: [other] }, 'drop_policy', withName);
+				await fixture.write(source({ policies: [same] }, withName));
+				const applied = fixture.apply();
+				expect(applied.status, applied.stderr).toBe(0);
+				expect(await columns()).toEqual(['badge', 'name']);
+				await pool.query(`ALTER TABLE ${schema}.employees DROP COLUMN name`);
 
 				await pool.query(`
 					DROP POLICY own ON ${schema}.employees;
