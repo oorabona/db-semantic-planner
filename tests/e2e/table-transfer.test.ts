@@ -11,7 +11,7 @@ import {
 	type PgAdapter,
 	PgTransactionAbortedError,
 } from '@dbsp/adapter-pgsql';
-import { createOrm, eq, schema } from '@dbsp/core';
+import { createHookManager, createOrm, eq, schema } from '@dbsp/core';
 import type { CsvExport, CsvOptions, CsvSource } from '@dbsp/types';
 import pg from 'pg';
 import {
@@ -104,7 +104,8 @@ const TABLES = `
 	ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
 	CREATE POLICY by_settings ON guarded USING (
 		id = 1 OR (current_setting('DateStyle') = 'ISO, DMY'
-			AND current_setting('extra_float_digits') = '3'));
+			AND current_setting('extra_float_digits') = '3'
+			AND current_setting('client_encoding') = 'LATIN1'));
 	CREATE TABLE picky (id integer, body text);
 	CREATE FUNCTION skip_two() RETURNS trigger LANGUAGE plpgsql AS
 		$$ BEGIN IF NEW.id = 2 THEN RETURN NULL; END IF; RETURN NEW; END $$;
@@ -213,7 +214,10 @@ const first = (file: CsvExport) => file[Symbol.asyncIterator]().next();
 
 async function collect(file: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
 	const chunks: Uint8Array[] = [];
-	for await (const chunk of file) chunks.push(Uint8Array.from(chunk));
+	for await (const chunk of file) {
+		expect(chunk).toBeInstanceOf(Uint8Array);
+		chunks.push(Uint8Array.from(chunk));
+	}
 	return Buffer.concat(chunks);
 }
 
@@ -390,8 +394,8 @@ async function onPool<T>(
 	}
 }
 
-const ormOn = (adapter: PgAdapter<unknown>) =>
-	createOrm({ schema: db, adapter });
+const ormOn = (adapter: PgAdapter<unknown>, hooks = createHookManager()) =>
+	createOrm({ schema: db, adapter, hooks });
 type Orm = ReturnType<typeof ormOn>;
 
 /** Run with an ORM on a pool of one connection, which has run `settings`. */
@@ -459,14 +463,19 @@ async function waitForEndOfCopy(app: string): Promise<void> {
 	await delay(100);
 }
 
-/** Run while another session holds the key 1 of `keyed`: an import of it waits. */
-async function whileKeyIsHeld(run: () => Promise<void>): Promise<void> {
+/**
+ * Run while another session holds the key 1 of `keyed`: an insert of it waits,
+ * until `release` is called or the run ends.
+ */
+async function whileKeyIsHeld(
+	run: (release: () => Promise<unknown>) => Promise<void>,
+): Promise<void> {
 	const holder = await admin.connect();
 	try {
 		await holder.query(
 			`BEGIN; INSERT INTO "${COPY}".keyed VALUES (1, 'of the holder')`,
 		);
-		await run();
+		await run(() => holder.query('ROLLBACK'));
 	} finally {
 		await holder.query('ROLLBACK').catch(() => undefined);
 		holder.release();
@@ -1070,17 +1079,24 @@ describe('table transfer', () => {
 			},
 		);
 
-		it('an export that is asked for after a running statement waits for it and succeeds', async () => {
-			await withOrm((orm, { app }) =>
-				orm.transaction(async (tx) => {
-					const slow = started(tx.sql('SELECT pg_sleep(1)::text AS s').all());
-					await waitForSession(app, "wait_event = 'PgSleep'");
-					expectFile(
-						await within('the export', collect(tx.tables.notes.exportCsv())),
-						notesFile,
-					);
-					expect(await slow).toEqual([{ s: '' }]);
-				}),
+		it('an export that is asked for after a running statement sends nothing before its answer, and succeeds', async () => {
+			await whileKeyIsHeld((release) =>
+				withOrm((orm, { app, sent }) =>
+					orm.transaction(async (tx) => {
+						const running = started(
+							tx.sql(`INSERT INTO "${COPY}".keyed VALUES (1, 'a')`).all(),
+						);
+						await waitForSession(app, "wait_event_type = 'Lock'");
+						const before = sent.length;
+						const file = started(collect(tx.tables.notes.exportCsv()));
+						await delay(100);
+						const early = sent.slice(before);
+						await release();
+						expect(early).toEqual([]);
+						expectFile(await within('the export', file), notesFile);
+						await running;
+					}),
+				),
 			);
 		});
 
@@ -1136,18 +1152,26 @@ describe('table transfer', () => {
 			expect(await rows('notes')).toEqual(NOTES);
 		});
 
-		it('a statement after the first read of a small export is refused, though PostgreSQL has sent all of it', async () => {
-			await withOrm((orm, { app }) =>
-				orm.transaction(async (tx) => {
-					const file = tx.tables.notes.exportCsv();
-					const reader = file[Symbol.asyncIterator]();
-					await reader.next();
-					await waitForEndOfCopy(app);
-					await refused('a statement', tx.select('layout').all());
-					while (!(await within('a later read', reader.next())).done);
-					expect(file.rowCount).toBe(6);
-					await tx.select('layout').all();
-				}),
+		it('a statement after the first read of a small export is refused after its beforeQuery hook, though PostgreSQL has sent all of it', async () => {
+			const asked: string[] = [];
+			const hooks = createHookManager().beforeQuery((context) => {
+				asked.push(context.table);
+				return context;
+			});
+			await onPool('', ({ pool, app }) =>
+				ormOn(createPgAdapter(pool, { schemaName: SCHEMA }), hooks).transaction(
+					async (tx) => {
+						const file = tx.tables.notes.exportCsv();
+						const reader = file[Symbol.asyncIterator]();
+						await reader.next();
+						await waitForEndOfCopy(app);
+						await refused('a statement', tx.select('layout').all());
+						expect(asked).toEqual(['layout']);
+						while (!(await within('a later read', reader.next())).done);
+						expect(file.rowCount).toBe(6);
+						await tx.select('layout').all();
+					},
+				),
 			);
 		});
 
@@ -1261,8 +1285,8 @@ describe('table transfer', () => {
 			);
 		}
 
-		it('takes one connection of a pool, at the first read', async () => {
-			await withOrm(async (orm, { pool, sent }) => {
+		it('takes one connection of a pool at the first read, and holds it to the end of the reading', async () => {
+			await withOrm(async (orm, { pool, app, sent }) => {
 				let taken = 0;
 				pool.on('acquire', () => {
 					taken++;
@@ -1271,8 +1295,10 @@ describe('table transfer', () => {
 				await delay(50);
 				expect(taken).toBe(0);
 				await reader.next();
-				expect(taken).toBe(1);
+				await waitForEndOfCopy(app);
+				expect(pool.idleCount).toBe(0);
 				while (!(await reader.next()).done);
+				expect(pool.idleCount).toBe(1);
 				expect(taken).toBe(1);
 				expectOwnTransaction(sent);
 			});
@@ -1492,12 +1518,14 @@ describe('table transfer', () => {
 				);
 				expect(error.code).toBe('22P02');
 				await expectAnswer(orm);
+				// Still not committed: another session does not see the insert.
+				expect(await rows('notes')).toEqual(NOTES);
 				await client.query('COMMIT');
 			});
 			expect(await rows('notes')).toEqual([...NOTES, '(7,kept)']);
 		});
 
-		it('the outer commit keeps the rows of an import in a nested transaction', async () => {
+		it('the outer commit, and nothing before it, keeps the rows of an import in a nested transaction', async () => {
 			await withOrm((orm) =>
 				orm.transaction(async (tx) => {
 					await addNote(tx, 7);
@@ -1506,6 +1534,7 @@ describe('table transfer', () => {
 							inner.tables.notes.importCsv([utf8('id,body\n8,nested\n')]),
 						),
 					).toBe(1);
+					expect(await rows('notes')).toEqual(NOTES);
 				}),
 			);
 			expect(await rows('notes')).toEqual([...NOTES, '(7,kept)', '(8,nested)']);
@@ -1526,7 +1555,12 @@ describe('table transfer', () => {
 			expect(await rows('notes')).toEqual([...NOTES, '(7,kept)']);
 		});
 
-		it('under transactionTimeoutMs, a refused import in a nested transaction loses the outer one', async () => {
+		it('under transactionTimeoutMs, a refused import in a nested transaction loses the outer one', async ({
+			skip,
+		}) => {
+			const { rows: version } = await admin.query('SHOW server_version_num');
+			if (Number(version[0].server_version_num) < 170000)
+				skip('transactionTimeoutMs needs PostgreSQL 17');
 			await withOrm(async (orm) => {
 				const error = await refused(
 					'the outer transaction',
@@ -1641,7 +1675,7 @@ describe('table transfer', () => {
 	});
 
 	describe('reloads a table in one transaction', () => {
-		const reload = (file: string) =>
+		const reload = (file: string, caught = false) =>
 			onPool('', async ({ pool }) => {
 				const orm = createOrm({
 					schema: casedDb,
@@ -1654,7 +1688,8 @@ describe('table transfer', () => {
 					'the transaction',
 					orm.transaction(async (tx) => {
 						await tx.tables.userNotes.truncate();
-						return tx.tables.userNotes.importCsv([utf8(file)]);
+						const imported = tx.tables.userNotes.importCsv([utf8(file)]);
+						return caught ? refused('the import', imported) : imported;
 					}),
 				);
 			});
@@ -1677,6 +1712,11 @@ describe('table transfer', () => {
 		it('a refused header gives the first rows back', async () => {
 			await refused('the reload', reload('id,other\n3,2026-03-03\n'));
 			expect(await rows('user_notes')).toEqual(before);
+		});
+
+		it('a callback that catches a refused header commits the empty table', async () => {
+			await reload('id,other\n3,2026-03-03\n', true);
+			expect(await rows('user_notes')).toEqual([]);
 		});
 
 		it('a table that has the declared name in the database keeps its rows', async () => {
@@ -1937,12 +1977,17 @@ describe('table transfer', () => {
 			await refused('the import', imported!);
 		}
 
-		it('on a given client, the BEGIN and the insert of the caller stay', async () => {
+		it.each([
+			['on a given client', false],
+			['on a pinned given client', true],
+		])('%s, the BEGIN and the insert of the caller stay', async (_, pinned) => {
 			await withClient(true, async (orm, client) => {
 				await client.query(
 					`BEGIN; INSERT INTO "${SCHEMA}".notes VALUES (7, 'kept')`,
 				);
-				await loseTransaction(orm);
+				await (pinned
+					? orm.withPinnedConnection(loseTransaction)
+					: loseTransaction(orm));
 				const answer = await within(
 					'the next query',
 					client.query('SELECT 1 AS one'),
@@ -2049,22 +2094,28 @@ describe('table transfer', () => {
 
 		it('an advisory lock whose callback leaves an export open rejects and is free, and the transaction of the caller answers', async () => {
 			await inOpenTransaction(async (adapter, client, { app }) => {
+				const held = async () =>
+					(
+						await admin.query(
+							"SELECT classid::int, objid::int FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE locktype = 'advisory' AND application_name = $1",
+							[app],
+						)
+					).rows;
+				let locks: unknown;
 				let read: IteratorResult<Uint8Array> | undefined;
 				await refused(
 					'the advisory lock',
 					adapter.withAdvisoryLock(
 						{ classId: 2047, objId: 1 },
 						async (locked) => {
+							locks = await held();
 							read = await leaveOpen(locked);
 						},
 					),
 				);
 				expect(read?.done).toBe(false);
-				const held = await admin.query(
-					"SELECT 1 FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE locktype = 'advisory' AND application_name = $1",
-					[app],
-				);
-				expect(held.rowCount).toBe(0);
+				expect(locks).toEqual([{ classid: 2047, objid: 1 }]);
+				expect(await held()).toEqual([]);
 				const answer = await within(
 					'the next query',
 					client.query('SELECT 1 AS one'),
@@ -2193,30 +2244,35 @@ describe('table transfer', () => {
 			['a database name in place of the declared one', 'id,created_at\n'],
 			['a bare name with a quote inside', 'i"d",createdAt\n'],
 			['a name given twice', 'id,id\n'],
-		])('%s: no row, no COPY, and the source is closed', async (_, header) => {
-			let closed = false;
-			const source = (async function* () {
-				try {
-					yield utf8(header);
-					// A source that is read on never ends.
-					for (;;) {
-						yield utf8('1,\n');
-						await delay(1);
-					}
-				} finally {
-					closed = true;
-				}
-			})();
-			await onCopy(async (importCsv, { pool, sent }) => {
-				await refused('the import', importCsv(source));
-				expect(copies(sent)).toEqual([]);
-				await vi.waitFor(() => expect(closed).toBe(true));
-				expect((await pool.query('SELECT 1 AS one')).rows).toEqual([
-					{ one: 1 },
-				]);
-			});
-			expect(await rows('user_notes', COPY)).toEqual([]);
-		});
+		])(
+			'%s: no row, no COPY, and the source is closed and read no more',
+			async (_, header) => {
+				const calls = { next: 0, return: 0 };
+				const closing = new Error('the source cannot be closed');
+				const source: AsyncIterable<Uint8Array> = {
+					[Symbol.asyncIterator]: () => ({
+						async next() {
+							const value = utf8(calls.next++ === 0 ? header : '1,\n');
+							return { done: false, value };
+						},
+						async return() {
+							calls.return++;
+							throw closing;
+						},
+					}),
+				};
+				await onCopy(async (importCsv, { pool, sent }) => {
+					const error = await refused('the import', importCsv(source));
+					expect(error).not.toBe(closing);
+					expect(copies(sent)).toEqual([]);
+					await vi.waitFor(() => expect(calls).toEqual({ next: 1, return: 1 }));
+					expect((await pool.query('SELECT 1 AS one')).rows).toEqual([
+						{ one: 1 },
+					]);
+				});
+				expect(await rows('user_notes', COPY)).toEqual([]);
+			},
+		);
 
 		it('an empty source: no row and no COPY', async () => {
 			await onCopy(async (importCsv, { sent }) => {
@@ -2276,29 +2332,42 @@ describe('table transfer', () => {
 
 	describe('refuses a pinned connection', () => {
 		const file = () => [utf8('id,body\n7,kept\n')];
+		const connections: [
+			string,
+			(run: (orm: Orm) => Promise<void>) => unknown,
+		][] = [
+			['a pool', (run) => withOrm(run)],
+			['a given client without a transaction', (run) => withClient(true, run)],
+		];
 
-		it('exportCsv() throws at the call and names transaction()', async () => {
-			await withOrm((orm) =>
-				orm.withPinnedConnection(async (pinned) => {
-					expect(() => pinned.tables.notes.exportCsv()).toThrow(
-						/transaction\(\)/,
-					);
-				}),
-			);
-		});
+		it.each(connections)(
+			'on %s, exportCsv() throws at the call and names transaction()',
+			async (_, on) => {
+				await on((orm) =>
+					orm.withPinnedConnection(async (pinned) => {
+						expect(() => pinned.tables.notes.exportCsv()).toThrow(
+							/transaction\(\)/,
+						);
+					}),
+				);
+			},
+		);
 
-		it('importCsv() rejects and names transaction()', async () => {
-			await withOrm((orm) =>
-				orm.withPinnedConnection(async (pinned) => {
-					const { message } = await refused(
-						'the import',
-						pinned.tables.notes.importCsv(file()),
-					);
-					expect(message).toContain('transaction()');
-				}),
-			);
-			expect(await rows('notes')).toEqual(NOTES);
-		});
+		it.each(connections)(
+			'on %s, importCsv() rejects and names transaction()',
+			async (_, on) => {
+				await on((orm) =>
+					orm.withPinnedConnection(async (pinned) => {
+						const { message } = await refused(
+							'the import',
+							pinned.tables.notes.importCsv(file()),
+						);
+						expect(message).toContain('transaction()');
+					}),
+				);
+				expect(await rows('notes')).toEqual(NOTES);
+			},
+		);
 
 		it('a transaction opened from it exports and imports', async () => {
 			await withOrm((orm) =>
@@ -2402,7 +2471,15 @@ describe('table transfer', () => {
 
 	describe('waits for no stream', () => {
 		const transfers: [string, (orm: Orm) => Promise<unknown>][] = [
-			['an export', (orm) => collect(orm.tables.layout.exportCsv())],
+			[
+				'an export',
+				async (orm) =>
+					expectFile(await collect(orm.tables.layout.exportCsv()), [
+						['id', 'label'],
+						['1', 'one'],
+						['2', 'two'],
+					]),
+			],
 			[
 				'an import',
 				(orm) => orm.withSchema(COPY).tables.notes.importCsv([utf8('id\n1\n')]),

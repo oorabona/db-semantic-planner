@@ -21,8 +21,9 @@ import { eq } from './filters.js';
 import { createHookManager } from './hooks.js';
 import { createOrm } from './orm.js';
 import { createOrmInstance, wrapTablesProxyWithDDL } from './orm-instance.js';
-import { schema } from './schema.js';
+import { ref, schema } from './schema.js';
 import type { CsvOptions, TableDDL, TableIndexes } from './table-ddl-types.js';
+import { COLUMN_META, RELATION_META } from './table-ref.js';
 import { createMockAdapter } from './test-utils.js';
 
 /** The model of the calling ORM, which every helper hands to the adapter. */
@@ -1261,7 +1262,7 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 		expect(importCsv).not.toHaveBeenCalled();
 	});
 
-	it('keeps the options of the call when they change later', async () => {
+	it('reads the options once, and keeps them when they change later', async () => {
 		const { adapter, exportCsv, importCsv } = makeTransferAdapter();
 		const { users } = createOrm({ schema: db, adapter }).tables;
 		const options = {
@@ -1271,8 +1272,18 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 			header: false,
 		};
 		const expected = { ...options };
-		const file = users.exportCsv(options);
-		const imported = users.importCsv(SOURCE, options);
+		const reads: (string | symbol)[] = [];
+		const given = new Proxy(options, {
+			get(target, key) {
+				reads.push(key);
+				return Reflect.get(target, key);
+			},
+		});
+		const once = ['delimiter', 'header', 'nullText', 'quote'];
+		const file = users.exportCsv(given);
+		expect(reads.splice(0).sort()).toEqual(once);
+		const imported = users.importCsv(SOURCE, given);
+		expect(reads.splice(0).sort()).toEqual(once);
 		Object.assign(options, {
 			delimiter: 'é',
 			quote: '|',
@@ -1284,7 +1295,28 @@ describe('orm.tables.X.exportCsv() and importCsv()', () => {
 		expect(await textOf(file)).toBe('id\n1\n');
 		expect(exportCsv.mock.calls.map((call) => call[2])).toEqual([expected]);
 		expect(importCsv.mock.calls.map((call) => call[3])).toEqual([expected]);
+		expect(reads).toEqual([]);
 	});
+
+	it.each(['exportCsv', 'importCsv'] as const)(
+		'hides a column and a derived relation named %s on orm.tables only',
+		(name) => {
+			const hidden = schema({
+				owners: { id: 'integer' },
+				reports: { id: 'integer', [name]: 'boolean' },
+				files: { id: 'integer', [`${name}Id`]: ref('owners') },
+			});
+			expect(hidden.model.getRelation(`files.${name}`)?.target).toBe('owners');
+			const { reports, files } = hidden.tables as Record<string, any>;
+			expect(reports[name][COLUMN_META]).toBe(name);
+			expect(files[name][RELATION_META].target).toBe('owners');
+
+			const { adapter } = makeTransferAdapter();
+			const { tables } = createOrm({ schema: hidden, adapter });
+			expect(tables.reports[name]).toBeTypeOf('function');
+			expect(tables.files[name]).toBeTypeOf('function');
+		},
+	);
 
 	it('calls no hook', async () => {
 		const { adapter, exportCsv, importCsv } = makeTransferAdapter();
