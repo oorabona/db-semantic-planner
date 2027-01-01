@@ -161,4 +161,5 @@ RLS is gated by `supportsDDLRowLevelSecurity` capability flag:
 - Introspection reads from `pg_policy` catalog — requires appropriate privileges
 - `dbsp introspect` does not write row-level security or policies in the schema file; add them by hand
 - Phase ordering: RLS enable (phase 17) runs before policy creation (phase 18) — never reversed
+- A policy of a model read with `introspect()` that uses other objects of its schema, or queries its own table, is refused for another schema, as a CHECK constraint is: [the cases and what to do](/guide/schema#names-in-an-introspected-schema)
 - Changed policies are replaced (DROP + CREATE), not altered — no `ALTER POLICY` is emitted
