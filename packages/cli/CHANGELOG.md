@@ -1,5 +1,16 @@
 # Changelog
 
+## [9.2.2](https://github.com/oorabona/db-semantic-planner/compare/cli-v9.2.1...cli-v9.2.2) (2027-01-01)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 14.2.2
+    * @dbsp/core bumped to 12.2.2
+    * @dbsp/types bumped to 11.2.2
+
 ## [9.2.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v9.2.0...cli-v9.2.1) (2027-01-01)
 
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## [12.2.2](https://github.com/oorabona/db-semantic-planner/compare/core-v12.2.1...core-v12.2.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,core,types:** List the policies of a read schema in boundTo ([3dc97d2](https://github.com/oorabona/db-semantic-planner/commit/3dc97d28d9a151c5639a4b89f0e429ffed536710))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 11.2.2
+
 ## [12.2.1](https://github.com/oorabona/db-semantic-planner/compare/core-v12.2.0...core-v12.2.1) (2027-01-01)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [11.2.2](https://github.com/oorabona/db-semantic-planner/compare/types-v11.2.1...types-v11.2.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,core,types:** List the policies of a read schema in boundTo ([3dc97d2](https://github.com/oorabona/db-semantic-planner/commit/3dc97d28d9a151c5639a4b89f0e429ffed536710))
+
 ## [11.2.1](https://github.com/oorabona/db-semantic-planner/compare/types-v11.2.0...types-v11.2.1) (2027-01-01)
 
 

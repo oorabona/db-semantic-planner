@@ -1,5 +1,20 @@
 # Changelog
 
+## [14.2.2](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v14.2.1...adapter-pgsql-v14.2.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,core,types:** List the policies of a read schema in boundTo ([3dc97d2](https://github.com/oorabona/db-semantic-planner/commit/3dc97d28d9a151c5639a4b89f0e429ffed536710))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 12.2.2
+    * @dbsp/types bumped to 11.2.2
+
 ## [14.2.1](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v14.2.0...adapter-pgsql-v14.2.1) (2027-01-01)
 
 
