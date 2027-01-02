@@ -209,8 +209,9 @@ The SQLite adapter also accepts `dbType: { enum: 'mood' }` on a scalar column.
 It stores the label in a TEXT column, records the declaration in a named CHECK
 constraint and uses declaration order in typed ordering and comparisons.
 Use the same enum declaration on both columns of a comparison. SQLite
-migrations can add a label after an existing one and apply the change across
-the managed tables that use the enum in one transaction. Use
+migrations can add a label after an existing one, or remove one that no row
+has, and apply the change across the managed tables that use the enum in one
+transaction. Use
 `dbType: { enum: 'mood', array: true }` and sequence defaults with PostgreSQL.
 
 ## Primary key: its order, its name, or none

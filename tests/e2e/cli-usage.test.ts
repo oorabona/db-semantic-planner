@@ -2723,7 +2723,7 @@ export default schema({ employees: { id: { type: 'integer', primaryKey: true }, 
 			address: { table: 'employees', object: 'office' },
 			error:
 				'To remove SQLite column "office", name it in allowDropColumns. To keep it, declare it in the target schema.',
-			hint: 'For changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.',
+			hint: 'For changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.',
 		};
 		for (const mode of ['--check', '--apply'])
 			expect(sqliteMigrate(directory, file, 'base.ts', 1, mode)).toStrictEqual(
@@ -2813,9 +2813,54 @@ export default schema({ employees: { id: { type: 'integer', primaryKey: true }, 
 		expect([failed.status, failed.stdout, failed.stderr]).toStrictEqual([
 			1,
 			'',
-			'SQLite migration: failed\nmigration-failed: Foreign-key check failed on SQLite table "Badges" (foreign key 0 referencing "Teams"). Write the child effects explicitly before commit.\nFor changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.\n',
+			'SQLite migration: failed\nmigration-failed: Foreign-key check failed on SQLite table "Badges" (foreign key 0 referencing "Teams"). Write the child effects explicitly before commit.\nFor changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.\n',
 		]);
 		expect(await readFile(join(directory, 'team.db'))).toStrictEqual(before);
+	}, 120_000);
+
+	it('names the migration API instead of rounding the decimals of a SQLite file', async () => {
+		const directory = await project();
+		for (const scale of [4, 2])
+			await writeFile(
+				join(directory, `scale${scale}.ts`),
+				`import { schema } from '@dbsp/core'; export default schema({ prices: { id: { type: 'integer', primaryKey: true }, amount: { type: 'decimal', dbType: 'numeric(10,${scale})' } } });`,
+			);
+		sqliteMigrate(directory, 'shop.db', 'scale4.ts', 0, '--apply');
+		sqliteFile(
+			directory,
+			'shop.db',
+			"INSERT INTO prices VALUES (1, '1.2345');",
+		);
+		const before = await readFile(join(directory, 'shop.db'));
+		expect(sqliteMigrate(directory, 'shop.db', 'scale2.ts', 2)).toMatchObject({
+			outcome: 'would-apply',
+			steps: [
+				{
+					kind: 'rebuild_table',
+					losses: [
+						{
+							type: 'values',
+							table: 'prices',
+							name: 'amount',
+							definition: '"amount" decimal_text(10,4) NOT NULL',
+						},
+					],
+				},
+			],
+		});
+		const refused = execute(directory, [
+			'migrate',
+			'scale2.ts',
+			'--db',
+			'sqlite:shop.db',
+			'--apply',
+		]);
+		expect([refused.status, refused.stdout, refused.stderr]).toStrictEqual([
+			1,
+			'',
+			'SQLite migration: failed\ndestructive-plan-not-accepted: This SQLite migration rounds the decimals of "prices"."amount". Run in check mode and pass its current planDigest as acceptedPlanDigest.\nFor changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.\n',
+		]);
+		expect(await readFile(join(directory, 'shop.db'))).toStrictEqual(before);
 	}, 120_000);
 
 	it('refuses invalid SQLite migration options and paths before opening or creating a file', async () => {
