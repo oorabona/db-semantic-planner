@@ -417,11 +417,12 @@ function compileSelectExpression(
 			if (expr.args.length === 0) {
 				if (fn === 'count') {
 					field = '*';
-				} else {
+				} /* v8 ignore start — defensive: the visitor checks the arguments of a program -- @preserve */ else {
 					throw new Error(
 						`Aggregate function ${fn}() requires at least one argument`,
 					);
 				}
+				/* v8 ignore stop -- @preserve */
 			} else {
 				const firstArg = expr.args[0]!;
 				const firstField = expressionToValidatedField(firstArg, ctx);
@@ -1115,12 +1116,14 @@ function compileJsonFunction(
 ): ExpressionIntent | null {
 	if (!JSON_FUNCTION_NAMES.has(fn)) return null;
 
+	/* v8 ignore start — defensive: the visitor checks the arguments of a program -- @preserve */
 	if (args.length < 2) {
 		throw new NqlSemanticException(
 			NqlErrorCodes.SEM_INVALID_SYNTAX,
 			`${fn}() requires at least 2 arguments: field and key`,
 		);
 	}
+	/* v8 ignore stop -- @preserve */
 
 	const field = expressionToField(args[0]!);
 	/* v8 ignore start — defensive: first arg is always a field reference -- @preserve */

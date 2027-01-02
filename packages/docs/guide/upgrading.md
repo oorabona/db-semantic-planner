@@ -1724,6 +1724,21 @@ only one of them can show a difference in `dbsp verify`.
 | On such a table, a relation to another table that is itself named `ascendant` or `descendant`, read in the `select` after a `bind` by a column or by `*` ([#2124](https://github.com/oorabona/db-semantic-planner/pull/2124)) | could read the other table | refused; give the relation another name in the schema, for example `as: 'team'`, and read `team.*` | relations declared with one of these two names |
 | A word without quotes, or in double quotes, as the pattern of `like`, the key of `?` and `json_exists()`, or a key of `json_extract()`, `json_extract_text()`, `json_path()` and `json_path_text()` ([#1844](https://github.com/oorabona/db-semantic-planner/issues/1844)) | read as that text, without an error: `name like nickname` compared with the text `nickname`, not with the column | refused; the message gives the text to write, for example `name like 'nickname'` or `data ? 'email'`. Named parameters and interpolated values still work. A key in braces needs one of them: `json_path(data, "{a,b}")` read the key `{a,b}`, and `json_path(data, '{a,b}')` reads the path `a`, `b`. To compare two columns, write `name = nickname`: the pattern of `like` cannot be a column | `like` and `?` in NQL followed by a word without single quotes, and the keys of these functions |
 
+### The next major release: arguments that an NQL function does not take
+
+NQL left an argument that a function does not take out of the SQL, without a word. It now refuses the program
+([#2206](https://github.com/oorabona/db-semantic-planner/issues/2206),
+[#1826](https://github.com/oorabona/db-semantic-planner/issues/1826)).
+[What each function takes](../nql/index.md#what-each-function-takes) has the list.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `count(distinct a, b)` | counted the distinct values of `a` | refused; to count the distinct rows, write `<table> \| select distinct a, b \| bind pairs`, then `pairs \| select count(*) as n`; for the same number as before, write `count(distinct a)` | `count(distinct` with a comma |
+| `distinct` in an aggregate with `over (...)`, such as `sum(distinct a) over (...)` | computed without `distinct` | refused; for the same values, remove `distinct` | `distinct` before `over` |
+| One argument too many, such as `sum(a, 99)`, `rank(a) over (...)`, `lag(a, 1, 0, 9) over (...)` or `json_exists(data, 'a', 'z')` | dropped | refused; remove it for the same result | calls with more arguments than the list says |
+| `distinct` in a function that is not an aggregate, such as `upper(distinct a)`, and `now(*)` | dropped | refused; remove it for the same result | `distinct` and `*` in a call |
+| The code of an error that NQL raises on a program it could parse, such as `limit 1.9` | `ERR-PARSE-001` | the code of the error, such as `ERR-SEM-007` | code that compares `errors[].code` of `parse()` or `compile()` |
+
 ### The next major release: columns the role cannot read
 
 `migratePg()` compared a table with the columns and the key members `information_schema` shows the role that runs it. It

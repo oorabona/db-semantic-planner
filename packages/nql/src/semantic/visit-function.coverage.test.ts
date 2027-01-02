@@ -403,3 +403,190 @@ describe('visit-function: function in WHERE', () => {
 		expect(where.condition.left.name).toBe('lower');
 	});
 });
+
+// ============================================================
+// ARGUMENTS THAT A FUNCTION DOES NOT TAKE
+// ============================================================
+
+const TWO_LINES =
+	" To count the distinct rows of several columns, write two lines: '<table> | select distinct <column>, <column> | bind pairs', then 'pairs | select count(*) as n'.";
+
+describe('visit-function: what each function takes', () => {
+	const OVER = 'over (order by id)';
+
+	it.each([
+		// aggregates
+		['count(id, name)', 'count() takes at most 1 argument, and 2 are given.'],
+		[
+			'count(distinct id, name)',
+			`count() takes at most 1 argument, and 2 are given.${TWO_LINES}`,
+		],
+		['COUNT(id, name)', 'count() takes at most 1 argument, and 2 are given.'],
+		['sum()', 'sum() takes 1 argument, and none is given.'],
+		['sum(level, 99)', 'sum() takes 1 argument, and 2 are given.'],
+		['sum(distinct level, id)', 'sum() takes 1 argument, and 2 are given.'],
+		['sum(level + 1, 99)', 'sum() takes 1 argument, and 2 are given.'],
+		['avg(level, 99)', 'avg() takes 1 argument, and 2 are given.'],
+		['min(level, id)', 'min() takes 1 argument, and 2 are given.'],
+		['max(level, 99, 5)', 'max() takes 1 argument, and 3 are given.'],
+		['sum(*)', 'sum() takes 1 argument, and * is given. Only count() takes *.'],
+		// aggregates over a window
+		[
+			`count(distinct id) ${OVER}`,
+			'count() takes at most 1 argument without distinct before over (...), and distinct is given.',
+		],
+		[
+			`sum(distinct level) ${OVER}`,
+			'sum() takes 1 argument without distinct before over (...), and distinct is given.',
+		],
+		[`sum(level, 99) ${OVER}`, 'sum() takes 1 argument, and 2 are given.'],
+		// window functions
+		[
+			`row_number(id) ${OVER}`,
+			'row_number() takes no argument, and 1 is given.',
+		],
+		[`rank(99) ${OVER}`, 'rank() takes no argument, and 1 is given.'],
+		[`rank(level) ${OVER}`, 'rank() takes no argument, and 1 is given.'],
+		[
+			`rank(*) ${OVER}`,
+			'rank() takes no argument, and * is given. Only count() takes *.',
+		],
+		[
+			`dense_rank(distinct level) ${OVER}`,
+			'dense_rank() takes no argument without distinct, and distinct is given.',
+		],
+		[`lag() ${OVER}`, 'lag() takes 1 to 3 arguments, and none is given.'],
+		[
+			`lag(level, 1, 0, 9) ${OVER}`,
+			'lag() takes 1 to 3 arguments, and 4 are given.',
+		],
+		[
+			`lead(level, 1, 0, 9) ${OVER}`,
+			'lead() takes 1 to 3 arguments, and 4 are given.',
+		],
+		[
+			`lead(distinct level) ${OVER}`,
+			'lead() takes 1 to 3 arguments without distinct, and distinct is given.',
+		],
+		// scalar functions
+		["upper(name, 'x')", 'upper() takes 1 argument, and 2 are given.'],
+		[
+			'lower(distinct name)',
+			'lower() takes 1 argument without distinct, and distinct is given.',
+		],
+		['round(level, 1, 2)', 'round() takes 1 or 2 arguments, and 3 are given.'],
+		['coalesce()', 'coalesce() takes 1 or more arguments, and none is given.'],
+		['now(1)', 'now() takes no argument, and 1 is given.'],
+		[
+			'now(*)',
+			'now() takes no argument, and * is given. Only count() takes *.',
+		],
+		[
+			'json_extract(data)',
+			'json_extract() takes 2 or more arguments, and 1 is given.',
+		],
+		[
+			"json_extract_text(distinct data, 'a')",
+			'json_extract_text() takes 2 or more arguments without distinct, and distinct is given.',
+		],
+		[
+			'json_path(data)',
+			'json_path() takes 2 or more arguments, and 1 is given.',
+		],
+		[
+			'json_path_text(data)',
+			'json_path_text() takes 2 or more arguments, and 1 is given.',
+		],
+	])('refuses %s', (call, message) => {
+		const result = compile(`employees | select ${call} as n`, null);
+		expect(result.success).toBe(false);
+		expect(result.errors).toMatchObject([{ code: 'ERR-SEM-007', message }]);
+	});
+
+	const TWO = 'takes 2 arguments, and 3 are given.';
+	const DISTINCT = 'takes 1 argument without distinct, and distinct is given.';
+	it.each([
+		[
+			"employees | where json_contains(data, '{}', 5)",
+			`json_contains() ${TWO}`,
+		],
+		[
+			"employees | where json_contained_by(data, '{}', 5)",
+			`json_contained_by() ${TWO}`,
+		],
+		[
+			"employees | where not json_exists(data, 'a', 'z')",
+			`json_exists() ${TWO}`,
+		],
+		[
+			"employees | where json_exists(distinct data, 'a')",
+			'json_exists() takes 2 arguments without distinct, and distinct is given.',
+		],
+		[
+			"employees | where json_extract_text(distinct data, 'a') = 'x'",
+			'json_extract_text() takes 2 or more arguments without distinct, and distinct is given.',
+		],
+		[
+			'employees | where level < (employees | select max(level, id))',
+			'max() takes 1 argument, and 2 are given.',
+		],
+		[
+			'employees | group by name | where count(id, level) > 1 | select name',
+			'count() takes at most 1 argument, and 2 are given.',
+		],
+		['employees | order by upper(distinct name)', `upper() ${DISTINCT}`],
+		[
+			'employees | select coalesce(sum(level, 99), 0) as n',
+			'sum() takes 1 argument, and 2 are given.',
+		],
+		[
+			'employees | select case when id = 1 then upper(distinct name) end as n',
+			`upper() ${DISTINCT}`,
+		],
+		[
+			'employees | select count(id, level) as n | bind a\na | select n',
+			'count() takes at most 1 argument, and 2 are given.',
+		],
+		[
+			"insert into employees set id = 1, name = upper(distinct 'a')",
+			`upper() ${DISTINCT}`,
+		],
+		[
+			'update employees set name = upper(distinct name) where id = 1',
+			`upper() ${DISTINCT}`,
+		],
+		[
+			"delete from employees where json_exists(data, 'a', 'z')",
+			`json_exists() ${TWO}`,
+		],
+	])('refuses the argument where the function is: %s', (program, message) => {
+		const result = compile(program, null);
+		expect(result.success).toBe(false);
+		expect(result.errors[0]?.message).toBe(message);
+	});
+
+	it.each([
+		'count()',
+		'count(*)',
+		'count(distinct level)',
+		'sum(distinct level)',
+		'sum(level + 1)',
+		`count() ${OVER}`,
+		`count(*) ${OVER}`,
+		`lag(level, 1, 0) ${OVER}`,
+		'round(level, 1)',
+		"coalesce(name, 'x', 'y')",
+		"json_path(data, 'a', 'b', 'c')",
+	])('accepts %s', (call) => {
+		expect(compile(`employees | select ${call} as n`, null).errors).toEqual([]);
+	});
+
+	it('accepts the two lines that count the distinct rows of several columns', () => {
+		expect(
+			compile(
+				'employees | select distinct level, name | bind pairs\npairs | select count(*) as n',
+				null,
+			).errors,
+		).toEqual([]);
+	});
+});

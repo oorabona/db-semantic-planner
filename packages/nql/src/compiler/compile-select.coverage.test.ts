@@ -1209,13 +1209,13 @@ describe('compile-select: error paths', () => {
 	it('throws for non-count aggregate with 0 args (line 126)', () => {
 		// sum() with no args should throw
 		expect(() => compileNql('users | select sum()')).toThrow(
-			/requires at least one argument/,
+			/sum\(\) takes 1 argument, and none is given\./,
 		);
 	});
 
 	it('throws for json_extract with < 2 args (line 525)', () => {
 		expect(() => compileNql('users | select json_extract(data)')).toThrow(
-			/requires at least 2 arguments/,
+			/json_extract\(\) takes 2 or more arguments, and 1 is given\./,
 		);
 	});
 

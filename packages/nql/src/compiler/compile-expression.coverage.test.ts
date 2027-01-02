@@ -800,7 +800,7 @@ describe('compile-expression: negated IN subquery', () => {
 describe('compile-expression: json_exists error path', () => {
 	it('json_exists with < 2 args throws', () => {
 		expect(() => compileNql('users | where json_exists(data)')).toThrow(
-			/requires 2 arguments/,
+			/json_exists\(\) takes 2 arguments, and 1 is given\./,
 		);
 	});
 });
