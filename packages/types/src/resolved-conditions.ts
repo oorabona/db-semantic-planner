@@ -1,4 +1,9 @@
 import type { ResolvedRelationPath } from './declared-relation-path.js';
+import type {
+	RangeOperation,
+	TextScoreOperation,
+	TextSearchOperation,
+} from './intent/operation.js';
 import type { ComparisonOperator, NullOperator } from './intent/operators.js';
 import type { RangeOperator } from './intent/where-intent.js';
 import type { ResolvedRange } from './resolved-includes.js';
@@ -67,6 +72,9 @@ export type ResolvedExpression =
 			readonly filter?: ResolvedCondition;
 			readonly orderBy?: readonly ResolvedOrder[];
 	  }
+	| TextSearchOperation<ResolvedExpression, ResolvedExpression>
+	| TextScoreOperation<ResolvedExpression>
+	| RangeOperation<ResolvedExpression>
 	| {
 			readonly kind: 'operator';
 			readonly operator: string;

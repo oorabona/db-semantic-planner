@@ -44,8 +44,8 @@ import {
 import { getColumnName, isRelationPathColumn } from './column-utils.js';
 import { InvalidOperationError } from './errors.js';
 import {
+	assertFunctionName,
 	ExpressionRef,
-	fn,
 	op,
 	type PredicateExpressionRef,
 	param,
@@ -98,19 +98,21 @@ function referenceColumn(column: unknown, helper: RangeHelper): ExpressionRef {
 }
 
 /**
- * Build the range constructor call: `rangeType(lower, upper)`, each bound a
- * value leaf.
+ * Build the range `rangeType(lower, upper)`, each bound a value leaf.
  */
 function makeRangeFn(
 	range: readonly [unknown, unknown],
 	rangeType: RangeType,
 	helper: RangeHelper,
 ): ExpressionRef {
-	return fn(
+	assertFunctionName(rangeType);
+	return new ExpressionRef({
+		kind: 'operation',
+		name: 'range',
 		rangeType,
-		boundArgument(range[0], helper),
-		boundArgument(range[1], helper),
-	);
+		lower: boundArgument(range[0], helper).intent,
+		upper: boundArgument(range[1], helper).intent,
+	});
 }
 
 /**
