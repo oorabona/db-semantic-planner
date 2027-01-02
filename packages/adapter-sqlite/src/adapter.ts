@@ -124,15 +124,10 @@ export interface OwnedSqliteAdapterOptions
 }
 
 const capabilities: AdapterCapabilities = {
-	supportsReturning: true,
-	supportsSchemas: false,
 	supportsStreaming: true,
 	supportsTransactions: true,
 	supportsTransactionOptions: true,
-	supportsRecursiveCTE: false,
-	supportsWindowFunctions: true,
 	supportsSetOperationTail: true,
-	supportsArrayType: false,
 };
 
 const available = { status: 'available' } as const;

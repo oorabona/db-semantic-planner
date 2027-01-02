@@ -54,22 +54,12 @@ function makeModel(
 function noDDLCaps(): DialectCapabilities {
 	return {
 		name: 'test-adapter',
-		supportsReturning: false,
 		supportsRecursiveCTE: false,
-		supportsWindowFunctions: false,
 		supportsArrayType: false,
 		supportsRangeTypes: false,
-		supportsJsonType: false,
 		supportsJsonOperators: false,
-		supportsSchemas: false,
 		supportsLateralJoin: false,
 		supportsJsonAgg: false,
-		recursivePathStyle: 'string',
-		stringConcatStyle: 'function',
-		identifierQuote: '"',
-		parameterStyle: 'question',
-		limitStyle: 'limit-offset',
-		booleanStyle: 'native',
 	};
 }
 
@@ -770,7 +760,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 		it('should invoke a custom checker and emit a warning when detected', () => {
 			// Arrange: a custom checker that detects any table named "restricted"
 			const customChecker: FeatureChecker = {
-				capability: 'supportsSchemas', // unsupported in noDDLCaps()
+				capability: 'supportsArrayType', // unsupported in noDDLCaps()
 				feature: 'extension', // reuse an existing DDLFeature for the test
 				detectUsage(model): readonly FeatureUsage[] {
 					if (!model.tables) return [];
@@ -803,7 +793,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 		it('should produce zero warnings if custom checker finds no usages', () => {
 			// Arrange: same custom checker, but table name does not match
 			const customChecker: FeatureChecker = {
-				capability: 'supportsSchemas',
+				capability: 'supportsArrayType',
 				feature: 'extension',
 				detectUsage(model): readonly FeatureUsage[] {
 					if (!model.tables) return [];
@@ -827,10 +817,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 		});
 
 		it('should skip custom checker when capability is supported', () => {
-			// Arrange: caps says supportsSchemas = true => checker is skipped entirely
+			// Arrange: caps says supportsArrayType = true => checker is skipped entirely
 			const called: boolean[] = [];
 			const customChecker: FeatureChecker = {
-				capability: 'supportsSchemas',
+				capability: 'supportsArrayType',
 				feature: 'extension',
 				detectUsage(_model): readonly FeatureUsage[] {
 					called.push(true);
@@ -840,7 +830,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]));
 			const caps: DialectCapabilities = {
 				...noDDLCaps(),
-				supportsSchemas: true,
+				supportsArrayType: true,
 			};
 
 			// Act

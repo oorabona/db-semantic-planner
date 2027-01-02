@@ -146,7 +146,6 @@ function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 describe('adapter compilation', () => {
 	it('delegates window syntax to the captured compiler', () => {
 		const { adapter, cacheCompile } = createSpyAdapter([], true);
-		adapter.capabilities.supportsWindowFunctions = false;
 		const orm = createOrm({ adapter, schema: testSchema });
 		orm
 			.select('users')
@@ -175,7 +174,6 @@ describe('adapter compilation', () => {
 
 	it('delegates returned columns to the mutation compiler', () => {
 		const adapter = createSpyAdapter();
-		adapter.capabilities.supportsReturning = false;
 		adapter.compileInsert = vi.fn(() => ({
 			sql: 'INSERT INTO users (id) VALUES ($1) RETURNING id',
 			parameters: [1],

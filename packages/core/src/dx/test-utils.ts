@@ -63,13 +63,8 @@ export function createMockAdapter(options?: MockAdapterOptions): Adapter {
 
 	return {
 		capabilities: {
-			supportsReturning: dialectCaps.supportsReturning,
-			supportsSchemas: dialectCaps.supportsSchemas,
 			supportsStreaming: false,
 			supportsTransactions: false,
-			supportsRecursiveCTE: dialectCaps.supportsRecursiveCTE,
-			supportsWindowFunctions: dialectCaps.supportsWindowFunctions,
-			supportsArrayType: dialectCaps.supportsArrayType,
 		} satisfies AdapterCapabilities,
 		dialectCapabilities: dialectCaps,
 		dbCasing,

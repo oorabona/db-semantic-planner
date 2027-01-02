@@ -34,7 +34,15 @@ const manifest = JSON.parse(
 );
 const names = (rows: Row[]) => rows.map((row) => row.name);
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
-const excluded = new Set([...names(moved), ...names(removed)]);
+// Types of a translation that no adapter implemented, and of version ranges that
+// nothing read (#2236).
+const unread = [
+	'DDLFeatureElementMap',
+	'DDLFeatureVersionRange',
+	'FeatureTranslator',
+	'TranslationContext',
+];
+const excluded = new Set([...names(moved), ...names(removed), ...unread]);
 // Replaced by `findDeclaredRelation` (#1688).
 const replaced = ['resolveIncludeRelationName'];
 const brandExports = [
@@ -230,7 +238,8 @@ const internalNames = [
 	...names(before.internal.declarations).filter(
 		(name) =>
 			!names(before.root.declarations).includes(name) &&
-			!replaced.includes(name),
+			!replaced.includes(name) &&
+			!unread.includes(name),
 	),
 	...names(moved),
 ];

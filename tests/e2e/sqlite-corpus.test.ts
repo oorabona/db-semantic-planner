@@ -7768,7 +7768,6 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 		}),
 	});
 	const sqliteAdapter = createSqliteAdapter(database);
-	expect(sqliteAdapter.capabilities.supportsWindowFunctions).toBe(true);
 	const sqlite = createOrm({
 		schema: definition,
 		adapter: sqliteAdapter,

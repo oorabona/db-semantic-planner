@@ -1809,6 +1809,29 @@ the name of a table, write its new name with a cast, `orm.select('chain' as neve
 A relation that starts from a named query still works: `employees | where active = true | bind active_staff`, then
 `active_staff | select id, department.name`.
 
+### An adapter declares less
+
+You are concerned only if you wrote an adapter for a database, or if you build the capabilities of a dialect yourself. The
+type `Adapter` asked for the fields below, and dbsp read none of them: your adapter already decides when it compiles a
+statement. `createOrm()` also accepts an adapter without `dialectCapabilities`; such an adapter has only the first row to
+read. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)).
+
+| Delete | In | What decides |
+|---|---|---|
+| `supportsReturning`, `supportsSchemas`, `supportsWindowFunctions`, `supportsArrayType`, `supportsRecursiveCTE` | `capabilities` of the adapter (`AdapterCapabilities`) | the compile methods of the adapter, and its `withSchema()` |
+| `supportsReturning`, `supportsSchemas`, `supportsWindowFunctions`, `supportsJsonType`, `supportsTransactionTimeout` | `dialectCapabilities` of the adapter (`DialectCapabilities`) | the same |
+| `recursivePathStyle`, `stringConcatStyle`, `identifierQuote`, `parameterStyle`, `limitStyle`, `booleanStyle` | `dialectCapabilities` of the adapter | the SQL that the adapter writes |
+| imports of `FeatureTranslator`, `TranslationContext`, `DDLFeatureElementMap`, `DDLFeatureVersionRange` | `@dbsp/types` | nothing used them |
+| imports of `MYSQL_CAPABILITIES`, `DUCKDB_CAPABILITIES`, `MSSQL_CAPABILITIES` | `@dbsp/core/internal` | write the object in your adapter |
+
+`supportsArrayType` and `supportsRecursiveCTE` stay in `dialectCapabilities`. TypeScript reports each leftover field of an
+object literal as an unknown property, so delete until it compiles. An adapter in JavaScript keeps working: dbsp ignores
+the fields. If your adapter cannot do one of these operations, refuse it when it compiles the statement; a `false` in a
+declaration does not refuse it.
+
+`derivePgCapabilitiesForVersion()` of `@dbsp/adapter-pgsql` no longer returns `supportsTransactionTimeout`.
+`transactionTimeoutMs` still checks the version of the server.
+
 ### `exportCsv` and `importCsv` are reserved relation names
 
 `orm.tables.<name>` now has the helpers `exportCsv()` and `importCsv()` (see [table transfer](./ddl-helpers.md#table-transfer-csv)), like `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. So `schema()` refuses `exportCsv` and `importCsv` as the declared name of a relation.
