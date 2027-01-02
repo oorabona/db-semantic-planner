@@ -27,12 +27,22 @@ export interface PgObservedKeyOptions {
 	readonly options: string;
 	/** The columns of `INCLUDE`, which `options` only names. */
 	readonly include: readonly string[];
+	/** The column has another UNIQUE constraint, without `INCLUDE`. */
+	readonly hasPlainTwin?: true;
+}
+
+/** The columns that a CHECK constraint names. PostgreSQL removes it with any of them. */
+export interface PgObservedCheckColumns {
+	readonly table: string;
+	readonly name: string;
+	readonly columns: readonly string[];
 }
 
 /** Catalogue constraints that a snapshot carries beside its tables. */
 export interface PgObservedConstraints {
 	readonly unique: readonly PgObservedUniqueConstraint[];
 	readonly keyOptions?: readonly PgObservedKeyOptions[];
+	readonly checks?: readonly PgObservedCheckColumns[];
 }
 
 /** The constraints that a table declares, in the form the catalogue's are read in. */
@@ -143,6 +153,13 @@ export function observedPgKeyOptions(
 	});
 }
 
+/** The columns of the observed CHECK constraints. */
+export function observedPgCheckColumns(
+	model: ModelIR,
+): readonly PgObservedCheckColumns[] {
+	return recordedConstraints(model)?.checks ?? [];
+}
+
 /** The observed UNIQUE constraints whose table and columns are still in the model. */
 export function observedPgConstraints(
 	model: ModelIR,
@@ -172,8 +189,19 @@ export function physicalizeObservedPgConstraints(
 ): PgObservedConstraints | undefined {
 	const observed = observedPgConstraints(model);
 	const keyOptions = observedPgKeyOptions(model);
-	if (observed === undefined && keyOptions.length === 0) return undefined;
+	const checks = observedPgCheckColumns(model);
+	if (observed === undefined && keyOptions.length === 0 && checks.length === 0)
+		return undefined;
 	return Object.freeze({
+		checks: Object.freeze(
+			checks.map((check) =>
+				Object.freeze({
+					...check,
+					table: map(check.table),
+					columns: Object.freeze(check.columns.map(map)),
+				}),
+			),
+		),
 		keyOptions: Object.freeze(
 			keyOptions.map((key) =>
 				Object.freeze({

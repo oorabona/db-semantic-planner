@@ -6775,6 +6775,270 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
+		/** UP then DOWN of a comparison, with the keys, indexes and CHECKs of the schema at each step. */
+		async function upAndDown(
+			source: string,
+			desired: (live: ModelIR) => ModelIR,
+		) {
+			const pool = await getTestPool();
+			const adapter = createPgAdapter(pool, { schemaName: source });
+			const objects = async () =>
+				(
+					await pool.query<{ object: string }>(
+						`SELECT conname || ' ' || pg_get_constraintdef(oid) AS object FROM pg_constraint
+						  WHERE connamespace = $1::regnamespace AND contype IN ('p', 'u', 'f', 'c')
+						 UNION ALL
+						 SELECT indexrelid::regclass::text FROM pg_index i
+						  WHERE indrelid IN (SELECT oid FROM pg_class WHERE relnamespace = $1::regnamespace)
+						    AND NOT EXISTS (SELECT FROM pg_constraint k WHERE k.conindid = i.indexrelid)`,
+						[`"${source}"`],
+					)
+				).rows
+					.map(({ object }) => object.replaceAll(`${source}.`, ''))
+					.sort();
+			const physicalModel = createPgPhysicalModel({
+				mode: 'logical',
+				model: desired(await adapter.introspect({ schema: source })),
+				schema: source,
+			});
+			const compare = () =>
+				comparePgDatabaseSchema(adapter, physicalModel, {
+					ignoreUnmanagedExtensions: true,
+				});
+			const text = (statements: readonly string[]) =>
+				statements.map((sql) => sql.replaceAll(`"${source}".`, ''));
+			const before = await objects();
+			const diff = await compare();
+			const options = { includeDestructive: true };
+			const up = generateMigrationSQL(diff, options);
+			const down = generateDownSQL(diff, options);
+			for (const statement of up) await pool.query(statement);
+			const after = await objects();
+			const left = (await compare()).changes.map(({ details }) => details);
+			for (const statement of down) await pool.query(statement);
+			return {
+				diff,
+				up: text(up),
+				down: text(down),
+				before,
+				after,
+				left,
+				undone: await objects(),
+			};
+		}
+
+		it('keeps a declared key when its INCLUDE loses a column (#2190)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.employees (id integer, area integer, code integer, note text, badge integer,
+					CONSTRAINT e_id PRIMARY KEY (id) INCLUDE (badge),
+					CONSTRAINT e_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (badge, note) DEFERRABLE,
+					CONSTRAINT e_pair UNIQUE (area, code) INCLUDE (badge));
+				CREATE TABLE $S.twice (id integer CONSTRAINT t_id PRIMARY KEY, code integer, badge integer,
+					CONSTRAINT t_plain UNIQUE (code),
+					CONSTRAINT t_wide UNIQUE (code) INCLUDE (badge))`);
+			const nullable = { type: 'integer', nullable: true } as const;
+			const result = await upAndDown(
+				source,
+				() =>
+					schema(
+						{
+							employees: {
+								id: 'integer',
+								area: nullable,
+								code: { ...nullable, unique: true },
+								note: { type: 'text', nullable: true },
+							},
+							twice: { id: 'integer', code: { ...nullable, unique: true } },
+						},
+						{
+							employees: {
+								uniqueConstraints: [
+									{ name: 'e_pair', columns: ['area', 'code'] },
+								],
+							},
+						},
+					).model,
+			);
+			expect(result.up).toEqual([
+				'ALTER TABLE "employees" DROP COLUMN "badge";',
+				'ALTER TABLE "twice" DROP COLUMN "badge";',
+				'ALTER TABLE "employees" ADD CONSTRAINT "e_code" UNIQUE NULLS NOT DISTINCT ("code") INCLUDE ("note") DEFERRABLE;',
+				'ALTER TABLE "employees" ADD CONSTRAINT "e_id" PRIMARY KEY ("id");',
+				'ALTER TABLE "employees" ADD CONSTRAINT "e_pair" UNIQUE ("area", "code");',
+			]);
+			expect(result.down).toEqual([
+				'-- WARNING: Cannot restore the former definition of key "employees"."e_code" -- this migration also removes "badge"',
+				'-- WARNING: Cannot restore the former definition of key "employees"."e_id" -- this migration also removes "badge"',
+				'-- WARNING: Cannot restore the former definition of key "employees"."e_pair" -- this migration also removes "badge"',
+				'-- WARNING: Cannot reverse drop_column "employees"."badge" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "twice"."badge" -- column data was lost',
+			]);
+			expect(result.before).toEqual([
+				'e_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (badge, note) DEFERRABLE',
+				'e_id PRIMARY KEY (id) INCLUDE (badge)',
+				'e_pair UNIQUE (area, code) INCLUDE (badge)',
+				't_id PRIMARY KEY (id)',
+				't_plain UNIQUE (code)',
+				't_wide UNIQUE (code) INCLUDE (badge)',
+			]);
+			const kept = [
+				'e_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note) DEFERRABLE',
+				'e_id PRIMARY KEY (id)',
+				'e_pair UNIQUE (area, code)',
+				't_id PRIMARY KEY (id)',
+				't_plain UNIQUE (code)',
+			];
+			expect(result.after).toEqual(kept);
+			expect(result.undone).toEqual(kept);
+			expect(result.left).toEqual([
+				'The database has INCLUDE ("note"), NULLS NOT DISTINCT, DEFERRABLE on the UNIQUE constraint "e_code" of "employees", which the schema does not declare',
+			]);
+			// A database with such a key is as valid for dbsp verify as it was.
+			expect(
+				verifyFromDiff(result.diff, [], [])
+					.issues.filter(({ severity }) => severity === 'error')
+					.map(({ type }) => type),
+			).toEqual(['unique_constraint_mismatch']);
+		});
+
+		it('keeps the keys of a partitioned table and its partition when their INCLUDE loses a column (#2190)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.parent (id integer, badge integer, CONSTRAINT p_id PRIMARY KEY (id) INCLUDE (badge)) PARTITION BY RANGE (id);
+				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10)`);
+			const result = await upAndDown(
+				source,
+				(live) =>
+					new ModelIRImpl(
+						new Map(
+							[...live.tables].map(([name, table]) => [
+								name,
+								{
+									...table,
+									columns: table.columns.filter(({ name }) => name !== 'badge'),
+								},
+							]),
+						),
+						new Map(),
+					),
+			);
+			expect(result.up).toEqual([
+				'ALTER TABLE "parent" DROP COLUMN "badge";',
+				'ALTER TABLE "part" ADD CONSTRAINT "part_pkey" PRIMARY KEY ("id");',
+				'ALTER TABLE "parent" ADD CONSTRAINT "p_id" PRIMARY KEY ("id");',
+			]);
+			expect(result.after).toEqual([
+				'p_id PRIMARY KEY (id)',
+				'part_pkey PRIMARY KEY (id)',
+			]);
+			expect(result.undone).toEqual(result.after);
+			expect(result.left).toEqual([]);
+		});
+
+		it('runs the DOWN of a migration that removes a primary key and its column (#2191)', async () => {
+			const source = await database(
+				'CREATE TABLE $S.employees (ref integer CONSTRAINT e_ref PRIMARY KEY, code integer, note text)',
+			);
+			const result = await upAndDown(
+				source,
+				() =>
+					schema({
+						employees: { code: { type: 'integer', primaryKey: true } },
+					}).model,
+			);
+			expect(result.up).toEqual([
+				'ALTER TABLE "employees" DROP COLUMN "ref";',
+				'ALTER TABLE "employees" DROP COLUMN "note";',
+				'ALTER TABLE "employees" DROP CONSTRAINT IF EXISTS "e_ref";',
+				'ALTER TABLE "employees" ALTER COLUMN "code" SET NOT NULL;',
+				'ALTER TABLE "employees" ADD CONSTRAINT "pk_employees" PRIMARY KEY ("code");',
+			]);
+			expect(result.down).toEqual([
+				'ALTER TABLE "employees" DROP CONSTRAINT IF EXISTS "pk_employees";',
+				'ALTER TABLE "employees" ALTER COLUMN "code" DROP NOT NULL;',
+				'-- WARNING: Cannot reverse drop_primary_key "employees"."e_ref" -- this migration also removes "ref"',
+				'-- WARNING: Cannot reverse drop_column "employees"."ref" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "employees"."note" -- column data was lost',
+			]);
+			expect(result.undone).toEqual([]);
+		});
+
+		it('runs the DOWN of a migration that removes a foreign key and what it needs (#1883)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.gone (id integer PRIMARY KEY);
+				CREATE TABLE $S.teams (id integer CONSTRAINT teams_id PRIMARY KEY, code integer CONSTRAINT teams_code UNIQUE);
+				CREATE TABLE $S.employees (id integer CONSTRAINT employees_id PRIMARY KEY, kept_team integer, team integer, old integer,
+					CONSTRAINT own_column FOREIGN KEY (team) REFERENCES $S.teams (id),
+					CONSTRAINT other_column FOREIGN KEY (kept_team) REFERENCES $S.teams (code),
+					CONSTRAINT other_table FOREIGN KEY (old) REFERENCES $S.gone (id),
+					CONSTRAINT restored FOREIGN KEY (old) REFERENCES $S.teams (id));
+				CREATE INDEX by_team ON $S.employees (team)`);
+			const nullable = { type: 'integer', nullable: true } as const;
+			const result = await upAndDown(
+				source,
+				() =>
+					schema({
+						teams: { id: 'integer' },
+						employees: { id: 'integer', kept_team: nullable, old: nullable },
+					}).model,
+			);
+			expect(result.after).toEqual([
+				'employees_id PRIMARY KEY (id)',
+				'teams_id PRIMARY KEY (id)',
+			]);
+			expect(result.down).toEqual([
+				'-- WARNING: Cannot reverse drop_column "teams"."code" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "employees"."team" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_table "gone" -- table data was lost',
+				'-- WARNING: Cannot reverse drop_index "employees"."by_team" -- this migration also removes "team"',
+				'-- WARNING: Cannot reverse drop_foreign_key "employees"."other_column" -- this migration also removes "teams"."code"',
+				'-- WARNING: Cannot reverse drop_foreign_key "employees"."other_table" -- this migration also removes table "gone"',
+				'-- WARNING: Cannot reverse drop_foreign_key "employees"."own_column" -- this migration also removes "team"',
+				'ALTER TABLE "employees" ADD CONSTRAINT "restored" FOREIGN KEY ("old") REFERENCES "teams" ("id");',
+			]);
+			expect(result.undone).toEqual([
+				'employees_id PRIMARY KEY (id)',
+				'restored FOREIGN KEY (old) REFERENCES teams(id)',
+				'teams_id PRIMARY KEY (id)',
+			]);
+		});
+
+		it('runs the DOWN of a migration that removes indexes and CHECKs and a column that some of them read', async () => {
+			const source = await database(`
+				CREATE TABLE $S.employees (id integer CONSTRAINT employees_id PRIMARY KEY, code integer, badge integer,
+					CONSTRAINT badge_range CHECK (badge > code),
+					CONSTRAINT code_range CHECK (code > 0),
+					CONSTRAINT some_row CHECK (employees.* IS DISTINCT FROM NULL));
+				CREATE INDEX by_badge ON $S.employees (code) WHERE badge > 0;
+				CREATE INDEX by_code ON $S.employees (code)`);
+			const result = await upAndDown(
+				source,
+				() =>
+					schema({
+						employees: {
+							id: 'integer',
+							code: { type: 'integer', nullable: true },
+						},
+					}).model,
+			);
+			const check = (name: string, sql: string) =>
+				`DO $$ BEGIN ALTER TABLE "employees" ADD CONSTRAINT "${name}" ${sql}; EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"employees"'::pg_catalog.regclass AND conname = '${name}' AND contype = 'c') THEN RAISE; END IF; END $$;`;
+			expect(result.down).toEqual([
+				'-- WARNING: Cannot reverse drop_column "employees"."badge" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_index "employees"."by_badge" -- this migration also removes "badge"',
+				'CREATE INDEX "by_code" ON "employees" ("code");',
+				'-- WARNING: Cannot reverse drop_check_constraint "employees"."badge_range" -- this migration also removes "badge"',
+				check('code_range', 'CHECK ((code > 0))'),
+				check('some_row', 'CHECK ((employees.* IS DISTINCT FROM NULL))'),
+			]);
+			expect(result.after).toEqual(['employees_id PRIMARY KEY (id)']);
+			expect(result.undone).toEqual([
+				'by_code',
+				'code_range CHECK ((code > 0))',
+				'employees_id PRIMARY KEY (id)',
+				'some_row CHECK ((employees.* IS DISTINCT FROM NULL))',
+			]);
+		});
+
 		it.each(
 			(['on', 'off'] as const).flatMap((read) =>
 				(['on', 'off'] as const).map((write) => ({ read, write })),

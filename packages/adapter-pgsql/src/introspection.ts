@@ -1752,6 +1752,11 @@ function buildKeyOptions(rows: RawUniqueColumn[]): PgObservedKeyOptions[] {
 	const byName = [...rows].sort((left, right) =>
 		left.constraint_name < right.constraint_name ? -1 : 1,
 	);
+	const plain = new Set(
+		rows
+			.filter((row) => !row.is_primary && !row.include?.length)
+			.map((row) => JSON.stringify([row.table_name, row.column_name])),
+	);
 	return byName.flatMap((row) =>
 		row.options
 			? [
@@ -1761,6 +1766,11 @@ function buildKeyOptions(rows: RawUniqueColumn[]): PgObservedKeyOptions[] {
 						...(!row.is_primary && { column: row.column_name }),
 						options: row.options,
 						include: row.include ?? [],
+						...(!row.is_primary &&
+							row.include?.length &&
+							plain.has(JSON.stringify([row.table_name, row.column_name])) && {
+								hasPlainTwin: true as const,
+							}),
 					},
 				]
 			: [],
@@ -2892,6 +2902,12 @@ function buildIntrospectedModel(
 		[pgIndexInventory]: raw.indexInventory,
 		[pgObservedConstraints]: {
 			keyOptions: buildKeyOptions(raw.uniqueColumns),
+			// The list of a CHECK on the whole row has every column: none is its own.
+			checks: raw.checks.map((check) => ({
+				table: check.raw_table,
+				name: check.name,
+				columns: check.whole_row ? [] : (check.columns ?? []),
+			})),
 			unique: raw.compositeUniques
 				.filter((row) => !row.period)
 				.map((row) => ({
