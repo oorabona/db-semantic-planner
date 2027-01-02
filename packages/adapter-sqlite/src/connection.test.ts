@@ -2352,6 +2352,27 @@ test('caps worker stream pulls without stepping the next block in advance', asyn
 	}
 });
 
+test('limits the bytes of each block of a raw stream', async () => {
+	const fixture = await connectionFixture('worker', () => {});
+	const messages = vi.spyOn(Worker.prototype, 'postMessage');
+	try {
+		const sizes = [];
+		for await (const { b } of fixture.adapter.streamRaw<{ b: Uint8Array }>(
+			'SELECT zeroblob(65536) AS b UNION ALL SELECT zeroblob(65536) UNION ALL SELECT zeroblob(1)',
+		))
+			sizes.push(b.length);
+		expect(sizes).toStrictEqual([65536, 65536, 1]);
+		expect(
+			messages.mock.calls.filter(
+				([message]) => message.command === 'pullReadStream',
+			),
+		).toHaveLength(3);
+	} finally {
+		messages.mockRestore();
+		await fixture.dispose();
+	}
+});
+
 test('streams typed worker projections with the issued SQL and hook-filtered bindings', async () => {
 	const definition = schema(
 		{
@@ -3677,6 +3698,618 @@ test.each(['direct', 'worker'] as const)(
 	},
 );
 
+test.each(['direct', 'worker'] as const)(
+	'keeps a %s connection for a pinned callback, whose statements commit by themselves',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, createTable);
+		const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+		const add = (on: typeof orm, id: number) =>
+			on
+				.insert('employees')
+				.values({ id, name: `n${id}` })
+				.execute();
+		const ids = async (on: typeof orm) =>
+			(await on.select('employees').orderBy('id').all()).map(({ id }) => id);
+		const entered = latch();
+		const proceed = latch();
+		try {
+			const order: string[] = [];
+			const pinnedWork = orm.withPinnedConnection(async (pinned) => {
+				expect(pinned.inTransaction).toBe(false);
+				entered.release();
+				await proceed.ready;
+				await add(pinned, 1);
+				await expect(orm.select('employees').all()).rejects.toThrow(
+					'Use the ORM that the SQLite withPinnedConnection() gives its callback for this connection.',
+				);
+				if (fixture.owned)
+					await expect(fixture.owned.close()).rejects.toThrow(
+						'Use the ORM that the SQLite withPinnedConnection() gives its callback',
+					);
+				await expect(
+					pinned.transaction(async (tx) => {
+						expect(tx.inTransaction).toBe(true);
+						await add(tx, 2);
+						await expect(pinned.select('employees').all()).rejects.toThrow(
+							'Use the current SQLite transaction callback’s tx.',
+						);
+						throw new Error('undo');
+					}),
+				).rejects.toThrow('undo');
+				await pinned.withPinnedConnection((inner) => add(inner, 3));
+				await pinned.transaction(async (tx) => {
+					await add(tx, 4);
+					await tx.withPinnedConnection(async (inner) => {
+						expect(inner.inTransaction).toBe(true);
+						await add(inner, 5);
+					});
+				});
+				// What outlives a transaction still runs in the callback, and would wait for it.
+				const ended = latch();
+				let late: Promise<unknown> | undefined;
+				await pinned.transaction(async () => {
+					late = ended.ready.then(() => orm.select('employees').all());
+				});
+				ended.release();
+				await expect(late).rejects.toThrow(
+					'Use the SQLite transaction callback’s tx for this connection.',
+				);
+				const streamed: number[] = [];
+				for await (const { id } of pinned
+					.select('employees')
+					.orderBy('id')
+					.stream())
+					streamed.push(id);
+				expect(streamed).toStrictEqual([1, 3, 4, 5]);
+				order.push('pinned');
+				return 'done';
+			});
+			await Promise.race([entered.ready, pinnedWork]);
+			// What comes from elsewhere waits for the end of the callback.
+			const outside = ids(orm).then((found) => {
+				order.push('outside');
+				return found;
+			});
+			await setImmediate();
+			proceed.release();
+			expect(await pinnedWork).toBe('done');
+			expect(await outside).toStrictEqual([1, 3, 4, 5]);
+			expect(order).toStrictEqual(['pinned', 'outside']);
+
+			// An error keeps what each statement did, and gives the connection back.
+			const failure = new Error('stop');
+			let kept: typeof orm | undefined;
+			await expect(
+				orm.withPinnedConnection(async (pinned) => {
+					kept = pinned;
+					await add(pinned, 6);
+					throw failure;
+				}),
+			).rejects.toBe(failure);
+			expect(await ids(orm)).toStrictEqual([1, 3, 4, 5, 6]);
+			await expect(kept?.select('employees').all()).rejects.toThrow(
+				'This SQLite pinned connection has ended.',
+			);
+
+			const callback = vi.fn(async () => {});
+			await expect(
+				orm.withPinnedConnection(callback, {
+					signal: new AbortController().signal,
+				}),
+			).rejects.toThrow('check the signal in the callback');
+			expect(callback).not.toHaveBeenCalled();
+			await expect(
+				orm.transaction(async (tx) => {
+					await tx.withPinnedConnection((inner) => add(inner, 8));
+					throw failure;
+				}),
+			).rejects.toBe(failure);
+			expect(await ids(orm)).toStrictEqual([1, 3, 4, 5, 6]);
+
+			const cacheSize = (on: typeof orm) => on.sql('PRAGMA cache_size').all();
+			let leaked: AsyncIterableIterator<{ id: number }> | undefined;
+			await orm.withPinnedConnection(async (pinned) => {
+				await pinned.sql('PRAGMA cache_size = -1234').execute();
+				await expect(
+					pinned.transaction((tx) => add(tx, 9), { readOnly: true }),
+				).rejects.toThrow('attempt to write a readonly database');
+				expect(
+					await pinned.select('employees').where(eq('id', 6)).forUpdate().all(),
+				).toStrictEqual([{ id: 6, name: 'n6' }]);
+				const locked = [];
+				for await (const row of pinned
+					.select('employees')
+					.where(eq('id', 1))
+					.forUpdate()
+					.stream())
+					locked.push(row);
+				expect(locked).toStrictEqual([{ id: 1, name: 'n1' }]);
+
+				// Each of them takes the writer, which this setting refuses.
+				await pinned.sql('PRAGMA query_only = ON').execute();
+				const job = pinned.select('employees').where(eq('id', 1)).forUpdate();
+				for (const taken of [job.all(), job.stream().next()])
+					await expect(taken).rejects.toThrow(
+						'Use a writable SQLite connection for forUpdate().',
+					);
+				await pinned.sql('PRAGMA query_only = OFF').execute();
+
+				const { employees: table } = pinned.tables;
+				const needsTransaction =
+					'a pinned connection runs a transfer inside a transaction()';
+				await expect(csvText(table.exportCsv())).rejects.toThrow(
+					needsTransaction,
+				);
+				await expect(
+					table.importCsv(csvFile('id,name\n7,x\n')),
+				).rejects.toThrow(needsTransaction);
+				await table.truncate();
+				expect(
+					await pinned.transaction((tx) =>
+						tx.tables.employees.importCsv(csvFile('id,name\n7,x\n')),
+					),
+				).toBe(1);
+				expect(
+					await pinned.transaction((tx) =>
+						csvText(tx.tables.employees.exportCsv()),
+					),
+				).toBe('id,name\n7,x\n');
+
+				leaked = pinned.select('employees').stream();
+				expect((await leaked.next()).value).toStrictEqual({ id: 7, name: 'x' });
+			});
+			await expect(leaked?.next()).rejects.toThrow(
+				'This SQLite pinned connection has ended.',
+			);
+			expect(await ids(orm)).toStrictEqual([7]);
+			// A setting of the connection stays.
+			expect(await cacheSize(orm)).toEqual([{ cache_size: -1234n }]);
+		} finally {
+			proceed.release();
+			await fixture.dispose();
+		}
+	},
+);
+
+test.each(['direct', 'worker'] as const)(
+	'never commits on a %s connection what a callback did not await without saying so',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, createTable);
+		const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+		const add = (on: typeof orm, id: number) =>
+			on
+				.insert('employees')
+				.values({ id, name: `n${id}` })
+				.execute();
+		const ids = async (on: typeof orm) =>
+			(await on.select('employees').orderBy('id').all()).map(({ id }) => id);
+		const inPinned =
+			'Await the transactions of a SQLite pinned connection before returning from its callback.';
+		const inTransaction =
+			'Await SQLite transaction work before returning from its callback.';
+		const committed = ' What it did not await can have been committed.';
+		const failure = new Error('stop');
+		const proceed = latch();
+		/** A transaction that has written its row, and waits. */
+		const running = async (on: typeof orm, id: number) => {
+			const written = latch();
+			const work = on
+				.transaction(async (tx) => {
+					await add(tx, id);
+					written.release();
+					await proceed.ready;
+				})
+				.catch((error: unknown) => error);
+			await written.ready;
+			void setImmediate().then(proceed.release);
+			return { work };
+		};
+		try {
+			const behind = vi.fn(async () => {});
+			let work: Promise<unknown> | undefined;
+			for (const [callback, message] of [
+				[
+					async (pinned) => {
+						// The callback ends while SQLite opens the transaction.
+						void pinned.transaction(behind);
+					},
+					inPinned,
+				],
+				[
+					async (pinned) => {
+						void pinned.withPinnedConnection(behind);
+					},
+					inPinned,
+				],
+				// It runs, so it is undone.
+				[
+					async (pinned) => {
+						({ work } = await running(pinned, 3));
+						// It waits behind the first one, so it does not start.
+						void pinned.transaction(behind);
+					},
+					inPinned,
+				],
+				// It has committed, so the caller learns it.
+				[
+					async (pinned) => {
+						// A pinned callback that has begun goes on.
+						const begun = latch();
+						void pinned.withPinnedConnection(async (inner) => {
+							begun.release();
+							await setImmediate();
+							await add(inner, 2);
+						});
+						await begun.ready;
+					},
+					inPinned + committed,
+				],
+				[
+					async (pinned) => {
+						void pinned.transaction((tx) => add(tx, 4));
+						expect(await ids(pinned)).toStrictEqual([2, 4]);
+					},
+					inPinned + committed,
+				],
+				[
+					async (pinned) => {
+						void pinned.transaction((tx) => add(tx, 5));
+						await ids(pinned);
+						throw failure;
+					},
+					`The callback of a SQLite pinned connection failed.${committed}`,
+				],
+			] as readonly (readonly [(on: typeof orm) => Promise<void>, string])[]) {
+				const error = await orm
+					.withPinnedConnection(callback)
+					.catch((reason: unknown) => reason);
+				expect(error).toHaveProperty('message', message);
+				expect((error as Error).cause).toBe(
+					message.startsWith('The callback') ? failure : undefined,
+				);
+			}
+			expect(behind).not.toHaveBeenCalled();
+			expect(await work).toHaveProperty(
+				'message',
+				'This SQLite pinned connection has ended.',
+			);
+			expect(await ids(orm)).toStrictEqual([2, 4, 5]);
+			await expect(
+				orm.withPinnedConnection(async (pinned) => {
+					void pinned.transaction((tx) => add(tx, 6));
+					throw failure;
+				}),
+			).rejects.toBe(failure);
+
+			// The error of the work that failed is the cause.
+			await expect(
+				orm.withPinnedConnection(async (pinned) => {
+					void pinned.transaction(async () => {
+						throw failure;
+					});
+					await ids(pinned);
+				}),
+			).rejects.toMatchObject({ message: inPinned, cause: failure });
+			for (const around of ['transaction', 'withPinnedConnection'] as const)
+				for (const start of ['transaction', 'withPinnedConnection'] as const) {
+					const entered = latch();
+					await expect(
+						orm[around](async (on) => {
+							void on[start](async () => {
+								entered.release();
+								await setTimeout(5);
+								throw failure;
+							});
+							// The work fails after this callback has returned.
+							await entered.ready;
+						}),
+						`${start} in ${around}`,
+					).rejects.toMatchObject({ cause: failure });
+				}
+
+			// Inside a transaction, every statement of the callback belongs to it.
+			for (const forget of [
+				(on: typeof orm) => add(on, 7),
+				(on: typeof orm) => on.transaction((tx) => add(tx, 8)),
+			])
+				await expect(
+					orm.transaction((tx) =>
+						tx.withPinnedConnection(async (pinned) => {
+							void forget(pinned);
+						}),
+					),
+				).rejects.toThrow(inTransaction);
+			await expect(
+				orm.transaction(async (tx) => {
+					void tx.withPinnedConnection((pinned) => add(pinned, 7));
+					expect(await ids(tx)).toStrictEqual([2, 4, 5, 7]);
+				}),
+			).rejects.toThrow(inTransaction);
+			expect(await ids(orm)).toStrictEqual([2, 4, 5]);
+
+			// Outside one, a statement commits by itself before the connection goes back.
+			await orm.withPinnedConnection(async (pinned) => {
+				void add(pinned, 9);
+			});
+			expect(await ids(orm)).toStrictEqual([2, 4, 5, 9]);
+
+			// A handler counts as waiting, once the transaction has ended.
+			await orm.withPinnedConnection(async (pinned) => {
+				void pinned.transaction((tx) => add(tx, 10)).catch(() => {});
+				expect(await ids(pinned)).toStrictEqual([2, 4, 5, 9, 10]);
+			});
+
+			// What the connection refuses is not left behind.
+			expect(
+				await orm.withPinnedConnection(async (pinned) => {
+					const reader = pinned.select('employees').stream({ chunkSize: 1 });
+					await reader.next();
+					for (const refused of [
+						pinned.withPinnedConnection(behind),
+						pinned.transaction(behind),
+					])
+						await expect(refused).rejects.toThrow(
+							'Finish or close the active SQLite stream',
+						);
+					await reader.return?.();
+					return 'kept';
+				}),
+			).toBe('kept');
+			expect(behind).not.toHaveBeenCalled();
+		} finally {
+			proceed.release();
+			await fixture.dispose();
+		}
+	},
+);
+
+test('puts a connection that stays read-only after a raw stream out of use', async () => {
+	for (const [sql, causes] of [
+		['SELECT 1 AS n', ['SQLite connection settings could not be restored.']],
+		['SELECT absent', ['no such column: absent', 'not authorized']],
+	] as const) {
+		const database = openSqliteDatabase();
+		onTestFinished(() => database.close());
+		const adapter = createSqliteAdapter(database);
+		database.setAuthorizer((action, name, value) =>
+			action === constants.SQLITE_PRAGMA &&
+			name === 'query_only' &&
+			value === '0'
+				? constants.SQLITE_DENY
+				: constants.SQLITE_OK,
+		);
+		const read = async () => {
+			for await (const _ of adapter.streamRaw(sql));
+		};
+		const failure = await read().catch((error: unknown) => error);
+		expect(failure, sql).toBeInstanceOf(AggregateError);
+		expect(
+			(failure as AggregateError).errors.map(({ message }) => message),
+		).toStrictEqual(causes);
+		await expect(adapter.executeRaw('SELECT 1')).rejects.toBe(failure);
+	}
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const adapter = createSqliteAdapter(database);
+	const reader = adapter.streamRaw('SELECT 1 AS n');
+	await reader.next();
+	const close = vi
+		.spyOn(
+			StatementSync.prototype as StatementSync & { close(): void },
+			'close',
+		)
+		.mockImplementationOnce(() => {
+			throw new Error('not closed');
+		});
+	onTestFinished(() => close.mockRestore());
+	await expect(reader.return?.()).rejects.toThrow('cleanup failed');
+	// The setting goes back all the same.
+	expect(database.prepare('PRAGMA query_only').get()).toEqual({
+		query_only: 0,
+	});
+});
+
+test('closes an owned connection after the pinned callback that holds it', async () => {
+	const fixture = await connectionFixture('worker', createTable);
+	const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+	const entered = latch();
+	const proceed = latch();
+	const closing = 'This SQLite adapter is closing or closed.';
+	try {
+		const held = orm.withPinnedConnection(async (pinned) => {
+			await pinned.insert('employees').values({ id: 1, name: 'Ada' }).execute();
+			const reader = pinned.select('employees').stream();
+			await reader.next();
+			entered.release();
+			await proceed.ready;
+			// The open reader stops, and no other one opens.
+			await expect(reader.next()).rejects.toThrow(closing);
+			await expect(pinned.select('employees').stream().next()).rejects.toThrow(
+				closing,
+			);
+			return pinned.select('employees').all();
+		});
+		await Promise.race([entered.ready, held]);
+		const closed = vi.fn();
+		const close = fixture.owned?.close().then(closed);
+		await setTimeout(20);
+		expect(closed).not.toHaveBeenCalled();
+		proceed.release();
+		expect(await held).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		await close;
+		await expect(orm.withPinnedConnection(async () => {})).rejects.toThrow(
+			closing,
+		);
+	} finally {
+		proceed.release();
+		await fixture.dispose();
+	}
+});
+
+test.each(['direct', 'worker'] as const)(
+	'streams the rows of a raw read on a %s connection as a raw read gives them',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) =>
+			database.exec(`CREATE TABLE employees(id INTEGER PRIMARY KEY, name TEXT, photo BLOB);
+				INSERT INTO employees VALUES (1, 'Ada', x'01'), (2, NULL, NULL), (9007199254740993, 'Cid', x'')`),
+		);
+		const { adapter } = fixture;
+		const read =
+			'SELECT id, name, photo, id / 2.0 AS half FROM employees WHERE id > ? ORDER BY id';
+		const collect = async (
+			...call: Parameters<typeof adapter.streamRaw>
+		): Promise<unknown[]> => {
+			const rows = [];
+			for await (const row of adapter.streamRaw(...call)) rows.push(row);
+			return rows;
+		};
+		try {
+			const expected = [
+				{ id: 2n, name: null, photo: null, half: 1 },
+				{
+					id: 9007199254740993n,
+					name: 'Cid',
+					photo: new Uint8Array(),
+					half: 4503599627370496,
+				},
+			];
+			const queryOnly = () =>
+				adapter.executeRaw('SELECT query_only FROM pragma_query_only');
+			expect(await collect('SELECT query_only FROM pragma_query_only')).toEqual(
+				[{ query_only: 1n }],
+			);
+			expect(await queryOnly()).toEqual([{ query_only: 0n }]);
+			expect(await collect(read, [1], { chunkSize: 1 })).toEqual(expected);
+			expect(await collect('SELECT ?2 AS a, ?1 AS b', [1, 2])).toEqual([
+				{ a: 2, b: 1 },
+			]);
+			expect(await collect(read, [9007199254740993n])).toStrictEqual([]);
+			expect(() => adapter.streamRaw(read, [1], { chunkSize: 0 })).toThrow(
+				'SQLite stream chunkSize must be a positive safe integer.',
+			);
+			expect(await collect(read, [1])).toEqual(expected);
+			// A reader that stops early gives the connection back.
+			const cut = adapter.streamRaw(read, [0], { chunkSize: 1 });
+			const { value: row } = await cut.next();
+			expect(row).toEqual({
+				id: 1n,
+				name: 'Ada',
+				photo: new Uint8Array([1]),
+				half: 0.5,
+			});
+			expect(Object.getPrototypeOf(row)).toBeNull();
+			await expect(adapter.executeRaw(read, [0])).rejects.toThrow(
+				'Finish or close the active SQLite stream',
+			);
+			await cut.return?.();
+			expect(await queryOnly()).toEqual([{ query_only: 0n }]);
+			// The values are those of the call, not of the first read.
+			const photo = new Uint8Array([7, 8]);
+			const copied = adapter.streamRaw('VALUES (?)', [photo]);
+			photo[0] = 0;
+			expect((await copied.next()).value).toEqual({
+				column1: new Uint8Array([7, 8]),
+			});
+			await copied.return?.();
+			const seen = await adapter.withPinnedConnection?.(async (pinned) => {
+				const rows = [];
+				for await (const item of (pinned as typeof adapter).streamRaw(
+					read,
+					[2],
+				))
+					rows.push(item);
+				return rows;
+			});
+			expect(seen).toEqual(expected.slice(1));
+			// One row is read for each pull, or the second would fail the first.
+			const lazy = adapter.streamRaw(
+				`SELECT json_extract(column1, '$.n') AS n FROM (VALUES ('{"n":1}'), ('bad'))`,
+				[],
+				{ chunkSize: 1 },
+			);
+			expect((await lazy.next()).value).toEqual({ n: 1n });
+			await expect(lazy.next()).rejects.toThrow('malformed JSON');
+			expect(await queryOnly()).toEqual([{ query_only: 0n }]);
+			expect(() =>
+				adapter.streamRaw(read, [1], { statementTimeoutMs: 5 }),
+			).toThrow('SQLite stream() cannot enforce statementTimeoutMs.');
+			const isolated = adapter.streamRaw('SELECT 1 AS n', [], {
+				isolationLevel: 'serializable',
+			});
+			expect((await isolated.next()).value).toEqual({ n: 1n });
+			if (mode === 'direct') expect(fixture.database.isTransaction).toBe(true);
+			await isolated.return?.();
+			if (mode === 'direct') expect(fixture.database.isTransaction).toBe(false);
+			// The connection serves the next read, in the worker too.
+			expect(await queryOnly()).toEqual([{ query_only: 0n }]);
+			await adapter.executeRaw('PRAGMA query_only = ON');
+			// An isolation level alone does not ask for the writer.
+			const typed = createOrm({ schema: employees, adapter })
+				.select('employees')
+				.where(eq('id', 1))
+				.stream({ isolationLevel: 'serializable' });
+			expect((await typed.next()).value).toMatchObject({ id: 1, name: 'Ada' });
+			await typed.return?.();
+			expect(
+				await collect('SELECT 1 AS n', [], { isolationLevel: 'serializable' }),
+			).toEqual([{ n: 1n }]);
+			expect(await collect('SELECT 1 AS n')).toEqual([{ n: 1n }]);
+			expect(await queryOnly()).toEqual([{ query_only: 1n }]);
+			await expect(collect('SELECT absent')).rejects.toThrow('absent');
+			expect(await queryOnly()).toEqual([{ query_only: 1n }]);
+			await adapter.executeRaw('PRAGMA query_only = OFF');
+			expect(
+				await collect(
+					'/* note */ WITH one AS (SELECT 1 AS n) SELECT n FROM one',
+				),
+			).toEqual([{ n: 1n }]);
+			await adapter.transaction(async (tx) => {
+				await tx.executeRaw("UPDATE employees SET name = 'Bea' WHERE id = 2");
+				const names = [];
+				for await (const row of (tx as typeof adapter).streamRaw<{
+					name: string;
+				}>('SELECT name FROM employees ORDER BY id'))
+					names.push(row.name);
+				expect(names).toStrictEqual(['Ada', 'Bea', 'Cid']);
+				await tx.executeRaw("UPDATE employees SET name = 'Eve' WHERE id = 2");
+			});
+			for (const [sql, message] of [
+				[
+					'DELETE FROM employees RETURNING id',
+					'SQLite streamRaw() reads one SELECT, VALUES or WITH.',
+				],
+				[
+					'PRAGMA cache_size = 5',
+					'SQLite streamRaw() reads one SELECT, VALUES or WITH.',
+				],
+				[
+					'SELECT 1; SELECT 2',
+					'SQLite raw SQL accepts one statement at a time.',
+				],
+				[
+					'WITH one AS (SELECT 1 AS n) DELETE FROM employees WHERE id IN (SELECT n FROM one) RETURNING id',
+					'attempt to write a readonly database',
+				],
+				['SELECT absent FROM employees', 'no such column: absent'],
+			] as const)
+				await expect(collect(sql), sql).rejects.toThrow(message);
+			// The connection still writes after each of them.
+			await adapter.executeRaw(
+				"UPDATE employees SET name = 'Dan' WHERE id = 1",
+			);
+			expect(
+				await collect('SELECT id, name FROM employees ORDER BY id'),
+			).toEqual([
+				{ id: 1n, name: 'Dan' },
+				{ id: 2n, name: 'Eve' },
+				{ id: 9007199254740993n, name: 'Cid' },
+			]);
+		} finally {
+			await fixture.dispose();
+		}
+	},
+);
+
 test('rejects native transactions from the owner and expired ORM submissions', async () => {
 	const database = openSqliteDatabase();
 	try {
@@ -3742,7 +4375,10 @@ test('drains admitted child work and rolls back if the enclosing callback did no
 		await setImmediate();
 		releaseChild.release();
 		await expect(root).rejects.toThrow('Await SQLite transaction work');
-		await expect(childWork).resolves.toBeUndefined();
+		expect(await childWork).toHaveProperty(
+			'message',
+			'This SQLite transaction has ended.',
+		);
 		expect(childRows).toHaveBeenCalledExactlyOnceWith([
 			{ id: 1, name: 'Pending' },
 		]);
@@ -8229,6 +8865,32 @@ describe('reports the unknown outcome', () => {
 		// The source is still silent, and does not hold the adapter.
 		await expect(adapter?.close()).rejects.toBe(error);
 		expect(ids(database)).toEqual([]);
+	});
+
+	test('of a transaction to the pinned callbacks around it, and not to what waits', async () => {
+		const { orm } = await owned();
+		loseCommitAnswer();
+		let inner: Promise<Error & { outcomeUnknown?: true }> | undefined;
+		let middle: typeof inner;
+		let behind: Promise<Error> | undefined;
+		const outer = await transferError(
+			orm.withPinnedConnection((around) => {
+				const nested = around.withPinnedConnection(async (pinned) => {
+					const work = pinned.transaction((tx) =>
+						tx.insert('notes').values({ id: 1 }).execute(),
+					);
+					inner = transferError(work);
+					behind = transferError(pinned.select('notes').all());
+					await work;
+				});
+				middle = transferError(nested);
+				return nested;
+			}),
+		);
+		expect(outer.outcomeUnknown).toBe(true);
+		expect((await middle)?.outcomeUnknown).toBe(true);
+		expect((await inner)?.outcomeUnknown).toBe(true);
+		expect(await behind).not.toHaveProperty('outcomeUnknown');
 	});
 
 	test.each(['import', 'transaction'] as const)(
