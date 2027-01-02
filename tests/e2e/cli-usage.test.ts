@@ -649,6 +649,37 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}
 		});
 
+		it.each(['.dump', '.load'])(
+			'refuses a %s in the same way',
+			async (name) => {
+				const opened = await open(undefined, true);
+				const { engine, scope, command, stored } = opened;
+				const directory = await mkdtemp(
+					join(repositoryRoot, '.dbsp-cli-usage-'),
+				);
+				directories.push(directory);
+				const file = join(directory, 'rows.csv');
+				if (name === '.load') await writeFile(file, 'id\n1\n');
+				const transfer = `${name} employees ${file}`;
+				try {
+					await command(`.use ${scope}`);
+					await endBackend(opened);
+					const first = await command(transfer);
+					if (!first?.includes(refusal))
+						expect(await command(transfer)).toContain(refusal);
+					expect(await stored()).toEqual([]);
+					expect(await readdir(directory)).toEqual(
+						name === '.load' ? ['rows.csv'] : [],
+					);
+					expect(await command(transfer)).toMatch(
+						/^✅ (Dumped 0|Loaded 1) rows?\b/,
+					);
+				} finally {
+					await engine.destroy();
+				}
+			},
+		);
+
 		it('refuses the first statement after the .rollback of a lost transaction', async () => {
 			const opened = await open(undefined, true);
 			const { engine, insert, submit, stored } = opened;
