@@ -1002,10 +1002,11 @@ describe('generated managed-step dependencies', () => {
 							checkConstraints: [
 								{ name: 'orders_qty_non_negative', expression: 'qty >= 0' },
 							],
-							rlsEnabled: true,
-							policies: [
-								{ name: 'orders_read_all', command: 'SELECT', using: 'true' },
-							],
+							rowSecurity: {
+								policies: [
+									{ name: 'orders_read_all', command: 'SELECT', using: 'true' },
+								],
+							},
 						},
 					],
 				]),
@@ -1021,6 +1022,43 @@ describe('generated managed-step dependencies', () => {
 		).rejects.toThrow(
 			new Error(
 				'generator planning refuses replacement orders: the replacement drops the table and re-creates it with CREATE TABLE alone, so it would lose create_index orders_qty_index; create_index orders_positive_qty_index; add_check_constraint orders_qty_non_negative; enable_rls; create_policy orders_read_all; add_comment on table; remove replace: true and let the plan change the table (to re-create it, drop the table first)',
+			),
+		);
+		expect(generator.createDbConnection).not.toHaveBeenCalled();
+	});
+
+	it('refuses a replacement that would lose a policy while row-level security is off', async () => {
+		generator.createDbConnection.mockClear();
+		generator.loadSchema.mockResolvedValue({
+			model: {
+				tables: new Map([
+					[
+						'orders',
+						{
+							name: 'orders',
+							replace: true,
+							columns: [{ name: 'id', type: 'integer', nullable: false }],
+							foreignKeys: [],
+							indexes: [],
+							rowSecurity: {
+								enabled: false,
+								policies: [{ name: 'orders_read_all', using: 'true' }],
+							},
+						},
+					],
+				]),
+			},
+		});
+
+		await expect(
+			runGeneratorPlan({
+				db: 'postgres://unused',
+				schemaFile: 'schema.ts',
+				dryRun: true,
+			}),
+		).rejects.toThrow(
+			new Error(
+				'generator planning refuses replacement orders: the replacement drops the table and re-creates it with CREATE TABLE alone, so it would lose create_policy orders_read_all; remove replace: true and let the plan change the table (to re-create it, drop the table first)',
 			),
 		);
 		expect(generator.createDbConnection).not.toHaveBeenCalled();

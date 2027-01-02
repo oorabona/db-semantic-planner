@@ -13,6 +13,7 @@ import {
 	createPgAdapter,
 	createPgPhysicalModel,
 	migratePg,
+	type PgTableIR,
 } from '@dbsp/adapter-pgsql';
 import {
 	comparePgDatabaseSchema,
@@ -2164,8 +2165,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						together: [one, two, twelve],
 					}).toEqual(
 						rows.length === 0
-							? { alone: [48, 96, 306], together: [53, 78, 118] }
-							: { alone: [50, 103, 333], together: [55, 80, 120] },
+							? { alone: [46, 94, 304], together: [51, 76, 116] }
+							: { alone: [48, 101, 331], together: [53, 78, 118] },
 					);
 					expect(two).toBeLessThan(twoAlone);
 					expect(twelve).toBeLessThan(twelveAlone);
@@ -3129,11 +3130,12 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				});
 				tables.set('orders', {
 					...tables.get('orders')!,
-					rlsEnabled: true,
-					policies: [
-						{ name: 'new_policy', command: 'SELECT', using: 'amount > 0' },
-					],
-				});
+					rowSecurity: {
+						policies: [
+							{ name: 'new_policy', command: 'SELECT', using: 'amount > 0' },
+						],
+					},
+				} as PgTableIR);
 				const desired = new ModelIRImpl(
 					tables,
 					new Map(),

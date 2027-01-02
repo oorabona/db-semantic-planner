@@ -50,6 +50,7 @@ export { compileCursorSeek } from './compiler.js';
 export type { CompilerDialect, CursorOrder } from './compiler-dialect.js';
 export {
 	type GenerateDDLOptions,
+	generateCreatePolicy,
 	generateDDL,
 } from './ddl/ddl-generator.js';
 export { shouldEmitAutoFkIndex } from './ddl/fk-index-coverage.js';
@@ -110,6 +111,7 @@ export {
 } from './projection-envelope.js';
 export { assertQueryNamesFree, nqlQueryNames } from './query-names.js';
 export { resultProjectionFor } from './result-projection.js';
+export { rowSecurityOf } from './row-security.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
 export { queryLocal } from './sql-identifier.js';
 export {

@@ -2,38 +2,36 @@
  * DDL Phase: Row Level Security (RLS)
  *
  * Generates:
- * 1. ALTER TABLE ... ENABLE ROW LEVEL SECURITY (when rlsEnabled=true on table)
+ * 1. ALTER TABLE ... ENABLE ROW LEVEL SECURITY, unless the entry of the table says `enabled: false`
  * 2. CREATE POLICY statements for each policy on the table
- *
- * Guarded by the supportsDDLRowLevelSecurity capability flag.
  *
  * @module ddl/phases/rls
  */
 
+import { rowSecurityOf } from '../../row-security.js';
 import { generateCreatePolicy } from '../ddl-generator.js';
-import { type PhaseContext, sup } from './types.js';
+import type { PhaseContext } from './types.js';
 import { qualifyTableIdent as qualifyTable } from './utils.js';
 
 /**
  * Generate ENABLE ROW LEVEL SECURITY and CREATE POLICY statements.
  *
  * @param ctx - Phase context
- * @returns Array of DDL statements (empty if RLS is unsupported by the dialect)
+ * @returns Array of DDL statements
  */
 export function generateRlsPhase(ctx: PhaseContext): string[] {
-	const { tables, schemaName, caps } = ctx;
-	if (!sup(caps, caps?.supportsDDLRowLevelSecurity)) {
-		return [];
-	}
+	const { tables, schemaName } = ctx;
 	const statements: string[] = [];
 	for (const table of tables) {
-		if (table.rlsEnabled) {
+		const entry = rowSecurityOf(table);
+		if (entry === undefined) continue;
+		if (entry.enabled !== false) {
 			const qualifiedTable = qualifyTable(table.name, schemaName);
 			statements.push(
 				`ALTER TABLE ${qualifiedTable} ENABLE ROW LEVEL SECURITY;`,
 			);
 		}
-		for (const policy of table.policies ?? []) {
+		for (const policy of entry.policies) {
 			statements.push(generateCreatePolicy(table.name, policy, schemaName));
 		}
 	}

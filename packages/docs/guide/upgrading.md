@@ -1610,7 +1610,7 @@ try {
 | Observation contexts ([#1808](https://github.com/oorabona/db-semantic-planner/pull/1808)) | an omitted schema meant `public` | the `schema` argument is required | `readPgObservationContextFrom` |
 | Pools with `binary: true` ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | binary results | text results for compiled queries and `orm.sql()` | `binary: true` |
 | The bare name of a relation that several includes join, in `orderBy()`, `groupBy()` and `distinctOn()` ([#1895](https://github.com/oorabona/db-semantic-planner/pull/1895)) | `orderBy('author.name')` read the first include | refused: `Qualifier 'author' is joined by several includes. Write the path of one: 'post.author', 'review.author'.` | dotted names in these three calls, in a query with two joined includes whose last relation has the same name |
-| A row-level security policy that the database limits to roles, declared without `roles` | SQL was generated for it | `PolicyRolesUndeclaredError`, the change `policy_roles_undeclared`: the message gives the roles to write in `roles`, or `roles: ['public']` for all roles; `includeDestructive: false` leaves the policy as it is | tables with `policies` in the model |
+| A row-level security policy that the database limits to roles, declared without `roles` | SQL was generated for it | `PolicyRolesUndeclaredError`, the change `policy_roles_undeclared`: the message gives the roles to write in `roles`, or `roles: ['public']` for all roles; `includeDestructive: false` leaves the policy as it is | tables with declared policies |
 
 ### `@dbsp/cli`
 
@@ -1673,6 +1673,38 @@ declared name, `pk_<table>`. The name now counts only when dbsp creates the obje
 | `dbsp apply <run-id>`, when the stored run creates a CHECK that exists already, and one of the two was planned by an earlier version and the other by this one | the two creations were compared | their records have different formats, so the identity and the definition of the CHECK decide; when they match, the output names the skipped creation, and `--format json` lists it in `result.unverified` with the reason `format-differs`; a run or a record that has [nothing to compare](./cli-usage.md) keeps its own reason | scripts that read `result.unverified` |
 | `PG_CREATION_DIGEST_FORMAT` | the format of every result of `pgCreationDigest()` | the format for every object but a CHECK, which has 2; read `format` in the result | `PG_CREATION_DIGEST_FORMAT` |
 | `SchemaTranslationAnswers` | `primaryKeyName`, `uniqueConstraintName` | removed; nothing reads them | adapters that implement `schemaTranslation` |
+
+### The next major release: row-level security
+
+Row-level security leaves the model of `@dbsp/core` and `@dbsp/types`: a schema declares it with
+[`withRowSecurity()`](./rls-policies.md) of `@dbsp/adapter-pgsql` ([#2122](https://github.com/oorabona/db-semantic-planner/issues/2122)). You are concerned if a model of yours
+has `rlsEnabled` or `policies` on a table. dbsp refuses such a model, and never ignores these fields.
+
+| A table had | Write in its entry |
+|---|---|
+| `rlsEnabled: true` and `policies` | `{ policies }` |
+| `policies` only | `{ policies, enabled }`, with the `enabled` of the database |
+| `rlsEnabled: true` only | `{ policies }`, with the policies of the database. `policies: []` says that the table has none. |
+| `rlsEnabled: false` only | `{ enabled: false, policies }`, with the policies of the database |
+
+`dbsp introspect` writes the entries of a database. Both facts of an entry are now compared, so a declaration that said
+only one of them can show a difference in `dbsp verify`.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A table with `rlsEnabled` or `policies`, also `false` or `[]` | accepted | refused by queries, table helpers, DDL, comparisons and plans, with the table, the field and the new place; `undefined` is accepted | `rlsEnabled`, `policies` |
+| The same names, or `rowSecurity`, in the options of a table of `schema()` | dropped without a word | refused | the second argument of `schema()` |
+| The name of a policy under a `dbCasing` | `tenantRows` became `tenant_rows` with `snake_case` | used as written: write the name of the database | policies with a capital letter in their name |
+| A policy name with a space or a quote | refused | accepted and quoted | |
+| A key that a policy does not have, such as `check`, a value of another type, a `command` in lower case, an empty `using` or `withCheck` | accepted, and left out of the SQL or never equal to the database | refused, with the table, the policy and the key | |
+| A schema with row-level security given to the DDL or the comparison of `@dbsp/adapter-sqlite` | refused when `rlsEnabled` was true or `policies` was not empty | refused in every case, and the message says that SQLite has no row-level security | |
+| `dbsp introspect` | a warning for each table with row-level security or a policy | the file declares them and imports `@dbsp/adapter-pgsql`, which its project must have; the warning about `FORCE ROW LEVEL SECURITY` stays | scripts that read the warnings |
+| `getSchemaFromDb().model` | tables with `rlsEnabled` and `policies` | tables with `rowSecurity`, which their type does not show: read them with `introspect()` of the adapter, which returns `PgTableIR` | |
+| A policy read from one schema and refused for another | listed in `boundTo.uses` of the model | `boundTo` is in the policy | `boundTo.uses` with `policy` |
+| `introspect({ unsaid: true })` | facts of the kinds `rowSecurity` and `forcedRowSecurity` | one kind, `accessControl`; `inModel` is true for a fact that the model has | `forcedRowSecurity` |
+| `PolicyIR` of `@dbsp/types` | the type of a policy | `PgPolicy` of `@dbsp/adapter-pgsql`, with `PgRowSecurity` and `PgTableIR` | `PolicyIR` |
+| `supportsDDLRowLevelSecurity`, and the DDL feature `rowLevelSecurity` | flags of a dialect | removed: only the PostgreSQL adapter has row-level security | custom dialects |
+| The refusal of a change of row-level security by `migratePg()`, `dbsp migrate` and `dbsp apply` | named the change | also says what to execute instead | tests on the message |
 
 ### `@dbsp/core` 13.0.0
 

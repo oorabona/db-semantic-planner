@@ -383,7 +383,6 @@ describe('introspect', () => {
 				[],
 				[],
 				[],
-				[],
 				[{ exists: true }],
 				[carrierShape],
 				[{ invalid_marker_rows: '0' }],
@@ -619,7 +618,6 @@ describe('introspect', () => {
 		const pool = createMockPool([
 			columns,
 			pks,
-			[],
 			[],
 			[],
 			[],
@@ -1145,8 +1143,7 @@ describe('introspect', () => {
 			['tenant_1'], // Partitions
 			undefined, // Globally installed extensions
 			['tenant_1'], // Sequences
-			['tenant_1'], // RLS state
-			['tenant_1'], // Policies
+			['tenant_1'], // Row-level security and policies
 			['tenant_1'], // Formatted column types
 			['tenant_1'], // Multi-column unique constraints
 			['tenant_1'], // Uses of the objects of the schema

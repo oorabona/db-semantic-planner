@@ -2,9 +2,14 @@ import type {
 	Adapter,
 	CompileOnlyAdapter,
 	CompilingAdapter,
+	DDLFeature,
 	ExecutingAdapter,
 	TableDDLGeneratorAdapter,
+	UnsaidFactKind,
 } from './adapter.js';
+import type { DialectCapabilities } from './dialects.js';
+import type { SchemaUse, TableIR } from './model-ir.js';
+import type { LogicalNameAddress } from './physical-name-inventory.js';
 
 declare const compilingAdapter: CompilingAdapter;
 declare const fullAdapter: Adapter;
@@ -43,3 +48,34 @@ void compileOnlyFromFullAdapter;
 void compileOnlyFromReducedThirdParty;
 void metadataAdapterWithDriverRows;
 void tableDDLWithoutCreateIndex;
+
+// Row-level security belongs to the PostgreSQL adapter: the shared types have none of it.
+// @ts-expect-error A table of the shared model has no policies.
+type NoPolicies = TableIR['policies'];
+// @ts-expect-error A table of the shared model does not say whether row-level security is on.
+type NoRlsEnabled = TableIR['rlsEnabled'];
+// @ts-expect-error The capabilities of a dialect do not name row-level security.
+type NoRlsCapability = DialectCapabilities['supportsDDLRowLevelSecurity'];
+// @ts-expect-error The policy of a model that was read has its link itself.
+const noPolicyUse: SchemaUse = { table: 't', policy: 'p', objects: [] };
+// @ts-expect-error Row-level security is not a DDL feature of the shared types.
+const noDdlFeature: DDLFeature = 'rowLevelSecurity';
+// @ts-expect-error The adapter writes the facts of access control, under one kind.
+const noRowSecurityFact: UnsaidFactKind = 'rowSecurity';
+// @ts-expect-error The adapter writes the facts of access control, under one kind.
+const noForcedRowSecurityFact: UnsaidFactKind = 'forcedRowSecurity';
+const noPolicyAddress: LogicalNameAddress = {
+	// @ts-expect-error A policy has the name of the database, and no logical name.
+	kind: 'policy',
+	schema: 's',
+	table: 't',
+	name: 'p',
+};
+
+export type { NoPolicies, NoRlsCapability, NoRlsEnabled };
+
+void noPolicyUse;
+void noDdlFeature;
+void noRowSecurityFact;
+void noForcedRowSecurityFact;
+void noPolicyAddress;

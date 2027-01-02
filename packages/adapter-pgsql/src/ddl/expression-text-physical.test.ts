@@ -50,16 +50,17 @@ function modelWith(kind: ExpressionKind, expression: string): ModelIR {
 			: {}),
 		...(kind === 'using' || kind === 'with-check'
 			? {
-					rlsEnabled: true,
-					policies: [
-						{
-							name: 'events_policy',
-							command: 'ALL',
-							...(kind === 'using'
-								? { using: expression }
-								: { withCheck: expression }),
-						},
-					],
+					rowSecurity: {
+						policies: [
+							{
+								name: 'events_policy',
+								command: 'ALL' as const,
+								...(kind === 'using'
+									? { using: expression }
+									: { withCheck: expression }),
+							},
+						],
+					},
 				}
 			: {}),
 	};

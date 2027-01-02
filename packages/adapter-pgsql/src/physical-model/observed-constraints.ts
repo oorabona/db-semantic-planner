@@ -57,10 +57,16 @@ export function assertPgKeyConstraintName(
 	table: string,
 	name: string,
 ): void {
+	assertCatalogueName(
+		`${kind} constraint ${JSON.stringify(name)} on table ${JSON.stringify(table)}`,
+		name,
+	);
+}
+
+/** The same rule for the name of any object that is used as written. */
+export function assertCatalogueName(subject: string, name: string): void {
 	const refuse = (reason: string): never => {
-		throw new Error(
-			`${kind} constraint ${JSON.stringify(name)} on table ${JSON.stringify(table)} ${reason}`,
-		);
+		throw new Error(`${subject} ${reason}`);
 	};
 	if (name.length === 0) refuse('needs a name');
 	if (new TextEncoder().encode(name).byteLength > 63)

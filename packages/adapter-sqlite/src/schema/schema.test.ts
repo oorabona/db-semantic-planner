@@ -1150,13 +1150,6 @@ describe('SQLite schema feature admission', () => {
 							},
 							{ ...department.columns[0]!, collation: 'RTRIM' },
 						],
-						policies: [
-							{
-								name: 'department_readers',
-								command: 'SELECT',
-								using: 'id > 0',
-							},
-						],
 					},
 				],
 				[
@@ -1182,7 +1175,6 @@ describe('SQLite schema feature admission', () => {
 								with: { fillfactor: '70' },
 							},
 						],
-						rlsEnabled: true,
 					},
 				],
 			]),
@@ -1244,12 +1236,6 @@ describe('SQLite schema feature admission', () => {
 			],
 			[
 				'[dbsp] Unsupported feature "indexNullsNotDistinct" on adapter "sqlite" for "active_label"',
-			],
-			[
-				'[dbsp] Unsupported feature "rowLevelSecurity" on adapter "sqlite" for "departments"',
-			],
-			[
-				'[dbsp] Unsupported feature "rowLevelSecurity" on adapter "sqlite" for "employees"',
 			],
 		]);
 	});

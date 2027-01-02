@@ -338,22 +338,4 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 				return usages;
 			},
 		},
-
-		// -----------------------------------------------------------------------
-		// Row-Level Security
-		// -----------------------------------------------------------------------
-		{
-			capability: 'supportsDDLRowLevelSecurity',
-			feature: 'rowLevelSecurity',
-			detectUsage(model) {
-				if (!model.tables) return [];
-				const usages: FeatureUsage[] = [];
-				for (const [tableName, table] of model.tables) {
-					if (table.rlsEnabled || table.policies?.length) {
-						usages.push({ table: tableName, detail: tableName });
-					}
-				}
-				return usages;
-			},
-		},
 	]);

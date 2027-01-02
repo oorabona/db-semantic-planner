@@ -1066,8 +1066,6 @@ function translateBinding(
 			}
 			if ('type' in use)
 				return typeof options(use, use.type).dbType === 'string';
-			// A definition has no policy.
-			if ('policy' in use) return false;
 			return 'check' in use
 				? has(use, 'checkConstraints', use.check)
 				: has(use, 'indexes', use.index);

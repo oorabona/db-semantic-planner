@@ -23,9 +23,7 @@ import type {
 	IndexIR,
 	IntrospectionResult,
 	LogicalIdentity,
-	ModelIR,
 	OnDeleteAction,
-	PolicyIR,
 	RelationIR,
 	RelationType,
 	SchemaBinding,
@@ -56,6 +54,7 @@ import { normalizeSequenceInteger } from './ddl/generated-source-normalizers.js'
 import {
 	escapeCanonicalSqlLiterals,
 	readConformingSql,
+	writableSql,
 } from './ddl/rendered-sql.js';
 import {
 	type PgIndexFact,
@@ -63,7 +62,7 @@ import {
 	pgIndexAddressKey,
 	pgIndexInventory,
 } from './physical-model/automatic-indexes.js';
-import { makeObjectName } from './physical-model/index.js';
+import { makeObjectName, type PgModelIR } from './physical-model/index.js';
 import {
 	observedPgUniqueConstraintsByTable,
 	type PgObservedConstraints,
@@ -75,6 +74,7 @@ import {
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
+import type { PgPolicy, PgRowSecurity, PgTableIR } from './row-security.js';
 import {
 	DBSP_META_SCHEMA,
 	isDbspLedgerInfrastructureTable,
@@ -87,6 +87,7 @@ import {
 	buildUnsaidFacts,
 	keyOptionsSql,
 	type RawUnsaidFact,
+	rowSecurityFacts,
 	unsaidFactsQuery,
 } from './unsaid-facts.js';
 import { escapeDiagnosticText } from './validate.js';
@@ -142,7 +143,7 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 export type DetectedHierarchy = HierarchyIR;
 
 /** Extended ModelIR with hierarchy metadata */
-export interface IntrospectedModelIR extends ModelIR {
+export interface IntrospectedModelIR extends PgModelIR {
 	readonly hierarchies: readonly DetectedHierarchy[];
 	readonly introspectedAt: Date;
 	readonly warnings: readonly string[];
@@ -199,13 +200,31 @@ type RawRelationColumn = RawColumn | { table_name: string; column_name: null };
 /** A default, or an item that uses an object of the schema. */
 interface RawSchemaUse {
 	table_name: string;
-	kind: 'default' | 'type' | 'check' | 'index' | 'policy';
+	kind: 'default' | 'type' | 'check' | 'index';
 	name: string;
 	/** The objects of the schema that the item uses, as PostgreSQL describes them. */
 	objects: string[];
 	label: string | null;
 	sequence: string | null;
 	sequence_schema: string | null;
+}
+
+/** A table, with one of its policies or with none. */
+interface RawRowSecurity {
+	table_name: string;
+	rls_enabled: boolean;
+	/** FORCE ROW LEVEL SECURITY, when the facts that a schema cannot say are asked for. */
+	forced?: boolean;
+	policy_name: string | null;
+	cmd: string;
+	roles: string[];
+	permissive: boolean;
+	using_expr: string | null;
+	with_check_expr: string | null;
+	/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
+	conforming_strings?: string;
+	/** The objects of the schema that the two expressions use, as PostgreSQL describes them. */
+	objects: string[];
 }
 
 interface RawFormattedColumnType {
@@ -681,24 +700,32 @@ interface CatalogResults {
 		max_value: unknown;
 		cycle: boolean;
 	}>;
-	rls: Array<{ table_name: string; rls_enabled: boolean }>;
-	policies: Array<{
-		table_name: string;
-		policy_name: string;
-		cmd: string;
-		roles: string[];
-		permissive: boolean;
-		using_expr: string | null;
-		with_check_expr: string | null;
-		/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
-		conforming_strings?: string;
-	}>;
+	rowSecurity: RawRowSecurity[];
 	formattedColumnTypes: RawFormattedColumnType[];
 	schemaUses: RawSchemaUse[];
 }
 
+/** The objects of the schema among those that each item uses. Those of an extension are
+ * left out: it is one for the whole database. */
+const describedObjects = `described AS (
+			   SELECT used.class, used.object,
+			          pg_catalog.array_agg(
+			            pg_catalog.pg_describe_object(used.refclassid, used.refobjid, 0)
+			            ORDER BY pg_catalog.pg_describe_object(used.refclassid, used.refobjid, 0) COLLATE "C"
+			          ) AS objects
+			   FROM used
+			   CROSS JOIN LATERAL pg_catalog.pg_identify_object(used.refclassid, used.refobjid, 0) identity
+			   WHERE identity.schema = pg_catalog.quote_ident($1)
+			     AND NOT EXISTS (
+			       SELECT 1 FROM pg_catalog.pg_depend member
+			       WHERE member.classid = used.refclassid
+			         AND member.objid = used.refobjid
+			         AND member.deptype = 'e'
+			     )
+			   GROUP BY used.class, used.object
+			 )`;
+
 /**
- * The objects of an extension are left out: it is one for the whole database.
  * `pg_depend` has no entry for the objects of PostgreSQL itself, so a call of
  * `nextval` without a function in it is the one of PostgreSQL.
  */
@@ -731,15 +758,6 @@ const schemaUsesQuery = `WITH item AS (
 			   JOIN pg_catalog.pg_class relation ON relation.oid = i.indrelid
 			   JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
 			   WHERE namespace.nspname = $1
-			   UNION ALL
-			   SELECT relation.relname, 'policy', policy.polname, relation.oid,
-			          'pg_catalog.pg_policy'::pg_catalog.regclass, policy.oid,
-			          pg_catalog.concat_ws(' ', policy.polqual::pg_catalog.text, policy.polwithcheck::pg_catalog.text),
-			          NULL
-			   FROM pg_catalog.pg_policy policy
-			   JOIN pg_catalog.pg_class relation ON relation.oid = policy.polrelid
-			   JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
-			   WHERE namespace.nspname = $1
 			 ), used AS (
 			   SELECT DISTINCT item.class, item.object, dependency.refclassid,
 			          dependency.refobjid
@@ -752,13 +770,6 @@ const schemaUsesQuery = `WITH item AS (
 			           AND dependency.refobjid = item.relation
 			           -- A default that names its own table uses the table, not a column.
 			           AND (item.kind <> 'default' OR dependency.refobjsubid <> 0)
-			           -- So does a policy, which also has an automatic entry for that table.
-			           -- For a query on its own table that reads columns, pg_depend has the
-			           -- entries of these columns only: the stored expression has the table.
-			           AND (item.kind <> 'policy' OR (
-			             (dependency.refobjsubid <> 0 OR dependency.deptype = 'a')
-			             AND pg_catalog.strpos(item.sql, ':relid ' || item.relation || ' ') = 0
-			           ))
 			         )
 			     -- PostgreSQL converts a default to the domain of its column without
 			     -- a word in the SQL: without a cast or a regtype of it, that SQL does not use the type.
@@ -772,23 +783,7 @@ const schemaUsesQuery = `WITH item AS (
 			               AND pg_catalog.strpos(item.sql, pg_catalog.quote_literal(pg_catalog.format_type(own.oid, NULL)) || '::regtype') = 0
 			           )
 			         )
-			 ), described AS (
-			   SELECT used.class, used.object,
-			          pg_catalog.array_agg(
-			            pg_catalog.pg_describe_object(used.refclassid, used.refobjid, 0)
-			            ORDER BY pg_catalog.pg_describe_object(used.refclassid, used.refobjid, 0) COLLATE "C"
-			          ) AS objects
-			   FROM used
-			   CROSS JOIN LATERAL pg_catalog.pg_identify_object(used.refclassid, used.refobjid, 0) identity
-			   WHERE identity.schema = pg_catalog.quote_ident($1)
-			     AND NOT EXISTS (
-			       SELECT 1 FROM pg_catalog.pg_depend member
-			       WHERE member.classid = used.refclassid
-			         AND member.objid = used.refobjid
-			         AND member.deptype = 'e'
-			     )
-			   GROUP BY used.class, used.object
-			 )
+			 ), ${describedObjects}
 			 SELECT listed.* FROM (
 			 SELECT item.table_name::text AS table_name, item.kind, item.name::text AS name,
 			        COALESCE(described.objects, ARRAY[]::text[]) AS objects,
@@ -845,16 +840,60 @@ const schemaUsesQuery = `WITH item AS (
 			 ) listed
 			 ORDER BY listed.table_name COLLATE "C", listed.kind, listed.name COLLATE "C"`;
 
+/** The row-level security of each table, its policies and what they use, of one state. */
+const rowSecurityQuery = (forced: boolean) => `WITH item AS (
+			   SELECT 'pg_catalog.pg_policy'::pg_catalog.regclass AS class, policy.oid AS object,
+			          relation.oid AS relation,
+			          pg_catalog.concat_ws(' ', policy.polqual::pg_catalog.text, policy.polwithcheck::pg_catalog.text) AS sql
+			   FROM pg_catalog.pg_policy policy
+			   JOIN pg_catalog.pg_class relation ON relation.oid = policy.polrelid
+			   JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+			   WHERE namespace.nspname = $1
+			 ), used AS (
+			   SELECT DISTINCT item.class, item.object, dependency.refclassid,
+			          dependency.refobjid
+			   FROM item
+			   JOIN pg_catalog.pg_depend dependency
+			     ON dependency.classid = item.class
+			    AND dependency.objid = item.object
+			   -- A policy has an automatic entry for its own table and one for each column
+			   -- of its row. For a query on its own table that reads columns, pg_depend has
+			   -- the entries of these columns only: the stored expression has the table.
+			   WHERE NOT (
+			           dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+			           AND dependency.refobjid = item.relation
+			           AND (dependency.refobjsubid <> 0 OR dependency.deptype = 'a')
+			           AND pg_catalog.strpos(item.sql, ':relid ' || item.relation || ' ') = 0
+			         )
+			 ), ${describedObjects}
+			 SELECT relation.relname AS table_name, relation.relrowsecurity AS rls_enabled,
+			        ${forced ? 'relation.relforcerowsecurity AS forced,' : ''}
+			        policy.polname AS policy_name, policy.polcmd AS cmd,
+			        ARRAY(SELECT rolname::pg_catalog.text FROM pg_catalog.pg_roles
+			               WHERE oid = ANY(policy.polroles) ORDER BY rolname) AS roles,
+			        policy.polpermissive AS permissive,
+			        pg_catalog.pg_get_expr(policy.polqual, policy.polrelid) AS using_expr,
+			        pg_catalog.pg_get_expr(policy.polwithcheck, policy.polrelid) AS with_check_expr,
+			        pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings,
+			        COALESCE(described.objects, ARRAY[]::pg_catalog.text[]) AS objects
+			 FROM pg_catalog.pg_class relation
+			 JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+			 LEFT JOIN pg_catalog.pg_policy policy ON policy.polrelid = relation.oid
+			 LEFT JOIN described ON described.object = policy.oid
+			 WHERE namespace.nspname = $1 AND relation.relkind IN ('r', 'p')
+			 ORDER BY relation.relname, policy.polname`;
+
 /**
  * Run the catalog queries, in parallel unless the connection reads sequentially.
  * Order matches the coverage test mock sequence: tables and columns, pks, fks, indexes,
  * unique columns, enums, comments, checks, partitions, extensions (no schema
- * param), sequences, rls state, policies, formatted column types, multi-column
+ * param), sequences, row-level security, formatted column types, multi-column
  * unique constraints, uses of the objects of the schema.
  */
 async function queryAllCatalogs(
 	pool: CatalogQueryExecutor,
 	schema: string,
+	forcedRowSecurity: boolean,
 ): Promise<CatalogResults> {
 	const catalogQueries = [
 		() =>
@@ -1325,47 +1364,10 @@ async function queryAllCatalogs(
 				[schema],
 			),
 		() =>
-			// 12. RLS enabled state per table
-			pool.query<{ table_name: string; rls_enabled: boolean }>(
-				`SELECT c.relname AS table_name, c.relrowsecurity AS rls_enabled
-			 FROM pg_class c
-			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 WHERE n.nspname = $1
-			   AND c.relkind IN ('r', 'p')`,
-				[schema],
-			),
+			// 12. Row-level security and policies per table
+			pool.query<RawRowSecurity>(rowSecurityQuery(forcedRowSecurity), [schema]),
 		() =>
-			// 13. Row-Level Security policies
-			pool.query<{
-				table_name: string;
-				policy_name: string;
-				cmd: string;
-				roles: string[];
-				permissive: boolean;
-				using_expr: string | null;
-				with_check_expr: string | null;
-				/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
-				conforming_strings?: string;
-			}>(
-				`SELECT
-			   c.relname AS table_name,
-			   p.polname AS policy_name,
-			   p.polcmd AS cmd,
-			   ARRAY(SELECT rolname::pg_catalog.text FROM pg_catalog.pg_roles
-			          WHERE oid = ANY(p.polroles) ORDER BY rolname) AS roles,
-			   p.polpermissive AS permissive,
-			   pg_get_expr(p.polqual, p.polrelid) AS using_expr,
-			   pg_get_expr(p.polwithcheck, p.polrelid) AS with_check_expr,
-			   pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings
-			 FROM pg_policy p
-			 JOIN pg_class c ON c.oid = p.polrelid
-			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 WHERE n.nspname = $1
-			 ORDER BY c.relname, p.polname`,
-				[schema],
-			),
-		() =>
-			// 14. Faithful SQL-facing column types via format_type, for three cases:
+			// 13. Faithful SQL-facing column types via format_type, for three cases:
 			// (a) typmod-bearing columns (atttypmod <> -1) — varchar(120), numeric(10,2),
 			//     timestamptz(3), bit(8), vector(768) — to preserve modifier fidelity (#261);
 			// (b) array columns (typcategory 'A') — so integer[] is stored as `integer[]`
@@ -1398,7 +1400,7 @@ async function queryAllCatalogs(
 				[schema],
 			),
 		() =>
-			// 15. Multi-column UNIQUE constraints, which no IR field carries
+			// 14. Multi-column UNIQUE constraints, which no IR field carries
 			pool.query<RawCompositeUnique>(
 				`SELECT rel.relname AS table_name, c.conname AS constraint_name,
 			   ARRAY(
@@ -1436,7 +1438,7 @@ async function queryAllCatalogs(
 				[schema],
 			),
 		() =>
-			// 16. What a default is, and the objects of the schema that each item uses
+			// 15. What a default is, and the objects of the schema that each item uses
 			pool.query<RawSchemaUse>(schemaUsesQuery, [schema]),
 	] as const;
 
@@ -1461,8 +1463,7 @@ async function queryAllCatalogs(
 		partitionsResult,
 		extensionsResult,
 		sequencesResult,
-		rlsResult,
-		policiesResult,
+		rowSecurityResult,
 		formattedColumnTypesResult,
 		compositeUniquesResult,
 		schemaUsesResult,
@@ -1489,18 +1490,7 @@ async function queryAllCatalogs(
 			max_value: unknown;
 			cycle: boolean;
 		}>,
-		QueryResult<{ table_name: string; rls_enabled: boolean }>,
-		QueryResult<{
-			table_name: string;
-			policy_name: string;
-			cmd: string;
-			roles: string[];
-			permissive: boolean;
-			using_expr: string | null;
-			with_check_expr: string | null;
-			/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
-			conforming_strings?: string;
-		}>,
+		QueryResult<RawRowSecurity>,
 		QueryResult<RawFormattedColumnType>,
 		QueryResult<RawCompositeUnique>,
 		QueryResult<RawSchemaUse>,
@@ -1534,8 +1524,7 @@ async function queryAllCatalogs(
 		partitions: partitionsResult.rows,
 		extensions: extensionsResult.rows,
 		sequences: sequencesResult.rows,
-		rls: rlsResult.rows,
-		policies: policiesResult.rows,
+		rowSecurity: rowSecurityResult.rows,
 		formattedColumnTypes: formattedColumnTypesResult.rows,
 		schemaUses: schemaUsesResult.rows,
 	};
@@ -1973,68 +1962,53 @@ function buildCommentMaps(
 	return { tableComments, columnComments };
 }
 
-/** Build RLS enabled map and policies map from raw RLS rows. */
-function buildRLSMaps(
-	rlsRows: Array<{ table_name: string; rls_enabled: boolean }>,
-	policiesRows: Array<{
-		table_name: string;
-		policy_name: string;
-		cmd: string;
-		roles: string[];
-		permissive: boolean;
-		using_expr: string | null;
-		with_check_expr: string | null;
-		/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
-		conforming_strings?: string;
-	}>,
-): {
-	tableRlsEnabled: Map<string, boolean>;
-	tablePolicies: Map<string, PolicyIR[]>;
-} {
-	const tableRlsEnabled = new Map<string, boolean>();
-	for (const row of rlsRows) {
-		tableRlsEnabled.set(row.table_name, row.rls_enabled);
-	}
+const POLICY_COMMANDS: Readonly<Record<string, PgPolicy['command']>> = {
+	r: 'SELECT',
+	a: 'INSERT',
+	w: 'UPDATE',
+	d: 'DELETE',
+	'*': 'ALL',
+};
 
-	const tablePolicies = new Map<string, PolicyIR[]>();
-	const cmdMap: Record<string, PolicyIR['command']> = {
-		r: 'SELECT',
-		a: 'INSERT',
-		w: 'UPDATE',
-		d: 'DELETE',
-		'*': 'ALL',
-	};
-	for (const row of policiesRows) {
-		const command = cmdMap[row.cmd] ?? 'ALL';
-		if (!Array.isArray(row.roles))
+/** In the form that DDL accepts, whose value does not depend on `standard_conforming_strings`. */
+const readPredicate = (sql: string, row: RawRowSecurity) =>
+	writableSql(readConformingSql(sql, row.conforming_strings));
+
+/** The entry of each table that has row-level security on, or a policy. */
+function buildRowSecurity(
+	rows: readonly RawRowSecurity[],
+	schema: string,
+): ReadonlyMap<string, PgRowSecurity> {
+	const entries = new Map<string, { policies: PgPolicy[]; enabled?: false }>();
+	for (const row of rows) {
+		if (!row.rls_enabled && row.policy_name === null) continue;
+		const entry = entries.get(row.table_name) ?? {
+			policies: [],
+			...(row.rls_enabled ? {} : { enabled: false as const }),
+		};
+		entries.set(row.table_name, entry);
+		if (row.policy_name === null) continue;
+		if (!Array.isArray(row.roles) || !Array.isArray(row.objects))
 			throw new Error(
 				`Cannot read the roles of policy "${escapeDiagnosticText(row.policy_name)}" on table "${escapeDiagnosticText(row.table_name)}": the pool does not parse text[] as an array.`,
 			);
-		const policyIR: PolicyIR = {
+		entry.policies.push({
 			name: row.policy_name,
-			command,
+			command: POLICY_COMMANDS[row.cmd] ?? 'ALL',
 			...(row.roles.length > 0 ? { roles: row.roles } : {}),
 			...(!row.permissive ? { permissive: false } : {}),
-			...(row.using_expr
-				? { using: readConformingSql(row.using_expr, row.conforming_strings) }
-				: {}),
+			...(row.using_expr ? { using: readPredicate(row.using_expr, row) } : {}),
 			...(row.with_check_expr
 				? {
-						withCheck: readConformingSql(
-							row.with_check_expr,
-							row.conforming_strings,
-						),
+						withCheck: readPredicate(row.with_check_expr, row),
 					}
 				: {}),
-		};
-		const existing = tablePolicies.get(row.table_name);
-		if (existing) {
-			existing.push(policyIR);
-		} else {
-			tablePolicies.set(row.table_name, [policyIR]);
-		}
+			...(row.objects.length > 0
+				? { boundTo: { schema, objects: row.objects } }
+				: {}),
+		});
 	}
-	return { tableRlsEnabled, tablePolicies };
+	return entries;
 }
 
 function columnTypeMapKey(tableName: string, columnName: string): string {
@@ -2159,8 +2133,7 @@ interface TableIRContext {
 	columnComments: Map<string, string>;
 	tablePartitions: Map<string, PartitionIR>;
 	tableCatalogs: Map<string, TableCatalogIR>;
-	tableRlsEnabled: Map<string, boolean>;
-	tablePolicies: Map<string, PolicyIR[]>;
+	tableRowSecurity: ReadonlyMap<string, PgRowSecurity>;
 	tableLogicalIdentities: Map<string, LogicalIdentity>;
 	columnLogicalIdentities: Map<string, Map<string, LogicalIdentity>>;
 	tableNames: string[];
@@ -2203,9 +2176,6 @@ function buildSchemaUses(
 		} else if (row.kind === 'index') {
 			if (table.indexes.some((index) => index.name === name))
 				uses.push({ ...base, index: name });
-		} else if (row.kind === 'policy') {
-			if (table.policies?.some((policy) => policy.name === name))
-				uses.push({ ...base, policy: name });
 		} else {
 			const column = table.columns.find((candidate) => candidate.name === name);
 			if (column === undefined) continue;
@@ -2411,8 +2381,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 	const tableComment = ctx.tableComments.get(tableName);
 	const partitionConfig = ctx.tablePartitions.get(tableName);
 	const catalog = ctx.tableCatalogs.get(tableName);
-	const rlsEnabled = ctx.tableRlsEnabled.get(tableName) ?? false;
-	const policies = ctx.tablePolicies.get(tableName);
+	const rowSecurity = ctx.tableRowSecurity.get(tableName);
 	const tableLogicalIdentity = ctx.tableLogicalIdentities.get(tableName);
 
 	return {
@@ -2429,8 +2398,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		...(tableComment ? { comment: tableComment } : {}),
 		...(partitionConfig ? { partition: partitionConfig } : {}),
 		...(catalog ? { catalog } : {}),
-		...(rlsEnabled ? { rlsEnabled: true } : {}),
-		...(policies && policies.length > 0 ? { policies } : {}),
+		...(rowSecurity ? { rowSecurity } : {}),
 	};
 }
 
@@ -2727,7 +2695,7 @@ async function readIntrospectionCatalog(
 	schema: string,
 	options?: IntrospectionOptions,
 ): Promise<IntrospectedModelIR> {
-	const raw = await queryAllCatalogs(pool, schema);
+	const raw = await queryAllCatalogs(pool, schema, options?.unsaid === true);
 	const logicalIdentities = await queryLogicalIdentityCatalog(pool, schema);
 	const catalogNames = options?.catalogNames
 		? await queryCatalogNames(pool, schema)
@@ -2817,10 +2785,7 @@ function buildIntrospectedModel(
 	const fksByConstraint = buildFKMap(raw.fks);
 	const enumMap = buildEnumMap(raw.enums);
 	const { tableComments, columnComments } = buildCommentMaps(raw.comments);
-	const { tableRlsEnabled, tablePolicies } = buildRLSMaps(
-		raw.rls,
-		raw.policies,
-	);
+	const tableRowSecurity = buildRowSecurity(raw.rowSecurity, schema);
 	const { tableLogicalIdentities, columnLogicalIdentities } =
 		buildLogicalIdentityMaps(logicalIdentities);
 
@@ -2835,7 +2800,7 @@ function buildIntrospectedModel(
 	tableNames = filterTables(tableNames, options);
 
 	// Build TableIR map
-	const tables = new Map<string, TableIR>();
+	const tables = new Map<string, PgTableIR>();
 	for (const tableName of tableNames) {
 		const table = buildTableIR(tableName, {
 			tableColumns,
@@ -2851,8 +2816,7 @@ function buildIntrospectedModel(
 			columnComments,
 			tablePartitions,
 			tableCatalogs,
-			tableRlsEnabled,
-			tablePolicies,
+			tableRowSecurity,
 			tableLogicalIdentities,
 			columnLogicalIdentities,
 			tableNames,
@@ -2962,23 +2926,28 @@ function buildIntrospectedModel(
 		...(unreadPrimaryKeys.length > 0 && { unreadPrimaryKeys }),
 		...(catalogNames && { catalogNames }),
 		...(unsaid && {
-			unsaid: buildUnsaidFacts(unsaid, {
-				selects: (relation) =>
-					schema !== DBSP_META_SCHEMA &&
-					!isDbspLedgerInfrastructureTable(relation) &&
-					isTableInIntrospectionScope(relation, options),
-				declares: (relation) => tables.has(relation),
-				declaresColumn: (relation, name) =>
-					tables
-						.get(relation)
-						?.columns.some((column) => column.name === name) === true,
-				recreatesSequence: (relation, name) => {
-					const column = tables
-						.get(relation)
-						?.columns.find((candidate) => candidate.name === name);
-					return column?.autoIncrement === true && column.default === undefined;
-				},
-			}),
+			unsaid: [
+				...rowSecurityFacts(tables, raw.rowSecurity),
+				...buildUnsaidFacts(unsaid, {
+					selects: (relation) =>
+						schema !== DBSP_META_SCHEMA &&
+						!isDbspLedgerInfrastructureTable(relation) &&
+						isTableInIntrospectionScope(relation, options),
+					declares: (relation) => tables.has(relation),
+					declaresColumn: (relation, name) =>
+						tables
+							.get(relation)
+							?.columns.some((column) => column.name === name) === true,
+					recreatesSequence: (relation, name) => {
+						const column = tables
+							.get(relation)
+							?.columns.find((candidate) => candidate.name === name);
+						return (
+							column?.autoIncrement === true && column.default === undefined
+						);
+					},
+				}),
+			],
 		}),
 	}) as IntrospectedModelIR;
 }

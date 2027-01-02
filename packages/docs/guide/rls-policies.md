@@ -4,84 +4,135 @@ title: Row-Level Security Policies
 
 # How to Use Row-Level Security Policies
 
-Build the declared schema with `createPgPhysicalModel` before DDL or comparison.
-Under a casing rule, table and policy identifiers are derived there once; policy
-`USING` and `WITH CHECK` expressions remain physical SQL and are not rewritten.
-Column names inside the expressions must use their database names after
-`dbCasing`; identifiers inside the SQL text are not rewritten. For a `tenantId`
-column under `snake_case`, write `tenant_id` in both expressions.
+Row-Level Security (RLS) lets PostgreSQL decide which rows each database role reads and writes. Use it when you need tenant isolation, or a filter for each role, in the database and not only in the program.
 
-Row-Level Security (RLS) lets PostgreSQL enforce access control at the row level, so different database roles see only the rows they are allowed to see. Use this guide when you need multi-tenant isolation or per-role data filtering enforced at the database layer rather than in application code.
-
-## When
-
-When you need multi-tenant isolation or row-level access control at the database level.
+Only the PostgreSQL adapter knows RLS. A schema declares it with `withRowSecurity()` of `@dbsp/adapter-pgsql`, around `schema()` of `@dbsp/core`.
 
 ## Steps
 
-### 1. Enable RLS on a table
-
-In your schema definition (ModelIR):
+### 1. Declare the policies
 
 ```typescript
-const schema = {
-  tables: {
-    tenants: {
-      columns: {
-        id: { type: 'uuid' },
-        tenant_id: { type: 'uuid' },
-        name: { type: 'text' },
-      },
-      rlsEnabled: true,
+import { schema } from '@dbsp/core';
+import {
+  createPgPhysicalModel,
+  generateDDL,
+  withRowSecurity,
+} from '@dbsp/adapter-pgsql';
+
+const hr = withRowSecurity(
+  schema({
+    employees: { id: 'uuid', tenantId: 'uuid', name: 'text' },
+  } as const),
+  {
+    employees: {
       policies: [
         {
-          name: 'tenant_isolation',
-          command: 'ALL',
+          name: 'Tenant rows',
           roles: ['app_user'],
-          using: "tenant_id = current_setting('app.current_tenant')::uuid",
-          withCheck: "tenant_id = current_setting('app.current_tenant')::uuid",
+          using: "tenant_id = current_setting('app.tenant')::uuid",
+          withCheck: "tenant_id = current_setting('app.tenant')::uuid",
         },
       ],
     },
   },
-};
+);
+
+const model = createPgPhysicalModel({
+  mode: 'logical',
+  model: hr.model,
+  schema: 'public',
+  dbCasing: 'snake_case',
+});
+expect(generateDDL(model).slice(-2)).toEqual([
+  'ALTER TABLE "public"."employees" ENABLE ROW LEVEL SECURITY;',
+  'CREATE POLICY "Tenant rows" ON "public"."employees" AS PERMISSIVE FOR ALL TO "app_user"'
+    + " USING (tenant_id = current_setting('app.tenant')::uuid)"
+    + " WITH CHECK (tenant_id = current_setting('app.tenant')::uuid);",
+]);
 ```
 
-### 2. Generated SQL
+The entry of a table has:
 
-```sql
-ALTER TABLE "tenants" ENABLE ROW LEVEL SECURITY;
+| Key | Value |
+|---|---|
+| `policies` | required: all the policies of the table. `[]` says that it has none: with RLS on, PostgreSQL then gives no row to a role that the policies apply to. |
+| `enabled` | `false` when RLS is off, and PostgreSQL then ignores the policies. On by default. |
 
-CREATE POLICY "tenant_isolation" ON "tenants"
-  AS PERMISSIVE
-  FOR ALL
-  TO app_user
-  USING (tenant_id = current_setting('app.current_tenant')::uuid)
-  WITH CHECK (tenant_id = current_setting('app.current_tenant')::uuid);
+A policy has:
+
+| Key | Value |
+|---|---|
+| `name` | unique in its table. It is the name in the database, as written: `dbCasing` does not change it. |
+| `command` | `'ALL'`, the default, `'SELECT'`, `'INSERT'`, `'UPDATE'` or `'DELETE'` |
+| `roles` | the roles that the policy applies to; all roles by default |
+| `using` | the SQL condition on the rows that a command reads, changes or deletes |
+| `withCheck` | the SQL condition on the rows that a command writes |
+| `permissive` | `false` for a `RESTRICTIVE` policy |
+| `boundTo` | written by `dbsp introspect`: [the schema that the policy uses](./schema.md#names-in-an-introspected-schema) |
+
+`using` and `withCheck` are SQL and dbsp does not change the names in them: write the names of the database. With `snake_case`, the column `tenantId` is `tenant_id` there.
+
+`withRowSecurity()` refuses a table that the schema does not have, a key that it does not know and a value of another type, and names them. It returns a new schema and leaves the given one as it is. Queries do not change: PostgreSQL applies the policies.
+
+A table without an entry is not managed: dbsp creates it without RLS, and does not compare its RLS with the database.
+
+### 2. Create the tables
+
+dbsp writes the SQL, and you execute it. `migratePg()`, `dbsp migrate` and `dbsp apply` refuse a change of RLS, also for a table that they would create: a policy that fails would leave its table open.
+
+On a new database, execute the SQL of `generateDDL()` in one transaction. With the CLI, for a PostgreSQL schema and roles that exist:
+
+```bash
+set -o pipefail
+dbsp generate ddl --schema schema.ts --schema-name hr \
+  | psql --single-transaction --set ON_ERROR_STOP=1 --file=- "$DATABASE_URL"
 ```
 
-### 3. Schema migrations
+Use the same file, schema name and casing as for the other commands. When the file does not export `dbCasing`, add `--casing none`: `generate ddl` then uses `snake_case` by default, and the other commands keep the names as they are.
 
-`compareSchemata()` detects:
+### 3. Change the policies
 
-- RLS enabled/disabled changes → `ALTER TABLE ENABLE/DISABLE ROW LEVEL SECURITY`
-- New policies → `CREATE POLICY`
-- Removed policies → `DROP POLICY`
-- Changed policies → `DROP + CREATE` (policies are replaced, not altered)
-- A policy that the database limits to roles and that the schema declares without `roles` →
-  `policy_roles_undeclared`, which renders no SQL. `generateMigrationSQL` and `generateDownSQL`
-  throw `PolicyRolesUndeclaredError`, unless they refuse another change of the diff first;
-  `migratePg` and `dbsp apply` refuse the change, and `dbsp verify` reports it as an error. The
-  message gives the roles of the database: write them in `roles` to keep them, or write
-  `roles: ['public']` to open the policy to all roles. With
-  `includeDestructive: false`, both functions leave the policy as it is, do not disable row-level
-  security on its table, and treat the other changes as they do without this policy. dbsp refuses to
-  write SQL for a role name that holds a double quote, a backslash, an ASCII control character, `;`,
-  `--`, `/*`, `*/` or `$$`: change such a policy by hand.
+On an existing database, write the change yourself, then check it with [`dbsp verify`](./cli-usage.md). `compareSchemata()` and `comparePgDatabaseSchema()` give the differences, and `generateMigrationSQL()` writes SQL for them:
 
-A new policy without `roles` applies to all roles, as in PostgreSQL.
+- RLS that is on or off in one side only: `ALTER TABLE … ENABLE` or `DISABLE ROW LEVEL SECURITY`.
+- A policy to add or to remove: `CREATE POLICY` or `DROP POLICY`.
+- A policy that changes: `DROP POLICY` then `CREATE POLICY`, never `ALTER POLICY`.
+- A policy that the database limits to roles and that the schema declares without `roles`: `policy_roles_undeclared`, for which dbsp writes no SQL. `generateMigrationSQL()` and `generateDownSQL()` throw `PolicyRolesUndeclaredError`, unless they refuse another change first, and `dbsp verify` reports an error. The message gives the roles of the database: write them in `roles` to keep them, or write `roles: ['public']` to open the policy to all roles. With `includeDestructive: false`, both functions leave the policy as it is, do not disable RLS on its table, and treat the other changes as they do without this policy.
 
-The row-level security of a partitioned table is read and compared like that of any other table.
+The migration SQL enables RLS before it creates the policies.
+
+```typescript
+import { schema } from '@dbsp/core';
+import {
+  compareSchemata,
+  createPgPhysicalModel,
+  generateMigrationSQL,
+  withRowSecurity,
+  type PgPolicy,
+} from '@dbsp/adapter-pgsql';
+
+const withPolicies = (policies: PgPolicy[]) =>
+  createPgPhysicalModel({
+    mode: 'logical',
+    model: withRowSecurity(schema({ notes: { id: 'integer' } } as const), {
+      notes: { policies },
+    }).model,
+    schema: 'public',
+  });
+
+const wanted = withPolicies([{ name: 'own', command: 'SELECT', using: '(id > 0)' }]);
+const current = withPolicies([]);
+expect(generateMigrationSQL(compareSchemata(wanted, current))).toEqual([
+  'CREATE POLICY "own" ON "public"."notes" AS PERMISSIVE FOR SELECT USING ((id > 0));',
+]);
+```
+
+The comparison with a database compares the SQL of the conditions, and PostgreSQL stores them in its own form: `tenant_id = 'a'` becomes `(tenant_id = 'a'::text)`. Write them in that form, which `dbsp introspect` gives, or `dbsp verify` reports a difference.
+
+The RLS of a partitioned table is read and compared like that of any other table. The option `FORCE ROW LEVEL SECURITY` cannot be declared: a warning of `dbsp introspect` names the tables that have it.
+
+To read the RLS of a database, use `introspect()` of the adapter, whose tables have `rowSecurity`, or `dbsp introspect`, whose file has the call of `withRowSecurity()`. That file imports `@dbsp/adapter-pgsql`, so its project must have this package. The file does not create the roles, nor a function or a table that it leaves out: they must exist where you execute the SQL.
 
 ### 4. Read under a policy
 
@@ -135,31 +186,15 @@ Do not give the tenant to such a pool with [`connectionParameters()`](./transact
 After a transaction that set the tenant, the parameter is an empty text on that connection, and no longer unknown. `NULLIF` in the policy makes both cases the same. Without it, a row whose tenant is empty would be read, and a conversion such as `::uuid` would fail.
 :::
 
-### 5. Multi-dialect support
+## Other databases
 
-RLS is gated by `supportsDDLRowLevelSecurity` capability flag:
+`schema()` of `@dbsp/core` refuses `policies`, `rlsEnabled` and `rowSecurity` in the options of a table, and says to use `withRowSecurity()`.
 
-| Adapter     | Supported |
-|-------------|-----------|
-| PostgreSQL  | Yes       |
-| MySQL       | No (policies silently skipped) |
-| SQLite      | No (policies silently skipped) |
-| DuckDB      | No (policies silently skipped) |
-
-## Key files
-
-- `packages/types/src/model-ir.ts` — `PolicyIR` interface
-- `packages/adapter-pgsql/src/ddl/ddl-generator.ts` — DDL generation
-- `packages/adapter-pgsql/src/ddl/schema-diff.ts` — Schema comparison
-- `packages/adapter-pgsql/src/introspection.ts` — Read existing policies from `pg_policy`
+SQLite has no row-level security. `@dbsp/adapter-sqlite` refuses to create or to compare the tables of a schema that declares it. Its queries do not refuse such a schema, and apply no policy.
 
 ## Gotchas
 
-- `using` and `withCheck` are raw SQL strings and are not parameterized. dbsp refuses `;`, `--`, `/*`, `*/` and a backslash outside a literal and a quoted identifier. Inside a literal they are accepted, but write a backslash in an escape string: `E'C:\\temp'`, not `'C:\temp'`, whose value depends on `standard_conforming_strings`. In an expression with one of these tokens, dbsp also refuses a `U&'…'` literal, which PostgreSQL accepts only when that setting is on. dbsp does not parse the expression.
-- Policy names must be unique per table
-- `PERMISSIVE` is the default; set `permissive: false` for `RESTRICTIVE` policies
-- Introspection reads from `pg_policy` catalog — requires appropriate privileges
-- `dbsp introspect` does not write row-level security or policies in the schema file; add them by hand
-- Phase ordering: RLS enable (phase 17) runs before policy creation (phase 18) — never reversed
-- A policy of a model read with `introspect()` that uses other objects of its schema, or queries its own table, is refused for another schema, as a CHECK constraint is: [the cases and what to do](/guide/schema#names-in-an-introspected-schema)
-- Changed policies are replaced (DROP + CREATE), not altered — no `ALTER POLICY` is emitted
+- `using` and `withCheck` are raw SQL strings and are not parameterized: never build them from the input of a user. dbsp refuses `;`, `--`, `/*`, `*/` and a backslash outside a literal and a quoted identifier. Inside a literal they are accepted, but write a backslash in an escape string: `E'C:\\temp'`, not `'C:\temp'`, whose value depends on `standard_conforming_strings`. In an expression with one of these tokens, dbsp also refuses a `U&'…'` literal, which PostgreSQL accepts only when that setting is on. dbsp does not parse the expression.
+- dbsp refuses to write SQL for a role name that holds a double quote, a backslash, an ASCII control character, `;`, `--`, `/*`, `*/` or `$$`: write such a policy by hand.
+- PostgreSQL leaves out the schema of a name that the `search_path` of the reading connection finds. The SQL of a policy that was read then needs the same `search_path` where you execute it, as a CHECK constraint does.
+- A policy that was read and that uses other objects of its schema, or queries its own table, is refused for another schema, as a CHECK constraint is: [the cases and what to do](/guide/schema#names-in-an-introspected-schema).

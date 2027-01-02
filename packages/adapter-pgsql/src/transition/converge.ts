@@ -75,6 +75,7 @@ import {
 	keepPgCheckoutExclusive,
 	releasePgCheckout,
 } from '../pool-checkout.js';
+import { ROW_SECURITY_REFUSAL } from '../row-security.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import { escapeDiagnosticText } from '../validate.js';
 import {
@@ -3365,7 +3366,11 @@ export async function convergePgPhysical(
 				...(others.length === 0
 					? []
 					: [
-							`converge refuses change ${others.map((change) => change.kind).join(', ')}`,
+							`converge refuses change ${others.map((change) => change.kind).join(', ')}${
+								others.some(({ kind }) => /_(?:rls|policy)$/.test(kind))
+									? `: ${ROW_SECURITY_REFUSAL}`
+									: ''
+							}`,
 						]),
 			];
 			throw refusal('unsupported-change', rejected, details.join('; '));

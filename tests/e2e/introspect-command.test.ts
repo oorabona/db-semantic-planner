@@ -16,7 +16,7 @@ import {
 	migratePg,
 	readPgLedgerAddressChain,
 } from '@dbsp/adapter-pgsql';
-import { managedSchemaDiff } from '@dbsp/adapter-pgsql/internal';
+import { managedSchemaDiff, rowSecurityOf } from '@dbsp/adapter-pgsql/internal';
 import {
 	createOrm,
 	eq,
@@ -2906,7 +2906,7 @@ void dbSchema.tables.parents.child;
 					expressions: ['lower(first_name)'],
 				},
 			]);
-			expect(accounts?.policies).toMatchObject([
+			expect(rowSecurityOf(accounts)?.policies).toMatchObject([
 				{
 					name: 'own_rows',
 					using: "(first_name = 'x'::text)",
@@ -9656,7 +9656,10 @@ n | select code, ascendant.code as above`.all(),
 
 		const list = (names?: readonly string[]) => names?.join(',') ?? '';
 
-		/** The warnings of the library, after a check that the command gives the same. */
+		/**
+		 * The warnings of the library, after a check that the command gives the same,
+		 * without those about row-level security: its file declares it.
+		 */
 		async function warnings(
 			source: string,
 			options: { tables?: string[]; exclude?: string[] } = {},
@@ -9672,7 +9675,9 @@ n | select code, ascendant.code as above`.all(),
 				url,
 			);
 			expect(result.status).toBe(0);
-			const lines = library.map(escapeDiagnosticText);
+			const lines = library
+				.filter((line) => !line.includes('row-level security'))
+				.map(escapeDiagnosticText);
 			expect(printedIn(result.stdout)).toEqual(lines);
 			expect(listedIn(written)).toEqual(
 				lines.map((line) => line.replaceAll('*/', '*\\/')),
@@ -9784,6 +9789,324 @@ n | select code, ascendant.code as above`.all(),
 			expect(ddl(schema(definition).model)).toEqual([
 				table('INTEGER NOT NULL', 'pk_notes'),
 			]);
+		});
+
+		describe('the row-level security of the source, in its file (#2122)', () => {
+			/** A role of this test, which the policies of its schema name. */
+			async function role(name: string) {
+				const pool = await getTestPool();
+				const quoted = `"${name.replaceAll('"', '""')}"`;
+				await pool.query(`CREATE ROLE ${quoted}`);
+				onTestFinished(async () => {
+					await pool.query(`DROP OWNED BY ${quoted}; DROP ROLE ${quoted}`);
+				});
+				return quoted;
+			}
+
+			/** What PostgreSQL holds of the row-level security of a schema. */
+			async function rowSecurityIn(
+				source: string,
+				connection?: { query: Pool['query'] },
+			) {
+				const pool = connection ?? (await getTestPool());
+				const tables = await pool.query(
+					`SELECT relname, relrowsecurity FROM pg_class
+					 WHERE relnamespace = $1::regnamespace AND relkind IN ('r', 'p') ORDER BY relname`,
+					[`"${source}"`],
+				);
+				const policies = await pool.query(
+					`SELECT tablename, policyname, permissive, roles::text[] AS roles, cmd, qual, with_check
+					 FROM pg_policies WHERE schemaname = $1 ORDER BY tablename, policyname`,
+					[source],
+				);
+				return { tables: tables.rows, policies: policies.rows };
+			}
+
+			const cli = (file: string, ...args: string[]) =>
+				executeCli(join(file, '..'), args);
+
+			const ddlOf = (file: string, target: string) =>
+				cli(file, 'generate', 'ddl', '--schema', file, '--schema-name', target);
+
+			/** What another database of the server has after these statements, in a session that has this setting. */
+			async function elsewhere(source: string, sql: string, setting: string) {
+				const pool = await getTestPool();
+				const url = new URL(process.env.DATABASE_URL as string);
+				url.pathname = `/${source}_copy`;
+				await pool.query(`CREATE DATABASE "${source}_copy" TEMPLATE template0`);
+				const client = new Client({
+					connectionString: url.href,
+					options: `-c standard_conforming_strings=${setting}`,
+				});
+				try {
+					await client.connect();
+					await client.query(`CREATE SCHEMA "${source}"`);
+					await client.query(schemaStatements(sql.split('\n')).join('\n'));
+					// PostgreSQL writes a literal as the setting of the reading session wants it.
+					await client.query('SET standard_conforming_strings = on');
+					return await rowSecurityIn(source, client);
+				} finally {
+					await client.end();
+					await pool.query(`DROP DATABASE "${source}_copy"`);
+				}
+			}
+
+			it.each(['preserve', 'snake_case'] as const)(
+				'declares what verify then finds, and what its DDL creates again, with %s',
+				async (casing) => {
+					const source = await emptySchema();
+					const app = await role(`${source}_app`);
+					await run(
+						source,
+						String.raw`
+						CREATE TABLE $S.user_accounts (id integer PRIMARY KEY, tenant_id text NOT NULL, note text NOT NULL);
+						ALTER TABLE $S.user_accounts ENABLE ROW LEVEL SECURITY;
+						CREATE POLICY own_rows ON $S.user_accounts TO ${app}
+							USING (tenant_id = current_setting('app.tenant', true)) WITH CHECK (tenant_id <> '');
+						CREATE POLICY "Tenant rows" ON $S.user_accounts AS RESTRICTIVE FOR SELECT USING (note <> 'a\b');
+						CREATE TABLE $S.closed_rows (id integer PRIMARY KEY);
+						ALTER TABLE $S.closed_rows ENABLE ROW LEVEL SECURITY;
+						CREATE TABLE $S.later_rows (id integer PRIMARY KEY);
+						CREATE POLICY own_rows ON $S.later_rows FOR UPDATE USING (id > 0);`,
+					);
+					const live = await rowSecurityIn(source);
+					expect(live.tables).toEqual([
+						{ relname: 'closed_rows', relrowsecurity: true },
+						{ relname: 'later_rows', relrowsecurity: false },
+						{ relname: 'user_accounts', relrowsecurity: true },
+					]);
+					expect(live.policies).toHaveLength(3);
+
+					const { result, output } = await introspectInto(source, [
+						'--db-casing',
+						casing,
+					]);
+					expect(result.status, result.stderr).toBe(0);
+					expect(printedIn(result.stdout)).toEqual([]);
+					const verified = cli(
+						output,
+						'verify',
+						'--db',
+						process.env.DATABASE_URL as string,
+						'--schema',
+						output,
+						'--schema-name',
+						source,
+						'--json',
+					);
+					expect(verified.status, verified.stderr).toBe(0);
+					expect(
+						JSON.parse(verified.stdout).issues.filter(
+							({ type }: { type: string }) => /policy|rls/.test(type),
+						),
+					).toEqual([]);
+
+					const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+					const model = await createPgAdapter(pool)
+						.introspect({ schema: source })
+						.finally(() => pool.end());
+					const generated = ddlOf(output, source);
+					expect(generated.status, generated.stderr).toBe(0);
+					expect(await elsewhere(source, generated.stdout, 'off')).toEqual(
+						live,
+					);
+					expect(
+						await elsewhere(
+							source,
+							generateDDL(
+								createPgPhysicalModel({
+									mode: 'logical',
+									model,
+									schema: source,
+								}),
+							).join('\n'),
+							'off',
+						),
+					).toEqual(live);
+				},
+			);
+
+			it('says that its file imports the adapter, only when it does', async () => {
+				const line =
+					'Row-level security: the file imports withRowSecurity() from @dbsp/adapter-pgsql, which its project must have.';
+				const forced =
+					'Table "notes" has the option FORCE ROW LEVEL SECURITY. A copy does not have it.';
+				const source = await database(`
+					CREATE TABLE $S.notes (id integer PRIMARY KEY);
+					ALTER TABLE $S.notes FORCE ROW LEVEL SECURITY;`);
+				const without = await introspectInto(source, [
+					'--db-casing',
+					'preserve',
+				]);
+				expect(without.result.status, without.result.stderr).toBe(0);
+				expect(without.written).toContain('notes');
+				expect(without.result.stdout).not.toContain('Row-level security');
+				expect(without.written).not.toContain('@dbsp/adapter-pgsql');
+				expect(printedIn(without.result.stdout)).toEqual([forced]);
+				expect(listedIn(without.written)).toEqual([forced]);
+				const cased = await introspectInto(source, [
+					'--db-casing',
+					'snake_case',
+				]);
+				expect(cased.result.status, cased.result.stderr).toBe(0);
+				expect(cased.written).toContain(
+					"import { createPgAdapter } from '@dbsp/adapter-pgsql';\n",
+				);
+				expect(cased.result.stdout).not.toContain('Row-level security');
+				await run(source, 'ALTER TABLE $S.notes ENABLE ROW LEVEL SECURITY');
+				const { result, written } = await introspectInto(source, [
+					'--db-casing',
+					'preserve',
+				]);
+				expect(
+					result.stdout.split('\n').filter((printed) => printed.includes(line)),
+				).toHaveLength(1);
+				expect(written).toContain(
+					"import { withRowSecurity } from '@dbsp/adapter-pgsql';\n",
+				);
+				// The file declares the rest, so no warning says that a copy does not have it.
+				expect(printedIn(result.stdout)).toEqual([forced]);
+				expect((await read(source)).warnings).toEqual([
+					'Table "notes" has row-level security. A copy does not have it, so a role that may read the table reads every row.',
+					forced,
+				]);
+			});
+
+			it.each([
+				['a quote', '"', 'must not contain double-quote characters'],
+				['a backslash', '\\', 'Unsafe SQL expression in role name'],
+			])(
+				'names a policy whose role the DDL refuses, with %s in its name',
+				async (_case, character, reason) => {
+					const source = await database(
+						'CREATE TABLE $S.notes (id integer PRIMARY KEY);',
+					);
+					const name = `${source}${character}r`;
+					await run(
+						source,
+						`CREATE POLICY readers ON $S.notes TO ${await role(name)} USING (true)`,
+					);
+					const { result, output } = await introspectInto(source);
+					const [warning, ...others] = printedIn(result.stdout);
+					expect(others).toEqual([]);
+					expect(warning).toContain(
+						'dbsp generate ddl refuses the policy "readers" of table "notes": ',
+					);
+					expect(warning).toContain(reason);
+					const { model } = await loadSchema(output);
+					expect(rowSecurityOf(model.getTable('notes'))).toEqual({
+						enabled: false,
+						policies: [
+							{ name: 'readers', command: 'ALL', roles: [name], using: 'true' },
+						],
+					});
+					const generated = ddlOf(output, source);
+					expect(generated.status).not.toBe(0);
+					expect(generated.stderr).toContain(reason);
+				},
+			);
+
+			it('names a table with a policy that snake_case does not give back', async () => {
+				const source = await database(`
+					CREATE TABLE $S."Accounts" (id integer PRIMARY KEY);
+					CREATE POLICY own ON $S."Accounts" USING (true);`);
+				const { result } = await introspectInto(source, [
+					'--db-casing',
+					'snake_case',
+				]);
+				expect(printedIn(result.stdout)).toEqual([
+					'dbCasing "snake_case" does not give back these names, so a query cannot read them: table "Accounts" becomes "accounts". Export with --db-casing preserve to use them, or leave a table out with --exclude.',
+				]);
+			});
+
+			it('refuses another schema for a policy that uses its source, until the link is removed', async () => {
+				const source = await database(`
+					CREATE FUNCTION $S.known(name text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+					CREATE TABLE $S.notes (id integer PRIMARY KEY, name text NOT NULL);
+					CREATE POLICY known ON $S.notes USING ($S.known(name));`);
+				const target = await emptySchema();
+				const { output, written } = await introspectInto(source);
+				const link = `, boundTo: { schema: '${source}', objects: ['function ${source}.known(text)'] }`;
+				expect(written).toContain(
+					`{ name: 'known', command: 'ALL', using: '${source}.known(name)'${link} }`,
+				);
+				const own = ddlOf(output, source);
+				expect(own.status, own.stderr).toBe(0);
+				expect(own.stdout).toContain(
+					`CREATE POLICY "known" ON "${source}"."notes" AS PERMISSIVE FOR ALL USING (${source}.known(name));`,
+				);
+				const refused = ddlOf(output, target);
+				expect(refused.status).not.toBe(0);
+				expect(refused.stderr).toContain(
+					`- policy "known" of table "notes": function ${source}.known(text)`,
+				);
+				await writeFile(output, written.replace(link, ''));
+				const generated = ddlOf(output, target);
+				expect(generated.status, generated.stderr).toBe(0);
+				await run(target, generated.stdout);
+				expect((await rowSecurityIn(target)).policies).toEqual([
+					{
+						tablename: 'notes',
+						policyname: 'known',
+						permissive: 'PERMISSIVE',
+						roles: ['public'],
+						cmd: 'ALL',
+						qual: `${source}.known(name)`,
+						with_check: null,
+					},
+				]);
+			});
+
+			it('writes the names and the SQL of a policy as values only', async () => {
+				const source = await database('');
+				const sql = `name <> E'\`\${process.exit(9)}\`\\n\\'); throw 1; //'`;
+				await run(
+					source,
+					`CREATE TABLE $S."__proto__" (name text NOT NULL);
+					CREATE POLICY "it's \`\${x}\`\n*/" ON $S."__proto__" USING (${sql});`,
+				);
+				const { result, output } = await introspectInto(source, [
+					'--db-casing',
+					'preserve',
+				]);
+				expect(result.status, result.stderr).toBe(0);
+				const { model } = await loadSchema(output);
+				expect(rowSecurityOf(model.getTable('__proto__'))).toEqual({
+					enabled: false,
+					policies: [
+						{
+							name: `it's \`\${x}\`\n*/`,
+							command: 'ALL',
+							using: `(name <> '\`\${process.exit(9)}\`\n''); throw 1; //'::text)`,
+						},
+					],
+				});
+			});
+
+			it('leaves the previous file when the policies cannot be read', async () => {
+				const source = await database(
+					'CREATE TABLE $S.notes (id integer PRIMARY KEY);',
+				);
+				const url = await readerOf(source, ['(id) ON notes']);
+				await run(
+					source,
+					`ALTER ROLE "${source}_reader" SET lock_timeout = '100ms'`,
+				);
+				const locking = await (await getTestPool()).connect();
+				onTestFinished(async () => {
+					await locking.query('ROLLBACK');
+					locking.release();
+				});
+				await locking.query(
+					'BEGIN; LOCK TABLE pg_catalog.pg_policy IN ACCESS EXCLUSIVE MODE',
+				);
+				const { result, written } = await introspectInto(source, [], url);
+				expect(result.status).not.toBe(0);
+				expect(result.stderr).toContain(
+					'canceling statement due to lock timeout',
+				);
+				expect(written).toBe('previous export');
+			});
 		});
 
 		it('says nothing of what a copy has', async () => {
@@ -10349,7 +10672,7 @@ n | select code, ascendant.code as above`.all(),
 			const plain = await adapter.introspect({ schema: source });
 			expect(asked.unsaid).toEqual([
 				{
-					kind: 'forcedRowSecurity',
+					kind: 'accessControl',
 					relation: 'notes',
 					text: 'Table "notes" has the option FORCE ROW LEVEL SECURITY. A copy does not have it.',
 				},
@@ -10544,7 +10867,7 @@ n | select code, ascendant.code as above`.all(),
 					await createPgAdapter(own).introspect({ schema: name, unsaid: true })
 				).unsaid?.map(({ kind }) => kind);
 			expect(await facts(source)).toEqual([]);
-			expect(await facts(quoted)).toEqual(['forcedRowSecurity']);
+			expect(await facts(quoted)).toEqual(['accessControl']);
 		});
 	});
 });

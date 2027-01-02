@@ -40,8 +40,6 @@ function buildModel(tableName: string, columns: ColumnDef[]): ModelIR {
 		primaryKey: 'id',
 		foreignKeys: [],
 		indexes: [],
-		rlsEnabled: false,
-		policies: [],
 	} as unknown as TableIR;
 	const tables = new Map([[tableName, table]]);
 	return {

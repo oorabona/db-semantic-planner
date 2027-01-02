@@ -4613,3 +4613,34 @@ describe('schema() with enums', () => {
 		);
 	});
 });
+
+describe('schema() with row-level security in its table options', () => {
+	it.each([
+		['policies', { policies: [] }],
+		['rlsEnabled', { rlsEnabled: false }],
+		['rowSecurity', { rowSecurity: { policies: [] } }],
+	])('refuses %s and names the place to write it', (key, options) => {
+		expect(() =>
+			schema({ employees: { id: 'integer' } }, {
+				employees: options,
+			} as SchemaConstraints),
+		).toThrow(
+			new SchemaValidationError(
+				`Table "employees" has the option ${key}, which schema() does not read. Row-level security is declared with the adapter of the database: withRowSecurity() of @dbsp/adapter-pgsql.`,
+				'employees',
+			),
+		);
+	});
+
+	it('accepts the three options with the value undefined', () => {
+		expect(
+			schema({ employees: { id: 'integer' } }, {
+				employees: {
+					policies: undefined,
+					rlsEnabled: undefined,
+					rowSecurity: undefined,
+				},
+			} as SchemaConstraints).model.getTable('employees')?.columns,
+		).toMatchObject([{ name: 'id', type: 'integer' }]);
+	});
+});

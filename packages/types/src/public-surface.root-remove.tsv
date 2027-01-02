@@ -69,6 +69,7 @@ PermittedDestructiveDecision	type	transition/destructive-authority.ts
 PhysicalNameInventoryDuplicateError	value	physical-name-inventory.ts
 PhysicalNameInventoryMissingError	value	physical-name-inventory.ts
 PlanWarningCode	type	planner.ts
+PolicyIR	type	model-ir.ts
 PortableExpression	type	transition/expression.ts
 PostgreSqlAuthorityRequirement	type	transition/execution-contract.ts
 PostgreSqlEngineRequirement	type	transition/execution-contract.ts

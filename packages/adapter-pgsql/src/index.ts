@@ -193,6 +193,7 @@ export {
 	createPgPhysicalModel,
 	type PgComputedNameCollision,
 	type PgComputedNameOwner,
+	type PgModelIR,
 	type PgPhysicalModel,
 	type PgPhysicalModelInput,
 	PgPhysicalModelInputError,
@@ -209,6 +210,13 @@ export {
 	type RedactionPattern,
 	redactParams,
 } from './redact-params.js';
+// Row-level security of a schema
+export {
+	type PgPolicy,
+	type PgRowSecurity,
+	type PgTableIR,
+	withRowSecurity,
+} from './row-security.js';
 // The refusal of a schema that still uses the one it was read from
 export { PgSchemaBindingError } from './schema-binding.js';
 // Set operations (UNION/INTERSECT/EXCEPT)

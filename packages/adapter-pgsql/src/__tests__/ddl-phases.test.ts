@@ -7,7 +7,7 @@
  * fragment for its domain.
  */
 
-import type { ModelIR, TableIR } from '@dbsp/types';
+import type { ModelIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { generateDDL } from '../ddl/ddl-generator.js';
 import { generateCommentsPhase } from '../ddl/phases/comments.js';
@@ -21,12 +21,16 @@ import { generateSequencesPhase } from '../ddl/phases/sequences.js';
 import { generateTablesPhase } from '../ddl/phases/tables.js';
 import type { PhaseContext } from '../ddl/phases/types.js';
 import { allocatePgAutomaticIndexes } from '../physical-model/automatic-indexes.js';
+import type { PgTableIR } from '../row-security.js';
 
 // ---------------------------------------------------------------------------
 // Minimal ModelIR factory
 // ---------------------------------------------------------------------------
 
-function makeTable(name: string, overrides: Partial<TableIR> = {}): TableIR {
+function makeTable(
+	name: string,
+	overrides: Partial<PgTableIR> = {},
+): PgTableIR {
 	return {
 		name,
 		columns: [],
@@ -36,7 +40,7 @@ function makeTable(name: string, overrides: Partial<TableIR> = {}): TableIR {
 		rlsEnabled: false,
 		checkConstraints: [],
 		...overrides,
-	} as unknown as TableIR;
+	} as unknown as PgTableIR;
 }
 
 function makeModel(overrides: Partial<ModelIR> = {}): ModelIR {
@@ -522,31 +526,20 @@ describe('generateIndexesPhase', () => {
 // ---------------------------------------------------------------------------
 
 describe('generateRlsPhase', () => {
-	it('returns empty when supportsDDLRowLevelSecurity=false', () => {
-		const table = makeTable('users', { rlsEnabled: true });
+	it('generates ENABLE ROW LEVEL SECURITY for an entry without policies', () => {
+		const table = makeTable('users', { rowSecurity: { policies: [] } });
 		const ctx = makeCtx({
 			tables: [table],
-			caps: { supportsDDLRowLevelSecurity: false } as never,
-		});
-		expect(generateRlsPhase(ctx)).toEqual([]);
-	});
-
-	it('generates ENABLE ROW LEVEL SECURITY when rlsEnabled=true', () => {
-		const table = makeTable('users', { rlsEnabled: true });
-		const ctx = makeCtx({
-			tables: [table],
-			caps: { supportsDDLRowLevelSecurity: true } as never,
 		});
 		const stmts = generateRlsPhase(ctx);
 		expect(stmts).toHaveLength(1);
 		expect(stmts[0]).toBe('ALTER TABLE "users" ENABLE ROW LEVEL SECURITY;');
 	});
 
-	it('returns empty when no RLS and no policies', () => {
-		const table = makeTable('users', { rlsEnabled: false, policies: [] });
+	it('returns empty for a table without an entry', () => {
+		const table = makeTable('users', {});
 		const ctx = makeCtx({
 			tables: [table],
-			caps: { supportsDDLRowLevelSecurity: true } as never,
 		});
 		expect(generateRlsPhase(ctx)).toEqual([]);
 	});

@@ -3,6 +3,8 @@ import type {
 	ExecutionCoordinator,
 	TransitionExecutionClient,
 } from '@dbsp/core/internal';
+import type { TableIR } from '@dbsp/types';
+import { rowSecurityChanges } from '../row-security.js';
 import { setLocalTransactionTimeoutSql } from '../transaction-timeouts.js';
 import {
 	ALTER_COLUMN_SET_NOT_NULL_CAPABILITY,
@@ -169,6 +171,10 @@ export function createPgTransitionPack(options: PgTransitionPackOptions = {}) {
 		withEligiblePgManagedOutcomeRuntime(createManualSqlOperationRuntime()),
 	] satisfies readonly ExecutionContractAwareOperation[];
 	return {
+		// `dbsp verify` compares row-level security with the same function.
+		differsBeyondTableIR(declared: TableIR, live: TableIR | undefined) {
+			return rowSecurityChanges(declared, live).length > 0;
+		},
 		rules: [
 			createLogicalIdentityAdoptionRule({
 				...(options.identityAdoptionAsserter

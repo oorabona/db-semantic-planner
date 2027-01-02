@@ -30,7 +30,7 @@ function inspect(report: PlanReport): void {
 
 ## Key types
 
-- **`ModelIR`** — Schema representation: tables, columns, relations, constraints, RLS policies
+- **`ModelIR`** — Schema representation: tables, columns, relations, constraints
 - **`IntentAST`** — Declarative query intent: selections, filters, includes, ordering
 - **`PlanReport`** — Planner output: decisions, warnings, simplified plan used by adapters
 - **`Adapter`** — Port interface every adapter must implement (`compile`, `execute`, `withSchema`)

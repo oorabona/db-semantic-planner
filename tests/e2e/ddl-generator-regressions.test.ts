@@ -17,23 +17,32 @@ import {
 	generateMigrationSQL as generatePhysicalMigrationSQL,
 	IndexFeatureUnsupportedError,
 	migratePg,
+	type PgPolicy,
+	type PgRowSecurity,
+	type PgTableIR,
 	PolicyRolesUndeclaredError,
 	readGeneratedPostcondition,
 	withGeneratedPostconditionSession,
+	withRowSecurity,
 } from '@dbsp/adapter-pgsql';
 import {
 	compareSchemata,
 	generateDDL,
 	generateDownSQL,
 	generateMigrationSQL,
+	rowSecurityOf,
 } from '@dbsp/adapter-pgsql/internal';
-import { getSchemaFromDb, ModelIRImpl, schema } from '@dbsp/core';
+import {
+	schema as declaring,
+	getSchemaFromDb,
+	ModelIRImpl,
+	schema,
+} from '@dbsp/core';
 import type {
 	ColumnIR,
 	EnumIR,
 	ForeignKeyIR,
 	ModelIR,
-	PolicyIR,
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
@@ -47,6 +56,7 @@ import {
 	expect,
 	it,
 	onTestFinished,
+	vi,
 } from 'vitest';
 import { guardedDrop } from '../../packages/adapter-pgsql/src/__tests__/helpers/guarded-drop.js';
 import { CliFixtures, executeCli } from './testkit/cli.js';
@@ -81,7 +91,7 @@ describe('#484 generated DROP guards', () => {
 	const target = `ddl_drop_${suffix}`;
 	const namespace = quoteIdent(target);
 	const id = { name: 'id', type: 'integer', nullable: false } as const;
-	const table = (name: string, fields: Partial<TableIR> = {}): TableIR => ({
+	const table = (name: string, fields: Partial<PgTableIR> = {}): PgTableIR => ({
 		name,
 		columns: [id],
 		foreignKeys: [],
@@ -127,9 +137,9 @@ describe('#484 generated DROP guards', () => {
 
 	describe('policies of a live table', () => {
 		const [reader, writer] = [`a_reader_${suffix}`, `z_writer_${suffix}`];
-		type Policy = NonNullable<TableIR['policies']>[number];
+		type Policy = PgPolicy;
 		const declare = (policy: Policy, columns: TableIR['columns'] = [id]) =>
-			table('employees', { columns, rlsEnabled: true, policies: [policy] });
+			table('employees', { columns, rowSecurity: { policies: [policy] } });
 
 		beforeEach(async () => {
 			await executeDdl([
@@ -254,8 +264,10 @@ describe('#484 generated DROP guards', () => {
 			const diff = await compare([
 				table('employees', {
 					columns: [{ ...id, default: 1 }],
-					rlsEnabled: false,
-					policies: [{ name: 'p', using: 'true' }],
+					rowSecurity: {
+						policies: [{ name: 'p', using: 'true' }],
+						enabled: false,
+					},
 				}),
 			]);
 			expect(diff.changes.map(({ kind }) => kind)).toContain('disable_rls');
@@ -278,17 +290,18 @@ describe('#484 generated DROP guards', () => {
 				CREATE POLICY p ON ${schema}.employees TO ${reader}, ${writer} USING (id > 0) WITH CHECK (id > 5);
 				CREATE POLICY c ON ${schema}.employees`);
 			const plan = async (
-				policies: readonly PolicyIR[] | undefined,
-				rlsEnabled: 'true' | 'false' | 'undefined' = 'true',
+				policies: readonly PgPolicy[] | undefined,
+				enabled = true,
 			) => {
 				const file = join(directory, 'policies.ts');
 				await writeFile(
 					file,
-					`import { schema } from '@dbsp/core';
-const db = schema({ employees: { id: { type: 'integer', dbType: 'int4', primaryKey: true } } });
-const { tables } = db.model;
-tables.set('employees', { ...tables.get('employees'), rlsEnabled: ${rlsEnabled}, policies: ${JSON.stringify(policies)} });
-export default db;
+					`import { withRowSecurity } from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
+export default withRowSecurity(
+	schema({ employees: { id: { type: 'integer', dbType: 'int4', primaryKey: true } } }),
+	${JSON.stringify(policies === undefined ? {} : { employees: { policies, enabled } })},
+);
 `,
 				);
 				const { stdout } = executeCli(directory, [
@@ -304,14 +317,14 @@ export default db;
 				]);
 				return JSON.parse(stdout).compareKind;
 			};
-			const a: PolicyIR = { name: 'a', command: 'SELECT', using: '(id > 1)' };
-			const p: PolicyIR = {
+			const a: PgPolicy = { name: 'a', command: 'SELECT', using: '(id > 1)' };
+			const p: PgPolicy = {
 				name: 'p',
 				roles: [reader, writer],
 				using: '(id > 0)',
 				withCheck: '(id > 5)',
 			};
-			const c: PolicyIR = { name: 'c' };
+			const c: PgPolicy = { name: 'c' };
 			const { withCheck: _check, ...unchecked } = p;
 			const { using: _using, ...unfiltered } = a;
 			const outcomes: Record<string, unknown> = {};
@@ -377,36 +390,387 @@ export default db;
 				'a policy more': 'unsupported',
 				'a policy less': 'unsupported',
 			});
-			// What the schema leaves out is not compared (#2150).
-			expect(await plan(undefined, 'undefined')).toBe('no-drift');
-			expect(await plan(undefined, 'true')).toBe('no-drift');
-			expect(await plan(undefined, 'false')).toBe('unsupported');
+			// A table without an entry is not compared (#2150).
+			expect(await plan(undefined)).toBe('no-drift');
 			const live = [a, p, c];
-			expect(await plan(live, 'undefined')).toBe('no-drift');
-			expect(await plan(live, 'false')).toBe('unsupported');
-			expect(await plan([a, c], 'undefined')).toBe('unsupported');
-			expect(await plan([], 'undefined')).toBe('unsupported');
+			expect(await plan(live, false)).toBe('unsupported');
+			expect(await plan([])).toBe('unsupported');
 			await pool.query(
 				`ALTER TABLE ${schema}.employees DISABLE ROW LEVEL SECURITY`,
 			);
-			expect(await plan(live, 'false')).toBe('no-drift');
-			expect(await plan([a, c], 'false')).toBe('unsupported');
+			expect(await plan(live, false)).toBe('no-drift');
+			expect(await plan([a, c], false)).toBe('unsupported');
 			await pool.query(`
 				DROP POLICY a ON ${schema}.employees;
 				DROP POLICY p ON ${schema}.employees;
 				DROP POLICY c ON ${schema}.employees`);
-			expect(await plan([], 'false')).toBe('no-drift');
-			expect(await plan([], 'true')).toBe('unsupported');
-			expect(await plan([a], 'false')).toBe('unsupported');
+			expect(await plan([], false)).toBe('no-drift');
+			expect(await plan([], true)).toBe('unsupported');
+			expect(await plan([a], false)).toBe('unsupported');
 		}, 120_000);
+
+		describe('a schema of withRowSecurity', () => {
+			const REFUSAL =
+				'dbsp does not execute changes of row-level security. On a new schema, execute the SQL of generateDDL() for the same model, which dbsp generate ddl prints. On an existing one, write the change yourself, then check it with dbsp verify.';
+
+			/** The source of a schema file, with these columns and this entry for `employees`. */
+			const own = 'badge: { type: "integer", dbType: "int4" }';
+			const source = (entry: unknown, columns = own, options = '{}') =>
+				`import { withRowSecurity } from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
+export default withRowSecurity(
+	schema({ employees: { ${columns} } }, { employees: ${options} }),
+	${JSON.stringify(entry === undefined ? {} : { employees: entry })},
+);
+`;
+
+			async function prepared() {
+				const fixture = await cliFixtures.prepared(
+					source({ policies: [{ name: 'own', using: 'true' }] }),
+				);
+				const { databaseUrl, directory, pool, schema, schemaFile } = fixture;
+				const cli = (...args: string[]) =>
+					executeCli(directory, [...args, '--db', databaseUrl]);
+				return {
+					...fixture,
+					cli,
+					write: (text: string) => writeFile(schemaFile, text),
+					plan: () =>
+						JSON.parse(
+							cli(
+								'plan',
+								schemaFile,
+								'--schema',
+								schema,
+								'--dry-run',
+								'--format',
+								'json',
+							).stdout,
+						),
+					apply: () =>
+						cli(
+							'apply',
+							'--schema-file',
+							schemaFile,
+							'--schema',
+							schema,
+							'--yes',
+							'--format',
+							'json',
+						),
+					tables: async () =>
+						(
+							await pool.query(
+								`SELECT relname, relrowsecurity FROM pg_class
+								 WHERE relnamespace = $1::regnamespace AND relkind = 'r' AND relname = 'employees'`,
+								[schema],
+							)
+						).rows,
+					policies: async () =>
+						(
+							await pool.query(
+								'SELECT policyname, qual FROM pg_policies WHERE schemaname = $1',
+								[schema],
+							)
+						).rows,
+				};
+			}
+
+			it.each([
+				[
+					'row-level security that is on',
+					undefined,
+					'enable_rls, create_policy',
+					true,
+				],
+				['a policy only', false, 'create_policy', false],
+			] as const)(
+				'refuses to create a table with %s, and says how to create it',
+				async (_case, enabled, kinds, relrowsecurity) => {
+					const fixture = await prepared();
+					const { cli, pool, schema, schemaFile } = fixture;
+					const entry = {
+						policies: [{ name: 'own', using: 'true' }],
+						...(enabled === undefined ? {} : { enabled }),
+					};
+					await fixture.write(source(entry));
+
+					const migrated = cli(
+						'migrate',
+						schemaFile,
+						'--schema',
+						schema,
+						'--format',
+						'json',
+					);
+					expect(migrated.status).not.toBe(0);
+					expect(migrated.stdout).toContain(
+						`converge refuses change ${kinds}: ${REFUSAL}`,
+					);
+					const applied = fixture.apply();
+					expect(applied.status).not.toBe(0);
+					expect(applied.stdout + applied.stderr).toContain(
+						`generator planning refuses ${kinds.split(',')[0]}: ${REFUSAL}`,
+					);
+					const physical = createPgPhysicalModel({
+						mode: 'logical',
+						schema,
+						model: withRowSecurity(
+							declaring({ employees: { badge: 'integer' } }),
+							{
+								employees: entry,
+							},
+						).model,
+					});
+					await expect(migratePg(pool, { physical })).rejects.toThrow(
+						`converge refuses change ${kinds}: ${REFUSAL}`,
+					);
+					expect(await fixture.tables()).toEqual([]);
+
+					// What the message says to execute.
+					await executeDdl(generatePhysicalDDL(physical));
+					expect(await fixture.tables()).toEqual([
+						{ relname: 'employees', relrowsecurity },
+					]);
+					expect(await fixture.policies()).toEqual([
+						{ policyname: 'own', qual: 'true' },
+					]);
+					const diff = await comparePgDatabaseSchema(
+						createPgAdapter(pool),
+						physical,
+					);
+					expect(
+						diff.changes.filter(({ kind }) => /rls|policy/.test(kind)),
+					).toEqual([]);
+				},
+				60_000,
+			);
+
+			it('creates the table of a schema in snake_case with its policy', async () => {
+				const fixture = await prepared();
+				const { model } = withRowSecurity(
+					declaring({
+						employees: {
+							id: { type: 'integer', primaryKey: true },
+							tenantId: 'text',
+						},
+					}),
+					{
+						employees: {
+							policies: [
+								{
+									name: 'tenant_rows',
+									using: "tenant_id = current_setting('app.tenant')",
+								},
+							],
+						},
+					},
+				);
+				await executeDdl(
+					generatePhysicalDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							schema: fixture.schema,
+							model,
+							dbCasing: 'snake_case',
+						}),
+					),
+				);
+				expect(await fixture.tables()).toEqual([
+					{ relname: 'employees', relrowsecurity: true },
+				]);
+				expect(await fixture.policies()).toEqual([
+					{
+						policyname: 'tenant_rows',
+						qual: "(tenant_id = current_setting('app.tenant'::text))",
+					},
+				]);
+			}, 60_000);
+
+			it('plans another change only beside row-level security that is the same', async () => {
+				const fixture = await prepared();
+				const { cli, pool, schema, schemaFile } = fixture;
+				await pool.query(String.raw`
+					CREATE FUNCTION ${schema}.known(integer) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+					CREATE TABLE ${schema}.employees (badge integer NOT NULL);
+					ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
+					CREATE POLICY own ON ${schema}.employees USING (${schema}.known(badge) AND current_user <> 'a\b')`);
+				const same = {
+					name: 'own',
+					using: String.raw`(${schema}.known(badge) AND (CURRENT_USER <> E'a\\b'::name))`,
+					boundTo: {
+						schema,
+						objects: [`function ${schema}.known(integer)`],
+					},
+				};
+				const other = { name: 'own', using: 'true' };
+				// `dbsp plan` has a transition for a unique index, on every version.
+				const unique =
+					'{ indexes: [{ name: "one_badge", columns: ["badge"], unique: true }] }';
+				const outcome = async (entry: unknown, options = unique) => {
+					await fixture.write(source(entry, own, options));
+					const { compareKind, assessment, plan } = fixture.plan();
+					return {
+						compareKind,
+						decision: assessment.decision,
+						reasons: assessment.reasons.map(
+							({ code }: { code: string }) => code,
+						),
+						steps: plan?.steps.map(
+							(step: { operation: { operationKind: { name: string } } }) =>
+								step.operation.operationKind.name,
+						),
+					};
+				};
+				const planned = {
+					compareKind: 'transitions',
+					decision: 'applicable',
+					steps: ['CreateUniqueIndexConcurrently'],
+				};
+				const blocked = {
+					compareKind: 'unsupported',
+					decision: 'blocked',
+					reasons: ['unsupported-transition'],
+					steps: undefined,
+				};
+				const columns = async () =>
+					(
+						await pool.query(
+							`SELECT column_name FROM information_schema.columns
+							 WHERE table_schema = $1 AND table_name = 'employees' ORDER BY ordinal_position`,
+							[schema],
+						)
+					).rows.map(({ column_name }) => column_name);
+				const withName = `${own}, name: { type: "text", dbType: "text", nullable: true }`;
+				/** `dbsp apply`, `dbsp migrate` and `migratePg()` of this entry, which change nothing. */
+				const refuses = async (
+					entry: PgRowSecurity,
+					kinds: string,
+					file = own,
+				) => {
+					const before = [await fixture.tables(), await fixture.policies()];
+					await fixture.write(source(entry, file));
+					const applied = fixture.apply();
+					expect(applied.status).not.toBe(0);
+					expect(applied.stdout + applied.stderr).toContain(
+						`generator planning refuses ${kinds.split(',')[0]}: ${REFUSAL}`,
+					);
+					const message = `converge refuses change ${kinds}: ${REFUSAL}`;
+					const migrated = cli(
+						'migrate',
+						schemaFile,
+						'--schema',
+						schema,
+						'--format',
+						'json',
+					);
+					expect(migrated.status).not.toBe(0);
+					expect(migrated.stdout).toContain(message);
+					const physical = createPgPhysicalModel({
+						mode: 'logical',
+						schema,
+						model: withRowSecurity(
+							declaring({ employees: { badge: 'integer' } }),
+							{ employees: entry },
+						).model,
+					});
+					await expect(migratePg(pool, { physical })).rejects.toThrow(message);
+					expect([await fixture.tables(), await fixture.policies()]).toEqual(
+						before,
+					);
+					expect(await columns()).toEqual(['badge']);
+				};
+				expect(await outcome(undefined)).toMatchObject(planned);
+				expect(await outcome({ policies: [same] })).toMatchObject(planned);
+				expect(await outcome({ policies: [other] })).toMatchObject(blocked);
+				expect(await outcome({ policies: [other] }, '{}')).toMatchObject(
+					blocked,
+				);
+				for (const options of [unique, '{}'])
+					expect(
+						await outcome({ enabled: false, policies: [same] }, options),
+					).toMatchObject(blocked);
+
+				await refuses({ policies: [other] }, 'drop_policy, create_policy');
+				await refuses({ enabled: false, policies: [same] }, 'disable_rls');
+				// A column to add is added only beside the same policy.
+				await refuses(
+					{ policies: [other] },
+					'drop_policy, create_policy',
+					withName,
+				);
+				await fixture.write(source({ policies: [same] }, withName));
+				const applied = fixture.apply();
+				expect(applied.status, applied.stderr).toBe(0);
+				expect(await columns()).toEqual(['badge', 'name']);
+				await pool.query(`ALTER TABLE ${schema}.employees DROP COLUMN name`);
+
+				await pool.query(`
+					DROP POLICY own ON ${schema}.employees;
+					ALTER TABLE ${schema}.employees DISABLE ROW LEVEL SECURITY`);
+				expect(await outcome({ enabled: false, policies: [] })).toMatchObject(
+					planned,
+				);
+				for (const options of [unique, '{}'])
+					expect(await outcome({ policies: [] }, options)).toMatchObject(
+						blocked,
+					);
+				await refuses({ policies: [] }, 'enable_rls');
+				await refuses({ enabled: false, policies: [same] }, 'create_policy');
+			}, 180_000);
+
+			it('writes the name of a policy on one line in verify, and as it is in JSON', async () => {
+				const fixture = await prepared();
+				const { cli, pool, schema, schemaFile } = fixture;
+				const policy = { name: 'own\nrows', using: 'true' };
+				await pool.query(`
+					CREATE TABLE ${schema}.employees (badge integer NOT NULL);
+					ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
+					CREATE POLICY "own\nrows" ON ${schema}.employees USING (true)`);
+				const verify = (...args: string[]) =>
+					cli(
+						'verify',
+						'--schema',
+						schemaFile,
+						'--schema-name',
+						schema,
+						...args,
+					).stdout;
+				const messages = (): string[] =>
+					JSON.parse(verify('--json')).issues.map(
+						({ message }: { message: string }) => message,
+					);
+
+				/** The lines of the text that have a part of the name. */
+				const named = (text: string) =>
+					text.split('\n').filter((printed) => /own|rows/.test(printed));
+
+				await fixture.write(source({ policies: [policy] }));
+				expect(messages()).toEqual([]);
+				await fixture.write(source({ policies: [] }));
+				expect(messages()).toEqual(['Drop policy "own\nrows" on "employees"']);
+				expect(named(verify())).toEqual([
+					String.raw`   Drop policy "own\nrows" on "employees"`,
+				]);
+				await pool.query(`DROP POLICY "own\nrows" ON ${schema}.employees`);
+				await fixture.write(source({ policies: [policy] }));
+				expect(messages()).toEqual([
+					'Create policy "own\nrows" on "employees"',
+				]);
+				expect(named(verify())).toEqual([
+					String.raw`   Create policy "own\nrows" on "employees"`,
+				]);
+			}, 60_000);
+		});
 
 		it('leaves the policy as it is in verify, apply and migratePg', async () => {
 			const { databaseUrl, directory, pool, schema, schemaFile } =
-				await cliFixtures.prepared(`import { schema } from '@dbsp/core';
-const db = schema({ employees: { id: { type: 'integer', nullable: true }, name: { type: 'text', nullable: true } } });
-const { tables } = db.model;
-tables.set('employees', { ...tables.get('employees'), rlsEnabled: true, policies: [{ name: 'p', using: 'true' }] });
-export default db;
+				await cliFixtures.prepared(`import { withRowSecurity } from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
+export default withRowSecurity(
+	schema({ employees: { id: { type: 'integer', nullable: true }, name: { type: 'text', nullable: true } } }),
+	{ employees: { policies: [{ name: 'p', using: 'true' }] } },
+);
 `);
 			await pool.query(`
 				CREATE TABLE ${schema}.employees (id integer);
@@ -480,8 +844,8 @@ export default db;
 			await writeFile(
 				adopting,
 				(await readFile(schemaFile, 'utf8')).replace(
-					'rlsEnabled',
-					'adopt: true, rlsEnabled',
+					' } } }),',
+					' } } }, { employees: { adopt: true } }),',
 				),
 			);
 			for (const file of [schemaFile, adopting]) {
@@ -603,7 +967,7 @@ export default db;
 				const run = async (statements: readonly string[]) => {
 					for (const statement of statements) await pool.query(statement);
 				};
-				const read = (tables: readonly TableIR[]) =>
+				const read = (tables: readonly PgTableIR[]) =>
 					compare(tables, undefined, undefined, undefined, pool);
 				const policy = {
 					name: 'p',
@@ -644,13 +1008,17 @@ export default db;
 					{ ...policy, withCheck: String.raw`(note <> E'\\\\'::text)` },
 				])
 					expect(
-						(await read([{ ...declared, policies: [other] }])).changes.map(
-							({ kind }) => kind,
-						),
+						(
+							await read([{ ...declared, rowSecurity: { policies: [other] } }])
+						).changes.map(({ kind }) => kind),
 					).toEqual(['drop_policy', 'create_policy']);
 				expect(await checks()).toEqual(digits);
 				const removed = await read([
-					{ ...declared, policies: [], checkConstraints: [] },
+					{
+						...declared,
+						rowSecurity: { policies: [] },
+						checkConstraints: [],
+					},
 				]);
 				await run(generatePhysicalMigrationSQL(removed));
 				expect([await livePolicy(), await checks()]).toEqual([[], []]);
@@ -667,7 +1035,7 @@ export default db;
 					`CREATE POLICY p ON ${namespace}.employees TO ${reader} USING (true)`,
 				]);
 				const diff = await compare([
-					table('employees', { rlsEnabled: true, policies: [] }),
+					table('employees', { rowSecurity: { policies: [] } }),
 				]);
 				await executeDdl(generatePhysicalMigrationSQL(diff, options));
 				expect(await liveRoles()).toEqual([]);
@@ -738,8 +1106,9 @@ export default db;
 				table('employees', {
 					columns: [id, { name: 'note', type: 'text', nullable: true }],
 					partition: { strategy: 'RANGE', columns: ['id'] },
-					rlsEnabled: true,
-					policies: [{ name: 'p', using: 'true', roles: [reader] }],
+					rowSecurity: {
+						policies: [{ name: 'p', using: 'true', roles: [reader] }],
+					},
 				}),
 			]);
 			await executeDdl(generatePhysicalMigrationSQL(diff));
@@ -952,7 +1321,11 @@ export default db;
 			`CREATE POLICY dependent_policy ON ${namespace}.policy_parent USING (old_policy_column > 0)`,
 		]);
 		const sql = generatePhysicalMigrationSQL(
-			await compare([table('policy_parent', { policies: [] })]),
+			await compare([
+				table('policy_parent', {
+					rowSecurity: { policies: [], enabled: false },
+				}),
+			]),
 		);
 		expect(sql).toEqual([
 			`DROP POLICY IF EXISTS "dependent_policy" ON ${namespace}."policy_parent";`,
@@ -1084,31 +1457,27 @@ describe('policies of a model that was read from another schema', () => {
 			schema: source,
 			include: ['employees'],
 		});
-		const team = {
-			table: 'employees',
-			policy: 'team',
-			objects: [`table ${source}.teams`],
-		};
-		expect(read.boundTo).toEqual({
-			schema: source,
-			uses: [
-				{
-					table: 'employees',
-					policy: 'shared',
-					objects: [`function ${source}.known(text)`],
-				},
-				team,
+		const bound = (model: ModelIR) =>
+			rowSecurityOf(model.getTable('employees'))?.policies.map(
+				({ name, boundTo }) => [name, boundTo],
+			);
+		expect(read.boundTo).toBeUndefined();
+		expect(bound(read)).toEqual([
+			[
+				'shared',
+				{ schema: source, objects: [`function ${source}.known(text)`] },
 			],
-		});
+			['team', { schema: source, objects: [`table ${source}.teams`] }],
+		]);
 		const message = (...items: string[]) =>
 			[
 				`This schema was read from "${source}", and the target is "${target}". These items still use objects of "${source}":`,
 				...items,
-				'For each item, do one of these, then remove its entry from boundTo:',
+				'For each item, do one of these, then remove its entry from boundTo (for a policy, the boundTo of the policy itself):',
 				`- Create the object in "${target}" if the schema does not declare it, and write the SQL text or the dbType for "${target}".`,
 				"- For nextval of a text, point the default at the sequence of the copy: { sequence: '<name>' }.",
 				'- For what a declaration cannot say with a schema, such as an operator class, remove the index and create it yourself.',
-				`- For a policy, write its SQL for "${target}", or remove it from the model and create it yourself.`,
+				`- For a policy, write its SQL for "${target}", or remove it from the schema and create it yourself.`,
 				`- To keep the link to "${source}", write the schema of each object listed above where its SQL leaves it out, and change nothing else in the item.`,
 			].join('\n');
 		const items = [
@@ -1118,17 +1487,29 @@ describe('policies of a model that was read from another schema', () => {
 		expect(() => physical(read, target)).toThrow(
 			expect.objectContaining({ message: message(...items) }),
 		);
-		// An entry that is removed accepts that policy only.
-		const model = Object.assign(read, {
-			boundTo: { schema: source, uses: [team] },
-		});
-		expect(() => physical(model, target)).toThrow(
+		const unbound = (model: ModelIR, freed: string): ModelIR => {
+			const table: PgTableIR = model.getTable('employees')!;
+			const rowSecurity = {
+				...table.rowSecurity,
+				policies: table.rowSecurity!.policies.map(({ boundTo, ...policy }) =>
+					policy.name === freed || boundTo === undefined
+						? policy
+						: { ...policy, boundTo },
+				),
+			};
+			return new ModelIRImpl(
+				new Map([['employees', { ...table, rowSecurity }]]),
+				new Map(),
+			);
+		};
+		// A link that is removed accepts that policy only.
+		expect(() => physical(unbound(read, 'shared'), target)).toThrow(
 			expect.objectContaining({ message: message(items[1]!) }),
 		);
 		await executeDdl([`DROP POLICY team ON ${source}.employees`]);
-		const shared = Object.assign(
+		const shared = unbound(
 			await adapter.introspect({ schema: source, include: ['employees'] }),
-			{ boundTo: { schema: source, uses: [] } },
+			'shared',
 		);
 		await executeDdl(generatePhysicalDDL(physical(shared, target)));
 		const { rows } = await (await getTestPool()).query(
@@ -1140,7 +1521,7 @@ describe('policies of a model that was read from another schema', () => {
 		]);
 	});
 
-	it('keeps the entry of a policy whose names change with dbCasing', async () => {
+	it('keeps the link of a policy, and its name, when dbCasing changes its table', async () => {
 		await executeDdl([
 			`CREATE TABLE ${source}."teamRooms" (name text)`,
 			`CREATE POLICY "readRooms" ON ${source}."teamRooms" USING (${source}.known(name))`,
@@ -1158,10 +1539,94 @@ describe('policies of a model that was read from another schema', () => {
 		expect(() => generateDDL(own.model, { schemaName: target })).toThrow(
 			expect.objectContaining({
 				message: expect.stringContaining(
-					`- policy "read_rooms" of table "team_rooms": function ${source}.known(text)\n`,
+					`- policy "readRooms" of table "team_rooms": function ${source}.known(text)\n`,
 				),
 			}),
 		);
+	});
+
+	it.each([
+		[
+			'an enum with a literal',
+			(name: string) => `CREATE TYPE ${name}.mood AS ENUM ('ok')`,
+			'mood',
+			"kind = 'ok'",
+			'type',
+		],
+		[
+			'a varchar column that has a collation',
+			() => 'SELECT 1',
+			'varchar(9) COLLATE "plain"',
+			"kind = 'ok'",
+			'collation',
+		],
+	])(
+		'refuses another schema when PostgreSQL adds a name of the schema to compare %s',
+		async (_case, create, type, using, object) => {
+			const name = object === 'type' ? 'mood' : 'plain';
+			await executeDdl([
+				create(source),
+				`ALTER TABLE ${source}.employees ADD kind ${type.replace('"plain"', `${source}.plain`).replace(/^mood/, `${source}.mood`)}`,
+				`CREATE POLICY own ON ${source}.employees USING (${using})`,
+			]);
+			const read = await createPgAdapter(await getTestPool()).introspect({
+				schema: source,
+			});
+			expect(() => physical(read, target)).toThrow(
+				expect.objectContaining({
+					message: expect.stringContaining(
+						`- policy "own" of table "employees": ${object} ${source}.${name}\n`,
+					),
+				}),
+			);
+		},
+	);
+
+	it('reads row-level security, the policies and their objects by one statement, each for its table', async () => {
+		await executeDdl([
+			`CREATE TABLE ${source}.badges (id integer NOT NULL)`,
+			`ALTER TABLE ${source}.badges ENABLE ROW LEVEL SECURITY`,
+			`CREATE POLICY own ON ${source}.badges USING (EXISTS (SELECT 1 FROM ${source}.teams))`,
+			`CREATE POLICY own ON ${source}.employees USING (${source}.known(name))`,
+		]);
+		const pool = await getTestPool();
+		const query = vi.spyOn(pool, 'query');
+		onTestFinished(() => query.mockRestore());
+		const read = await createPgAdapter(pool).introspect({ schema: source });
+		const reads = query.mock.calls.flatMap(([sql], call) =>
+			/pg_policy|relrowsecurity/.test(String(sql))
+				? [query.mock.results[call]?.value]
+				: [],
+		);
+		expect(reads).toHaveLength(1);
+		// The same answer has the objects, so no second statement can see another catalogue.
+		const answer = JSON.stringify((await reads[0]).rows);
+		for (const object of ['teams', 'known(text)'])
+			expect(answer).toContain(`${source}.${object}`);
+		expect(rowSecurityOf(read.getTable('badges'))).toEqual({
+			policies: [
+				{
+					name: 'own',
+					command: 'ALL',
+					using: `(EXISTS ( SELECT 1\n   FROM ${source}.teams))`,
+					boundTo: { schema: source, objects: [`table ${source}.teams`] },
+				},
+			],
+		});
+		expect(rowSecurityOf(read.getTable('employees'))).toEqual({
+			enabled: false,
+			policies: [
+				{
+					name: 'own',
+					command: 'ALL',
+					using: `${source}.known(name)`,
+					boundTo: {
+						schema: source,
+						objects: [`function ${source}.known(text)`],
+					},
+				},
+			],
+		});
 	});
 
 	it('creates in another schema the policies that use nothing of the one that was read', async () => {
@@ -1456,28 +1921,29 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 	it('executes permissive and restrictive policies with valid PostgreSQL clause ordering', async () => {
 		const schemaName = `policy_order_${randomUUID().replaceAll('-', '')}`;
 		await createSchema(schemaName);
-		const table: TableIR = {
+		const table: PgTableIR = {
 			name: 'policy_events',
 			columns: [{ name: 'created_at', type: 'timestamp', nullable: true }],
 			foreignKeys: [],
 			indexes: [],
-			rlsEnabled: true,
-			policies: [
-				{
-					name: 'events_permissive',
-					command: 'ALL',
-					permissive: true,
-					using: 'created_at IS NOT NULL',
-					withCheck: 'created_at IS NOT NULL',
-				},
-				{
-					name: 'events_restrictive',
-					command: 'ALL',
-					permissive: false,
-					using: 'created_at IS NOT NULL',
-					withCheck: 'created_at IS NOT NULL',
-				},
-			],
+			rowSecurity: {
+				policies: [
+					{
+						name: 'events_permissive',
+						command: 'ALL',
+						permissive: true,
+						using: 'created_at IS NOT NULL',
+						withCheck: 'created_at IS NOT NULL',
+					},
+					{
+						name: 'events_restrictive',
+						command: 'ALL',
+						permissive: false,
+						using: 'created_at IS NOT NULL',
+						withCheck: 'created_at IS NOT NULL',
+					},
+				],
+			},
 		};
 		try {
 			const statements = generateDDL(
@@ -1747,8 +2213,8 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 	const table = (
 		name: string,
 		columns: readonly ColumnIR[],
-		fields: Partial<TableIR> = {},
-	): TableIR => ({ name, columns, foreignKeys: [], indexes: [], ...fields });
+		fields: Partial<PgTableIR> = {},
+	): PgTableIR => ({ name, columns, foreignKeys: [], indexes: [], ...fields });
 	const byId = { partition: { strategy: 'RANGE', columns: ['id'] } } as const;
 
 	beforeEach(async () => {
@@ -1932,7 +2398,9 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 					'INSERT INTO $S.orders VALUES (1)',
 				].map(at),
 			);
-			const kept = table('kept', [integer('id')], { policies: [] });
+			const kept = table('kept', [integer('id')], {
+				rowSecurity: { policies: [], enabled: false },
+			});
 			const refusal = await migrate(await compare([kept]));
 			expect(
 				await rows("SELECT to_regclass('$S.kept') IS NOT NULL AS kept"),
@@ -3611,7 +4079,9 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				].map(at),
 			);
 			const diff = await compare([
-				table('t', [integer('id')], { policies: [] }),
+				table('t', [integer('id')], {
+					rowSecurity: { policies: [], enabled: false },
+				}),
 			]);
 			expect(generatePhysicalMigrationSQL(diff)).toEqual([
 				at('DROP POLICY IF EXISTS "own" ON "$S"."t";'),
@@ -4549,9 +5019,12 @@ END $$;`),
 							}),
 						],
 						{
-							policies: [
-								{ name: 'reds', using: `color = 'red'::${target}.shade` },
-							],
+							rowSecurity: {
+								enabled: false,
+								policies: [
+									{ name: 'reds', using: `color = 'red'::${target}.shade` },
+								],
+							},
 						},
 					),
 					table('created', [

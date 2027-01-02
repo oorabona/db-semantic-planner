@@ -350,30 +350,25 @@ describe('validateDbTypeName', () => {
 // SEC-004: quoteIdentifier validates identifiers before quoting
 // ---------------------------------------------------------------------------
 
-describe('SEC-004: quoteIdentifier (via DDL generator behaviour)', () => {
-	// quoteIdentifier is not exported; test indirectly via generateCreatePolicy
-	// which calls quoteIdentifier(policy.name).
-
-	it('rejects a policy name containing invalid characters', async () => {
+describe('SEC-004: the name of a policy (via DDL generator behaviour)', () => {
+	it('quotes a policy name that contains a quote', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
-		const model = buildMinimalModel([{ name: 'ok_policy', command: 'SELECT' }]);
-		// Bypass TypeScript to inject an invalid name at runtime
-		// model.tables is a Map — use .get() to access the table, then .policies[]
-		(model.tables.get('users').policies[0] as Record<string, unknown>).name =
-			'bad"policy';
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/invalid characters/);
+		const model = buildMinimalModel([
+			{ name: 'bad" ON x; DROP TABLE users; --', command: 'SELECT' },
+		]);
+		expect(
+			generateDDL(model, { dialectCapabilities: buildCaps() }).at(-1),
+		).toBe(
+			'CREATE POLICY "bad"" ON x; DROP TABLE users; --" ON "users" AS PERMISSIVE FOR SELECT;',
+		);
 	});
 
 	it('rejects an empty identifier', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
-		const model = buildMinimalModel([{ name: 'ok_policy', command: 'SELECT' }]);
-		(model.tables.get('users').policies[0] as Record<string, unknown>).name =
-			'';
+		const model = buildMinimalModel([{ name: '', command: 'SELECT' }]);
 		expect(() =>
 			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/cannot be empty/);
+		).toThrow('Policy "" of table "users" needs a name');
 	});
 });
 
@@ -524,8 +519,6 @@ describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
 			primaryKey: ['id'],
 			foreignKeys: [],
 			indexes: [],
-			policies: [],
-			rlsEnabled: false,
 			comment: 'has a comment',
 		};
 		const model: any = {
@@ -543,17 +536,18 @@ describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
 
 	it('rls phase: rejects table name with control character reaching RLS', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
-		// table.name reaches qualifyTable() in the rls phase when rlsEnabled=true
+		// table.name reaches qualifyTable() in the rls phase for a table with an entry
 		const table: any = {
 			name: 'bad\x00table',
 			columns: [{ name: 'id', type: 'integer' }],
 			primaryKey: ['id'],
 			foreignKeys: [],
 			indexes: [],
-			policies: [
-				{ name: 'ok_policy', command: 'ALL', permissive: true, roles: [] },
-			],
-			rlsEnabled: true,
+			rowSecurity: {
+				policies: [
+					{ name: 'ok_policy', command: 'ALL', permissive: true, roles: [] },
+				],
+			},
 		};
 		const model: any = {
 			tables: new Map([['t1', table]]),
@@ -577,8 +571,6 @@ describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
 			primaryKey: ['id'],
 			foreignKeys: [],
 			indexes: [],
-			policies: [],
-			rlsEnabled: false,
 		};
 		const table: any = {
 			name: 'bad;table',
@@ -593,8 +585,6 @@ describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
 				},
 			],
 			indexes: [],
-			policies: [],
-			rlsEnabled: false,
 		};
 		const model: any = {
 			tables: new Map([
@@ -1021,8 +1011,6 @@ describe('SEC-006: check constraint expression injection via generateConstraints
 			primaryKey: ['id'],
 			foreignKeys: [],
 			indexes: [],
-			policies: [],
-			rlsEnabled: false,
 			checkConstraints: [{ name: 'chk_amount', expression }],
 		};
 		return {
@@ -1131,8 +1119,6 @@ describe('SEC-007: typeof guard on { sql } escape hatch', () => {
 						primaryKey: [],
 						foreignKeys: [],
 						indexes: [],
-						policies: [],
-						rlsEnabled: false,
 					},
 				],
 			]),
@@ -1164,8 +1150,6 @@ describe('SEC-007: typeof guard on { sql } escape hatch', () => {
 						primaryKey: [],
 						foreignKeys: [],
 						indexes: [],
-						policies: [],
-						rlsEnabled: false,
 					},
 				],
 			]),
@@ -1197,8 +1181,6 @@ describe('SEC-007: typeof guard on { sql } escape hatch', () => {
 						primaryKey: [],
 						foreignKeys: [],
 						indexes: [],
-						policies: [],
-						rlsEnabled: false,
 					},
 				],
 			]),
@@ -1356,15 +1338,16 @@ function buildMinimalModel(
 		primaryKey: ['id'],
 		foreignKeys: [],
 		indexes: [],
-		rlsEnabled: true,
-		policies: policies.map((p) => ({
-			name: p.name,
-			command: p.command ?? 'ALL',
-			permissive: true,
-			roles: [],
-			using: p.using,
-			withCheck: p.withCheck,
-		})),
+		rowSecurity: {
+			policies: policies.map((p) => ({
+				name: p.name,
+				command: p.command ?? 'ALL',
+				permissive: true,
+				roles: [],
+				using: p.using,
+				withCheck: p.withCheck,
+			})),
+		},
 		checkConstraints,
 	};
 	return {

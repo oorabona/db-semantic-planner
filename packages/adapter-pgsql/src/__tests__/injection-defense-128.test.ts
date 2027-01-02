@@ -23,7 +23,7 @@ import {
 	POSTGRESQL_CAPABILITIES,
 	schema,
 } from '@dbsp/core';
-import type { ExpressionIntent, PolicyIR } from '@dbsp/types';
+import type { ExpressionIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { sqlColumnRef, sqlRangeVar } from '../ast-helpers.js';
 import { inferPgArrayType } from '../compiler-utils.js';
@@ -33,6 +33,7 @@ import { createDeclaredNameResolver } from '../declared-name-resolver.js';
 import { identityNaming } from '../naming-plugin.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { createPgPhysicalModel } from '../physical-model/index.js';
+import type { PgPolicy } from '../row-security.js';
 import {
 	declaredColumn,
 	declaredTable,
@@ -275,8 +276,6 @@ describe('ITEM-5a: partition strategy allowlist (ddl-generator)', () => {
 						primaryKey: ['id'],
 						foreignKeys: [],
 						indexes: [],
-						policies: [],
-						rlsEnabled: false,
 						partition: { strategy: 'NONE', columns: ['id'] },
 					},
 				],
@@ -322,8 +321,6 @@ describe('ITEM-5a: partition strategy allowlist (ddl-generator)', () => {
 						primaryKey: ['id'],
 						foreignKeys: [],
 						indexes: [],
-						policies: [],
-						rlsEnabled: false,
 						partition: {
 							strategy: 'RANGE; DROP TABLE events --',
 							columns: ['id'],
@@ -399,8 +396,6 @@ describe('ITEM-5a: partition strategy allowlist (ddl-generator)', () => {
 							primaryKey: ['id'],
 							foreignKeys: [],
 							indexes: [],
-							policies: [],
-							rlsEnabled: false,
 							partition: { strategy, columns: ['id'] },
 						},
 					],
@@ -427,7 +422,7 @@ describe('ITEM-5b: RLS policy command allowlist (generateCreatePolicy)', () => {
 	const naming = identityNaming;
 
 	it('rejects injection payload as policy command', () => {
-		const policy: PolicyIR = {
+		const policy: PgPolicy = {
 			name: 'test_policy',
 			command: 'SELECT',
 			permissive: true,
@@ -439,7 +434,7 @@ describe('ITEM-5b: RLS policy command allowlist (generateCreatePolicy)', () => {
 	});
 
 	it('rejects unknown command EXECUTE', () => {
-		const policy: PolicyIR = {
+		const policy: PgPolicy = {
 			name: 'test_policy',
 			command: 'SELECT',
 			permissive: true,

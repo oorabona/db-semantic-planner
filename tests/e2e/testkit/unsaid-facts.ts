@@ -145,9 +145,9 @@ export const UNSAID_FACTS_WARNINGS: readonly string[] = [
 /** What the export wrote after its header before it gave these warnings. */
 export const UNSAID_FACTS_DECLARATIONS = `
 import { schema, ref } from '@dbsp/core';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createPgAdapter, withRowSecurity } from '@dbsp/adapter-pgsql';
 
-export const dbSchema = schema({
+export const dbSchema = withRowSecurity(schema({
 	aForeign: {
 		a: 'integer' /* from: int4 */,
 	},
@@ -353,6 +353,27 @@ export const dbSchema = schema({
 			{ table: 'exclColumn', objects: ['constraint x_column on table $S.excl_column'], index: 'x_column' },
 			{ table: 'ownerUser', objects: ['sequence $S.s_owned'], default: 'a' },
 		],
+	},
+}), {
+	parts: {
+		policies: [
+			{ name: 'p_parts', command: 'ALL', using: 'true' },
+		],
+	},
+	policyOnly: {
+		enabled: false,
+		policies: [
+			{ name: 'p_only', command: 'ALL', using: 'true' },
+		],
+	},
+	secured: {
+		policies: [
+			{ name: 'p_one', command: 'ALL', using: 'true' },
+			{ name: 'p_two', command: 'ALL', using: 'true' },
+		],
+	},
+	securedEmpty: {
+		policies: [],
 	},
 });
 

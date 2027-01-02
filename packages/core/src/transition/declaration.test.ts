@@ -31,7 +31,7 @@ function table(overrides: Partial<TableIR> = {}): TableIR {
 }
 
 describe('managed declaration slicing', () => {
-	it('OBL-RUN9 excludes RLS, policies, and comments while retaining declarable fragments', () => {
+	it('OBL-RUN9 excludes comments and partitions while retaining declarable fragments', () => {
 		const declarableModel = {
 			...model(
 				table({
@@ -53,8 +53,6 @@ describe('managed declaration slicing', () => {
 					pseudoColumns: [],
 					comment: 'not declarable',
 					partition: { strategy: 'HASH', columns: ['id'] },
-					rlsEnabled: true,
-					policies: [{ name: 'tenant', using: 'true' }],
 				}),
 			),
 			enums: new Map([['status', { name: 'status', values: ['active'] }]]),
@@ -62,6 +60,9 @@ describe('managed declaration slicing', () => {
 			extensions: [{ name: 'pgcrypto', schema: 'public' }],
 		};
 		const declarations = declarationSetFromModel(declarableModel, context);
+		expect(declarations.digest).toBe(
+			'd7db72be36928ab62e79fe1ce76a0d574d5315a7ee96822f4b23ecafec4cb071',
+		);
 		expect(
 			new Set(declarations.declarations.map((item) => item.address.kind)),
 		).toEqual(
@@ -77,7 +78,6 @@ describe('managed declaration slicing', () => {
 		);
 		expect(JSON.stringify(declarations)).not.toContain('logical-users');
 		expect(JSON.stringify(declarations)).not.toContain('not declarable');
-		expect(JSON.stringify(declarations)).not.toContain('tenant');
 	});
 
 	it('declares the schema of an extension under a database-scoped address', () => {

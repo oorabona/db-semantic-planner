@@ -62,7 +62,8 @@ names each one: remove `replace: true` and let the plan change the table (to re-
 table first). It also refuses a replacement whose columns `dbCasing` renames,
 and one of a table another declared table has a foreign key to, since
 `DROP TABLE` would break it. `apply` does not create comments, row-level
-security or policies on any table.
+security or policies on any table. Its refusal of a change of row-level security says what to do instead, and
+[the guide](/guide/rls-policies#_2-create-the-tables) gives the commands.
 
 A table declared with `readdress: { from: { name: 'employees' }, to: { name: 'staff' } }`
 under its new name `staff` is renamed by no-argument `apply`, with its rows. The run
@@ -119,8 +120,13 @@ warning names each of them that
 [the schema does not declare](/guide/schema#names-in-an-introspected-schema).
 Read the warnings before `apply`: some say that a comparison with the file proposes to
 remove an object that is left out. Others name what the file cannot say, such as triggers,
-policies, partitions, generated columns or a view. `generate ddl` creates an ordinary
+partitions, generated columns or a view. `generate ddl` creates an ordinary
 table for each view that the file declares: [the whole list](/guide/schema#names-in-an-introspected-schema).
+
+The file declares [row-level security](/guide/rls-policies) with `withRowSecurity()` for each table that has it, or
+that has a policy. It then imports `@dbsp/adapter-pgsql`, so its project must have this package: the command prints a
+line that says it. A file with another `dbCasing` than `preserve` imports this package too. A warning names a policy that `generate ddl` refuses, such as one
+for a role whose name has a quote. The file does not create the roles, nor what it leaves out: they must exist where you execute the SQL.
 
 The file is a starting point to complete. Its first lines repeat all the warnings of the
 export. `verify` can report what the file does not declare, and `apply` can change or

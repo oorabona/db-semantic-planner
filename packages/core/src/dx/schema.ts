@@ -1455,7 +1455,14 @@ function readConstraintEntries(
 		for (const table of Object.keys(constraints)) {
 			if (!Object.hasOwn(constraints, table)) continue;
 			const entry = constraints[table];
-			if (entry !== undefined) entries.set(table, entry);
+			if (entry === undefined) continue;
+			for (const key of ['policies', 'rlsEnabled', 'rowSecurity'])
+				if ((entry as Record<string, unknown>)[key] !== undefined)
+					throw new SchemaValidationError(
+						`Table "${table}" has the option ${key}, which schema() does not read. Row-level security is declared with the adapter of the database: withRowSecurity() of @dbsp/adapter-pgsql.`,
+						table,
+					);
+			entries.set(table, entry);
 		}
 	}
 	return entries;

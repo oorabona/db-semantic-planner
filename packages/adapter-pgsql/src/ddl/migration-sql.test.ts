@@ -17,7 +17,6 @@ import type {
 	ForeignKeyIR,
 	IndexIR,
 	ModelIR,
-	PolicyIR,
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
@@ -28,6 +27,7 @@ import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
 } from '../physical-model/index.js';
+import type { PgPolicy, PgTableIR } from '../row-security.js';
 import { generateDDL } from './ddl-generator.js';
 import {
 	generateDownMigrationSQL,
@@ -6309,8 +6309,8 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 
 describe('DDL-RLS: Row-Level Security', () => {
 	function makeRlsTable(
-		overrides: Partial<TableIR> & { name: string },
-	): TableIR {
+		overrides: Partial<PgTableIR> & { name: string },
+	): PgTableIR {
 		return {
 			columns: [],
 			foreignKeys: [],
@@ -6353,7 +6353,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('create_policy with all options', () => {
-			const policy: PolicyIR = {
+			const policy: PgPolicy = {
 				name: 'tenant_isolation',
 				command: 'ALL',
 				roles: ['app_user', 'app_admin'],
@@ -6378,7 +6378,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('create_policy role names are double-quoted (F-002 security fix)', () => {
-			const policy: PolicyIR = {
+			const policy: PgPolicy = {
 				name: 'p',
 				roles: ['app_user', 'app admin'],
 			};
@@ -6397,7 +6397,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('create_policy with minimal options (name only)', () => {
-			const policy: PolicyIR = { name: 'open' };
+			const policy: PgPolicy = { name: 'open' };
 			const sql = generateMigrationSQL(
 				makeDiff([
 					{
@@ -6415,7 +6415,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('create_policy SELECT command with USING only', () => {
-			const policy: PolicyIR = {
+			const policy: PgPolicy = {
 				name: 'read_own',
 				command: 'SELECT',
 				using: 'owner_id = current_user_id()',
@@ -6437,7 +6437,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('create_policy RESTRICTIVE', () => {
-			const policy: PolicyIR = {
+			const policy: PgPolicy = {
 				name: 'no_delete',
 				command: 'DELETE',
 				permissive: false,
@@ -6460,7 +6460,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('drop_policy generates DROP POLICY IF EXISTS', () => {
-			const policy: PolicyIR = { name: 'tenant_isolation' };
+			const policy: PgPolicy = { name: 'tenant_isolation' };
 			const sql = generateMigrationSQL(
 				makeDiff([
 					{
@@ -6478,7 +6478,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('schema-qualified table in enable_rls and create_policy', () => {
-			const policy: PolicyIR = { name: 'tenant', using: 'tenant_id = $1' };
+			const policy: PgPolicy = { name: 'tenant', using: 'tenant_id = $1' };
 			const sql = generateMigrationSQL(
 				makeDiff([
 					{
@@ -6506,7 +6506,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('phase ordering: enable_rls (17) comes after create_index (12)', () => {
-			const policy: PolicyIR = { name: 'p' };
+			const policy: PgPolicy = { name: 'p' };
 			const sql = generateMigrationSQL(
 				makeDiff([
 					{
@@ -6544,49 +6544,6 @@ describe('DDL-RLS: Row-Level Security', () => {
 				kinds.indexOf('create_policy'),
 			);
 		});
-
-		it('isChangeSupported: supportsDDLRowLevelSecurity=false filters RLS kinds', () => {
-			const policy: PolicyIR = { name: 'p', using: 'true' };
-			const caps: DialectCapabilities = {
-				name: 'no-rls',
-				supportsReturning: false,
-				supportsRecursiveCTE: false,
-				supportsWindowFunctions: false,
-				supportsArrayType: false,
-				supportsRangeTypes: false,
-				supportsJsonType: false,
-				supportsJsonOperators: false,
-				supportsSchemas: false,
-				supportsLateralJoin: false,
-				supportsJsonAgg: false,
-				recursivePathStyle: 'string',
-				stringConcatStyle: 'operator',
-				identifierQuote: '"',
-				parameterStyle: 'dollar',
-				limitStyle: 'limit-offset',
-				booleanStyle: 'native',
-				supportsDDLRowLevelSecurity: false,
-			};
-			const sql = generateMigrationSQL(
-				makeDiff([
-					{
-						kind: 'enable_rls',
-						table: 'documents',
-						destructive: false,
-						details: '',
-					},
-					{
-						kind: 'create_policy',
-						table: 'documents',
-						destructive: false,
-						details: '',
-						meta: { policy },
-					},
-				]),
-				{ dialectCapabilities: caps },
-			);
-			expect(sql).toHaveLength(0);
-		});
 	});
 
 	describe('changeToDownSQL', () => {
@@ -6623,7 +6580,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('create_policy DOWN drops the policy', () => {
-			const policy: PolicyIR = {
+			const policy: PgPolicy = {
 				name: 'tenant_isolation',
 				using: "tenant_id = current_setting('app.tenant')::uuid",
 			};
@@ -6644,7 +6601,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('drop_policy DOWN recreates the policy', () => {
-			const policy: PolicyIR = {
+			const policy: PgPolicy = {
 				name: 'tenant_isolation',
 				command: 'SELECT',
 				roles: ['app_user'],
@@ -6668,7 +6625,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 	});
 
 	describe('generateDDL', () => {
-		it('rlsEnabled generates ENABLE ROW LEVEL SECURITY', async () => {
+		it('an entry generates ENABLE ROW LEVEL SECURITY', async () => {
 			const { generateDDL } = await import('./ddl-generator.js');
 			const model = new ModelIRImpl(
 				new Map([
@@ -6676,7 +6633,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 						'documents',
 						makeRlsTable({
 							name: 'documents',
-							rlsEnabled: true,
+							rowSecurity: { policies: [] },
 						}),
 					],
 				]),
@@ -6690,7 +6647,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 
 		it('policies generate CREATE POLICY statements', async () => {
 			const { generateDDL } = await import('./ddl-generator.js');
-			const policy: PolicyIR = {
+			const policy: PgPolicy = {
 				name: 'tenant_isolation',
 				command: 'ALL',
 				roles: ['app_user'],
@@ -6702,8 +6659,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 						'documents',
 						makeRlsTable({
 							name: 'documents',
-							rlsEnabled: true,
-							policies: [policy],
+							rowSecurity: { policies: [policy] },
 						}),
 					],
 				]),
@@ -6716,7 +6672,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 
 		it('generateDDL policy role names are double-quoted (F-003 security fix)', async () => {
 			const { generateDDL } = await import('./ddl-generator.js');
-			const policy: PolicyIR = {
+			const policy: PgPolicy = {
 				name: 'tenant_isolation',
 				command: 'ALL',
 				roles: ['app_user', 'app_admin'],
@@ -6728,8 +6684,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 						'documents',
 						makeRlsTable({
 							name: 'documents',
-							rlsEnabled: true,
-							policies: [policy],
+							rowSecurity: { policies: [policy] },
 						}),
 					],
 				]),
@@ -6739,52 +6694,14 @@ describe('DDL-RLS: Row-Level Security', () => {
 			const policyStmt = stmts.find((s) => s.includes('CREATE POLICY'));
 			expect(policyStmt).toContain('TO "app_user", "app_admin"');
 		});
-
-		it('capability gating: supportsDDLRowLevelSecurity=false omits RLS SQL', async () => {
-			const { generateDDL } = await import('./ddl-generator.js');
-			const noCaps: DialectCapabilities = {
-				name: 'no-rls',
-				supportsReturning: false,
-				supportsRecursiveCTE: false,
-				supportsWindowFunctions: false,
-				supportsArrayType: false,
-				supportsRangeTypes: false,
-				supportsJsonType: false,
-				supportsJsonOperators: false,
-				supportsSchemas: false,
-				supportsLateralJoin: false,
-				supportsJsonAgg: false,
-				recursivePathStyle: 'string',
-				stringConcatStyle: 'operator',
-				identifierQuote: '"',
-				parameterStyle: 'dollar',
-				limitStyle: 'limit-offset',
-				booleanStyle: 'native',
-				supportsDDLRowLevelSecurity: false,
-			};
-			const policy: PolicyIR = { name: 'p', using: 'true' };
-			const model = new ModelIRImpl(
-				new Map([
-					[
-						'documents',
-						makeRlsTable({
-							name: 'documents',
-							rlsEnabled: true,
-							policies: [policy],
-						}),
-					],
-				]),
-				new Map(),
-			);
-			const stmts = generateDDL(model, { dialectCapabilities: noCaps });
-			expect(stmts.some((s) => s.includes('ROW LEVEL SECURITY'))).toBe(false);
-			expect(stmts.some((s) => s.includes('CREATE POLICY'))).toBe(false);
-		});
 	});
 
 	describe('compareSchemata', () => {
-		it('new table with rlsEnabled emits enable_rls change', () => {
-			const table = makeRlsTable({ name: 'documents', rlsEnabled: true });
+		it('new table with an entry emits enable_rls change', () => {
+			const table = makeRlsTable({
+				name: 'documents',
+				rowSecurity: { policies: [] },
+			});
 			const schemaModel = new ModelIRImpl(
 				new Map([['documents', table]]),
 				new Map(),
@@ -6795,11 +6712,10 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('new table with policies emits create_policy changes', () => {
-			const policy: PolicyIR = { name: 'p', using: 'true' };
+			const policy: PgPolicy = { name: 'p', using: 'true' };
 			const table = makeRlsTable({
 				name: 'documents',
-				rlsEnabled: true,
-				policies: [policy],
+				rowSecurity: { policies: [policy] },
 			});
 			const schemaModel = new ModelIRImpl(
 				new Map([['documents', table]]),
@@ -6810,8 +6726,11 @@ describe('DDL-RLS: Row-Level Security', () => {
 			expect(diff.changes.some((c) => c.kind === 'create_policy')).toBe(true);
 		});
 
-		it('existing table: rlsEnabled added → enable_rls change', () => {
-			const schemaTable = makeRlsTable({ name: 'documents', rlsEnabled: true });
+		it('existing table: entry added → enable_rls change', () => {
+			const schemaTable = makeRlsTable({
+				name: 'documents',
+				rowSecurity: { policies: [] },
+			});
 			const dbTable = makeRlsTable({ name: 'documents' });
 			const schemaModel = new ModelIRImpl(
 				new Map([['documents', schemaTable]]),
@@ -6825,9 +6744,12 @@ describe('DDL-RLS: Row-Level Security', () => {
 			expect(diff.changes.some((c) => c.kind === 'enable_rls')).toBe(true);
 		});
 
-		it('existing table: omitted rlsEnabled leaves live RLS unmanaged', () => {
+		it('existing table: no entry leaves live RLS unmanaged', () => {
 			const schemaTable = makeRlsTable({ name: 'documents' });
-			const dbTable = makeRlsTable({ name: 'documents', rlsEnabled: true });
+			const dbTable = makeRlsTable({
+				name: 'documents',
+				rowSecurity: { policies: [] },
+			});
 			const schemaModel = new ModelIRImpl(
 				new Map([['documents', schemaTable]]),
 				new Map(),
@@ -6841,13 +6763,15 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('new policy → create_policy change', () => {
-			const policy: PolicyIR = { name: 'p', using: 'true' };
+			const policy: PgPolicy = { name: 'p', using: 'true' };
 			const schemaTable = makeRlsTable({
 				name: 'documents',
-				rlsEnabled: true,
-				policies: [policy],
+				rowSecurity: { policies: [policy] },
 			});
-			const dbTable = makeRlsTable({ name: 'documents', rlsEnabled: true });
+			const dbTable = makeRlsTable({
+				name: 'documents',
+				rowSecurity: { policies: [] },
+			});
 			const schemaModel = new ModelIRImpl(
 				new Map([['documents', schemaTable]]),
 				new Map(),
@@ -6861,12 +6785,11 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('omitted policies leave live policies unmanaged', () => {
-			const policy: PolicyIR = { name: 'p', using: 'true' };
-			const schemaTable = makeRlsTable({ name: 'documents', rlsEnabled: true });
+			const policy: PgPolicy = { name: 'p', using: 'true' };
+			const schemaTable = makeRlsTable({ name: 'documents' });
 			const dbTable = makeRlsTable({
 				name: 'documents',
-				rlsEnabled: true,
-				policies: [policy],
+				rowSecurity: { policies: [policy] },
 			});
 			const schemaModel = new ModelIRImpl(
 				new Map([['documents', schemaTable]]),
@@ -6881,17 +6804,15 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('changed policy → drop_policy + create_policy', () => {
-			const oldPolicy: PolicyIR = { name: 'p', using: 'true' };
-			const newPolicy: PolicyIR = { name: 'p', using: 'false' };
+			const oldPolicy: PgPolicy = { name: 'p', using: 'true' };
+			const newPolicy: PgPolicy = { name: 'p', using: 'false' };
 			const schemaTable = makeRlsTable({
 				name: 'documents',
-				rlsEnabled: true,
-				policies: [newPolicy],
+				rowSecurity: { policies: [newPolicy] },
 			});
 			const dbTable = makeRlsTable({
 				name: 'documents',
-				rlsEnabled: true,
-				policies: [oldPolicy],
+				rowSecurity: { policies: [oldPolicy] },
 			});
 			const schemaModel = new ModelIRImpl(
 				new Map([['documents', schemaTable]]),
@@ -6907,13 +6828,13 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('same-name policy replacement DOWN mirrors UP order', () => {
-			const oldPolicy: PolicyIR = {
+			const oldPolicy: PgPolicy = {
 				name: 'tenant_isolation',
 				command: 'SELECT',
 				roles: ['app_user'],
 				using: "tenant_id = current_setting('app.tenant')::uuid",
 			};
-			const newPolicy: PolicyIR = {
+			const newPolicy: PgPolicy = {
 				name: 'tenant_isolation',
 				command: 'SELECT',
 				roles: ['app_user'],
@@ -6922,13 +6843,11 @@ describe('DDL-RLS: Row-Level Security', () => {
 			};
 			const schemaTable = makeRlsTable({
 				name: 'documents',
-				rlsEnabled: true,
-				policies: [newPolicy],
+				rowSecurity: { policies: [newPolicy] },
 			});
 			const dbTable = makeRlsTable({
 				name: 'documents',
-				rlsEnabled: true,
-				policies: [oldPolicy],
+				rowSecurity: { policies: [oldPolicy] },
 			});
 			const schemaModel = new ModelIRImpl(
 				new Map([['documents', schemaTable]]),
@@ -6955,7 +6874,7 @@ describe('DDL-RLS: Row-Level Security', () => {
 		});
 
 		it('unchanged policy → no RLS changes', () => {
-			const policy: PolicyIR = {
+			const policy: PgPolicy = {
 				name: 'p',
 				command: 'SELECT',
 				using: 'true',
@@ -6963,13 +6882,11 @@ describe('DDL-RLS: Row-Level Security', () => {
 			};
 			const schemaTable = makeRlsTable({
 				name: 'documents',
-				rlsEnabled: true,
-				policies: [policy],
+				rowSecurity: { policies: [policy] },
 			});
 			const dbTable = makeRlsTable({
 				name: 'documents',
-				rlsEnabled: true,
-				policies: [policy],
+				rowSecurity: { policies: [policy] },
 			});
 			const schemaModel = new ModelIRImpl(
 				new Map([['documents', schemaTable]]),
@@ -6980,55 +6897,6 @@ describe('DDL-RLS: Row-Level Security', () => {
 				new Map(),
 			);
 			const diff = compareSchemata(schemaModel, dbModel);
-			const rlsChanges = diff.changes.filter(
-				(c) =>
-					c.kind === 'enable_rls' ||
-					c.kind === 'disable_rls' ||
-					c.kind === 'create_policy' ||
-					c.kind === 'drop_policy',
-			);
-			expect(rlsChanges).toHaveLength(0);
-		});
-
-		it('capability gating: supportsDDLRowLevelSecurity=false skips RLS diff', () => {
-			const policy: PolicyIR = { name: 'p', using: 'true' };
-			const schemaTable = makeRlsTable({
-				name: 'documents',
-				rlsEnabled: true,
-				policies: [policy],
-			});
-			const dbTable = makeRlsTable({ name: 'documents' });
-			const schemaModel = new ModelIRImpl(
-				new Map([['documents', schemaTable]]),
-				new Map(),
-			);
-			const dbModel = new ModelIRImpl(
-				new Map([['documents', dbTable]]),
-				new Map(),
-			);
-			const caps: DialectCapabilities = {
-				name: 'no-rls',
-				supportsReturning: false,
-				supportsRecursiveCTE: false,
-				supportsWindowFunctions: false,
-				supportsArrayType: false,
-				supportsRangeTypes: false,
-				supportsJsonType: false,
-				supportsJsonOperators: false,
-				supportsSchemas: false,
-				supportsLateralJoin: false,
-				supportsJsonAgg: false,
-				recursivePathStyle: 'string',
-				stringConcatStyle: 'operator',
-				identifierQuote: '"',
-				parameterStyle: 'dollar',
-				limitStyle: 'limit-offset',
-				booleanStyle: 'native',
-				supportsDDLRowLevelSecurity: false,
-			};
-			const diff = compareSchemata(schemaModel, dbModel, {
-				dialectCapabilities: caps,
-			});
 			const rlsChanges = diff.changes.filter(
 				(c) =>
 					c.kind === 'enable_rls' ||

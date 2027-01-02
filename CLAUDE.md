@@ -246,8 +246,8 @@ The PostgreSQL adapter supports the following DDL schema features via `compareSc
 
 - Tables, columns, types (enums, sequences), extensions
 - Indexes, check constraints, foreign keys, comments
-- **Row-Level Security (RLS):** `rlsEnabled` + `policies[]` on TableIR — see `packages/docs/guide/rls-policies.md`
-- Feature support is gated by `DialectCapabilities` flags (e.g. `supportsDDLRowLevelSecurity`)
+- **Row-Level Security (RLS):** `withRowSecurity(schema, entries)` of `@dbsp/adapter-pgsql`; `core` and `types` do not know it — see `packages/docs/guide/rls-policies.md`
+- Feature support is gated by `DialectCapabilities` flags (e.g. `supportsDDLPartitioning`)
 
 ### Runtime DDL Helpers (`orm.tables.<name>`)
 

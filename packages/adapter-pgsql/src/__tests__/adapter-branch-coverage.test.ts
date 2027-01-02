@@ -396,9 +396,8 @@ function makeIntrospectPool(
 		[], // 9. partitions
 		[], // 10. extensions
 		[], // 11. sequences
-		[], // 12. rls
-		[], // 13. policies
-		overrides?.formattedColumnTypes ?? [], // 14. formattedColumnTypes
+		[], // 12. row security and policies
+		overrides?.formattedColumnTypes ?? [], // 13. formattedColumnTypes
 	];
 	const pool = makePool(results);
 	return catalogFixturePool(

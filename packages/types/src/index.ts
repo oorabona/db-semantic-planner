@@ -246,7 +246,6 @@ export type {
 	ModelIR,
 	OnDeleteAction,
 	Optionality,
-	PolicyIR,
 	PseudoColumnMetadata,
 	RecursiveMetadata,
 	RelationIR,

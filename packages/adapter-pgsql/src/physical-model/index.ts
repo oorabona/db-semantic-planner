@@ -13,7 +13,6 @@ import type {
 	ForeignKeyIR,
 	IndexIR,
 	ModelIR,
-	PolicyIR,
 	RelationIR,
 	SchemaBinding,
 	SequenceIR,
@@ -32,6 +31,11 @@ import {
 	identityNaming,
 	type NamingPlugin,
 } from '../naming-plugin.js';
+import {
+	checkedRowSecurity,
+	type PgPolicy,
+	type PgTableIR,
+} from '../row-security.js';
 import {
 	assertModelTarget,
 	defaultFactsOf,
@@ -76,8 +80,7 @@ export type PgPhysicalNamespace =
 	| 'pg_class'
 	| 'pg_type'
 	| 'column'
-	| 'constraint'
-	| 'policy';
+	| 'constraint';
 
 export interface PgPhysicalNameClaim {
 	readonly namespace: PgPhysicalNamespace;
@@ -179,13 +182,19 @@ const physicalModelOrigins = new WeakMap<
 	PgPhysicalModel
 >();
 
+/** A model whose tables can have row-level security. */
+export interface PgModelIR extends ModelIR {
+	readonly tables: ReadonlyMap<string, PgTableIR>;
+	getTable(name: string): PgTableIR | undefined;
+}
+
 export interface PgPhysicalModel {
 	readonly mode: 'logical' | 'physical';
 	readonly schema: string;
 	readonly fkAutoIndex: boolean;
 	readonly automaticIndexes: readonly PgAutomaticIndex[];
 	readonly [physicalIndexInputs]?: ReadonlyMap<string, TableIR>;
-	readonly model: ModelIR;
+	readonly model: PgModelIR;
 	readonly inventory: PhysicalNameInventory;
 	readonly claims: readonly PgPhysicalNameClaim[];
 	/** Refused only by a change that creates the object of the computed name. */
@@ -811,20 +820,8 @@ export function buildPgPhysicalModel(
 					: { include: physicalColumns(constraint.include) }),
 			});
 		});
-		const policies = table.policies?.map((policy) => {
-			const physicalPolicy = name(policy.name);
-			entries.push(
-				entry('policy', tableSchema, table.name, policy.name, physicalPolicy),
-			);
-			claims.add(
-				'policy',
-				tableSchema,
-				physicalTable,
-				physicalPolicy,
-				`policy ${table.name}.${policy.name}`,
-			);
-			return Object.freeze({ ...cloneRecord(policy), name: physicalPolicy });
-		});
+		// Its names and its SQL are the database's as written.
+		const rowSecurity = checkedRowSecurity(table);
 
 		const partition = table.partition
 			? Object.freeze({
@@ -860,7 +857,7 @@ export function buildPgPhysicalModel(
 					name(pseudoColumn.targetColumn),
 			}),
 		);
-		const copiedTable: TableIR = {
+		const copiedTable: PgTableIR = {
 			...cloneRecord(table),
 			name: physicalTable,
 			columns: Object.freeze(columns),
@@ -880,7 +877,7 @@ export function buildPgPhysicalModel(
 			...(uniqueConstraints === undefined
 				? {}
 				: { uniqueConstraints: Object.freeze(uniqueConstraints) }),
-			...(policies === undefined ? {} : { policies: Object.freeze(policies) }),
+			...(rowSecurity === undefined ? {} : { rowSecurity }),
 			...(partition === undefined ? {} : { partition }),
 			...(readdress === undefined ? {} : { readdress }),
 			...(pseudoColumns === undefined
@@ -1077,9 +1074,8 @@ const tableFields = {
 	comment: 'preserve',
 	partition: 'map',
 	catalog: 'preserve',
-	rlsEnabled: 'preserve',
-	policies: 'map',
-} satisfies Record<keyof TableIR, 'map' | 'preserve'>;
+	rowSecurity: 'preserve',
+} satisfies Record<keyof PgTableIR, 'map' | 'preserve'>;
 const columnFields = {
 	name: 'map',
 	logicalIdentity: 'preserve',
@@ -1136,13 +1132,14 @@ const checkConstraintFields = {
 	requiresEnumLabels: 'preserve',
 } satisfies Record<keyof CheckConstraintIR, 'map' | 'preserve'>;
 const policyFields = {
-	name: 'map',
+	name: 'preserve',
 	command: 'preserve',
 	roles: 'preserve',
 	permissive: 'preserve',
 	using: 'preserve',
 	withCheck: 'preserve',
-} satisfies Record<keyof PolicyIR, 'map' | 'preserve'>;
+	boundTo: 'preserve',
+} satisfies Record<keyof PgPolicy, 'preserve'>;
 const sequenceFields = {
 	name: 'map',
 	adopt: 'preserve',
@@ -1268,7 +1265,6 @@ function physicalizeBinding(
 					...('type' in use && { type: map(use.type) }),
 					...('check' in use && { check: map(use.check) }),
 					...('index' in use && { index: map(use.index) }),
-					...('policy' in use && { policy: map(use.policy) }),
 				}),
 			),
 		),
@@ -1294,7 +1290,7 @@ function createModel(
 	enums: ReadonlyMap<string, EnumIR>,
 	sequences: ReadonlyMap<string, SequenceIR>,
 	map: (value: string) => string,
-): ModelIR {
+): PgModelIR {
 	const relations = new Map<string, RelationIR>();
 	for (const [key, relation] of model.relations ?? []) {
 		void key;
@@ -1340,7 +1336,7 @@ function createModel(
 	const indexInventory = observedPgIndexes(model);
 	const constraints = physicalizeObservedPgConstraints(model, map);
 	const defaultFacts = defaultFactsOf(model);
-	const copied: ModelIR & {
+	const copied: PgModelIR & {
 		defaultFacts?: ColumnDefaultFacts;
 		[pgIndexInventory]?: typeof indexInventory;
 		[pgObservedConstraints]?: typeof constraints;
@@ -1502,7 +1498,7 @@ function entry(
 	physical: string,
 ): PhysicalNameEntry;
 function entry(
-	kind: 'column' | 'index' | 'constraint' | 'policy',
+	kind: 'column' | 'index' | 'constraint',
 	schema: string,
 	table: string,
 	name: string,
@@ -1526,7 +1522,7 @@ function entry(
 			}
 		: {
 				logical: {
-					kind: kind as 'column' | 'index' | 'constraint' | 'policy',
+					kind: kind as 'column' | 'index' | 'constraint',
 					schema,
 					table: a,
 					name: b,

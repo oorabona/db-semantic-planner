@@ -9,6 +9,7 @@ import type {
 	ColumnDefaultFacts,
 } from '@dbsp/types/internal';
 import { columnDbTypesDiffer } from './db-type.js';
+import { checkedRowSecurity } from './row-security.js';
 import { escapeDiagnosticText } from './validate.js';
 
 /** The default that is the next value of a declared sequence. */
@@ -138,11 +139,48 @@ export function isLiveGeneratedDefault(
 
 /** Refuse a model that still uses objects of another schema than its target. */
 export function assertModelTarget(model: ModelIR, schema: string): void {
-	const { boundTo } = model;
-	if (boundTo === undefined || boundTo.schema === schema) return;
-	const uses = boundTo.uses.filter((use) => isInModel(model, use));
-	if (uses.length > 0) throw new PgSchemaBindingError(boundTo, uses, schema);
+	const { boundTo: shared } = model;
+	const uses = [
+		...(shared === undefined || shared.schema === schema ? [] : shared.uses)
+			.filter((use) => isInModel(model, use))
+			.map((use) => ({ source: shared?.schema, use })),
+		...[...model.tables.values()].flatMap((table) =>
+			(checkedRowSecurity(table)?.policies ?? []).flatMap(
+				({ name, boundTo }) =>
+					boundTo === undefined
+						? []
+						: [
+								{
+									source: boundTo.schema,
+									use: {
+										table: table.name,
+										policy: name,
+										objects: boundTo.objects,
+									},
+								},
+							],
+			),
+		),
+	].filter(({ source }) => source !== schema);
+	// The items of another source get their own refusal once these are gone.
+	const source = uses[0]?.source;
+	if (source !== undefined)
+		throw new PgSchemaBindingError(
+			shared?.schema === source ? shared : { schema: source, uses: [] },
+			uses.flatMap((item) => (item.source === source ? [item.use] : [])),
+			schema,
+		);
 }
+
+/** An item of a model that uses objects of the schema that was read. */
+export type PgSchemaUse =
+	| SchemaUse
+	| {
+			readonly table: string;
+			readonly objects: readonly string[];
+			/** The policy that uses them. */
+			readonly policy: string;
+	  };
 
 function isInModel(model: ModelIR, use: SchemaUse): boolean {
 	const table = [...model.tables.values()].find(
@@ -152,14 +190,12 @@ function isInModel(model: ModelIR, use: SchemaUse): boolean {
 		table?.columns.find((candidate) => candidate.name === name);
 	if ('default' in use) return column(use.default)?.default !== undefined;
 	if ('type' in use) return column(use.type)?.originalDbType !== undefined;
-	if ('policy' in use)
-		return table?.policies?.some(({ name }) => name === use.policy) === true;
 	return 'check' in use
 		? table?.checkConstraints?.some(({ name }) => name === use.check) === true
 		: table?.indexes.some(({ name }) => name === use.index) === true;
 }
 
-function itemOf(use: SchemaUse): string {
+function itemOf(use: PgSchemaUse): string {
 	const [kind, name] =
 		'default' in use
 			? ['default of column', use.default]
@@ -178,12 +214,14 @@ function itemOf(use: SchemaUse): string {
 /** The model still uses objects of the schema that it was read from. */
 export class PgSchemaBindingError extends Error {
 	constructor(
+		/** What the model says of this schema. `uses` also has the policies. */
 		readonly boundTo: SchemaBinding,
-		readonly uses: readonly SchemaUse[],
+		readonly uses: readonly PgSchemaUse[],
 		readonly schema: string,
 	) {
 		const source = escapeDiagnosticText(JSON.stringify(boundTo.schema));
 		const target = escapeDiagnosticText(JSON.stringify(schema));
+		const hasPolicy = uses.some((use) => 'policy' in use);
 		super(
 			[
 				`This schema was read from ${source}, and the target is ${target}. These items still use objects of ${source}:`,
@@ -191,13 +229,13 @@ export class PgSchemaBindingError extends Error {
 					(use) =>
 						`- ${itemOf(use)}: ${use.objects.map(escapeDiagnosticText).join(', ')}`,
 				),
-				'For each item, do one of these, then remove its entry from boundTo:',
+				`For each item, do one of these, then remove its entry from boundTo${hasPolicy ? ' (for a policy, the boundTo of the policy itself)' : ''}:`,
 				`- Create the object in ${target} if the schema does not declare it, and write the SQL text or the dbType for ${target}.`,
 				`- For nextval of a text, point the default at the sequence of the copy: { sequence: '<name>' }.`,
 				`- For what a declaration cannot say with a schema, such as an operator class, remove the index and create it yourself.`,
-				...(uses.some((use) => 'policy' in use)
+				...(hasPolicy
 					? [
-							`- For a policy, write its SQL for ${target}, or remove it from the model and create it yourself.`,
+							`- For a policy, write its SQL for ${target}, or remove it from the schema and create it yourself.`,
 						]
 					: []),
 				`- To keep the link to ${source}, write the schema of each object listed above where its SQL leaves it out, and change nothing else in the item.`,

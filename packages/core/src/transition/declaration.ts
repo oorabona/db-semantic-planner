@@ -155,8 +155,8 @@ function physicalName(name: string | undefined, subject: string): string {
 
 /**
  * Slice only the declarable part of ModelIR. Deliberately absent are
- * logicalIdentity, pseudoColumns, comment, partition, rlsEnabled and policies;
- * their omission is encoded here once, rather than re-checked at every caller.
+ * logicalIdentity, pseudoColumns, comment, partition and what only one adapter
+ * knows; their omission is encoded here once, rather than re-checked at every caller.
  * The supplied model is already physical: declaration binding never derives an
  * identifier spelling.
  */

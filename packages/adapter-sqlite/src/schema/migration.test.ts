@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { constants, DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { createOrm, eq, ModelIRImpl, ref, schema } from '@dbsp/core';
-import type { TableIR } from '@dbsp/types';
 import {
 	describe,
 	expect,
@@ -305,7 +304,7 @@ describe('SQLite migration', () => {
 		const before = catalogue(database);
 		const employees = initialSchema.model.getTable('employees');
 		if (!employees) throw new Error('Expected the employees fixture.');
-		const authored = (metadata: Partial<TableIR>) => ({
+		const authored = (metadata: object) => ({
 			...initialSchema,
 			model: new ModelIRImpl(
 				new Map([['employees', { ...employees, ...metadata }]]),
@@ -313,7 +312,7 @@ describe('SQLite migration', () => {
 			),
 		});
 		const rowSecurity =
-			'Row-level security is a PostgreSQL feature. Remove the field from the SQLite model. Use a default filter for query selection or one database file per tenant for isolation.';
+			'SQLite has no row-level security. Remove the field from the SQLite model. Use a default filter for query selection or one database file per tenant for isolation.';
 		const cases = [
 			[
 				{ partition: { strategy: 'RANGE', columns: ['id'] } },
@@ -337,12 +336,9 @@ describe('SQLite migration', () => {
 				'comment',
 				'Keep table comments in the application schema documentation.',
 			],
-			[{ rlsEnabled: true }, 'rlsEnabled', rowSecurity],
-			[
-				{ policies: [{ name: 'visible', command: 'SELECT', using: 'id > 0' }] },
-				'policies',
-				rowSecurity,
-			],
+			[{ rlsEnabled: false }, 'rlsEnabled', rowSecurity],
+			[{ policies: [] }, 'policies', rowSecurity],
+			[{ rowSecurity: { policies: [] } }, 'rowSecurity', rowSecurity],
 			[
 				{ adopt: true },
 				'adopt',
@@ -368,13 +364,13 @@ describe('SQLite migration', () => {
 				'comment',
 				'Keep table comments in the application schema documentation.',
 			],
-		] as const satisfies readonly (readonly [
-			Partial<TableIR>,
-			string,
-			string,
-		])[];
+		] as const satisfies readonly (readonly [object, string, string])[];
 		const prepare = vi.spyOn(database, 'prepare');
 		const exec = vi.spyOn(database, 'exec');
+		onTestFinished(() => {
+			prepare.mockRestore();
+			exec.mockRestore();
+		});
 		for (const [metadata, field, guidance] of cases) {
 			const definition = authored(metadata);
 			const message = `SQLite table "employees": unsupported "${field}" field. ${guidance}`;
@@ -405,6 +401,7 @@ describe('SQLite migration', () => {
 			comment,
 			rlsEnabled,
 			policies,
+			rowSecurityField,
 			adopt,
 			replace,
 			readdress,
@@ -414,7 +411,8 @@ describe('SQLite migration', () => {
 			[catalog, comment],
 			[comment, rlsEnabled],
 			[rlsEnabled, policies],
-			[policies, adopt],
+			[policies, rowSecurityField],
+			[rowSecurityField, adopt],
 			[adopt, replace],
 			[replace, readdress],
 		] as const) {
@@ -437,7 +435,11 @@ describe('SQLite migration', () => {
 			expect(catalogue(database)).toStrictEqual(before);
 			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
 		}
-		const admitted = authored({ rlsEnabled: false, policies: [] });
+		const admitted = authored({
+			rlsEnabled: undefined,
+			policies: undefined,
+			rowSecurity: undefined,
+		});
 		expect(generateDDL(admitted.model)).toStrictEqual([
 			`CREATE TABLE "main"."employees" (
   "id" INT NOT NULL,

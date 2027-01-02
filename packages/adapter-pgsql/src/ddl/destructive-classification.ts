@@ -1,3 +1,4 @@
+import { ROW_SECURITY_REFUSAL } from '../row-security.js';
 import type { ChangeKind } from './schema-diff.js';
 
 /** EFF-04's closed generated-mutation result domain. */
@@ -59,7 +60,12 @@ export function classifyGeneratedMutation(
 		kind === 'enable_rls' ||
 		kind === 'disable_rls' ||
 		kind === 'create_policy' ||
-		kind === 'drop_policy' ||
+		kind === 'drop_policy'
+	)
+		throw new Error(
+			`generator planning refuses ${kind}: ${ROW_SECURITY_REFUSAL}`,
+		);
+	if (
 		kind === 'add_comment' ||
 		kind === 'drop_comment' ||
 		kind === 'foreign_key_not_enforced' ||

@@ -2795,8 +2795,6 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				primaryKey: 'k',
 				foreignKeys: [],
 				indexes: [],
-				rlsEnabled: false,
-				policies: [],
 			} as unknown as TableIR;
 			const tables = new Map([['d', table]]);
 			return {
