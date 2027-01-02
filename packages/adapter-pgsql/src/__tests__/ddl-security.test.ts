@@ -179,7 +179,6 @@ describe('FIX-12: non-string type-confusion guards for SQL-splice helpers', () =
 				},
 				schemaName: undefined,
 				naming: identityNaming,
-				caps: { supportsDDLEnumTypes: true, supportsDDL: true },
 			} as any),
 		).toThrow(/Invalid enum value: expected a string, received object/);
 	});
@@ -193,7 +192,6 @@ describe('FIX-12: non-string type-confusion guards for SQL-splice helpers', () =
 				tables: [{ name: 'users', columns: [], comment: forgedNonString() }],
 				schemaName: undefined,
 				naming: identityNaming,
-				caps: { supportsDDLComments: true, supportsDDL: true },
 			} as any),
 		).toThrow(/table comment: expected a string, received object/);
 	});
@@ -356,9 +354,7 @@ describe('SEC-004: the name of a policy (via DDL generator behaviour)', () => {
 		const model = buildMinimalModel([
 			{ name: 'bad" ON x; DROP TABLE users; --', command: 'SELECT' },
 		]);
-		expect(
-			generateDDL(model, { dialectCapabilities: buildCaps() }).at(-1),
-		).toBe(
+		expect(generateDDL(model).at(-1)).toBe(
 			'CREATE POLICY "bad"" ON x; DROP TABLE users; --" ON "users" AS PERMISSIVE FOR SELECT;',
 		);
 	});
@@ -366,9 +362,9 @@ describe('SEC-004: the name of a policy (via DDL generator behaviour)', () => {
 	it('rejects an empty identifier', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildMinimalModel([{ name: '', command: 'SELECT' }]);
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow('Policy "" of table "users" needs a name');
+		expect(() => generateDDL(model)).toThrow(
+			'Policy "" of table "users" needs a name',
+		);
 	});
 });
 
@@ -386,9 +382,7 @@ describe('SEC-002: generateCreatePolicy USING/WITH CHECK injection', () => {
 				using: 'user_id = current_user_id(); DROP TABLE users',
 			},
 		]);
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/forbidden token/);
+		expect(() => generateDDL(model)).toThrow(/forbidden token/);
 	});
 
 	it('rejects policy.withCheck with -- comment injection', async () => {
@@ -400,9 +394,7 @@ describe('SEC-002: generateCreatePolicy USING/WITH CHECK injection', () => {
 				withCheck: 'tenant_id = 1 -- bypass',
 			},
 		]);
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/forbidden token/);
+		expect(() => generateDDL(model)).toThrow(/forbidden token/);
 	});
 
 	it('allows safe USING expression', async () => {
@@ -414,9 +406,7 @@ describe('SEC-002: generateCreatePolicy USING/WITH CHECK injection', () => {
 				using: "tenant_id = current_setting('app.tenant_id')::integer",
 			},
 		]);
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 });
 
@@ -428,33 +418,25 @@ describe('SEC-001: formatDefaultValue sql escape hatch injection', () => {
 	it('rejects { sql: "now(); DROP TABLE" }', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithDefault({ sql: 'now(); DROP TABLE users' });
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/forbidden/);
+		expect(() => generateDDL(model)).toThrow(/forbidden/);
 	});
 
 	it('rejects { sql: "now() -- comment" }', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithDefault({ sql: 'now() -- injected' });
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/forbidden/);
+		expect(() => generateDDL(model)).toThrow(/forbidden/);
 	});
 
 	it('allows safe { sql: "now()" }', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithDefault({ sql: 'now()' });
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 
 	it('allows safe { sql: "gen_random_uuid()" }', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithDefault({ sql: 'gen_random_uuid()' });
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 });
 
@@ -466,16 +448,6 @@ describe('SEC-001: formatDefaultValue sql escape hatch injection', () => {
 // ---------------------------------------------------------------------------
 
 describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
-	// Caps that enable all DDL features including the ones with specific
-	// capability flag names used by each phase.
-	function buildFullCaps(): any {
-		return {
-			...buildCaps(),
-			// enum-types phase checks supportsDDLEnumTypes (not supportsDDLEnums)
-			supportsDDLEnumTypes: true,
-		};
-	}
-
 	it('enum-types phase: rejects enum name with invalid characters', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		// enumDef.name is what the phase passes to quoteId — must be in the value
@@ -488,9 +460,7 @@ describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildFullCaps() }),
-		).toThrow(/Invalid.*identifier/);
+		expect(() => generateDDL(model)).toThrow(/Invalid.*identifier/);
 	});
 
 	it('sequences phase: rejects sequence name with invalid characters', async () => {
@@ -505,9 +475,7 @@ describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildFullCaps() }),
-		).toThrow(/Invalid.*identifier/);
+		expect(() => generateDDL(model)).toThrow(/Invalid.*identifier/);
 	});
 
 	it('comments phase: rejects table name with invalid characters', async () => {
@@ -529,9 +497,7 @@ describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
 			getTable: () => table,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildFullCaps() }),
-		).toThrow(/Invalid.*identifier/);
+		expect(() => generateDDL(model)).toThrow(/Invalid.*identifier/);
 	});
 
 	it('rls phase: rejects table name with control character reaching RLS', async () => {
@@ -557,9 +523,7 @@ describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
 			getTable: () => table,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildFullCaps() }),
-		).toThrow(/Invalid.*identifier/);
+		expect(() => generateDDL(model)).toThrow(/Invalid.*identifier/);
 	});
 
 	it('constraints phase: rejects table name with invalid characters', async () => {
@@ -597,9 +561,7 @@ describe('SEC-004 (phases): identifier validation in DDL phase modules', () => {
 			getTable: (n: string) => model.tables.get(n),
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildFullCaps() }),
-		).toThrow(/Invalid.*identifier/);
+		expect(() => generateDDL(model)).toThrow(/Invalid.*identifier/);
 	});
 });
 
@@ -717,9 +679,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/Invalid.*identifier/);
+		expect(() => generateDDL(model)).toThrow(/Invalid.*identifier/);
 	});
 
 	it('rejects extension name containing space and injection payload', async () => {
@@ -732,9 +692,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/Invalid.*identifier/);
+		expect(() => generateDDL(model)).toThrow(/Invalid.*identifier/);
 	});
 
 	it('allows legitimate extension name: pgcrypto', async () => {
@@ -747,9 +705,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 
 	it('allows legitimate extension name: pg_trgm', async () => {
@@ -762,9 +718,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 
 	it('allows legitimate extension name: vector', async () => {
@@ -777,9 +731,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 
 	it('allows legitimate extension name: uuid-ossp (hyphenated)', async () => {
@@ -792,9 +744,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 
 	it('produces correct DDL for uuid-ossp: CREATE EXTENSION IF NOT EXISTS "uuid-ossp"', async () => {
@@ -807,7 +757,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		const ddl = generateDDL(model, { dialectCapabilities: buildCaps() });
+		const ddl = generateDDL(model);
 		expect(ddl).toContain(
 			'CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA "public";',
 		);
@@ -823,9 +773,7 @@ describe('SEC-005: extension name injection via generateExtensionsPhase', () => 
 			getTable: () => undefined,
 			getRelation: () => undefined,
 		};
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 });
 
@@ -1026,49 +974,37 @@ describe('SEC-006: check constraint expression injection via generateConstraints
 	it('rejects check expression containing semicolon (statement injection)', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithCheck('CHECK (1 = 1); DROP TABLE users --');
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/Unsafe SQL expression/);
+		expect(() => generateDDL(model)).toThrow(/Unsafe SQL expression/);
 	});
 
 	it('rejects check expression containing line-comment marker (--)', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithCheck('CHECK (amount > 0) -- bypass');
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/Unsafe SQL expression/);
+		expect(() => generateDDL(model)).toThrow(/Unsafe SQL expression/);
 	});
 
 	it('rejects check expression containing block-comment opener (/*)', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithCheck('CHECK (amount > 0) /* injected');
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/Unsafe SQL expression/);
+		expect(() => generateDDL(model)).toThrow(/Unsafe SQL expression/);
 	});
 
 	it('allows legitimate check expression: CHECK (amount > 0)', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithCheck('CHECK (amount > 0)');
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 
 	it("allows legitimate check expression: CHECK (status IN ('a','b'))", async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithCheck("CHECK (status IN ('a','b'))");
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 
 	it('allows legitimate check expression: CHECK (amount >= 0 AND amount <= 1000)', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithCheck('CHECK (amount >= 0 AND amount <= 1000)');
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).not.toThrow();
+		expect(() => generateDDL(model)).not.toThrow();
 	});
 });
 
@@ -1081,25 +1017,19 @@ describe('SEC-007: typeof guard on { sql } escape hatch', () => {
 	it('formatDefaultValue: throws when { sql } value is a number', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithDefault({ sql: 42 });
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/expected string, got number/);
+		expect(() => generateDDL(model)).toThrow(/expected string, got number/);
 	});
 
 	it('formatDefaultValue: throws when { sql } value is null', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithDefault({ sql: null });
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/expected string, got object/);
+		expect(() => generateDDL(model)).toThrow(/expected string, got object/);
 	});
 
 	it('formatDefaultValue: throws when { sql } value is an object', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
 		const model = buildModelWithDefault({ sql: { nested: 'bad' } });
-		expect(() =>
-			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/expected string, got object/);
+		expect(() => generateDDL(model)).toThrow(/expected string, got object/);
 	});
 
 	it('normalizeDefault: throws when { sql } value is a number', async () => {
@@ -1383,23 +1313,6 @@ function buildModelWithDefault(defaultValue: unknown): any {
 	};
 }
 
-function buildCaps(): any {
-	return {
-		supportsDDL: true,
-		supportsDDLRowLevelSecurity: true,
-		supportsDDLEnums: true,
-		supportsDDLExtensions: true,
-		supportsDDLIndexes: true,
-		supportsDDLForeignKeys: true,
-		supportsDDLComments: true,
-		supportsDDLSequences: true,
-		supportsDDLCheckConstraints: true,
-		supportsStreaming: false,
-		supportsCursors: false,
-		supportsUpsert: true,
-	};
-}
-
 // ---------------------------------------------------------------------------
 // M-1: quoteRoleName — NUL bytes, control chars, NAMEDATALEN (63 bytes)
 // ---------------------------------------------------------------------------
@@ -1516,10 +1429,6 @@ describe('M-3 generateEnumTypesPhase — enum label injection', () => {
 			},
 			schemaName: undefined,
 			naming: identityNaming,
-			caps: {
-				supportsDDLEnumTypes: true,
-				supportsDDL: true,
-			},
 		};
 	}
 
@@ -1616,9 +1525,9 @@ describe('formatSqlDefault — bare function-call path injection (M-5)', () => {
 describe('SQL tokens inside a literal of a schema expression (#2092)', () => {
 	async function policySQL(policy: Omit<PolicySpec, 'name'>): Promise<string> {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
-		return generateDDL(buildMinimalModel([{ name: 'p', ...policy }]), {
-			dialectCapabilities: buildCaps(),
-		}).join('\n');
+		return generateDDL(buildMinimalModel([{ name: 'p', ...policy }])).join(
+			'\n',
+		);
 	}
 	const migratedPolicySQL = async (policy: object): Promise<string> =>
 		generateMigrationSQL({

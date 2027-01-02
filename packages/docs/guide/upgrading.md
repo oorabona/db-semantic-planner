@@ -1850,6 +1850,10 @@ accepts an adapter without `dialectCapabilities`. The fields are gone from `@dbs
 | the option `dialectCapabilities` | `createOrm({ planOptions })`, `withPlanOptions()` and `plan()` | `defaultIncludeStrategy`, or the adapter given to `plan()` (below) |
 | the option `dialectCapabilities` | `compareSchemata()`, `comparePgDatabaseSchema()`, `generateMigrationSQL()` and `generateDownSQL()` of `@dbsp/adapter-pgsql` | nothing: every change is compared and written (below) |
 | the option `dialectCapabilities` | `canonicalizeCheckConstraints()` of `@dbsp/adapter-pgsql` | its option `canonicalizeCheckConstraints: false` skips the work |
+| the option `dialectCapabilities` | `generateDDL()` of `@dbsp/adapter-pgsql`, the function and the method of the adapter | nothing: every part of the schema that dbsp can generate is written (below) |
+| the capability argument, with `caps` and `targetVersion` | `generateCreateIndex()`, `renderCreateIndex()`, `assertCreateIndexSupported()` and `assertCreateIndexesSupported()` of `@dbsp/adapter-pgsql` | nothing (below) |
+| imports of `IndexCapabilityContext` and `IndexFeatureUnsupportedError` | `@dbsp/adapter-pgsql` | nothing throws or takes them |
+| `derivePgCapabilitiesForVersion()` | `@dbsp/adapter-pgsql` | `assertPostgresqlTargetVersion()` (below) |
 
 An application that reads one of these fields gets `undefined` now, so a test such as
 `if (adapter.capabilities.supportsReturning)` takes the other branch without an error. Search your code for the names. Decide
@@ -1864,11 +1868,14 @@ The option `dialectCapabilities` is refused with an `InvalidOperationError`: an 
 you asked for. Delete it. Nothing replaces `supportsArrayType: false`, which made the
 PostgreSQL adapter write `IN ($1, $2)` in place of `= ANY ($1)`.
 
-In the comparison of a schema and in its migration, remove the option: every change is compared and written.
-`generateMigrationSQL()` and `generateDownSQL()` return a list of statements; to leave something out, read the list and keep
-the statements that you want to run. dbsp does not check what is left.
+In the DDL, in the comparison of a schema and in its migration, remove the option: every change is compared, and every part of the schema that dbsp can generate is written. `generateDDL()`, `generateMigrationSQL()` and `generateDownSQL()` return a list of statements; to leave
+something out, read the list and keep the statements that you want to run. dbsp does not check what is left.
 
-`generateDDL()` still takes the option, and the functions that write one index still take the capabilities.
+The functions that write or check one index refuse the argument with the capabilities. In `generateCreateIndex()`, `ifNotExists`
+stays the fifth argument: pass `undefined` before it.
+
+`derivePgCapabilitiesForVersion(version)` is now `assertPostgresqlTargetVersion(version)`. It refuses the same texts and the same
+versions, with the same messages, and returns nothing: each version that dbsp supports gets the same SQL.
 
 **If you wrote an adapter, a compiled statement says what it does.** Three demands change the rows or the safety of a
 statement, and an older adapter may not know them: `returning(columns, { matchInput: true })`, `batchSet(…, {
@@ -1923,7 +1930,6 @@ read a to-one include with a JSON aggregate, and now reads it with a join. A nes
 application chose no strategy, and a recursive one in all cases. With the method, a recursive include always has the
 strategy `cte`, and dbsp does not ask: refuse it when you compile, if you cannot write it.
 
-`derivePgCapabilitiesForVersion()` of `@dbsp/adapter-pgsql` no longer returns `supportsTransactionTimeout`.
 `transactionTimeoutMs` still checks the version of the server.
 
 ### The warning of a locking read has another text
