@@ -28,11 +28,10 @@ presentation; `apply <run-id>` executes only the recorded plan.
 For caller-owned SQL, use `generate ddl` as rendering output and execute it
 under the caller's own controls. It is not part of the managed apply protocol.
 
-## Leave changes out of a migration
+## Leave a change out of a migration
 
-Filter the `changes` of the diff by their `kind`, and give the same filtered diff to `generateMigrationSQL` and
-`generateDownSQL`, so that the second reverses what the first did. To leave out what destroys data, pass
-`includeDestructive: false` to both instead.
+When a comparison gives a diff, you can filter its `changes` by `kind`, for a change that stands alone: a comment, a CHECK
+constraint, or an index that no foreign key needs. Filter both the kinds that add and that drop it.
 
 ```typescript
 import {
@@ -64,10 +63,23 @@ expect(generateMigrationSQL(withoutChecks)).toEqual([
 expect(generateDownSQL(withoutChecks)).toEqual([
   'ALTER TABLE "public"."teams" DROP COLUMN "size";',
 ]);
+expect(generateDownSQL(withoutChecks, { includeDestructive: false })).toEqual([]);
 ```
 
-`summary` and `hasDestructive` of such a copy still count the changes that you left out. A change can need another one:
-without `create_enum`, the SQL that adds a column of that enum fails in PostgreSQL.
+`summary` and `hasDestructive` of such a copy still count the changes that you left out.
+
+Other changes go together. Keep them all, or leave them all out:
+
+- an enum that becomes text: `drop_enum` also writes the new type, the default and the collation of its columns;
+- a key that comes back after it lost a column: `drop_column` also writes the key;
+- a policy that is replaced, which is a `drop_policy` and a `create_policy`: without the second, the table can show rows to more readers;
+- a sequence and the default that calls it, or an enum and a column of that enum: PostgreSQL refuses the second without the first.
+
+To put off such a group, declare what the database has now, and compare again.
+
+`generateDownSQL` reverses what is in the diff that you give it, so give it the same one. It has its own
+`includeDestructive`: with `false`, it also leaves out a reverse that destroys data, so a column that the migration added
+stays. Some changes have no reverse, such as a label added to an enum: the SQL then has a comment in their place.
 
 ## What migration SQL removes
 

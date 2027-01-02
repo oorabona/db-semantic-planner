@@ -2392,3 +2392,63 @@ it('compares a CHECK that differs, and nothing of an enum or a comment', (test) 
 		compareSchemata(model(0, 'People'), introspect(database)),
 	).toThrow('Keep table comments in the application schema documentation.');
 });
+
+it('compares the labels of an enum, and refuses what SQLite does not have', (test) => {
+	const model = (labels: string[], more: object = {}) => {
+		const { model } = schema(
+			{
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					status: { type: 'string', dbType: { enum: 'status' } },
+				},
+			},
+			undefined,
+			undefined,
+			{ enums: { status: labels } },
+		);
+		return Object.assign(model, more) as ModelIR;
+	};
+	const database = open(test);
+	provision(database, model(['active', 'left']));
+	const compare = (desired: ModelIR) =>
+		compareSchemata(desired, introspect(database));
+	const added = compare(model(['active', 'left', 'retired']));
+	expect([changes(added), added.refusals]).toStrictEqual([
+		['drop_check_constraint employees', 'add_check_constraint employees'],
+		[],
+	]);
+	for (const labels of [['active'], ['left', 'active']]) {
+		const refused = compare(model(labels));
+		expect([changes(refused), refused.refusals]).toStrictEqual([
+			[],
+			[
+				{
+					table: 'employees',
+					object: 'status',
+					reason: 'SQLite can only add one enum label after an existing label',
+				},
+			],
+		]);
+	}
+	const labels = ['active', 'left'];
+	for (const [more, message] of [
+		[
+			{ extensions: [{ name: 'hstore', schema: 'public' }] },
+			'SQLite schema DDL does not support sequences or extensions',
+		],
+		[
+			{ sequences: new Map([['badge', { name: 'badge' }]]) },
+			'SQLite schema DDL does not support sequences or extensions',
+		],
+		[
+			{
+				enums: new Map([
+					['status', { name: 'status', values: labels }],
+					['unused', { name: 'unused', values: labels }],
+				]),
+			},
+			'SQLite enum "unused" needs a declared column.',
+		],
+	] as const)
+		expect(() => compare(model(labels, more))).toThrow(message);
+});

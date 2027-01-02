@@ -75,9 +75,9 @@ export class PgPhysicalModelSchemaMismatchError extends Error {
 }
 
 const FILTER_RESULT =
-	'To leave changes out, filter the changes of the result by their kind.';
+	'Delete it. To leave out a comment, a CHECK constraint or an index, filter the changes of the result by their kind.';
 const FILTER_DIFF =
-	'Give a diff without the changes to leave out, or pass includeDestructive: false for the destructive ones.';
+	'Delete it. To leave out a comment, a CHECK constraint or an index, give a diff without its changes.';
 
 function stamp(diff: SchemaDiff, physical: PgPhysicalModel): PgSchemaDiff {
 	return Object.freeze({

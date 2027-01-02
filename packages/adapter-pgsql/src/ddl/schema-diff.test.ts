@@ -5892,41 +5892,79 @@ describe('the removed option dialectCapabilities', () => {
 		},
 	) as never;
 	const result =
-		'To leave changes out, filter the changes of the result by their kind.';
+		'Delete it. To leave out a comment, a CHECK constraint or an index, filter the changes of the result by their kind.';
 	const diff =
-		'Give a diff without the changes to leave out, or pass includeDestructive: false for the destructive ones.';
-	const entries: [string, string, (options: never) => unknown][] = [
+		'Delete it. To leave out a comment, a CHECK constraint or an index, give a diff without its changes.';
+	const empty = physicalOf([]);
+	const noChange = expect.objectContaining({ changes: [] });
+	const live = {
+		introspect: async () => makeModel([]),
+		executeRaw: async () => [],
+	} as never;
+	const entries: [
+		string,
+		string,
+		(options: never) => unknown,
+		(options: object) => unknown,
+		unknown,
+	][] = [
 		[
 			'compareSchemata',
 			result,
 			(options) => comparePhysicalSchemata(unread, unread, options),
+			(options) => comparePhysicalSchemata(empty, empty, options),
+			noChange,
 		],
 		[
 			'comparePgDatabaseSchema',
 			result,
 			(options) => comparePgDatabaseSchema(unread, unread, options),
+			(options) =>
+				comparePgDatabaseSchema(
+					live,
+					empty,
+					Object.assign(options, { canonicalizeExpressions: false }),
+				),
+			noChange,
 		],
 		[
 			'generateMigrationSQL',
 			diff,
 			(options) => generatePublicMigrationSQL(unread, options),
+			(options) =>
+				generatePublicMigrationSQL(
+					comparePhysicalSchemata(empty, empty),
+					options,
+				),
+			[],
 		],
 		[
 			'generateDownSQL',
 			diff,
 			(options) => generatePublicDownSQL(unread, options),
+			(options) =>
+				generatePublicDownSQL(comparePhysicalSchemata(empty, empty), options),
+			[],
 		],
 		[
 			'canonicalizeCheckConstraints',
-			'The call always creates the missing enum types of the schema, then removes them.',
+			'Delete it. Pass canonicalizeCheckConstraints: false to skip the work.',
 			(options) =>
 				canonicalizeCheckConstraints(unread, unread, unread, options),
+			(options) =>
+				canonicalizeCheckConstraints(
+					live,
+					empty.model,
+					empty.model,
+					Object.assign(options, { canonicalizeCheckConstraints: false }),
+				),
+			empty.model,
 		],
 	];
 
 	it.each(entries)(
 		'%s() refuses it in every form, before it reads anything',
-		async (operation, instead, call) => {
+		async (operation, instead, call, valid, result) => {
 			for (const options of [
 				{ dialectCapabilities: {} },
 				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
@@ -5934,16 +5972,21 @@ describe('the removed option dialectCapabilities', () => {
 				{ dialectCapabilities: null },
 				Object.create({ dialectCapabilities: {} }),
 				Object.assign(() => {}, { dialectCapabilities: {} }),
-			])
-				await expect(async () => call(options as never)).rejects.toThrow(
-					new InvalidOperationError(
-						operation,
-						`the option dialectCapabilities no longer exists. ${instead}`,
-					),
+			]) {
+				const refusal = await (async () => call(options as never))().catch(
+					(error: unknown) => error,
 				);
-			await expect(async () =>
-				call({ dialectCapabilities: undefined } as never),
-			).rejects.toThrow(/^read /);
+				expect(refusal).toBeInstanceOf(InvalidOperationError);
+				expect(refusal).toHaveProperty(
+					'message',
+					`Invalid ${operation}: the option dialectCapabilities no longer exists. ${instead}`,
+				);
+			}
+			for (const options of [
+				{ dialectCapabilities: undefined },
+				Object.create({ dialectCapabilities: undefined }),
+			])
+				expect(await valid(options)).toEqual(result);
 		},
 	);
 

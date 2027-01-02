@@ -733,6 +733,24 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 				requireExpressionCanonicalization: true,
 			}),
 		).rejects.toThrow(ExpressionCanonicalizationUnavailableError);
+
+		// The CHECK alone is enough.
+		const checkOnly = makeModel([
+			{
+				...dbModel.tables.get('users')!,
+				columns: [makeCol('id'), makeCol('state')],
+			},
+		]);
+		mockCanonicalizeExpressionSurfaces.mockResolvedValue({
+			desired,
+			database: checkOnly,
+			defaultOutcomes: [],
+		});
+		await expect(
+			comparePgDatabaseSchema(makeAdapter(checkOnly), desired, {
+				requireExpressionCanonicalization: true,
+			}),
+		).rejects.toThrow('Surfaces: database.users.CHECK(users_state_check).');
 	});
 
 	it('falls back with a warning when the scratch scope reports temp-table permission denial before returning', async () => {

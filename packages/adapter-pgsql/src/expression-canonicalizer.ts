@@ -688,7 +688,7 @@ export async function canonicalizeCheckConstraints(
 	refuseDialectCapabilities(
 		options,
 		'canonicalizeCheckConstraints',
-		'The call always creates the missing enum types of the schema, then removes them.',
+		'Delete it. Pass canonicalizeCheckConstraints: false to skip the work.',
 	);
 	if (options?.canonicalizeCheckConstraints === false) return desired;
 	return (
