@@ -1815,9 +1815,9 @@ A relation that starts from a named query still works: `employees | where active
 ### An adapter declares less
 
 You are concerned if you wrote an adapter for a database, if you build the capabilities of a dialect yourself, or if your
-application reads `adapter.capabilities` or `adapter.dialectCapabilities` of our adapters, also in JavaScript. The type `Adapter` asked for the fields below, and dbsp read none of them: your adapter already decides when it compiles a
-statement. `createOrm()` also accepts an adapter without `dialectCapabilities`; such an adapter has only the first row to
-read. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)).
+application reads `adapter.capabilities` or `adapter.dialectCapabilities` of our adapters, also in JavaScript. The adapter now decides when it compiles a statement, and dbsp no longer decides from a flag. dbsp read none of the
+fields in the first five rows; the last three rows replace fields and an option that had an effect. `createOrm()` also
+accepts an adapter without `dialectCapabilities`. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)).
 
 | Delete | In | What decides |
 |---|---|---|
@@ -1826,6 +1826,9 @@ read. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://g
 | `recursivePathStyle`, `stringConcatStyle`, `identifierQuote`, `parameterStyle`, `limitStyle`, `booleanStyle` | `dialectCapabilities` of the adapter | the SQL that the adapter writes |
 | imports of `FeatureTranslator`, `TranslationContext`, `DDLFeatureElementMap`, `DDLFeatureVersionRange` | `@dbsp/types` | nothing used them |
 | imports of `MYSQL_CAPABILITIES`, `DUCKDB_CAPABILITIES`, `MSSQL_CAPABILITIES` | `@dbsp/core/internal` | write the object in your adapter |
+| `supportsArrayType`, `supportsRangeTypes`, `supportsJsonOperators`, `supportsRowLevelLocks`, `supportsLockWaitPolicies` | `dialectCapabilities` of the adapter | the compile methods of the adapter |
+| `supportsSetOperationTail`, `supportsInsertMatchInput`, `supportsBatchDuplicateMatchCheck`, `nqlRefusal` | `capabilities` of the adapter | `answers` of the compiled statement (below); for `nqlRefusal`, the compile methods |
+| the option `dialectCapabilities` | every compile method, such as `adapter.compile(plan, options)` | the adapter |
 
 An application that reads one of these fields gets `undefined` now, so a test such as
 `if (adapter.capabilities.supportsReturning)` takes the other branch without an error. Search your code for the names. Decide
@@ -1834,13 +1837,50 @@ from the adapter that you use: the PostgreSQL and the SQLite adapter both return
 Search for the names in an adapter too. TypeScript reports a leftover field only in an object literal written where the type
 is expected, and only the first one; it accepts a profile that comes from a variable or from a copy. An adapter in
 JavaScript keeps working: dbsp ignores the fields. If your adapter cannot do one of these operations, refuse it when it
-compiles the statement: these fields refused nothing.
+compiles the statement.
 
-`supportsArrayType` and `supportsRecursiveCTE` stay in `dialectCapabilities`, and a `false` there still counts: dbsp refuses
-a recursive include without the second, and the PostgreSQL compiler refuses `ANY` without the first.
+The compile methods of our adapters refuse the option `dialectCapabilities`, with an `InvalidOperationError`: an ignored
+option would give you other SQL than you asked for. Delete it. Nothing replaces `supportsArrayType: false`, which made the
+PostgreSQL adapter write `IN ($1, $2)` in place of `= ANY ($1)`.
+
+**If you wrote an adapter, a compiled statement says what it does.** Three demands change the rows or the safety of a
+statement, and an older adapter may not know them: `returning(columns, { matchInput: true })`, `batchSet(…, {
+duplicateMatchCheck: true })`, and `orderBy`, `limit` or `offset` on a set operation. When your SQL does what was asked,
+add the name to `answers` of the compiled query:
+
+```typescript
+// doctest: skip — a fragment of an adapter
+return compiledQueryFromProjection({
+  sql, parameters, columnMetadata,
+  answers: ['setOperationTail'], // or 'matchInput', or 'duplicateMatchCheck'
+});
+```
+
+`setOperationTail` covers the whole set operation: its own `orderBy`, `limit` and `offset`, and those of its operands, a
+`SELECT` with a `limit` included. It is asked for in NQL too. Without
+the answer, dbsp throws an `InvalidOperationError` after your adapter compiled the statement and before it runs; `dump()`
+throws too. It used to throw at `.limit()` or `.orderBy()`.
+
+`first()` on a set operation asks for one row, so it needs the answer `setOperationTail` too, also when the query has no
+`limit`. With an `afterQuery` hook or observer it does not: the hook sees every row, and `first()` adds no limit. On an adapter that did not declare `supportsSetOperationTail`, `first()` read every row and kept the first one; it
+now throws. Give the answer, or read with `all()`. The PostgreSQL and the SQLite adapter give it.
+
+`supportsRecursiveCTE`, `supportsLateralJoin` and `supportsJsonAgg` stay in `dialectCapabilities`, and a `false` there still
+counts when dbsp plans an include.
 
 `derivePgCapabilitiesForVersion()` of `@dbsp/adapter-pgsql` no longer returns `supportsTransactionTimeout`.
 `transactionTimeoutMs` still checks the version of the server.
+
+### The warning of a locking read has another text
+
+A read with a lock, such as `.forUpdate()`, prints a warning when dbsp plans it outside `orm.transaction()`. It is printed
+by `plan()`, `dump()`, `explain()`, `all()`, `first()` and a stream. When the ORM has query hooks, only `plan()` and
+`dump()` print it, and an NQL read never does: this did not change. The warning now says: `[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.`
+
+- On SQLite, it is printed too. It was not before.
+- It is no longer printed on an adapter that is itself in a transaction, such as one that you gave a client after `BEGIN`.
+
+If you filter your logs by the old text, `Row-level lock (FOR UPDATE/SHARE) used outside a transaction`, search for it.
 
 ### `exportCsv` and `importCsv` are reserved relation names
 

@@ -126,7 +126,6 @@ function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 		adapter.captureCompiler = () => ({
 			...adapter,
 			compile,
-			compileCapabilities: adapter.capabilities,
 			scope: ({ schemaName }) => schemaName ?? '',
 			compileTemplate: template,
 			bind,
@@ -144,6 +143,50 @@ function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 }
 
 describe('adapter compilation', () => {
+	it('every dump() refuses the removed option dialectCapabilities first', () => {
+		const orm = createOrm({
+			adapter: createSpyAdapter([], true).adapter,
+			schema: testSchema,
+		});
+		const removed = Object.create({ dialectCapabilities: false });
+		for (const dump of [
+			() => orm.select('users').dump(removed),
+			() => orm.from(orm.tables.users).dump(removed),
+			() => orm.nql`users | select id`.dump(removed),
+			() =>
+				orm.update('users').set({ name: 'x' }).where(eq('id', 1)).dump(removed),
+		])
+			expect(dump).toThrow(
+				'Invalid compile: the option dialectCapabilities no longer exists. The adapter decides what it can compile.',
+			);
+	});
+
+	it('does not keep a statement with answers in the compile cache', async () => {
+		const { adapter, cacheCompile, template, bind } = createSpyAdapter(
+			[],
+			true,
+		);
+		for (const compile of [cacheCompile, template]) {
+			const original = compile.getMockImplementation();
+			compile.mockImplementation((...args) => {
+				const made = original(...args);
+				const answered = (query) =>
+					projectionlessCompiledQuery(
+						{ ...query, answers: ['setOperationTail'] },
+						'an answered read',
+					);
+				return made.query
+					? { ...made, query: answered(made.query) }
+					: answered(made);
+			});
+		}
+		const orm = createOrm({ adapter, schema: testSchema });
+		for (const id of [1, 2, 3, 4])
+			await orm.select('users').columns(['id']).where(eq('id', id)).all();
+		expect(template).toHaveBeenCalled();
+		expect(bind).not.toHaveBeenCalled();
+	});
+
 	it('delegates window syntax to the captured compiler', () => {
 		const { adapter, cacheCompile } = createSpyAdapter([], true);
 		const orm = createOrm({ adapter, schema: testSchema });
@@ -435,11 +478,7 @@ describe('fluent compile cache', () => {
 	});
 
 	it('refuses a capture with accessor-backed compiler data without calling the getter', () => {
-		for (const property of [
-			'dbCasing',
-			'dialectCapabilities',
-			'compileCapabilities',
-		]) {
+		for (const property of ['dbCasing', 'dialectCapabilities']) {
 			const { adapter } = createSpyAdapter([], true);
 			const getter = vi.fn(() => {
 				throw new Error('compiler field getter');
@@ -900,8 +939,12 @@ describe('fluent compile cache', () => {
 			await point(orm, 2).all();
 			await nested;
 			expect(log.mock.calls).toEqual([
-				[expect.stringContaining('outside a transaction')],
-				[expect.stringContaining('outside a transaction')],
+				[
+					'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
+				],
+				[
+					'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
+				],
 			]);
 			expect(point(orm, 3).dump().meta.compileCache).toEqual({
 				state: 'stored',
@@ -1592,13 +1635,15 @@ describe('Lock methods coverage', () => {
 			.spyOn(console, 'warn')
 			.mockImplementation(() => {});
 
-		await orm.select('users').forUpdate().all();
+		try {
+			await orm.select('users').forUpdate().all();
 
-		expect(consoleWarnSpy).toHaveBeenCalledWith(
-			expect.stringContaining('outside a transaction'),
-		);
-
-		consoleWarnSpy.mockRestore();
+			expect(consoleWarnSpy).toHaveBeenCalledWith(
+				'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
+			);
+		} finally {
+			consoleWarnSpy.mockRestore();
+		}
 	});
 });
 

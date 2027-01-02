@@ -120,6 +120,8 @@ const inferredTypes = [
 ];
 // The leaf type of the expression constructors' public signatures (ADR 0011, #1045).
 const rootTypeAdditions = [
+	// What a compiled statement says that it does (#2236).
+	'CompiledAnswer',
 	'ManyToManyOptions',
 	'ManyToManyDefinition',
 	'ReferenceLeaf',
@@ -179,6 +181,8 @@ const internalAdditions = [
 	'planInScope',
 	'includeStrategyOf',
 	'selectDeclaredIncludeStrategy',
+	// The refusal of a removed option, shared by the adapters (#2236).
+	'refuseDialectCapabilities',
 	// Adapter compilation visits syntax without entering bound values (#2236).
 	'forEachIntentNode',
 	// The recursive emit refusal shared by planRecursive and compileRecursive (#1009).

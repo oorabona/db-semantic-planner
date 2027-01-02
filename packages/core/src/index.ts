@@ -147,6 +147,7 @@ export type {
 	Adapter,
 	AdapterLogger,
 	BaseAdapter,
+	CompiledAnswer,
 	CompiledQuery,
 	CompileOptions,
 	CompilingAdapter,

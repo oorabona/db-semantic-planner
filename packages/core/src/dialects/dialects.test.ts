@@ -14,25 +14,15 @@ describe('Dialect Capabilities', () => {
 			expect(SQLITE_CAPABILITIES.name).toBe('sqlite');
 		});
 
-		it('declares the PostgreSQL capabilities', () => {
-			expect(POSTGRESQL_CAPABILITIES).toMatchObject({
-				supportsRecursiveCTE: true,
-				supportsArrayType: true,
-				supportsRangeTypes: true,
-				supportsJsonOperators: true,
-				supportsRowLevelLocks: true,
-				supportsLockWaitPolicies: true,
-			});
-		});
-
-		it('declares the SQLite capabilities', () => {
-			expect(SQLITE_CAPABILITIES).toMatchObject({
-				supportsArrayType: false,
-				supportsRangeTypes: false,
-				supportsJsonOperators: false,
-				supportsRowLevelLocks: false,
-				supportsLockWaitPolicies: false,
-			});
+		it.each([
+			'supportsArrayType',
+			'supportsRangeTypes',
+			'supportsJsonOperators',
+			'supportsRowLevelLocks',
+			'supportsLockWaitPolicies',
+		])('no profile declares %s, which the compilers decide', (name) => {
+			expect(POSTGRESQL_CAPABILITIES).not.toHaveProperty(name);
+			expect(SQLITE_CAPABILITIES).not.toHaveProperty(name);
 		});
 
 		it('a change of a copy leaves the capabilities as they are', () => {
@@ -95,9 +85,6 @@ describe('DDL Feature Capabilities (CAPS-001)', () => {
 			const oldCaps: DialectCapabilities = {
 				name: 'old-adapter',
 				supportsRecursiveCTE: false,
-				supportsArrayType: false,
-				supportsRangeTypes: false,
-				supportsJsonOperators: false,
 				supportsLateralJoin: false,
 				supportsJsonAgg: false,
 			};

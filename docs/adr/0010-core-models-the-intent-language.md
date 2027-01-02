@@ -9,12 +9,8 @@ with the subquery bodies of #891 slice 5b.
 ## Context
 
 ARCH-001 splits the *what* from the *how*. Core turns a `QueryIntent` into a resolved execution without importing an
-adapter. `DialectCapabilities` remains a published contract. Adapters can use it in their SQL compilers. The PostgreSQL
-NQL text checks use `assertDialectCapability` and refuse a flag explicitly set to `false`, as
-`<feature> not supported by this adapter`. ADR 0001 defines the treatment of an undeclared flag.
-
-A flag records what an adapter realises today, not what the database engine could do. The MySQL profile that core
-had then set its lock flags to `false` with the comment "revisit MySQL with per-strength caps".
+adapter. When this was decided, flags of `DialectCapabilities` told the PostgreSQL compiler to refuse the JSON operators,
+the ranges, the arrays and the locks. #2236 removed those flags: the compiler of each adapter decides.
 
 Core also refuses query constructs that are valid SQL and valid intent, only because its resolved form has no place for
 them. Measured on `main` at `d41cfeb0`, with probes `m1` and `m2` of #891 slice 5b. The example is a scalar subquery
@@ -90,18 +86,16 @@ execution errors.
      include is a join and has a scalar reading; it is not a semantic refusal.
    - The message names the construct, the position and why it has no meaning there.
 2. **Capability: the adapter cannot realise the construct.** The compiler refuses at its entry or when it reaches
-   the construct. It can use the published capability contract to make that decision.
-   - The flag says what the adapter realises, whatever the cause: an engine limit, a partial translation, or a choice.
-   - The declarations-based compatibility policy preserves its handling of unavailable flags. ADR 0001 defines how
-     the NQL text surface reads an undeclared flag.
+   the construct. No flag announces the decision: core hands over what is asked, and the adapter writes it or refuses
+   it (#2236).
+   - The cause does not matter: an engine limit, a partial translation, or a choice.
+   - For a demand that an older adapter may not know, and would leave out without a word, the compiled statement says
+     what it does (`answers`). Core refuses a demand without its answer, before the statement runs.
    - Example: a compiler that cannot realise a requested `lateral` include refuses the strategy.
-3. **Not yet: temporary, anywhere.** The construct is meaningful in that position, the capability contract does not
-   refuse it, and the code path for that construct in that position does not exist yet.
-   - A general flag that is true does not prevent it. Example: `supportsRowLevelLocks` is true for PostgreSQL, and
-     `orm.selectExpression()` emits a lock in a scalar body, while core's resolved subquery body refuses one today.
-   - A local gap is not fixed by turning a flag off or by adding a flag per position. ADR 0001 asks an adapter to set
-     a capability to `false` when it cannot preserve the construct's semantics; that obligation concerns an adapter
-     that does not realise the construct at all, not a position that one route has not reached yet.
+3. **Not yet: temporary, anywhere.** The construct is meaningful in that position, the adapter can realise it
+   elsewhere, and the code path for that construct in that position does not exist yet.
+   - Example: the PostgreSQL adapter writes row locks, and `orm.selectExpression()` emits a lock in a scalar body,
+     while core's resolved subquery body refuses one today.
    - It is raised as a `NotYetSupportedError` (below), never as a bare `Error`.
    - It always names an open issue.
    - It never claims a semantic risk.
@@ -144,8 +138,7 @@ a defect, whatever the route.
     the legacy route.
   - It removes the adapter's legacy inner-plan compile of those bodies.
   - The resolved body type grows to the root's clauses, which settles #1007 (an expressions SELECT in a scalar body).
-  - DISTINCT ON in a body is modelled as at the root. No capability flag covers DISTINCT ON today, and adding one waits
-    for an adapter that does not realise it.
+  - DISTINCT ON in a body is modelled as at the root. An adapter that does not realise it refuses it when it compiles.
   - A projection of more than one column in a scalar body, and a nested-hydration `include` in a scalar body, become
     semantic refusals. A `flat` include in a body is either modelled or a not-yet refusal with its issue.
 - **The condition bodies** of `rawExists`, IN and scalar comparisons move to the same nested form afterwards, as the

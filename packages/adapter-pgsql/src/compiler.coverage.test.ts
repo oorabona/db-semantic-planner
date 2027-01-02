@@ -27,6 +27,7 @@ import {
 	inSubquery,
 	manyToMany,
 	not,
+	nqlRaw,
 	ref,
 	schema,
 	subquery,
@@ -417,37 +418,18 @@ describe('PlanCompiler - Coverage Tests', () => {
 	});
 
 	describe('binding relation columns', () => {
-		it('throws before SQL construction when recursive CTEs are unsupported by the dialect', () => {
-			const orm = createCompileOrm(bindingDb, {}, (adapter) =>
-				withDialect(adapter, { supportsRecursiveCTE: false }),
-			);
-
-			expect(() =>
-				orm.nql`nodes | select id, parentId | bind n
-n | select id, ascendant.name`.dump(),
-			).toThrow(
-				new Error(
-					'Recursive NQL binding relation columns require a dialect with supportsRecursiveCTE; current dialect (postgresql) declared it unsupported.',
-				),
-			);
-		});
-
-		it('throws before SQL construction when recursive binding aggregation is unsupported by the dialect', () => {
-			const orm = createCompileOrm(bindingDb, {}, (adapter) =>
+		it.each([
+			'nodes | select id, parentId | bind n\nn | select id, ascendant.name',
+			'users | select id | bind u\nu | select id, authored.title',
+		])('writes a column of a relation without asking a flag: %s', (program) => {
+			const sql = (orm) => orm.nql`${nqlRaw(program)}`.dump().sql;
+			const withoutFlags = createCompileOrm(bindingDb, {}, (adapter) =>
 				withDialect(adapter, {
-					supportsRecursiveCTE: true,
+					supportsRecursiveCTE: false,
 					supportsJsonAgg: false,
 				}),
 			);
-
-			expect(() =>
-				orm.nql`nodes | select id, parentId | bind n
-n | select id, ascendant.name`.dump(),
-			).toThrow(
-				new Error(
-					'JSON aggregation for NQL binding relation columns is not supported by this adapter',
-				),
-			);
+			expect(sql(withoutFlags)).toBe(sql(createCompileOrm(bindingDb)));
 		});
 
 		it('resolves binding-final many-to-many junction keys by declared address', () => {
@@ -502,21 +484,6 @@ p | select id, author.company.country.name`.dump();
 				sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts) SELECT p.id, (SELECT rc_0_h2.name FROM users AS rc_0 JOIN companies AS rc_0_h1 ON rc_0_h1.id = rc_0."companyId" JOIN countries AS rc_0_h2 ON rc_0_h2.id = rc_0_h1."countryId" WHERE rc_0.id = p."authorId") AS "author.company.country.name" FROM p',
 				params: [],
 			});
-		});
-
-		it('throws before SQL construction when hasMany aggregation is unsupported by the dialect', () => {
-			const orm = createCompileOrm(bindingDb, {}, (adapter) =>
-				withDialect(adapter, { supportsJsonAgg: false }),
-			);
-
-			expect(() =>
-				orm.nql`users | select id | bind u
-u | select id, authored.title`.dump(),
-			).toThrow(
-				new Error(
-					'JSON aggregation for NQL binding relation columns is not supported by this adapter',
-				),
-			);
 		});
 	});
 

@@ -72,9 +72,6 @@ it('keeps dump and execution aligned for a named read with a default filter', as
 	const adapter = createPgAdapter(await getTestPool(), {
 		schemaName: namespace,
 	});
-	Object.defineProperty(adapter, 'capabilities', {
-		value: { ...adapter.capabilities, supportsArrayType: false },
-	});
 	const orm = createOrm({ adapter, schema: definition });
 	const read = orm.nql`roots | select id | bind picked
 children | where rootId in (picked | select id) | select id`;

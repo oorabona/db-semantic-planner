@@ -186,7 +186,7 @@ arm(true)
 - **Ambiguity.** The compiler refuses some known duplicate public keys, and the adapter checks every returned public key after execution. PostgreSQL rejects an ambiguous SQL ordering reference with `ORDER BY "<name>" is ambiguous`. A successful statement can return positions with the same SQL label when each position has a distinct public key. If two returned positions claim one public key, the adapter refuses the result.
 - **Calls.** `orderBy` appends keys on each call; a second `limit` or `offset` replaces the first. Each call returns a new builder.
 - **Chaining.** Combining an ordered or capped set operation again keeps its tail inside it: `(a UNION ALL b ORDER BY id LIMIT 2) UNION ALL c`.
-- **Adapters.** The three methods need an adapter whose capabilities declare `supportsSetOperationTail`. An adapter without that capability refuses the calls.
+- **Adapters.** The PostgreSQL and the SQLite adapter write the three methods. For another adapter whose compiled statement does not answer `setOperationTail`, `dump()`, `all()`, `first()` and `explain()` throw before the statement runs. `first()` asks for one row, so it needs the answer even without a `limit`, unless the ORM has an `afterQuery` hook or observer: then `first()` adds no limit.
 - **NQL.** NQL has no clause for a set operation's result: `| order by` after a union is refused. Use the builder.
 
 ---
