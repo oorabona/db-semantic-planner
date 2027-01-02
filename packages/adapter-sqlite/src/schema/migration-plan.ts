@@ -498,7 +498,6 @@ function verifyColumnReferences(
 	observed: SqliteIntrospectedModel,
 	removed: ColumnRemoval,
 	dropping: ReadonlySet<string>,
-	wanted: ReadonlyMap<string, TableIR>,
 ): void {
 	const key = sqliteName(removed.table);
 	const column = sqliteName(removed.column);
@@ -548,10 +547,7 @@ function verifyColumnReferences(
 					);
 				referenced ||= parentKey.some((name) => sqliteName(name) === column);
 			}
-			// A schema cannot declare a reference to a column that it omits, so a
-			// declared table loses this one in its replacement.
-			if (keysById.size > 0 && (!referenced || wanted.has(sqliteName(source))))
-				continue;
+			if (keysById.size > 0 && !referenced) continue;
 		}
 		dependent(
 			removed.table,
@@ -963,10 +959,14 @@ export function planNativeMigration(
 				`SQLite name ${quoteIdentifier(object.name)} will be freed only after removing ${quoteIdentifier(object.tbl_name)}. Use two migrations.`,
 			);
 	}
-	const removals: NativeStep[] = [
-		...lateRebuilds,
-		...createIndexes.filter(waitsForReplacement),
-	];
+	const removals: NativeStep[] = [];
+	// A declared table loses its reference to these in its replacement.
+	const referenced = new Set(
+		[...observed.foreignKeyReferences].flatMap(([source, references]) =>
+			wanted.has(sqliteName(source)) ? (references ?? []).map(sqliteName) : [],
+		),
+	);
+	const dropsAfterReplacement: NativeStep[] = [];
 	for (const key of dropOrder) {
 		const table = live.get(key)?.name;
 		if (table === undefined)
@@ -991,7 +991,7 @@ export function planNativeMigration(
 				(key) =>
 					`FOREIGN KEY (${key.columns.map(quoteIdentifier).join(', ')}) REFERENCES ${quoteIdentifier(table)} (${key.references.columns.map(quoteIdentifier).join(', ')}) ON DELETE RESTRICT`,
 			);
-		removals.push({
+		(referenced.has(key) ? dropsAfterReplacement : removals).push({
 			kind: 'drop_table',
 			table,
 			sql: `DROP TABLE ${mainAddress(table)};`,
@@ -1001,7 +1001,7 @@ export function planNativeMigration(
 	}
 	for (const removed of columns) {
 		const { table, column, definition } = removed;
-		verifyColumnReferences(database, observed, removed, dropping, wanted);
+		verifyColumnReferences(database, observed, removed, dropping);
 		if (late.has(sqliteName(table))) continue;
 		const proofs = proveTableDependencies(
 			database,
@@ -1025,6 +1025,11 @@ export function planNativeMigration(
 			...(early.has(sqliteName(table)) && { verifyRetirement: true }),
 		});
 	}
+	removals.push(
+		...lateRebuilds,
+		...createIndexes.filter(waitsForReplacement),
+		...dropsAfterReplacement,
+	);
 	const needsRebuild = earlyRebuilds.length > 0 || lateRebuilds.length > 0;
 	if (needsRebuild) {
 		const selfRestricted = removals.find(

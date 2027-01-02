@@ -467,8 +467,12 @@ table, pass its exact physical name in `allowDropTables`. For a retired column o
 a declared table, pass its exact `table` and `column` in `allowDropColumns`.
 For operations that remove rows or column values, or round decimals, review the
 reported losses, then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
-The digest accepts the operations and their losses, not the values that the rows
-had during the check: a row written since then is removed or rounded too.
+The digest accepts operations, which apply to the rows present when they run,
+also those written after the check: a removed table takes its rows, a removed
+column takes its values, and a smaller decimal scale rounds.
+When a foreign key or a CHECK goes and its columns stay, the plan names it but
+does not always show its whole definition, such as the `ON DELETE` action or the
+expression. Read the definition in the file before you accept the plan.
 Use the same adapter build for check and apply, and check again after
 rebuilding or upgrading. Apply refuses if the plan with data losses has changed.
 On an existing table, adding or removing a column named `rowid`, `oid`, or
@@ -486,8 +490,9 @@ separate application migration. A change of the kept columns and the removal of
 a column that needs a replacement share one replacement when the program has no
 application steps. With steps, they need one each, before and after the steps:
 use two migrations.
-A table can go in the same migration as the columns that refer to it, and a key
-column with the references to it.
+A table can go in the same migration as the columns that refer to it. To remove
+a key column that a remaining table refers to, remove the reference in a first
+migration.
 
 A step needs an `id`, a `digest`, and a `phase` of `before-generated-ddl`
 or `after-generated-ddl`. The `after-generated-ddl` phase runs before the

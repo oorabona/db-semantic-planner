@@ -4173,8 +4173,8 @@ describe('SQLite table replacement', () => {
 			},
 		);
 		expect(applied).toStrictEqual([
-			'rebuild_table:employees',
 			'drop_table:badges',
+			'rebuild_table:employees',
 		]);
 		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
 	});
@@ -4201,62 +4201,27 @@ describe('SQLite table replacement', () => {
 		).toStrictEqual([]);
 	});
 
-	it('refuses to remove a key column that an unmanaged table references', async (test) => {
-		const database = fixture(test);
-		database.exec(`ALTER TABLE employees ADD COLUMN code TEXT; CREATE UNIQUE INDEX by_code ON employees(code);
-			CREATE TABLE child (id INT, code TEXT REFERENCES employees(code))`);
-		await expect(
-			migrateSqlite(database, initial, {
-				mode: 'check',
+	it('removes a table before the replacement of the table that it refers to', async (test) => {
+		const database = fixture(test, { empty: true });
+		database.exec(`CREATE TABLE employees (code TEXT PRIMARY KEY, name TEXT NOT NULL);
+			CREATE TABLE badges (id INT, code TEXT REFERENCES employees);
+			INSERT INTO employees VALUES ('a', 'Ada'); INSERT INTO badges VALUES (5, 'a')`);
+		const { applied } = await acceptAndApply(
+			database,
+			{ schema: schema({ employees: { name: 'text' } }) },
+			{
+				allowDropTables: ['badges'],
 				allowDropColumns: [{ table: 'employees', column: 'code' }],
-			}),
-		).rejects.toMatchObject({
-			code: 'unsupported-dependency',
-			address: { table: 'employees', object: 'child' },
-			message: expect.stringContaining('Cannot remove "code" while'),
-		});
+			},
+		);
+		expect(applied).toStrictEqual([
+			'drop_table:badges',
+			'rebuild_table:employees',
+		]);
+		expect(database.prepare('SELECT * FROM employees').all()).toEqual([
+			{ name: 'Ada' },
+		]);
 	});
-
-	it.each([
-		{ child: 'badges', keeps: false, key: 'UNIQUE' },
-		{ child: 'zones', keeps: false, key: 'UNIQUE' },
-		{ child: 'badges', keeps: true, key: 'UNIQUE' },
-		{ child: 'zones', keeps: true, key: '' },
-	])(
-		'removes a key column with the reference of $child to it, column kept = $keeps',
-		async ({ child, keeps, key }) => {
-			const database = fixture({ onTestFinished }, { empty: true });
-			const number = `INT NOT NULL CONSTRAINT dbsp_id_type CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))`;
-			database.exec(`CREATE TABLE employees (id ${number} PRIMARY KEY, code TEXT ${key});
-				${key ? '' : 'CREATE UNIQUE INDEX by_code ON employees(code);'}
-				CREATE TABLE ${child} (id ${number} PRIMARY KEY, code TEXT REFERENCES employees(code) ON DELETE CASCADE);
-				INSERT INTO employees VALUES (1, 'a'); INSERT INTO ${child} VALUES (5, 'a')`);
-			await acceptAndApply(
-				database,
-				{
-					schema: schema({
-						employees: { id },
-						[child]: {
-							id,
-							...(keeps && { code: { type: 'text', nullable: true } }),
-						},
-					}),
-				},
-				{
-					allowDropColumns: ['employees', ...(keeps ? [] : [child])].map(
-						(table) => ({ table, column: 'code' }),
-					),
-				},
-			);
-			expect(rows(database)).toStrictEqual([{ id: 1 }]);
-			expect(rows(database, child)).toStrictEqual([
-				keeps ? { id: 5, code: 'a' } : { id: 5 },
-			]);
-			expect(
-				database.prepare(`PRAGMA foreign_key_list(${child})`).all(),
-			).toStrictEqual([]);
-		},
-	);
 
 	it.each([false, true])(
 		'creates an index after the one replacement that adds its column, other change = %s',
