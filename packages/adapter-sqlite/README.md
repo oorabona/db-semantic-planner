@@ -1359,7 +1359,7 @@ raw SQL must already be in the stored representation: the adapter compares dates
 timestamps and UUIDs as text. It encodes the values that you give to a typed write. A
 computed SQL default can leave another form, and the grouping then stops with an error.
 
-`sum` and `avg` accept integers and decimals, and double precision columns in a given order (below).
+`sum` and `avg` accept integers, decimals and double precision numbers.
 `min` and `max` also accept
 binary text and SQL `date`. Date extrema decode to JavaScript `Date` using
 the runtime's local time zone. Counts are bigint by default. Decimal
@@ -1368,13 +1368,11 @@ by default. A decimal sum keeps the greatest input scale. An average uses
 PostgreSQL's numeric rounding and display scale. Equal decimal extrema may
 return either stored spelling.
 
-A sum of double precision numbers has other last digits in another order of the rows: the sum of 0.1, 1e16 and
--1e16 is 0, and the sum of 1e16, -1e16 and 0.1 is 0.1. Neither database reads rows in a fixed order, so
-SQLite refuses `sum` and `avg` of a double precision column without an order. Give one with `aggOrderBy()`:
-`fn('sum', exprRef('level'), aggOrderBy('id'))`. The columns must contain the primary key, or a required unique key,
-of the table that has the values. The values are then added one after the other, as PostgreSQL does, and the
-digits are the same. Where the order starts with a text column, the two databases can sort the text in another
-way.
+`sum` and `avg` of double precision numbers add the values one after the other, as PostgreSQL does, in the order of
+the rows. Another order can give other last digits: 0.1, 1e16 and -1e16 give 0, and 1e16, -1e16 and 0.1 give 0.1.
+Without an order that says everything, the last digits can differ between the two databases, and between two runs on
+PostgreSQL. To fix them, give an order that ends with a key: `fn('sum', exprRef('level'), aggOrderBy('id'))`, or
+`.orderBy('id')` on `wSum()` and `wAvg()`.
 
 Use `having()` with a typed aggregate alias or a direct aggregate expression.
 Use safe JavaScript integers as numeric literals. Bind a bigint or integer
@@ -1389,8 +1387,7 @@ CASE, a COALESCE or a NULLIF. In return, an aggregate can be an operand of these
 expressions, also in the condition of a CASE. So
 `fn('coalesce', sum('units'), literal(0))` is a total without NULL. With integers,
 `op('/', sum('units'), count())` is a whole quotient: use `avg('units')` for the mean.
-Both forms work in `having()` too. An aggregate cannot contain another aggregate, and a sum or an
-average of calculated double precision numbers is refused.
+Both forms work in `having()` too. An aggregate cannot contain another aggregate.
 For a filtered aggregate in a `DISTINCT` projection, order by its projected alias.
 
 Use `fn('json_build_array', ...)`, `fn('json_build_object', ...)` and their
@@ -1448,11 +1445,9 @@ PostgreSQL's default NULL order. Text order follows SQLite's binary collation
 on generated tables.
 
 `wCount()` counts rows and `wCount(column)` counts non-NULL input. Ranking and
-counts return bigint by default. `wSum()` and `wAvg()` accept integer and
-decimal columns. A decimal sum, bigint sum or average returns exact decimal
-text by default. They accept a double precision column when the partition and order
-columns contain the primary key, or a required unique key, of its table, for the same reason as
-an aggregate.
+counts return bigint by default. `wSum()` and `wAvg()` accept integer,
+decimal and double precision columns. A decimal sum, bigint sum or average returns exact decimal
+text by default.
 With a window order, a running aggregate includes the current row's peers.
 Without it, the frame is the whole partition. `wMin()` and `wMax()` accept
 integer, decimal, finite double, binary text, date, time and timestamp columns. `lag()`
@@ -2350,7 +2345,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Include in a set-operation arm | `\| flat` in NQL. Nested rows are refused | Same flat rows, with a per-parent limit too. Nested rows are refused | Available for flat includes |
 | Include in a named read | Any include in the receiver, and `\| flat` in a producer. Nested rows in a producer are refused | Same rule | Available for a receiver that reads a table, and for flat includes in a producer |
 | `rowNumber`, `rank`, `denseRank` | `row_number()`, `rank()`, `dense_rank()` over column partitions and sorts | Native bigint results, peer groups and PostgreSQL default NULL placement | Available in named read projections |
-| `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input. SUM and AVG of double precision numbers need a key of the table in the partition or the order |
+| `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input |
 | `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |
 | Ordering or predicates on exact decimal window outputs | Numeric ordering and predicates | Sort the decimal output or filter it in the receiver of a named read | Available for declared read operands |
 | Window output and `.distinctOn()` in one SELECT | The window is evaluated before rows are reduced by DISTINCT ON | Evaluate the window over its complete input before keeping the representative rows | Available in ordinary SELECTs |

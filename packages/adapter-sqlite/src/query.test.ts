@@ -2841,8 +2841,8 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 		[read.columns([lag('units').as('previous')]), 'Add .orderBy() to lag()'],
 		[read.columns([lead('units').as('following')]), 'Add .orderBy() to lead()'],
 		[
-			read.columns([wAvg('price').as('mean')]),
-			'Add .orderBy() with the primary key of its table to wAvg() of a double column',
+			read.columns([wAvg('active').as('mean')]),
+			'Use an integer, decimal or double column for SUM or AVG',
 		],
 		[
 			read.columns([wMin('active').as('lowest')]),
@@ -4121,7 +4121,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([max('joinedAt').as('latest')]),
-				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
+				'Use an integer or decimal column, SUM or AVG with a double precision column, or MIN and MAX with a text or date column.',
 			],
 			[
 				read.columns([op('*', param(1), param(2)).as('value')]),
@@ -6077,8 +6077,14 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				'Give an aggregate a calculation without an aggregate.',
 			],
 			[
-				read.columns([fn('sum', op('*', exprRef('rate'), 2)).as('value')]),
-				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
+				read.columns([fn('sum', exprRef('label')).as('value')]),
+				'Use an integer or decimal column, SUM or AVG with a double precision column, or MIN and MAX with a text or date column.',
+			],
+			[
+				read.columns([
+					fn('sum', exprRef('units'), aggOrderBy('id')).as('value'),
+				]),
+				'Give an order only to a sum or an average of double precision numbers',
 			],
 			[
 				read.columns([
@@ -6087,10 +6093,6 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 						.as('value'),
 				]),
 				'Computed predicate in this filter',
-			],
-			[
-				read.columns([fn('avg', op('*', exprRef('rate'), 2)).as('value')]),
-				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
 			],
 			[
 				read
@@ -6120,13 +6122,6 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				]),
 				/subquery/i,
 			],
-			...[sum('rate').as('value'), avg('rate').as('value')].map(
-				(fold) =>
-					[
-						read.columns([fold]),
-						'Add aggOrderBy() with the primary key of its table to ',
-					] as const,
-			),
 			[
 				read.columns([avg('units').as('mean')]).having(gt('mean', 2)),
 				'Comparison or ordering of decimal column "avg"',

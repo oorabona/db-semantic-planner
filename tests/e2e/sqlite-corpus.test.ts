@@ -8152,16 +8152,6 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 		{ id: 4, position: 3n },
 		{ id: 5, position: 1n },
 	]);
-	const prepare = vi.spyOn(database, 'prepare');
-	// Without a unique order, the digits are not defined on PostgreSQL either.
-	for (const total of [
-		wSum('floating').partitionBy('team').as('total'),
-		wAvg('floating').orderBy('team').as('total'),
-	])
-		await expect(
-			liteDecimal.columns(['id', total]).orderBy('id').all(),
-		).rejects.toThrow('with the primary key of its table to w');
-	expect(prepare).not.toHaveBeenCalled();
 });
 
 it('matches declared wildcard column collisions and case-distinct window aliases', async () => {
@@ -13044,16 +13034,68 @@ it('adds doubles in the order of the rows and gives decimal extrema in a window 
 				.all(),
 		).rejects.toThrow('value out of range: overflow');
 	}
-	// The key of the other table does not order the values of this one.
-	for (const total of [
-		fn('sum', level),
-		sum('level'),
-		fn('sum', level, aggOrderBy('batch')),
-		fn('sum', level, aggOrderBy('station.id')),
-	])
-		await expect(
-			sqlite.select('readings').join('station').columns([total]).all(),
-		).rejects.toThrow('with the primary key of its table to sum()');
+	// Without an order the values are added as the rows come. These sums are exact in any order.
+	for (const orm of [postgres, sqlite]) {
+		for (const [id, value] of [0.5, 0.25, 8, 0.5, 0.75].entries())
+			await orm
+				.update('readings')
+				.set({ level: value })
+				.where(eq('id', id + 1))
+				.execute();
+		const readings = orm.select('readings');
+		expect(
+			await readings
+				.join('station')
+				.columns([
+					sum('level').as('total'),
+					avg('level').as('mean'),
+					sum('level').filter(lt('id', 3)).as('some'),
+					fn('sum', level, aggOrderBy('station.code')).as('partly'),
+					fn('sum', op('*', level, literal(2))).as('twice'),
+					op('/', sum('level'), count()).as('each'),
+				])
+				.all(),
+		).toStrictEqual([
+			{
+				total: 10,
+				mean: 2,
+				some: 0.75,
+				partly: 10,
+				twice: 20,
+				each: 1.6666666666666667,
+			},
+		]);
+		expect(
+			await readings
+				.columns(['stationId', sum('level').as('total')])
+				.groupBy(['stationId'])
+				.having(sum('level').gt(1))
+				.orderBy('total', 'desc')
+				.all(),
+		).toStrictEqual([
+			{ stationId: 2, total: 8 },
+			{ stationId: 1, total: 2 },
+		]);
+		expect(
+			await readings
+				.columns([
+					'id',
+					wSum('level').partitionBy('stationId').as('total'),
+					wAvg('level').as('mean'),
+				])
+				.orderBy('id')
+				.limit(3)
+				.all(),
+		).toStrictEqual([
+			{ id: 1, total: 2, mean: 2 },
+			{ id: 2, total: 2, mean: 2 },
+			{ id: 3, total: 8, mean: 2 },
+		]);
+		expect(
+			await orm.nql`readings | select id, level | bind named
+named | select sum(level) as total, avg(level) as mean`.all(),
+		).toStrictEqual([{ total: 10, mean: 2 }]);
+	}
 });
 
 it('gives one returned row for each input on both databases', async () => {

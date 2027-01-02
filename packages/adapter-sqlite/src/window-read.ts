@@ -3,9 +3,6 @@ import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR, QueryIntent, WindowIntent } from '@dbsp/types';
 import {
 	type ColumnLookup,
-	floatOrderHint,
-	floatResult,
-	ordersValues,
 	outputName,
 	referenceFields,
 	sqliteAggregate,
@@ -14,7 +11,6 @@ import {
 } from './aggregate-read.js';
 import { checkSqliteExpressions } from './refusals.js';
 import { classifySqliteColumn } from './values/column-type.js';
-import { sqliteFloatAggregates } from './values/float-aggregates.js';
 import { isWellFormedText } from './values/json.js';
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
@@ -159,11 +155,8 @@ export function lowerSqliteWindow(
 		checkGrouped?.(field, qualifier);
 		return lookup(field, qualifier);
 	};
-	const partitionColumns: ReturnType<ColumnLookup>[] = [];
 	const partitionClause = over.partitionClause?.map((key) => {
-		const source = getColumn(key);
-		const { column } = source;
-		partitionColumns.push(source);
+		const { column } = getColumn(key);
 		const type = classifySqliteColumn(column);
 		if (
 			type.kind === 'json' ||
@@ -177,13 +170,10 @@ export function lowerSqliteWindow(
 			);
 		return sqliteKeyValue(key, column);
 	});
-	const orderColumns: ReturnType<ColumnLookup>[] = [];
 	const orderClause = over.orderClause?.flatMap((order) => {
 		if (!('SortBy' in order))
 			return invalidWindow('Use declared columns for window ordering.');
-		const source = getColumn(order.SortBy.node);
-		orderColumns.push(source);
-		return orderKeys(order.SortBy, source.column);
+		return orderKeys(order.SortBy, getColumn(order.SortBy.node).column);
 	});
 	const scope = {
 		...over,
@@ -227,24 +217,7 @@ export function lowerSqliteWindow(
 	}
 	if (name === 'sum' || name === 'avg') {
 		const kind = input && classifySqliteColumn(input.column).kind;
-		if (input && kind === 'float') {
-			const builder = name === 'sum' ? 'wSum' : 'wAvg';
-			if (!ordersValues(input, [...partitionColumns, ...orderColumns]))
-				return invalidWindow(
-					`Add .orderBy() with the primary key of its table to ${builder}() of a double column. ${floatOrderHint}`,
-				);
-			return {
-				result: floatResult(name),
-				node: {
-					FuncCall: {
-						...call,
-						funcname: [{ String: { sval: sqliteFloatAggregates[name] } }],
-						over: scope,
-					},
-				},
-			};
-		}
-		if (kind !== 'integer' && kind !== 'decimal')
+		if (kind !== 'integer' && kind !== 'decimal' && kind !== 'float')
 			return invalidWindow(
 				'Use an integer, decimal or double column for SUM or AVG.',
 			);
