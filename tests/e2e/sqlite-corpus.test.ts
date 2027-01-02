@@ -14508,7 +14508,7 @@ it('calculates with every numeric type and chooses between typed values on both 
 			weight: 1e300,
 		},
 	];
-	// The greatest power of ten of a numeric, with 131,072 digits.
+	// A numeric of 131,072 digits, the most it can have, whose double has one more.
 	const greatest = `9${'0'.repeat(131071)}`;
 	for (const orm of [postgres, sqlite]) {
 		await orm.insert('sales').values(rows).execute();
@@ -14524,6 +14524,10 @@ it('calculates with every numeric type and chooses between typed values on both 
 	) => caseWhen(gt('units', 0), column).else(fallback);
 	const when = (result: string, fallback: string, bound = '$1') =>
 		`CASE WHEN "sales"."units" > ${bound} THEN ${result} ELSE ${fallback} END`;
+	const leastSmall = op('-', op('*', exprRef('small'), param(-1)), param(1));
+	const leastSmallSql = `"dbsp_integer_arithmetic"("dbsp_integer_arithmetic"("sales"."small", '*', $1, 16), '-', $2, 16)`;
+	const leastWide = op('-', op('*', exprRef('wide'), literal(-1)), literal(1));
+	const leastWideSql = `"dbsp_integer_arithmetic"("dbsp_integer_arithmetic"("sales"."wide", '*', -1, 64), '-', 1, 64)`;
 	const values = [
 		// Integers keep the wider type, truncate toward zero and check every result.
 		[
@@ -14569,6 +14573,34 @@ it('calculates with every numeric type and chooses between typed values on both 
 			[6755399441055744n, -3n, null, 6917529027641081853n],
 		],
 		[
+			op('+', op('-', exprRef('wide'), literal(2)), literal(2)),
+			`"dbsp_integer_arithmetic"("dbsp_integer_arithmetic"("sales"."wide", '-', 2, 64), '+', 2, 64)`,
+			[9007199254740993n, -5n, null, 9223372036854775807n],
+		],
+		// The least value of each width is a result like another.
+		[leastSmall, leastSmallSql, [-3, 2, null, -32768], [-1n, 1n]],
+		[
+			op('-', op('*', exprRef('units'), literal(-1)), literal(1)),
+			`"dbsp_int32_result"("dbsp_int32_result"("sales"."units" * -1) - 1)`,
+			[-8, 6, null, -2147483648],
+		],
+		[
+			leastWide,
+			leastWideSql,
+			[-9007199254740994n, 4n, null, -9223372036854775808n],
+		],
+		[
+			op('%', leastSmall, param(-1)),
+			`"dbsp_integer_arithmetic"(${leastSmallSql}, '%', $3, 16)`,
+			[0, 0, null, 0],
+			[-1n, 1n, -1n],
+		],
+		[
+			op('%', leastWide, literal(-1)),
+			`"dbsp_integer_arithmetic"(${leastWideSql}, '%', -1, 64)`,
+			[0n, 0n, null, 0n],
+		],
+		[
 			op('/', exprRef('units'), fn('nullif', exprRef('id'), exprRef('id'))),
 			`"dbsp_integer_arithmetic"("sales"."units", '/', "nullif"("sales"."id", "sales"."id"), 32)`,
 			[null, null, null, null],
@@ -14606,6 +14638,16 @@ it('calculates with every numeric type and chooses between typed values on both 
 			['0.10', '-0.30', null, '0.39'],
 		],
 		[
+			op('%', exprRef('price'), literal(0.333)),
+			`"dbsp_decimal_arithmetic"("sales"."price", '%', '0.333')`,
+			['0.177', '-0.103', null, '0.090'],
+		],
+		[
+			fn('mod', exprRef('price'), literal(3)),
+			`"dbsp_decimal_arithmetic"("sales"."price", '%', CAST(3 AS text))`,
+			['1.50', '-0.10', null, '0.99'],
+		],
+		[
 			op('/', exprRef('id'), literal(0.6)),
 			`"dbsp_decimal_arithmetic"(CAST("sales"."id" AS text), '/', '0.6')`,
 			[
@@ -14640,6 +14682,12 @@ it('calculates with every numeric type and chooses between typed values on both 
 			op('*', exprRef('weight'), literal(0)),
 			`"dbsp_float_arithmetic"("sales"."weight", '*', 0)`,
 			[0, -0, null, 0],
+		],
+		[
+			op('*', exprRef('weight'), param(2)),
+			`"dbsp_float_arithmetic"("sales"."weight", '*', $1)`,
+			[3, -0.2, null, 2e300],
+			[2],
 		],
 		[
 			op('+', exprRef('weight'), literal(0.2)),
@@ -14755,6 +14803,16 @@ it('calculates with every numeric type and chooses between typed values on both 
 			`"dbsp_decimal_nullif"(CAST("sales"."units" AS text), '7.5')`,
 			['7', '-7', null, '2147483647'],
 		],
+		[
+			fn('nullif', exprRef('price'), literal(null)),
+			`"dbsp_decimal_nullif"("sales"."price", NULL)`,
+			['10.50', '-3.10', null, '99999999.99'],
+		],
+		[
+			fn('nullif', exprRef('price'), exprRef('weight')),
+			`"nullif"("dbsp_float_value"("sales"."price"), "sales"."weight")`,
+			[10.5, -3.1, null, 99999999.99],
+		],
 		// Two spellings of one instant are equal, and a microsecond is a difference.
 		[
 			fn(
@@ -14800,7 +14858,27 @@ it('calculates with every numeric type and chooses between typed values on both 
 
 	const total = op('*', exprRef('price'), exprRef('units'));
 	const totalSql = `"dbsp_decimal_arithmetic"("sales"."price", '*', CAST("sales"."units" AS text))`;
+	const exactPrice = op('*', exprRef('price'), literal(1));
+	const exactPriceSql = `"dbsp_decimal_arithmetic"("sales"."price", '*', CAST(1 AS text))`;
 	const filters = [
+		[
+			exactPrice.gt(param('-11.00')),
+			`"dbsp_decimal_compare"(${exactPriceSql}, $1) > 0`,
+			[1, 2, 4],
+			['-11.00'],
+		],
+		[
+			exactPrice.gt(param('-4.00')),
+			`"dbsp_decimal_compare"(${exactPriceSql}, $1) > 0`,
+			[1, 2, 4],
+			['-4.00'],
+		],
+		[
+			exactPrice.gt(param('10.49')),
+			`"dbsp_decimal_compare"(${exactPriceSql}, $1) > 0`,
+			[1, 4],
+			['10.49'],
+		],
 		[
 			total.gt(param('21.7')),
 			`"dbsp_decimal_compare"(${totalSql}, $1) > 0`,
@@ -14948,6 +15026,45 @@ it('calculates with every numeric type and chooses between typed values on both 
 					.having(condition)
 					.all(),
 			).toStrictEqual([{ team: null, n: 3n }]);
+		// As text, 10.50 is smaller than 9.
+		expect(
+			await sales
+				.columns(['price'])
+				.groupBy(['price'])
+				.having(caseWhen(gt('price', '9'), literal(1)).else(literal(0)).eq(1))
+				.orderBy('price')
+				.all(),
+		).toStrictEqual([{ price: '10.50' }, { price: '99999999.99' }]);
+		// A CASE of NULLs is text for the read that uses it.
+		expect(
+			await orm
+				.withCte('empty')
+				.as(
+					sales
+						.columns([
+							'id',
+							caseWhen(gt('units', 0), literal(null))
+								.else(literal(null))
+								.as('value'),
+						])
+						.where(eq('id', 1)),
+				)
+				.query((db) =>
+					db
+						.select('empty')
+						.columns([
+							fn('upper', fn('coalesce', exprRef('value'), literal('none'))).as(
+								'value',
+							),
+						]),
+				)
+				.all(),
+		).toStrictEqual([{ value: 'NONE' }]);
+		// As text, the quotient 3051.85 would come before 5.25.
+		expect(
+			await orm.nql`sales | where id != 3 | select id, price / small as part | bind parts
+				parts | select id | order by part`.all(),
+		).toStrictEqual([{ id: 2 }, { id: 1 }, { id: 4 }]);
 		// Two decimals compare when their difference has one digit too many.
 		const bounds = orm.select('bounds');
 		const opposite = op('*', exprRef('amount'), literal(-1));
@@ -14988,21 +15105,17 @@ it('calculates with every numeric type and chooses between typed values on both 
 			[op('/', exprRef('weight'), literal(0)), 'division by zero'],
 			[op('*', exprRef('wide'), literal(2)), 'bigint out of range'],
 			// The least smallint and the least bigint, divided by -1.
+			[op('/', leastSmall, param(-1)), 'smallint out of range'],
+			[op('/', leastWide, literal(-1)), 'bigint out of range'],
+			// NULLIF keeps the type of its first value for the next calculation.
 			[
-				op(
-					'/',
-					op('-', op('*', exprRef('small'), param(-1)), param(1)),
-					param(-1),
-				),
+				op('+', fn('nullif', exprRef('small'), exprRef('wide')), param(1)),
 				'smallint out of range',
 			],
+			// A decimal that is not zero and has no double.
 			[
-				op(
-					'/',
-					op('-', op('*', exprRef('wide'), literal(-1)), literal(1)),
-					literal(-1),
-				),
-				'bigint out of range',
+				op('*', exprRef('weight'), op('*', exprRef('price'), param('1e-400'))),
+				'is out of range for type double precision',
 			],
 			[op('+', exprRef('small'), exprRef('small')), 'smallint out of range'],
 			[op('+', exprRef('wide'), literal(1)), 'bigint out of range'],
@@ -15131,6 +15244,18 @@ it('calculates with every numeric type and chooses between typed values on both 
 				)
 				.all(),
 		).toStrictEqual([{ id: 1 }]);
+		// A bigint that fits is an integer, and NQL divides in an assignment.
+		expect(
+			await orm
+				.update('sales')
+				.set({ units: op('*', exprRef('wide'), literal(5)) })
+				.where(eq('id', 1))
+				.returning(['units'])
+				.execute(),
+		).toStrictEqual([{ units: 15 }]);
+		expect(
+			await orm.nql`update sales set price = price / small where id = 1 | select id, price`.all(),
+		).toStrictEqual([{ id: 1, price: '2.63' }]);
 	}
 });
 

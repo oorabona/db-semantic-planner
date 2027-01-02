@@ -1089,6 +1089,8 @@ numeric sort keys use expressions over the stored text. Without another
 indexable filter, a full decimal range count or numeric sort scans the input.
 Ordering by a selected decimal window, scalar or calculated result materializes the
 selected rows so SQLite computes each result once before sorting and pagination.
+This holds for a sort in the read that calculates. When a later read sorts the
+decimals of a named read, SQLite can calculate them again for the sort.
 Use `inArray()` with a fixed-scale decimal column. For a nullable decimal
 use `isNull()` or `isNotNull()`.
 
@@ -2077,7 +2079,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | CASE over lists, JSON documents, bytes and enums | CASE with PostgreSQL common-type resolution | Project the column and choose in the application | Refused |
 | `op('+')`, `op('-')`, `op('*')`, `op('/')`, `op('%')`, `fn('mod')` | Numeric operators of the common type of the operands | The same result type, with exact decimals and a check of the range and of a zero divisor at each step | Available for integer, decimal and double precision operands. `%` and `fn('mod')` are refused for double precision, as in PostgreSQL |
 | `cast(count(), 'int')` | `CAST(count(*) AS int)` | `CAST("count"(*) AS int)` | Available |
-| `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | Native forms with the common type of the values. A single COALESCE argument is its value | Available by type |
+| `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | COALESCE gives the common type of its values, and a single argument is its value. NULLIF gives its first value, which keeps its type next to an integer of another width. Decimals are compared by value with an adapter function | Available by type |
 | `fn('lower', …)`, `fn('upper', …)` | `lower(text)`, `upper(text)` under selected collation | Native ASCII case folding, with the same folding as PostgreSQL under the `C` collation | Available for text |
 | Arbitrary `fn`, `op`, `unary`, `namedArg` | PostgreSQL built-ins, registered calls and named arguments | Admitted scalar subset. Additional SQLite calls need a known signature and value contract; PostgreSQL-only names have no automatic equivalent | Partial |
 | `.selectExpression()` | FROM-less `SELECT expression` | FROM-less named projection using the existing adapter decoder | Refused |

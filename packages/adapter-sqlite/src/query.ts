@@ -1742,6 +1742,7 @@ function checkHaving(
 						false,
 						undefined,
 						true,
+						decimalReads,
 					),
 				);
 				continue;
@@ -1783,6 +1784,7 @@ function checkHaving(
 		false,
 		undefined,
 		true,
+		decimalReads,
 	);
 }
 
