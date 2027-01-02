@@ -378,16 +378,39 @@ DOWN does not restore everything:
   keep the type that UP gave them. They also keep the default, unless the diff
   changes it: DOWN then sets the old one. DOWN fails when the diff also
   changes the type of such a column explicitly (#1817).
-- A policy that reads a removed column cannot be created again, because DOWN does
-  not restore the column.
-- When a migration removes a primary key or a UNIQUE constraint, and also a column that
-  its `INCLUDE` lists, the key cannot be created again either. DOWN gives a
-  `-- WARNING: Cannot reverse …` line in its place. When the schema keeps the key,
-  PostgreSQL removes it with the column, and DOWN can have a line for the column only.
+- An object that needs a column or a table removed by the same migration is not created
+  again: a primary key, a UNIQUE or CHECK constraint, an index, or a foreign key, also one that
+  refers to the removed column or table. DOWN has a `-- WARNING: Cannot reverse …` line in its
+  place that names what is missing, and its other statements run. A CHECK constraint of a model
+  that was not read from a database is the exception: DOWN writes it, and fails when it reads a
+  removed column.
+- A policy that reads a removed column makes DOWN fail at its `CREATE POLICY`. DOWN stops on
+  purpose: without the policy, the table could show more rows than before the migration. Run DOWN
+  in one transaction, and write the policies of that table yourself.
+- A key that the schema keeps, and whose `INCLUDE` lost a column in the migration, stays
+  [as UP added it](#a-removed-column-in-the-include-of-a-key). DOWN says so in a `-- WARNING: …` line.
 - A primary key or a UNIQUE constraint on one column comes back without its storage
   parameters, such as `fillfactor`, and without its tablespace.
 - DOWN refuses to remove a table that has partitions the same DOWN does not remove,
   or that is itself a partition of a table that stays.
+
+### A removed column in the `INCLUDE` of a key
+
+PostgreSQL removes a key with any column of its `INCLUDE`. When the schema keeps the key and not the
+column, the migration adds the key again after the removal, without that column:
+
+```sql
+-- The database has CONSTRAINT "employees_id" PRIMARY KEY ("id") INCLUDE ("badge"), and the schema has no "badge"
+ALTER TABLE "hr"."employees" DROP COLUMN "badge";
+ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_id" PRIMARY KEY ("id");
+```
+
+The key keeps its name and its other options. A constraint over several columns gets its declared
+definition. When another UNIQUE constraint on the same column stays, the removed one is not added again. Run the migration in
+one transaction: between the two statements, the table accepts duplicates. When a foreign key uses the key,
+PostgreSQL refuses to remove the column: drop the foreign key first.
+
+`dbsp apply` and `migratePg` do not remove such a column. They refuse it and change nothing.
 
 ## Keys and foreign keys
 
@@ -470,7 +493,8 @@ A name declared with [`ref(…, { name })`](/guide/schema#foreign-key-attributes
   ordinary foreign key, both renderers throw.
 - A primary key, or a UNIQUE constraint on one column, can have options that a schema cannot declare
   (`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT`, `WITHOUT OVERLAPS`). When both sides have the key, the comparison
-  reports the options that differ as `key_option_mismatch`. That change renders no SQL, and `dbsp apply` and
+  reports the options that differ as `key_option_mismatch`. That change renders no SQL, unless the migration
+  [removes a column of the `INCLUDE`](#a-removed-column-in-the-include-of-a-key), and `dbsp apply` and
   `migratePg` ignore it.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.

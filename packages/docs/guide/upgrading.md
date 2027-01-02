@@ -1809,6 +1809,22 @@ the name of a table, write its new name with a cast, `orm.select('chain' as neve
 A relation that starts from a named query still works: `employees | where active = true | bind active_staff`, then
 `active_staff | select id, department.name`.
 
+### A migration that removes a column and what depends on it
+
+PostgreSQL removes a key, an index or a CHECK constraint with a column that it needs. The SQL of a migration now says what
+happens to them ([#2190](https://github.com/oorabona/db-semantic-planner/issues/2190),
+[#2191](https://github.com/oorabona/db-semantic-planner/issues/2191),
+[#1883](https://github.com/oorabona/db-semantic-planner/issues/1883)). Your code does not change. Look for stored copies and
+snapshots of this SQL.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `generateMigrationSQL()`, when the `INCLUDE` of a key that the schema keeps has the removed column | the column and the key were gone, and the table accepted duplicates until the next migration | the key is [added again without the column](./schema-versioning.md#a-removed-column-in-the-include-of-a-key) | the change `key_option_mismatch` or `unique_constraint_mismatch` beside `drop_column` |
+| `generateDownSQL()`, for a key, a foreign key, an index or a CHECK constraint that needs a removed column or table | the statement that creates it, which PostgreSQL refused | a `-- WARNING: Cannot reverse …` line, and the other statements run | DOWN scripts that stop with the error `42703` or `42P01` |
+
+To find the keys of a database that a past migration removed this way, run `dbsp verify`: a missing primary key gives
+`primary_key_mismatch`, and a missing UNIQUE constraint `unique_mismatch` or `missing_unique_constraint`.
+
 ### `exportCsv` and `importCsv` are reserved relation names
 
 `orm.tables.<name>` now has the helpers `exportCsv()` and `importCsv()` (see [table transfer](./ddl-helpers.md#table-transfer-csv)), like `truncate`, `vacuum`, `storageSize`, `alterColumn` and `indexes`. So `schema()` refuses `exportCsv` and `importCsv` as the declared name of a relation.
