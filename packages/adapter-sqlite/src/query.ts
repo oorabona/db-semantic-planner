@@ -2211,7 +2211,10 @@ function lowerReadOrdering(
 				kind === 'list' ||
 				kind === 'vector')
 		) {
-			deferredRead(`DISTINCT on ${kind} output "${item.output}"`);
+			deferredRead(
+				`DISTINCT on ${kind} output "${item.output}"`,
+				kind === 'jsonb' ? 'Select a field that ->> extracts.' : undefined,
+			);
 		}
 	}
 	const hasStar = outputs.some(({ kind }) => kind === 'star');

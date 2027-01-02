@@ -18741,7 +18741,7 @@ it('reads JSON paths of joined and named sources and uses extracted text as a ke
 			(1, 'Ada', '{"address":{"city":"Paris"},"level":1,"tags":["new","vip"]}'),
 			(2, 'Bea', '{"address":{"city":"Évry"},"level":1.0,"tags":[]}'),
 			(3, 'Cid', '{"address":{"city":null},"level":9007199254740993}'),
-			(4, 'Dan', NULL), (5, 'Eve', '{}'),
+			(4, 'Dan', NULL), (5, 'Eve', '{"level":9}'),
 			(6, 'Fay', '{"address":{"city":"paris"},"level":10,"tags":["old"]}');
 		INSERT INTO orders (id, "customerId", details) VALUES (1, 1, '{"city":"Lyon"}'), (2, 1, '{"city":"Paris"}'),
 			(3, 2, '{"city":""}'), (4, 3, NULL), (5, 4, '{"city":null}'), (6, 6, '{"city":"lyon"}');`;
@@ -19021,8 +19021,9 @@ levels | group by level | select level, count(*) as n | order by level`,
 					{ level: '1', n: 1n },
 					{ level: '1.0', n: 1n },
 					{ level: '10', n: 1n },
+					{ level: '9', n: 1n },
 					{ level: '9007199254740993', n: 1n },
-					{ level: null, n: 2n },
+					{ level: null, n: 1n },
 				],
 			],
 			[
@@ -19075,6 +19076,191 @@ levels | group by level | select level, count(*) as n | order by level`,
 					SQLite: ['["gift"]', '{"level":1}', 'city'],
 				},
 				[{ id: 1 }],
+			],
+			[
+				orm
+					.select('customers')
+					.join('orders', { as: 'sent', type: 'left' })
+					.columns([
+						exprRef('customers.id').as('id'),
+						op('->', exprRef('customers.profile'), literal('address')).as(
+							'address',
+						),
+						text('sent.details', 'city').as('sentTo'),
+					])
+					.orderBy('customers.id')
+					.orderBy('sent.id'),
+				{
+					PostgreSQL: `SELECT customers.id AS id, customers.profile -> 'address' AS address, sent.details ->> 'city' AS "sentTo" FROM pg_temp.customers LEFT JOIN pg_temp.orders AS sent ON customers.id = sent."customerId" ORDER BY customers.id ASC, sent.id ASC`,
+					SQLite: `SELECT "customers"."id" AS "id", "dbsp_jsonb_extract"("customers"."profile", 'address') AS "address", "dbsp_jsonb_text"("sent"."details", 'city') AS "sentTo" FROM "main"."customers" LEFT JOIN "main"."orders" AS "sent" ON "customers"."id" = "sent"."customerId" ORDER BY "customers"."id" ASC NULLS LAST, "sent"."id" ASC NULLS LAST`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[
+					{ id: 1, address: { city: 'Paris' }, sentTo: 'Lyon' },
+					{ id: 1, address: { city: 'Paris' }, sentTo: 'Paris' },
+					{ id: 2, address: { city: 'Évry' }, sentTo: '' },
+					{ id: 3, address: { city: null }, sentTo: null },
+					{ id: 4, address: null, sentTo: null },
+					{ id: 5, address: null, sentTo: null },
+					{ id: 6, address: { city: 'paris' }, sentTo: 'lyon' },
+				],
+			],
+			[
+				orm
+					.select('customers')
+					.join('orders', { as: 'sent' })
+					.columns([exprRef('sent.id').as('id')])
+					.where({
+						kind: 'comparison',
+						field: 'sent.details',
+						jsonPath: ['city'],
+						jsonMode: 'text',
+						operator: 'eq',
+						value: 'Paris',
+					})
+					.where({
+						kind: 'like',
+						field: 'sent.details',
+						jsonPath: ['city'],
+						pattern: 'P%',
+					})
+					.where({
+						kind: 'jsonContains',
+						field: 'sent.details',
+						value: { city: 'Paris' },
+					})
+					.where({ kind: 'jsonExists', field: 'sent.details', key: 'city' })
+					.where({
+						kind: 'range',
+						field: 'sent.tags',
+						operator: 'contains',
+						operandRole: 'array',
+						value: ['gift'],
+					}),
+				{
+					PostgreSQL:
+						'SELECT sent.id AS id FROM pg_temp.customers JOIN pg_temp.orders AS sent ON customers.id = sent."customerId" WHERE (sent.details ->> $1) = $2 AND sent.details ->> $3 LIKE $4 AND sent.details @> $5 AND sent.details ? $6 AND sent.tags @> $7',
+					SQLite: `SELECT "sent"."id" AS "id" FROM "main"."customers" JOIN "main"."orders" AS "sent" ON "customers"."id" = "sent"."customerId" WHERE "dbsp_jsonb_text"("sent"."details", $1) = $2 AND "glob"($4, "dbsp_jsonb_text"("sent"."details", $3)) AND "dbsp_jsonb_contains"("sent"."details", $5) AND "iif"("sent"."details" IS NULL OR $6 IS NULL, NULL, CASE WHEN "json_type"("sent"."details") = 'object' THEN EXISTS (SELECT 1 FROM "temp"."json_each"("sent"."details") AS "__dbsp_document_item" WHERE "__dbsp_document_item"."key" = $6) ELSE EXISTS (SELECT 1 FROM "temp"."json_each"("sent"."details") AS "__dbsp_document_item" WHERE "__dbsp_document_item"."type" = 'text' AND "__dbsp_document_item"."value" = $6) END) AND "iif"("sent"."tags" IS NULL OR $7 IS NULL, NULL, NOT (EXISTS (SELECT 1 FROM "temp"."json_each"($7) AS "__dbsp_list_request" WHERE NOT (EXISTS (SELECT 1 FROM "temp"."json_each"("sent"."tags") AS "__dbsp_list_item" WHERE "__dbsp_list_item"."value" = "__dbsp_list_request"."value")))))`,
+				},
+				{
+					PostgreSQL: [
+						'city',
+						'Paris',
+						'city',
+						'P%',
+						{ city: 'Paris' },
+						'city',
+						['gift'],
+					],
+					SQLite: [
+						'city',
+						'Paris',
+						'city',
+						'P*',
+						'{"city":"Paris"}',
+						'city',
+						'["gift"]',
+					],
+				},
+				[{ id: 2 }],
+			],
+			[
+				orm
+					.withCte('people')
+					.as(orm.select('customers').columns(['id', 'profile']))
+					.query(() =>
+						orm
+							.select('orders')
+							.join('people', {
+								as: 'who',
+								on: and(
+									eq('orders.customerId', exprRef('who.id')),
+									op('=', text('who.profile', 'level'), literal('10')),
+								),
+							})
+							.columns([exprRef('orders.id').as('id')]),
+					),
+				{
+					PostgreSQL: `WITH people AS (SELECT customers.id, customers.profile FROM pg_temp.customers) SELECT orders.id AS id FROM pg_temp.orders JOIN people AS who ON orders."customerId" = who.id AND (who.profile ->> 'level') = '10'`,
+					SQLite: `WITH "people" AS (SELECT "customers"."id", "customers"."profile" FROM "main"."customers") SELECT "orders"."id" AS "id" FROM "main"."orders" JOIN "people" AS "who" ON "orders"."customerId" = "who"."id" AND "dbsp_jsonb_text"("who"."profile", 'level') = '10'`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[{ id: 6 }],
+			],
+			[
+				orm
+					.select('customers')
+					.columns(['id'])
+					.orderBy(text('profile', 'level')),
+				{
+					PostgreSQL: `SELECT customers.id FROM pg_temp.customers ORDER BY profile ->> 'level' ASC`,
+					SQLite: `SELECT "customers"."id" FROM "main"."customers" ORDER BY "dbsp_jsonb_text"("profile", 'level') ASC NULLS LAST`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[{ id: 1 }, { id: 2 }, { id: 6 }, { id: 5 }, { id: 3 }, { id: 4 }],
+			],
+			[
+				orm
+					.select('orders')
+					.columns([fn('min', text('details', 'city')).as('first')])
+					.where(gt('id', 3)),
+				{
+					PostgreSQL: `SELECT min(details ->> 'city') AS first FROM pg_temp.orders WHERE orders.id > $1`,
+					SQLite: `SELECT "min"("dbsp_jsonb_text"("details", 'city')) AS "first" FROM "main"."orders" WHERE "orders"."id" > $1`,
+				},
+				{ PostgreSQL: [3], SQLite: [3n] },
+				[{ first: 'lyon' }],
+			],
+			[
+				orm.nql`orders | where id < 3 | select min(details ->> 'city') as first`,
+				{
+					PostgreSQL:
+						'SELECT min(orders.details ->> $1) AS first FROM pg_temp.orders WHERE orders.id < $2',
+					SQLite:
+						'SELECT "min"("dbsp_jsonb_text"("orders"."details", $1)) AS "first" FROM "main"."orders" WHERE "orders"."id" < $2',
+				},
+				{ PostgreSQL: ['city', 3], SQLite: ['city', 3n] },
+				[{ first: 'Lyon' }],
+			],
+			[
+				orm
+					.withCte('levels')
+					.as(
+						orm.select('orders').columns([text('details', 'city').as('city')]),
+					)
+					.query((read) =>
+						read.select('levels').columns([count(distinct('city')).as('n')]),
+					),
+				{
+					PostgreSQL: `WITH levels AS (SELECT details ->> 'city' AS city FROM pg_temp.orders) SELECT count(DISTINCT levels.city) AS n FROM levels`,
+					SQLite: `WITH "levels" AS (SELECT "dbsp_jsonb_text"("details", 'city') AS "city" FROM "main"."orders") SELECT "count"(DISTINCT "levels"."city") AS "n" FROM "levels"`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[{ n: 4n }],
+			],
+			[
+				orm
+					.select('customers')
+					.columns([
+						op('->>', exprRef('profile'), param(1)).as('key'),
+						op(
+							'->>',
+							op('->', exprRef('profile'), literal('tags')),
+							param(1),
+						).as('bound'),
+						op(
+							'->>',
+							op('->', exprRef('profile'), literal('tags')),
+							literal(1),
+						).as('element'),
+					])
+					.where(eq('id', 1)),
+				{
+					PostgreSQL: `SELECT profile ->> $1 AS key, (profile -> 'tags') ->> $2 AS bound, (profile -> 'tags') ->> 1 AS element FROM pg_temp.customers WHERE customers.id = $3`,
+					SQLite: `SELECT "dbsp_jsonb_text"("profile", $1) AS "key", "dbsp_jsonb_text"("dbsp_jsonb_extract"("profile", 'tags'), $2) AS "bound", "dbsp_jsonb_text"("dbsp_jsonb_extract"("profile", 'tags'), 1) AS "element" FROM "main"."customers" WHERE "customers"."id" = $3`,
+				},
+				{ PostgreSQL: [1, 1, 1], SQLite: ['1', '1', 1n] },
+				[{ key: null, bound: null, element: 'vip' }],
 			],
 		] as const;
 		for (const [query, sql, params, rows] of cases) {
@@ -19274,6 +19460,24 @@ it('chooses whole JSONB documents with COALESCE and CASE on both engines', async
 				{ PostgreSQL: [], SQLite: [] },
 				[{ id: 3 }],
 			],
+			[
+				orm
+					.select('notes')
+					.columns(['id', caseWhen(gt('id', 1), exprRef('draft')).as('value')])
+					.where(lt('id', 3))
+					.orderBy('id'),
+				{
+					PostgreSQL:
+						'SELECT notes.id, CASE WHEN notes.id > $1 THEN draft END AS value FROM pg_temp.notes WHERE notes.id < $2 ORDER BY notes.id ASC',
+					SQLite:
+						'SELECT "notes"."id", CASE WHEN "notes"."id" > $1 THEN "notes"."draft" END AS "value" FROM "main"."notes" WHERE "notes"."id" < $2 ORDER BY "notes"."id" ASC NULLS LAST',
+				},
+				{ PostgreSQL: [1, 3], SQLite: [1n, 3n] },
+				[
+					{ id: 1, value: null },
+					{ id: 2, value: { b: [1] } },
+				],
+			],
 		] as const;
 		for (const [query, sql, params, rows] of cases) {
 			expect(query.dump()).toMatchObject({
@@ -19310,6 +19514,9 @@ it('chooses whole JSONB documents with COALESCE and CASE on both engines', async
 			{ id: 3, body: null, draft: { b: 3 } },
 			{ id: 4, body: { d: [1] }, draft: null },
 		]);
+		expect(
+			await orm.selectExpression(missing.as('value')).execute(),
+		).toStrictEqual([{ value: { none: true } }]);
 	}
 });
 
@@ -19542,14 +19749,19 @@ it('casts and compares the text of a JSON field on both engines', async (test) =
 			['int', '', undefined],
 			['int', '12abc', undefined],
 			['int', 'true', undefined],
+			['smallint', '32767', 32767],
 			['smallint', '32768', undefined],
+			['bigint', '9223372036854775807', 9223372036854775807n],
 			['bigint', '-9223372036854775808', -9223372036854775808n],
 			['bigint', '9223372036854775808', undefined],
 			['numeric', ' .50 ', '0.50'],
+			['numeric', '9007199254740993.25', '9007199254740993.25'],
 			['numeric', '-0', '0'],
 			['numeric', '', undefined],
 			['numeric', '1,5', undefined],
 			['numeric', '1e131072', undefined],
+			['boolean', false, false],
+			['boolean', '0', false],
 			['boolean', ' YE ', true],
 			['boolean', 'of', false],
 			['boolean', 'o', undefined],
@@ -19558,12 +19770,15 @@ it('casts and compares the text of a JSON field on both engines', async (test) =
 		] as const) {
 			await orm
 				.update('items')
-				.set({ details: { v: written } })
+				.set({ code: String(written), details: { v: written } })
 				.where(eq('id', 5))
 				.execute();
 			const read = orm
 				.select('items')
-				.columns([cast(text('v'), type).as('v')])
+				.columns([
+					cast(text('v'), type).as('v'),
+					cast(exprRef('code'), type).as('column'),
+				])
 				.where(eq('id', 5))
 				.all();
 			if (value === undefined)
@@ -19573,11 +19788,33 @@ it('casts and compares the text of a JSON field on both engines', async (test) =
 						: /invalid input syntax|out of range|overflows/,
 				);
 			else
-				expect(await read, `${type} ${written}`).toStrictEqual([{ v: value }]);
+				expect(await read, `${type} ${written}`).toStrictEqual([
+					{ v: value, column: value },
+				]);
 		}
 		await orm
 			.update('items')
-			.set({ code: text('sku'), listed: price, stock: units })
+			.set({ details: { units: '12.0' } })
+			.where(eq('id', 5))
+			.execute();
+		await expect(
+			orm.update('items').set({ stock: units }).where(gte('id', 3)).execute(),
+		).rejects.toThrow('12.0');
+		expect(
+			await orm
+				.select('items')
+				.columns(['id', 'stock'])
+				.where(gte('id', 3))
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([
+			{ id: 3, stock: null },
+			{ id: 4, stock: 9 },
+			{ id: 5, stock: 1 },
+		]);
+		await orm
+			.update('items')
+			.set({ code: text('old'), listed: price, stock: units })
 			.where(text('sku').eq(exprRef('code')))
 			.execute();
 		await orm
@@ -19598,7 +19835,7 @@ it('casts and compares the text of a JSON field on both engines', async (test) =
 			{ id: 2, code: 'B', listed: '1.50', stock: 2, details: 'y' },
 			{
 				id: 3,
-				code: 'C',
+				code: 'B',
 				listed: '100.00',
 				stock: 12,
 				details: { sku: 'C', price: '1e2', units: '0012', sold: '1', old: 'B' },

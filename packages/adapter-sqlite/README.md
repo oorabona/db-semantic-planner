@@ -804,7 +804,8 @@ change a selected job's eligibility before committing the claim.
 
 On a declared JSONB column, `->` extracts JSON and `->>` extracts text.
 A text selector addresses one key, and an integer literal selects an array
-element. Use `@>` with a bound JSONB value to test containment. Compare `->>`
+element. As on PostgreSQL, a bound number is a key: on an array, write `literal(1)`
+and not `param(1)`. Use `@>` with a bound JSONB value to test containment. Compare `->>`
 with a text value, a text column or another `->>`. JSONB operators use SQLite's limit of
 1,000 nested containers. The column can belong to the table that the query
 reads, to a joined table, or to a named read.

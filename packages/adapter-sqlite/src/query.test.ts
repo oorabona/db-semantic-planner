@@ -4834,10 +4834,14 @@ test('refuses whole documents as keys and fields of a group before preparing SQL
 				id: { type: 'integer', primaryKey: true },
 				payload: 'jsonb',
 				plain: { type: 'json', dbType: 'json' },
+				done: { type: 'boolean', nullable: true },
 			},
 		}),
 		adapter: createSqliteAdapter(database),
 	});
+	database.exec(
+		'CREATE TABLE documents (id INTEGER PRIMARY KEY, payload jsonb_text, plain json_text, done boolean_integer)',
+	);
 	const read = orm.select('documents');
 	const payload = exprRef('payload');
 	const bound = cast(param('{}'), 'jsonb');
@@ -4862,7 +4866,7 @@ test('refuses whole documents as keys and fields of a group before preparing SQL
 		[read.columns([chosen]).orderBy('value'), ordering('value')],
 		[
 			read.columns([chosen]).distinct(),
-			'DISTINCT on jsonb output "value" in a SQLite read is not supported yet (#2341).',
+			'DISTINCT on jsonb output "value" in a SQLite read is not supported yet (#2341). Select a field that ->> extracts.',
 		],
 		[
 			read.columns([chosen]).union(read.columns([chosen])),
@@ -4913,7 +4917,31 @@ test('refuses whole documents as keys and fields of a group before preparing SQL
 		expect(() => query.dump(), message).toThrow(message);
 		await expect(query.all(), message).rejects.toThrow(message);
 	}
+	expect(() =>
+		orm
+			.update('documents')
+			.set({ done: cast(label, 'boolean') })
+			.where(eq('id', 1))
+			.dump(),
+	).toThrow('done: Use an expression that gives a boolean value.');
 	expect(prepare).not.toHaveBeenCalled();
+	prepare.mockRestore();
+	// PostgreSQL accepts these numbers, the last two since version 16.
+	for (const [type, text] of [
+		['numeric', 'NaN'],
+		['numeric', 'Infinity'],
+		['int', '1_000'],
+		['int', '0x1F'],
+	] as const) {
+		database.exec(
+			`DELETE FROM documents; INSERT INTO documents VALUES (1, '{"label":"${text}"}', '{}', NULL)`,
+		);
+		await expect(
+			read.columns([cast(label, type).as('value')]).all(),
+		).rejects.toThrow(
+			`Cannot cast "${text}" to ${type === 'int' ? 'integer' : type}`,
+		);
+	}
 });
 
 test('refuses computed JSONB chains without declared provenance or a supported text selector', async () => {
