@@ -14410,6 +14410,7 @@ it('calculates with every numeric type and chooses between typed values on both 
 	const definition = schema({
 		sales: {
 			id: { type: 'integer', primaryKey: true },
+			team: { type: 'text', nullable: true },
 			small: { type: 'integer', dbType: 'smallint', nullable: true },
 			units: { type: 'integer', nullable: true },
 			wide: { type: 'bigint', nullable: true },
@@ -14425,6 +14426,11 @@ it('calculates with every numeric type and chooses between typed values on both 
 			civil: { type: 'timestamp', dbType: 'timestamp', nullable: true },
 			instant: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
 			token: { type: 'uuid', nullable: true },
+		},
+		bounds: {
+			id: { type: 'integer', primaryKey: true },
+			amount: 'decimal',
+			weight: { type: 'number', dbType: 'double precision' },
 		},
 	});
 	for (const statement of generatePgDDL(
@@ -14449,6 +14455,7 @@ it('calculates with every numeric type and chooses between typed values on both 
 		adapter: createSqliteAdapter(database),
 	});
 	const empty = {
+		team: null,
 		small: null,
 		units: null,
 		wide: null,
@@ -14462,9 +14469,11 @@ it('calculates with every numeric type and chooses between typed values on both 
 		token: null,
 	};
 	const token = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+	const otherToken = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a22';
 	const rows = [
 		{
 			id: 1,
+			team: 'sales',
 			small: 2,
 			units: 7,
 			wide: 9007199254740993n,
@@ -14499,8 +14508,15 @@ it('calculates with every numeric type and chooses between typed values on both 
 			weight: 1e300,
 		},
 	];
-	for (const orm of [postgres, sqlite])
+	// The greatest power of ten of a numeric, with 131,072 digits.
+	const greatest = `9${'0'.repeat(131071)}`;
+	for (const orm of [postgres, sqlite]) {
 		await orm.insert('sales').values(rows).execute();
+		await orm
+			.insert('bounds')
+			.values({ id: 1, amount: greatest, weight: 2 })
+			.execute();
+	}
 
 	const chosen = (
 		column: ReturnType<typeof exprRef>,
@@ -14542,6 +14558,21 @@ it('calculates with every numeric type and chooses between typed values on both 
 			`"dbsp_integer_arithmetic"("sales"."wide", '-', "sales"."small", 64)`,
 			[9007199254740991n, -2n, null, 9223372036854743040n],
 		],
+		[
+			op('/', exprRef('wide'), literal(3)),
+			`"dbsp_integer_arithmetic"("sales"."wide", '/', 3, 64)`,
+			[3002399751580331n, -1n, null, 3074457345618258602n],
+		],
+		[
+			op('*', op('/', exprRef('wide'), literal(4)), literal(3)),
+			`"dbsp_integer_arithmetic"("dbsp_integer_arithmetic"("sales"."wide", '/', 4, 64), '*', 3, 64)`,
+			[6755399441055744n, -3n, null, 6917529027641081853n],
+		],
+		[
+			op('/', exprRef('units'), fn('nullif', exprRef('id'), exprRef('id'))),
+			`"dbsp_integer_arithmetic"("sales"."units", '/', "nullif"("sales"."id", "sales"."id"), 32)`,
+			[null, null, null, null],
+		],
 		// Decimals stay exact, and a quotient takes PostgreSQL's number of digits.
 		[
 			op('*', exprRef('price'), exprRef('units')),
@@ -14569,6 +14600,31 @@ it('calculates with every numeric type and chooses between typed values on both 
 			`"dbsp_decimal_arithmetic"("sales"."price", '%', CAST(3 AS text))`,
 			['1.50', '-0.10', null, '0.99'],
 		],
+		[
+			op('%', exprRef('price'), literal(0.4)),
+			`"dbsp_decimal_arithmetic"("sales"."price", '%', '0.4')`,
+			['0.10', '-0.30', null, '0.39'],
+		],
+		[
+			op('/', exprRef('id'), literal(0.6)),
+			`"dbsp_decimal_arithmetic"(CAST("sales"."id" AS text), '/', '0.6')`,
+			[
+				'1.6666666666666667',
+				'3.3333333333333333',
+				'5.0000000000000000',
+				'6.6666666666666667',
+			],
+		],
+		[
+			op('/', exprRef('id'), literal(-0.6)),
+			`"dbsp_decimal_arithmetic"(CAST("sales"."id" AS text), '/', '-0.6')`,
+			[
+				'-1.6666666666666667',
+				'-3.3333333333333333',
+				'-5.0000000000000000',
+				'-6.6666666666666667',
+			],
+		],
 		// A double precision operand makes the result double precision.
 		[
 			op('/', exprRef('weight'), literal(3)),
@@ -14584,6 +14640,25 @@ it('calculates with every numeric type and chooses between typed values on both 
 			op('*', exprRef('weight'), literal(0)),
 			`"dbsp_float_arithmetic"("sales"."weight", '*', 0)`,
 			[0, -0, null, 0],
+		],
+		[
+			op('+', exprRef('weight'), literal(0.2)),
+			`"dbsp_float_arithmetic"("sales"."weight", '+', '0.2')`,
+			[1.7, 0.1, null, 1e300],
+		],
+		[
+			op('-', exprRef('weight'), literal(0.2)),
+			`"dbsp_float_arithmetic"("sales"."weight", '-', '0.2')`,
+			[1.3, -0.30000000000000004, null, 1e300],
+		],
+		[
+			op(
+				'/',
+				exprRef('weight'),
+				fn('nullif', exprRef('weight'), exprRef('weight')),
+			),
+			`"dbsp_float_arithmetic"("sales"."weight", '/', "nullif"("sales"."weight", "sales"."weight"))`,
+			[null, null, null, null],
 		],
 		// CASE, COALESCE and NULLIF take the common type of their values.
 		[
@@ -14639,6 +14714,27 @@ it('calculates with every numeric type and chooses between typed values on both 
 			[0n, '2024-01-31T22:00:00.000000Z'],
 		],
 		[
+			chosen(exprRef('token'), param(otherToken)),
+			when('"sales"."token"', '$2'),
+			[token, otherToken, otherToken, null],
+			[0n, otherToken],
+		],
+		[
+			caseWhen(gt('units', 0), literal(null)).else(literal(null)),
+			when('NULL', 'NULL'),
+			[null, null, null, null],
+			[0n],
+		],
+		[
+			fn(
+				'coalesce',
+				fn('nullif', exprRef('small'), literal(2)),
+				exprRef('wide'),
+			),
+			'COALESCE("nullif"("sales"."small", 2), "sales"."wide")',
+			[9007199254740993n, -3n, null, 32767n],
+		],
+		[
 			fn('coalesce', exprRef('token'), param(token.toUpperCase())),
 			'COALESCE("sales"."token", $1)',
 			[token, token, token, token],
@@ -14651,8 +14747,34 @@ it('calculates with every numeric type and chooses between typed values on both 
 		],
 		[
 			fn('nullif', exprRef('price'), literal(10.5)),
-			`CASE WHEN "dbsp_decimal_compare"("sales"."price", '10.5') = 0 THEN NULL ELSE "sales"."price" END`,
+			`"dbsp_decimal_nullif"("sales"."price", '10.5')`,
 			[null, '-3.10', null, '99999999.99'],
+		],
+		[
+			fn('nullif', exprRef('units'), literal(7.5)),
+			`"dbsp_decimal_nullif"(CAST("sales"."units" AS text), '7.5')`,
+			['7', '-7', null, '2147483647'],
+		],
+		// Two spellings of one instant are equal, and a microsecond is a difference.
+		[
+			fn(
+				'nullif',
+				exprRef('instant'),
+				param('2024-01-31T10:30:00.123456+01:00'),
+			),
+			'"nullif"("sales"."instant", $1)',
+			[null, null, null, null],
+			['2024-01-31T09:30:00.123456Z'],
+		],
+		[
+			fn(
+				'nullif',
+				exprRef('instant'),
+				param('2024-01-31T10:30:00.123457+01:00'),
+			),
+			'"nullif"("sales"."instant", $1)',
+			[new Date('2024-01-31T09:30:00.123Z'), null, null, null],
+			['2024-01-31T09:30:00.123457Z'],
 		],
 		[
 			fn('nullif', exprRef('small'), exprRef('wide')),
@@ -14738,12 +14860,12 @@ it('calculates with every numeric type and chooses between typed values on both 
 			{ id: 1, value: '11.550' },
 			{ id: 2, value: '-3.410' },
 		]);
-		expect(
-			await sales
-				.columns(['id'])
-				.orderBy(op('/', exprRef('price'), exprRef('units')))
-				.all(),
-		).toStrictEqual([{ id: 4 }, { id: 2 }, { id: 1 }, { id: 3 }]);
+		expect(await sales.columns(['id']).orderBy(total).all()).toStrictEqual([
+			{ id: 2 },
+			{ id: 1 },
+			{ id: 4 },
+			{ id: 3 },
+		]);
 		// A decimal condition of CASE filters and sorts by value too.
 		const cheap = caseWhen(lt('price', '9'), literal(1)).else(literal(0));
 		expect(
@@ -14752,6 +14874,34 @@ it('calculates with every numeric type and chooses between typed values on both 
 		expect(
 			await sales.columns(['id']).orderBy(cheap, 'desc').orderBy('id').all(),
 		).toStrictEqual([{ id: 2 }, { id: 1 }, { id: 3 }, { id: 4 }]);
+		expect(
+			await sales
+				.columns(['id'])
+				.where(
+					gt(
+						'units',
+						caseWhen(gt('price', '9'), literal(6)).else(literal(100)),
+					),
+				)
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([{ id: 1 }, { id: 4 }]);
+		expect(
+			await sales
+				.columns(['id'])
+				.where(
+					existsSubquery(
+						subquery('sales').where(
+							and(
+								eq('id', outerRef('id')),
+								op('*', exprRef('price'), literal(2)).gt(param('9')),
+							),
+						),
+					),
+				)
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([{ id: 1 }, { id: 4 }]);
 		// NULLIF takes away the divisor that would fail.
 		expect(
 			await sales
@@ -14786,15 +14936,43 @@ it('calculates with every numeric type and chooses between typed values on both 
 				.orderBy('total')
 				.all(),
 		).toStrictEqual([{ total: '3' }, { total: '73.50' }]);
+		// One row has a team, and three rows have none.
+		for (const condition of [
+			op('+', count(), literal(1)).gt(2),
+			op('/', count(), literal(2.5)).gt(literal(0.5)),
+		])
+			expect(
+				await sales
+					.columns(['team', count().as('n')])
+					.groupBy(['team'])
+					.having(condition)
+					.all(),
+			).toStrictEqual([{ team: null, n: 3n }]);
+		// Two decimals compare when their difference has one digit too many.
+		const bounds = orm.select('bounds');
+		const opposite = op('*', exprRef('amount'), literal(-1));
 		expect(
-			await sales
-				.columns([count().as('n')])
-				.groupBy(['units'])
-				.having(op('+', count(), literal(1)).gt(1))
-				.orderBy('n')
-				.limit(1)
+			await bounds.columns(['id']).where(gt('amount', opposite)).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(
+			await bounds
+				.columns([fn('nullif', exprRef('amount'), opposite).as('value')])
 				.all(),
-		).toStrictEqual([{ n: 1n }]);
+		).toStrictEqual([{ value: greatest }]);
+		await expect(
+			bounds
+				.columns([op('*', exprRef('amount'), literal(2)).as('value')])
+				.all(),
+		).rejects.toThrow(
+			orm === postgres
+				? 'value overflows numeric format'
+				: 'numeric value out of range',
+		);
+		await expect(
+			bounds
+				.columns([op('*', exprRef('weight'), exprRef('amount')).as('value')])
+				.all(),
+		).rejects.toThrow('is out of range for type double precision');
 		expect(
 			await orm.nql`sales | where price > units / 2 | select id, units / 2 as half, price / 4 as part | order by id`.all(),
 		).toStrictEqual([{ id: 1, half: 3, part: '2.6250000000000000' }]);
@@ -14806,7 +14984,26 @@ it('calculates with every numeric type and chooses between typed values on both 
 			],
 			[op('%', exprRef('wide'), literal(0)), 'division by zero'],
 			[op('/', exprRef('price'), literal(0)), 'division by zero'],
+			[op('%', exprRef('price'), literal(0)), 'division by zero'],
 			[op('/', exprRef('weight'), literal(0)), 'division by zero'],
+			[op('*', exprRef('wide'), literal(2)), 'bigint out of range'],
+			// The least smallint and the least bigint, divided by -1.
+			[
+				op(
+					'/',
+					op('-', op('*', exprRef('small'), param(-1)), param(1)),
+					param(-1),
+				),
+				'smallint out of range',
+			],
+			[
+				op(
+					'/',
+					op('-', op('*', exprRef('wide'), literal(-1)), literal(1)),
+					literal(-1),
+				),
+				'bigint out of range',
+			],
 			[op('+', exprRef('small'), exprRef('small')), 'smallint out of range'],
 			[op('+', exprRef('wide'), literal(1)), 'bigint out of range'],
 			[
@@ -14821,11 +15018,34 @@ it('calculates with every numeric type and chooses between typed values on both 
 				op('/', literal(1e-300), op('*', exprRef('weight'), literal(1))),
 				'value out of range: underflow',
 			],
+			[
+				op('*', op('*', exprRef('weight'), literal(1e-300)), literal(1e-300)),
+				'value out of range: underflow',
+			],
 		] as const)
 			await expect(
 				sales.columns([failing.as('value')]).all(),
 				message,
 			).rejects.toThrow(message);
+
+		// The first row is calculated before the second one fails.
+		await expect(
+			orm
+				.update('sales')
+				.set({
+					units: op('/', literal(10), op('-', exprRef('id'), literal(2))),
+				})
+				.where(gt('id', 0))
+				.execute(),
+		).rejects.toThrow('division by zero');
+		expect(
+			await sales.columns(['id', 'units']).orderBy('id').all(),
+		).toStrictEqual([
+			{ id: 1, units: 7 },
+			{ id: 2, units: -7 },
+			{ id: 3, units: null },
+			{ id: 4, units: 2147483647 },
+		]);
 
 		const updated = await orm
 			.update('sales')
@@ -14834,7 +15054,9 @@ it('calculates with every numeric type and chooses between typed values on both 
 				wide: op('%', exprRef('wide'), literal(10)),
 				price: op('/', exprRef('price'), exprRef('small')),
 				weight: op('*', exprRef('price'), literal(2)),
-				day: caseWhen(gt('units', 0), param('2024-03-01')).else(exprRef('day')),
+				day: caseWhen(gt('units', 10), param('2024-03-01')).else(
+					exprRef('day'),
+				),
 				opens: fn('coalesce', exprRef('opens'), literal('18:00')),
 				civil: fn('coalesce', exprRef('civil'), param('2020-02-29T12:00:00')),
 				instant: fn(
@@ -14854,7 +15076,7 @@ it('calculates with every numeric type and chooses between typed values on both 
 				wide: 3n,
 				price: '5.25',
 				weight: 21,
-				day: new Date('2024-03-01'),
+				day: new Date('2024-01-31'),
 			},
 			{ id: 2, units: -3, wide: -5n, price: '1.03', weight: -6.2, day: null },
 			{
@@ -14866,19 +15088,36 @@ it('calculates with every numeric type and chooses between typed values on both 
 				day: new Date('2024-03-01'),
 			},
 		]);
+		const replaced = {
+			opens: '18:00:00',
+			civil: new Date('2020-02-29T12:00:00Z'),
+			instant: new Date('2020-02-29T10:00:00Z'),
+			token,
+		};
 		expect(
 			await sales
-				.columns(['opens', 'civil', 'instant', 'token'])
-				.where(eq('opens', '18:00'))
-				.limit(1)
+				.columns(['id', 'day', 'opens', 'civil', 'instant', 'token'])
+				.orderBy('id')
 				.all(),
 		).toStrictEqual([
 			{
-				opens: '18:00:00',
-				civil: new Date('2020-02-29T12:00:00Z'),
-				instant: new Date('2020-02-29T10:00:00Z'),
+				id: 1,
+				day: new Date('2024-01-31'),
+				opens: '09:30:00.000001',
+				civil: new Date('2024-01-31T09:30:00.123Z'),
+				instant: new Date('2024-01-31T09:30:00.123Z'),
 				token,
 			},
+			{ id: 2, day: null, ...replaced },
+			{
+				id: 3,
+				day: null,
+				opens: null,
+				civil: null,
+				instant: null,
+				token: null,
+			},
+			{ id: 4, day: new Date('2024-03-01'), ...replaced },
 		]);
 		expect(
 			await sales

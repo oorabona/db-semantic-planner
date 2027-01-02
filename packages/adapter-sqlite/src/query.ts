@@ -2221,7 +2221,7 @@ function lowerReadOrdering(
 				...scalar.column,
 			};
 			if (classifySqliteColumn(column).kind === 'decimal') {
-				materialize ||= decimalReads && aliasIndex !== -1;
+				materialize ||= decimalReads;
 				return order({ ...sort, node: scalar.node }, column);
 			}
 			const value = scalar.node;
