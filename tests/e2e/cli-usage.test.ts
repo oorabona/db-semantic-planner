@@ -2555,7 +2555,7 @@ CREATE INDEX "main"."idx_Employees_departmentID" ON "Employees" ("departmentID")
 				`
 import { appendFileSync } from 'node:fs';
 import * as sqlite from ${JSON.stringify(adapterUrl)};
-export const { compareSchemata, generateDDL, migrateSqlite, SqliteMigrateRefusalError } = sqlite;
+export const { compareSchemata, createSqliteCompileOnlyAdapter, generateDDL, migrateSqlite, SqliteMigrateRefusalError } = sqlite;
 const note = (line) => appendFileSync('receipt.log', line + '\\n');
 export function openSqliteDatabase(uri) {
 	const database = sqlite.openSqliteDatabase(uri);
