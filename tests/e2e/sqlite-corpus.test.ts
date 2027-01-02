@@ -15813,11 +15813,11 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 	database.exec(`PRAGMA foreign_keys = OFF;
 		INSERT INTO nodes VALUES ('00000000-0000-0000-0000-00000000000d', '${ids.first.toUpperCase()}');
 		PRAGMA foreign_keys = ON`);
-	expect(
-		await sqlite
+	const below = (id: string) =>
+		sqlite
 			.select('nodes')
 			.columns(['id'])
-			.where(eq('id', ids.first))
+			.where(eq('id', id))
 			.include('children', {
 				recursive: true,
 				flat: true,
@@ -15825,8 +15825,20 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 				direction: 'descendants',
 				select: { type: 'fields', fields: ['id'] },
 			})
-			.all(),
-	).toStrictEqual([{ id: ids.first, children: [] }]);
+			.all();
+	expect(await below(ids.first)).toStrictEqual([
+		{ id: ids.first, children: [] },
+	]);
+	expect(await below(ids.root)).toStrictEqual([
+		{
+			id: ids.root,
+			children: [
+				{ id: ids.first, depth: 1 },
+				{ id: ids.second, depth: 1 },
+				{ id: ids.leaf, depth: 2 },
+			],
+		},
+	]);
 });
 
 it('groups by dates, times, timestamps and UUIDs on both databases', async () => {
@@ -16159,7 +16171,7 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 					id: 2,
 					wide: 9007199254740993n,
 					amount: '9007199254740993.00',
-					rate: 9007199254740992,
+					rate: 9007199254740994,
 					huge: `1${'0'.repeat(309)}`,
 				},
 			])
@@ -16176,9 +16188,8 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 				.select('ledger')
 				.columns(['id'])
 				.where(eq('wide', exprRef('rate')))
-				.orderBy('id')
 				.all(),
-		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		).toStrictEqual([{ id: 1 }]);
 		await expect(
 			orm
 				.select('ledger')
@@ -16473,9 +16484,9 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 				.update('ledger')
 				.set({ rate: 1 })
 				.where(exact)
-				.returning(['id'])
+				.returning(['id', 'rate'])
 				.execute(),
-		).toStrictEqual([{ id: 2 }]);
+		).toStrictEqual([{ id: 2, rate: 1 }]);
 		await orm.delete('ledger').where(exact).execute();
 		expect(await orm.select('ledger').columns(['id']).all()).toStrictEqual([
 			{ id: 1 },
