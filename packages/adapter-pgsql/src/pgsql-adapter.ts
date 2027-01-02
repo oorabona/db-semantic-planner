@@ -3392,7 +3392,7 @@ function materializedRuntimeOutputDescriptors(
 				if (
 					(splitQualifiedIdentifier(castType) !== null ||
 						isBuiltinInt8Spelling(castType) ||
-						/^(?:pg_catalog\s*\.\s*)?(?:numeric|decimal)(?:\s*\(\s*\d+\s*(?:,\s*-?\d+\s*)?\))?$/i.test(
+						/^(?:(?:pg_catalog\s*\.\s*)?(?:numeric|decimal)|dec)(?:\s*\(\s*\d+\s*(?:,\s*-?\d+\s*)?\))?$/i.test(
 							castType,
 						)) &&
 					sourceColumn?.type === info.type &&

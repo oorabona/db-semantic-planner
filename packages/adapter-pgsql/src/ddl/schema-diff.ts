@@ -2373,7 +2373,7 @@ function compareColumns(
 }
 
 const MISSING_SEQUENCE =
-	': the column has no sequence of its own in the database. Write an integer type without autoIncrement and without a serial word, or create a sequence owned by the column and make it the default';
+	': its default does not call a sequence that the column owns. Write an integer type without autoIncrement and without a serial word, or make such a sequence the default';
 
 function compareColumnDetails(
 	tableName: string,

@@ -2730,38 +2730,52 @@ insert into copied from saved | select id`.all();
 		}
 	});
 
-	it('compares a bound nchar value without the spaces that fill the column, and keeps its arrays whole', async () => {
-		const pool = new Pool({
-			connectionString: process.env.DATABASE_URL,
-			max: 1,
-		});
-		const scope = 'nchar_binding';
-		try {
-			await pool.query(`CREATE SCHEMA ${scope};
-				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, label text, v nchar(4), cells nchar(4)[]);
-				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, v nchar(4), cells nchar(4)[]);
+	it.each(['nchar', 'char', 'character', 'bpchar'])(
+		'compares a bound %s value without the spaces that fill the column, and keeps its arrays whole',
+		async (type) => {
+			const pool = new Pool({
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+			});
+			const scope = 'nchar_binding';
+			try {
+				await pool.query(`CREATE SCHEMA ${scope};
+				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, label text, v ${type}(4), cells ${type}(4)[]);
+				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, v ${type}(4), cells ${type}(4)[]);
 				INSERT INTO ${scope}.source VALUES (1, 'old', 'ab', '{ab,wxyz}')`);
-			const cells = {
-				id: { type: 'integer', primaryKey: true },
-				v: { type: 'text', dbType: 'nchar(4)' },
-				cells: { type: 'text', dbType: 'nchar(4)[]' },
-			} as const;
-			const db = createOrm({
-				schema: schema({ source: { ...cells, label: 'text' }, copied: cells }),
-				adapter: createPgAdapter(pool),
-			}).withSchema(scope);
-			await expect(
-				db.nql`update source set label='new' where id = 1 | select id, v, cells | bind saved
+				const cells = {
+					id: { type: 'integer', primaryKey: true },
+					v: { type: 'text', dbType: `${type}(4)` },
+					cells: { type: 'text', dbType: `${type}(4)[]` },
+				} as const;
+				const db = createOrm({
+					schema: schema({
+						source: { ...cells, label: 'text' },
+						copied: cells,
+					}),
+					adapter: createPgAdapter(pool),
+				}).withSchema(scope);
+				await expect(
+					db.nql`update source set label='new' where id = 1 | select id, v, cells | bind saved
 insert into copied from saved where v = 'ab' | select id`.all(),
-			).resolves.toEqual([{ id: 1 }]);
-			expect(
-				(await pool.query(`SELECT v, cells::text FROM ${scope}.copied`)).rows,
-			).toEqual([{ v: 'ab  ', cells: '{"ab  ",wxyz}' }]);
-		} finally {
-			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
-			await pool.end();
-		}
-	});
+				).resolves.toEqual([{ id: 1 }]);
+				// A longer value is not cut to the length of the column.
+				await expect(
+					db.nql`update source set label='new' where id = 1 | select id, v | bind saved
+saved | where v = 'abx' | select id`.all(),
+				).resolves.toEqual([]);
+				await expect(
+					db.nql`source | where v = ${'ab  x'} | select id`.all(),
+				).resolves.toEqual([]);
+				expect(
+					(await pool.query(`SELECT v, cells::text FROM ${scope}.copied`)).rows,
+				).toEqual([{ v: 'ab  ', cells: '{"ab  ",wxyz}' }]);
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
+				await pool.end();
+			}
+		},
+	);
 
 	it('checks the producer native type while retaining fixed-width array casts', async () => {
 		const pool = new Pool({
@@ -2820,12 +2834,9 @@ insert into copied from saved | select id`.all(),
 						)
 					).rows,
 				).toStrictEqual([{ built_in: false }]);
-				await expect(copy(1)).rejects.toMatchObject({
-					code: '22P02',
-					message: expect.stringContaining(
-						'NQL binding saved.chars: PostgreSQL did not replay the returned native array',
-					),
-				});
+				// The cast names the built-in type with its schema.
+				await copy(1);
+				expect(await copied()).toStrictEqual(expected);
 			} finally {
 				await pool.query('RESET search_path');
 			}

@@ -491,10 +491,14 @@ function fixedWidthCastTarget(
 	type: SplitDbType,
 ): string | undefined {
 	const suffix = type.isArray ? '[]' : '';
-	if (base === 'char' || base === 'character' || base === 'bpchar')
-		return `text${suffix}`;
 	// Without a length, and still compared without its trailing spaces.
-	if (NCHAR_SPELLINGS.has(base)) return `pg_catalog.bpchar${suffix}`;
+	if (
+		base === 'char' ||
+		base === 'character' ||
+		base === 'bpchar' ||
+		NCHAR_SPELLINGS.has(base)
+	)
+		return `pg_catalog.bpchar${suffix}`;
 	if (base === 'bit' && type.modifier !== undefined)
 		return `bit varying${suffix}`;
 	return undefined;
@@ -678,11 +682,16 @@ export function canonicalDbTypeParts(
 } {
 	const split = splitDbType(type);
 	const modifier = split.modifier?.replace(/\s*,\s*/g, ',').trim();
-	// A numeric precision without a scale has the scale 0.
-	const modifierOf = (base: string): string | undefined =>
-		base === 'numeric' && modifier !== undefined && !modifier.includes(',')
-			? `${modifier},0`
-			: modifier;
+	const modifierOf = (base: string): string | undefined => {
+		if (modifier === undefined || !isPgBuiltInTypeName(base)) return modifier;
+		// PostgreSQL reads numbers: 05 is 5, and -0 is 0.
+		const read = modifier
+			.split(',')
+			.map((part) => (/^-?\d+$/.test(part) ? String(Number(part)) : part))
+			.join();
+		// A numeric precision without a scale has the scale 0.
+		return base === 'numeric' && !read.includes(',') ? `${read},0` : read;
+	};
 	const qualified = splitQualifiedIdentifier(split.base);
 	if (qualified !== null) {
 		const schema = normalizeIdentifierForComparison(qualified.schema);

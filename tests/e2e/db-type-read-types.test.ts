@@ -327,6 +327,32 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 			.where({ ownerId: 1 })
 			.all();
 		if (row === undefined) throw new Error('the sample row is missing');
+		const other = createOrm({
+			schema: schema({
+				samples: {
+					v34: { type: 'number', dbType: 'dec(5,2)' },
+					a44: { type: 'integer', dbType: 'dec(5,2)[]' },
+					a45: { type: 'text', dbType: 'char varying(8)[]' },
+					a46: { type: 'text', dbType: 'nchar varying(8)[]' },
+				},
+			} as const),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const [named] = await other
+			.select('samples')
+			.columns(['v34', 'a44', 'a45', 'a46'])
+			.all();
+		if (named === undefined) throw new Error('the sample row is missing');
+		expect(named).toEqual({
+			v34: '1.50',
+			a44: ['1234567890.12345678901', null],
+			a45: ['a', null],
+			a46: ['a', null],
+		});
+		expectTypeOf(named.v34).toEqualTypeOf<string>();
+		expectTypeOf(named.a44).toEqualTypeOf<(string | null)[]>();
+		expectTypeOf(named.a45).toEqualTypeOf<(string | null)[]>();
+		expectTypeOf(named.a46).toEqualTypeOf<(string | null)[]>();
 		expectTypeOf(row.v16).toEqualTypeOf<bigint>();
 		expectTypeOf(row.v19).toEqualTypeOf<string>();
 		expectTypeOf(row.v28).toEqualTypeOf<IntervalValue>();

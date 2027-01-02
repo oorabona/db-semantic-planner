@@ -461,9 +461,10 @@ export function createPgPhysicalModel(
 ): PgPhysicalModel {
 	assertInput(input);
 	assertModelTarget(input.model, input.schema);
-	for (const table of input.model.tables.values())
-		for (const column of table.columns)
-			refuseNullableSerial(column, input.schema);
+	if (input.mode === 'logical')
+		for (const table of input.model.tables.values())
+			for (const column of table.columns)
+				refuseNullableSerial(column, input.schema);
 	return buildPgPhysicalModel(input);
 }
 
@@ -602,16 +603,11 @@ export function buildPgPhysicalModel(
 				);
 			}
 			if (physical && (column.autoIncrement || column.identity)) {
-				const logicalSequence = `${table.name}_${column.name}_seq`;
 				const physicalSequence = makeObjectName(
 					physicalTable,
 					physicalColumn,
 					'seq',
 				);
-				entries.push({
-					...entry('sequence', tableSchema, logicalSequence, physicalSequence),
-					sequenceProvenance: 'generated',
-				});
 				generatedSequences.set(
 					physicalSequence,
 					`generated sequence ${table.name}.${column.name}`,

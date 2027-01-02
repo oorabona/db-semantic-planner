@@ -7332,7 +7332,7 @@ describe('declared column types, through the physical model', () => {
 			schema: 'app',
 		});
 	const noSequence =
-		'Enable generated auto-increment for "n": the column has no sequence of its own in the database. Write an integer type without autoIncrement and without a serial word, or create a sequence owned by the column and make it the default';
+		'Enable generated auto-increment for "n": its default does not call a sequence that the column owns. Write an integer type without autoIncrement and without a serial word, or make such a sequence the default';
 
 	describe.each([
 		['serial', 'int4', 'SERIAL'],
@@ -7421,6 +7421,15 @@ describe('declared column types, through the physical model', () => {
 			);
 		});
 	});
+
+	it.each(['char varying(1,2)', 'dec(x)', 'nchar varying(y)'])(
+		'refuses to write %s in the DDL',
+		(dbType) => {
+			expect(() => generateDDL(declared({ dbType }))).toThrow(
+				`Unsafe database type name: "${dbType}"`,
+			);
+		},
+	);
 
 	it('leaves a type named serial of a schema alone', () => {
 		expect(

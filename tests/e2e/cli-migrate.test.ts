@@ -762,7 +762,7 @@ export default schema({
 
 describe('a column declared with a serial word (#2194)', () => {
 	const noSequence =
-		'Enable generated auto-increment for "n": the column has no sequence of its own in the database. Write an integer type without autoIncrement and without a serial word, or create a sequence owned by the column and make it the default';
+		'Enable generated auto-increment for "n": its default does not call a sequence that the column owns. Write an integer type without autoIncrement and without a serial word, or make such a sequence the default';
 	const nullable =
 		'Remove nullable: true from the column "n", or write its integer type without autoIncrement and without a serial word';
 	const plain = 'int NOT NULL';
@@ -845,6 +845,8 @@ export default schema(
 			);
 			const output = completed.stdout + completed.stderr;
 			expect(output).toContain(says);
+			// dbsp apply has no more to say than the shape: dbsp verify has the reason.
+			if (says === mismatch) expect(output).not.toContain('auto-increment');
 			expect(completed.status, output).toBe(status);
 			expect(await column()).toEqual(
 				made === undefined ? before : [{ required: true, value: made }],

@@ -3730,7 +3730,7 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 		};
 		const ofSerial = { type: 'integer', dbType: 'serial' } as const;
 		const missingSequence =
-			'Enable generated auto-increment for "n": the column has no sequence of its own in the database. Write an integer type without autoIncrement and without a serial word, or create a sequence owned by the column and make it the default';
+			'Enable generated auto-increment for "n": its default does not call a sequence that the column owns. Write an integer type without autoIncrement and without a serial word, or make such a sequence the default';
 
 		// biome-ignore format: one line for each family.
 		const spellings = [
@@ -3907,8 +3907,14 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 				if (values !== undefined)
 					await run(`INSERT INTO items VALUES ${values}`);
 				if (next === undefined) {
-					await expect(run(repair)).rejects.toMatchObject({ code: '22003' });
-					await pool.query('ROLLBACK; RESET search_path');
+					const client = await pool.connect();
+					try {
+						await expect(
+							client.query(`SET search_path = ${SCHEMA}; ${repair}`),
+						).rejects.toMatchObject({ code: '22003' });
+					} finally {
+						client.release(true);
+					}
 					expect(await stored('items')).toEqual(['23 -1 t']);
 					continue;
 				}
@@ -3950,33 +3956,84 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 			},
 		);
 
-		it('keeps an existing schema where the name of the sequence was taken (#2194)', async () => {
-			const id = { type: 'integer', primaryKey: true } as const;
-			for (const n of [
-				ofSerial,
-				{ type: 'integer', autoIncrement: true },
-			] as const) {
-				await dropSchema(SCHEMA);
-				await createSchema(SCHEMA);
-				const physical = createPgPhysicalModel({
-					mode: 'logical',
-					model: schema({ items_n_seq: { id }, items: { id, n } }).model,
-					schema: SCHEMA,
+		describe.each([
+			ofSerial,
+			{ type: 'integer', autoIncrement: true },
+		] as const)(
+			'where the name of the sequence of %j is taken (#2194)',
+			(n) => {
+				const id = { type: 'integer', primaryKey: true } as const;
+				const named = (
+					tables: Readonly<Record<string, Readonly<Record<string, ColumnDef>>>>,
+					constraints?: Parameters<typeof schema>[1],
+					sequences?: Readonly<Record<string, object>>,
+				) =>
+					createPgPhysicalModel({
+						mode: 'logical',
+						model: schema(
+							tables,
+							constraints,
+							undefined,
+							sequences && { sequences },
+						).model,
+						schema: SCHEMA,
+					});
+				const sequenceOfItems = async () =>
+					(
+						await (
+							await getTestPool()
+						).query<{ name: string }>(
+							`SELECT replace(pg_get_serial_sequence('${SCHEMA}.items', 'n'), '${SCHEMA}.', '') AS name`,
+						)
+					).rows[0]?.name;
+
+				it('creates and keeps a table that comes after a table of that name', async () => {
+					const physical = named({ items_n_seq: { id }, items: { id, n } });
+					expect(await migrated(physical)).toBe('applied');
+					expect(await sequenceOfItems()).toBe('items_n_seq1');
+					expect(await compared(physical)).toEqual([]);
+					expect(await migrated(physical, 'check')).toBe('no-drift');
 				});
-				for (const sql of generatePhysicalDDL(physical)) await run(sql);
-				expect(await stored('items')).toEqual(['23 -1 t sequence']);
-				expect(await compared(physical)).toEqual([]);
-				expect(await migrated(physical)).toBe('applied');
-				expect(await migrated(physical, 'check')).toBe('no-drift');
-			}
-		});
+
+				it('creates a table beside a declared sequence of that name', async () => {
+					const physical = named({ items: { id, n } }, undefined, {
+						items_n_seq: {},
+					});
+					for (const sql of generatePhysicalDDL(physical)) await run(sql);
+					expect(await sequenceOfItems()).toBe('items_n_seq1');
+					expect(await compared(physical)).toEqual([]);
+				});
+
+				it('keeps a table made after an index of that name, and cannot make the index after it', async () => {
+					const physical = named(
+						{ notes: { id }, items: { id, n } },
+						{ notes: { indexes: [{ name: 'items_n_seq', columns: ['id'] }] } },
+					);
+					const statements = generatePhysicalDDL(physical);
+					await run(statements[0]!);
+					await run(statements[1]!);
+					await expect(run(statements[2]!)).rejects.toMatchObject({
+						code: '42P07',
+					});
+					await (await getTestPool()).query('RESET search_path');
+
+					await run('DROP TABLE items');
+					await run(statements[2]!);
+					await run(statements[1]!);
+					expect(await sequenceOfItems()).toBe('items_n_seq1');
+					expect(await compared(physical)).toEqual([]);
+					expect(await migrated(physical)).toBe('applied');
+					expect(await migrated(physical, 'check')).toBe('no-drift');
+				});
+			},
+		);
 
 		it.each([
-			['_int4', 'integer[]'],
-			['"varchar"(20)', 'varchar(20)'],
+			['_int4', 'integer[]', 'integer[]'],
+			['"varchar"(20)', 'varchar(20)', 'character varying(20)'],
 		])(
 			'says what to write in place of %s: %s (#1888)',
-			async (dbType, plain) => {
+			async (dbType, plain, live) => {
 				const physical = declaring('items', { n: { type: 'text', dbType } });
 				const advice = `For the built-in type, write ${plain}`;
 				expect(await migrated(physical)).toBe(
@@ -3997,19 +4054,18 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 				);
 				const notes = (type: string) =>
 					declaring('notes', { n: { type: 'text', dbType: type } });
-				const detail = (await compared(notes(dbType)))
-					.filter(({ table: name }) => name === 'notes')
-					.map(({ details }) => details);
-				expect(detail).toEqual([
-					expect.stringMatching(/^Change type of "n" from /),
-				]);
-				expect(detail[0]?.endsWith(`. ${advice}`)).toBe(true);
+				const detail = `Change type of "n" from ${live} to ${dbType}. ${advice}`;
+				expect(
+					(await compared(notes(dbType)))
+						.filter(({ table: name }) => name === 'notes')
+						.map(({ details }) => details),
+				).toEqual([detail]);
 				expect(await migrated(notes(dbType))).toBe(
-					`declared adoption for notes refuses live shape mismatch; ${detail[0]}`,
+					`declared adoption for notes refuses live shape mismatch; ${detail}`,
 				);
 				expect(await migrated(notes(plain))).toBe('applied');
 				expect(await migrated(notes(dbType), 'check')).toBe(
-					`converge refuses change alter_column_type; notes: ${detail[0]}`,
+					`converge refuses change alter_column_type; notes: ${detail}`,
 				);
 			},
 		);

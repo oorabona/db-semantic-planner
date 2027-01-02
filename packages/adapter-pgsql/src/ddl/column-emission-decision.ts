@@ -77,10 +77,13 @@ export function refuseNullableSerial(
 	column: ColumnIR,
 	targetSchema: string,
 ): void {
-	if (!column.nullable || column.originalDbType === undefined) return;
-	const { originalDbType } = withoutSerialWord(column, targetSchema);
-	if (originalDbType !== undefined && originalDbType !== column.originalDbType)
-		throw new AutoIncrementNullableColumnError(originalDbType, column.name);
+	if (!column.nullable || column.default !== undefined) return;
+	const generated = withoutSerialWord(column, targetSchema);
+	if (generated.autoIncrement)
+		throw new AutoIncrementNullableColumnError(
+			renderColumnDbType(generated, targetSchema),
+			column.name,
+		);
 }
 
 /**
