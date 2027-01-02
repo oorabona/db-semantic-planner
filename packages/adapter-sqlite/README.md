@@ -1376,6 +1376,7 @@ the rows. Another order can give other last digits: 0.1, 1e16 and -1e16 give 0, 
 Without an order that says everything, the last digits can differ between the two databases, and between two runs on
 PostgreSQL. To fix them, give an order that ends with a key: `fn('sum', exprRef('level'), aggOrderBy('id'))`, or
 `.orderBy('id')` on `wSum()` and `wAvg()`. With `distinct()`, the values are added in ascending order, as on PostgreSQL.
+PostgreSQL stops on an average of numbers above about 1e154, because it also computes their squares. SQLite gives the average.
 
 Use `having()` with a typed aggregate alias or a direct aggregate expression.
 Use safe JavaScript integers as numeric literals. Bind a bigint or integer
@@ -1449,8 +1450,8 @@ on generated tables.
 
 `wCount()` counts rows and `wCount(column)` counts non-NULL input. Ranking and
 counts return bigint by default. `wSum()` and `wAvg()` accept integer,
-decimal and double precision columns. A decimal sum, bigint sum or average returns exact decimal
-text by default.
+decimal and double precision columns. A decimal sum, a bigint sum and the average of integers or decimals
+return exact decimal text by default. The sum and the average of double precision numbers are JavaScript numbers.
 With a window order, a running aggregate includes the current row's peers.
 Without it, the frame is the whole partition. `wMin()` and `wMax()` accept
 integer, decimal, finite double, binary text, date, time and timestamp columns. `lag()`
@@ -1826,9 +1827,10 @@ Use the insert, update, delete and upsert builders with scalar assignments.
 Ask for declared columns with `.returning(...)`. For a write with `RETURNING`,
 `.affectedRows()` counts the returned rows. Without `RETURNING`, it counts
 native changes, summed across the statements of a mixed-field insert. A
-mixed-field insert with `RETURNING` yields rows in input order. So does
-`returning(columns, { matchInput: true })`, with `null` for an input that wrote no row. Other writes
-use SQLite's native return order. If the adapter cannot decode returned values,
+mixed-field insert with `RETURNING` yields rows in input order. Other writes
+use SQLite's native return order. `returning(columns, { matchInput: true })` gives one entry for each input, in
+their order: an upsert gives `null` for an input that wrote no row, and a plain insert fails and writes nothing. It
+cannot be combined with `.affectedRows()`; the hooks receive the number of written rows. If the adapter cannot decode returned values,
 it rolls back the write.
 Counted writes run in a statement savepoint on the connection that executes
 them. A one-row `.values()` insert without `RETURNING` uses SQLite's native
@@ -1939,7 +1941,8 @@ same fields uses one statement. A mixed-field INSERT uses ordered statements in
 one atomic write and one worker request. Its `.dump()` exposes those statements
 with the parameters in order. A table's `ON CONFLICT ROLLBACK` policy can end
 the surrounding transaction. For an immediate foreign key within a mixed
-insert, put the parent first or specify the same fields in every row.
+insert, put the parent first or specify the same fields in every row. An insert
+with `matchInput` writes one row after the other, so its parent always comes first.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';
@@ -2378,7 +2381,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Insert SQL expressions | Expressions in VALUES with target coercion | `fn('now')` evaluates statement time for a timestamp assignment | Available for admitted expressions |
 | Multi-row insert | Multi-row VALUES or typed array batching | One native VALUES statement for rows with the same fields. Mixed fields use live defaults. With `RETURNING`, mixed inserts yield rows in input order | Available |
 | `.returning()` and typed conversions | Top-level `RETURNING` with target names, expressions and row images | Declared columns with typed decoding. SQLite returns the row image before AFTER triggers | Available for declared columns |
-| `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | One INSERT for each input, in order and as one unit, and `null` for an input that wrote no row. The rows can set the key, and `doUpdate()` is accepted | Available |
+| `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | One INSERT for each input, in order and as one unit. An upsert gives `null` for an input that wrote no row, and a plain insert fails and writes nothing. The rows can set the key, and `doUpdate()` is accepted | Available |
 | `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |
 | `insert(table).from(...)` | INSERT from a typed SELECT, with projection and assignment checks | `INSERT … SELECT` with typed JSON rows or named SELECT outputs | Available for admitted sources |
 | `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE with calculated, text and temporal assignments, typed filters and unrestricted-write protection | Available for admitted assignments and filters |

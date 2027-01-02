@@ -300,12 +300,12 @@ export function lowerSqliteAggregateCondition(
 		if (leftColumn && rightColumn) {
 			const kind = classifySqliteColumn(leftColumn).kind;
 			if (
-				(kind !== 'integer' && kind !== 'text') ||
+				(kind !== 'integer' && kind !== 'text' && kind !== 'float') ||
 				classifySqliteColumn(rightColumn).kind !== kind
 			)
 				throw new InvalidOperationError(
 					'SQLite HAVING',
-					'Compare two integer values or two text values.',
+					'Compare two integer values, two double precision numbers or two text values.',
 				);
 		}
 		const { kind, name, lexpr, rexpr } = node.A_Expr;

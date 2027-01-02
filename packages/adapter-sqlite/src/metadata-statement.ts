@@ -34,3 +34,11 @@ export function prepareSqliteMetadata(
 	statement.setReadBigInts(false);
 	return statement;
 }
+
+/** Whether SQLite keeps nothing to undo the writes of a statement or a savepoint. */
+export function lacksSqliteJournal(database: DatabaseSync): boolean {
+	return (
+		prepareSqliteMetadata(database, 'PRAGMA main.journal_mode').get()
+			?.journal_mode === 'off'
+	);
+}

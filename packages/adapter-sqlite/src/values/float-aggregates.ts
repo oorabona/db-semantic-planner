@@ -40,7 +40,6 @@ export function registerSqliteFloatAggregates(database: DatabaseSync): void {
 			return state.count === 0 ? null : finish(state);
 		};
 	const accumulator = {
-		start: (): FloatState => ({ sum: 0, count: 0 }),
 		step: addFloat,
 		// A default frame never loses a row, and a subtraction would not restore the digits.
 		inverse(): never {
@@ -50,10 +49,13 @@ export function registerSqliteFloatAggregates(database: DatabaseSync): void {
 	};
 	database.aggregate(sqliteFloatAggregates.sum, {
 		...accumulator,
+		// PostgreSQL starts a sum with its first value, and -0 keeps the sign of that value.
+		start: (): FloatState => ({ sum: -0, count: 0 }),
 		result: result(({ sum }) => sum),
 	} as unknown as AggregateOptions);
 	database.aggregate(sqliteFloatAggregates.avg, {
 		...accumulator,
+		start: (): FloatState => ({ sum: 0, count: 0 }),
 		result: result(({ sum, count }) => sum / count),
 	} as unknown as AggregateOptions);
 }

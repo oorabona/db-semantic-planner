@@ -59,9 +59,29 @@ pair generated keys and other returned values with the rows you supplied.
 The array the first `afterMutation` hook receives, or `execute()` returns when no hook transforms it, has exactly as many entries as rows inserted from, in their order: the rows as written after the `beforeMutation` hooks.
 Only the pairing is guaranteed. Keys can have gaps and can decrease between
 input positions. An upsert with `doNothing()` returns `null` for each input that
-inserted no row, whether a conflict or a trigger suppressed it. If two inputs
-conflict with each other, PostgreSQL chooses the winner. The hooks receive
-`affectedRows` as the number of inserted rows.
+inserted no row, whether a conflict or a trigger suppressed it. A plain insert
+fails, and writes nothing, when an input has no inserted row. The hooks receive
+`affectedRows` as the number of written rows. The option requires an explicit,
+nonempty returning column list without `*`, and refuses `from()` and
+`affectedRows()`. Each database pairs the rows in its own way.
+
+##### SQLite
+
+The adapter writes each input with its own `INSERT`, in the order of the inputs and as one unit. It needs no generated
+key, and the rows can set the key. The rows of an `insert()` can name different columns. Those of an `upsert()` name the
+same ones.
+
+- `doNothing()`: if two inputs conflict with each other, the first one that is written keeps the key, and the other gives
+  `null`.
+- `doUpdate()` is accepted, with the limits of any `doUpdate()` of several rows: two inputs with the same conflict key are
+  refused before the first write. An input whose update condition is false gives `null`.
+- With an immediate foreign key between two inputs, put the parent first.
+- A failed write is undone, and the transaction around it stays usable, unless a trigger or a conflict rule of the table
+  ends that transaction. Under `journal_mode = off` SQLite cannot undo a write, so the option is refused.
+
+##### PostgreSQL
+
+If two inputs conflict with each other, PostgreSQL chooses the winner.
 
 The statement reserves a key from the target's sequence for each input ordinal
 in a CTE. PostgreSQL evaluates the shared volatile CTE once and the
@@ -123,15 +143,8 @@ the key, projected and conflict-target columns, and USAGE or UPDATE on the
 sequence plus USAGE on its schema. In particular, reserving identity values
 requires explicit sequence privileges.
 
-**SQLite.** The adapter writes each input with its own `INSERT`, in the order of the inputs and as one unit. It therefore
-needs no generated key: the rows can set the key and can name different columns, and `doUpdate()` is accepted. An input whose
-update condition is false gives `null`. If two inputs conflict with each other, the first one is written. A plain insert fails,
-and writes nothing, when a trigger ignores one of its rows. The requirements below are those of PostgreSQL, except that both
-need a returning column list, and refuse `from()` and `affectedRows()`.
-
-The option requires an explicit, nonempty returning column list without
-`*`. Every row must name the same columns and omit the generated key. Use
-`null` for an explicitly empty cell. The option refuses `from()`, `affectedRows()`,
+Every row must name the same columns and omit the generated key. Use
+`null` for an explicitly empty cell. The option refuses
 `doUpdate()`, and a conflict target that is empty or names the key. An
 `ALWAYS` identity key requires an override, so rows that also set another
 `ALWAYS` identity column are refused. The compiled statement of the adapter must

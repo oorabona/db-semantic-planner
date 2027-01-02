@@ -3027,16 +3027,18 @@ test('reuses the exact callbacks across windows, grouped reads and borrowed hand
 		adapter: createSqliteAdapter(database),
 	});
 	expect(
-		aggregate.mock.calls.map(([name, options]) => [name, options.directOnly]),
+		aggregate.mock.calls
+			.map(([name, options]) => [name, options.directOnly])
+			.sort(),
 	).toStrictEqual([
-		['dbsp_integer_sum', true],
-		['dbsp_integer_avg', true],
-		['dbsp_decimal_sum', true],
 		['dbsp_decimal_avg', true],
-		['dbsp_decimal_min', true],
 		['dbsp_decimal_max', true],
-		['dbsp_float_sum', true],
+		['dbsp_decimal_min', true],
+		['dbsp_decimal_sum', true],
 		['dbsp_float_avg', true],
+		['dbsp_float_sum', true],
+		['dbsp_integer_avg', true],
+		['dbsp_integer_sum', true],
 	]);
 	const native = database.prepare(`SELECT id,
 		dbsp_integer_sum(units) OVER step AS total, dbsp_integer_avg(units) OVER step AS mean
@@ -6019,7 +6021,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			],
 			[
 				grouped.having(gt('n', exprRef('team'))),
-				'Compare two integer values or two text values.',
+				'Compare two integer values, two double precision numbers or two text values.',
 			],
 			[
 				grouped.orderBy('id'),
@@ -8308,6 +8310,7 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 		for (const [operation, write] of [
 			['insert', insert.returning([], { matchInput: true })],
 			['upsert', upsert.returning([], { matchInput: true })],
+			['insert', insert.returning(['*'] as never, { matchInput: true })],
 		] as const) {
 			const refusal = new InvalidOperationError(
 				operation,

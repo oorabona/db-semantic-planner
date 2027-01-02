@@ -718,7 +718,11 @@ export class SqliteConnection {
 			);
 			return {
 				rows,
-				rowCount: rows.filter((row) => row !== null).length,
+				// Only a matched write has null for an input that wrote no row.
+				rowCount:
+					request.kind === 'mixed-insert' && request.matchInput
+						? rows.filter((row) => row !== null).length
+						: rows.length,
 				...(options.captureEmptyResultColumns &&
 					rows.length === 0 && {
 						columns: sqliteResultColumnNames(

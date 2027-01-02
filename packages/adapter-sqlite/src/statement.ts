@@ -2,6 +2,7 @@ import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { SqliteConnectionCleanupError } from './driver-errors.js';
 import {
+	lacksSqliteJournal,
 	prepareSqliteMetadata,
 	prepareSqliteStatement,
 } from './metadata-statement.js';
@@ -181,6 +182,10 @@ function stepMixedInsert(
 			count += Number(database.prepare(sql).run(parameters).changes);
 		return { kind: 'count', count };
 	}
+	if (matchInput && lacksSqliteJournal(database))
+		throw new Error(
+			'returning({ matchInput }): SQLite cannot undo a refused write under journal_mode = off. Use another journal mode.',
+		);
 	const wildcard = sqliteWildcardGuard(projection);
 	const rows: unknown[] = [];
 	let columns: SqlitePositionalRows['columns'] | undefined;

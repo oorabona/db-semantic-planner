@@ -191,23 +191,33 @@ test('starts on a file that another connection locks once the lock is gone', asy
 		'@dbsp/adapter-sqlite'
 	);
 	database.exec('BEGIN EXCLUSIVE');
-	const [asked, waiting, unused] = [
-		openOwned(path),
-		openOwned(path),
-		openOwned(path),
-	];
-	// Only the call that meets the lock fails. By then the start of each adapter has met it.
-	await expect(
-		createOrm({ schema: employees, adapter: asked }).select('employees').all(),
-	).rejects.toThrow('database is locked');
+	const open = (filename: string) => {
+		const adapter = openOwned(filename);
+		onTestFinished(() => adapter.close());
+		return adapter;
+	};
+	const [asked, waiting, unused] = [open(path), open(path), open(path)];
+	// Each call that meets the lock fails, and no call ends the adapter.
+	for (let call = 0; call < 2; call++)
+		await expect(
+			createOrm({ schema: employees, adapter: asked })
+				.select('employees')
+				.all(),
+		).rejects.toThrow('database is locked');
 	await unused.close();
 	database.exec('COMMIT');
-	for (const adapter of [asked, waiting]) {
+	// The second adapter has no call before the lock is gone.
+	for (const adapter of [asked, waiting])
 		await expect(
-			createOrm({ schema: employees, adapter }).select('employees').all(),
-		).resolves.toStrictEqual([{ id: 1, name: 'Ada' }]);
-		await adapter.close();
-	}
+			createOrm({ schema: employees, adapter })
+				.select('employees')
+				.columns([avg('id').as('mean')])
+				.all(),
+		).resolves.toStrictEqual([{ mean: '1.00000000000000000000' }]);
+	// The start does not wait for a call: it makes the file.
+	const fresh = join(directory, 'fresh.sqlite');
+	open(fresh);
+	await vi.waitFor(() => expect(existsSync(fresh)).toBe(true), 3_000);
 });
 
 test('denies later library loading and rejects writes when SQLite startup fails', async () => {
@@ -1494,6 +1504,10 @@ test('keeps callback failures and leaves root native transactions and settings w
 	]);
 });
 
+async function openOwnedFixture(path: string) {
+	return (await import('@dbsp/adapter-sqlite')).createSqliteAdapter(path);
+}
+
 async function connectionFixture(
 	mode: 'direct' | 'worker',
 	initialize: (database: DatabaseSync) => void,
@@ -1505,12 +1519,10 @@ async function connectionFixture(
 			: undefined;
 	const path = directory ? join(directory, 'owned.sqlite') : ':memory:';
 	const database = openSqliteDatabase(path);
+	let owned: Awaited<ReturnType<typeof openOwnedFixture>> | undefined;
 	try {
 		initialize(database);
-		const owned =
-			mode === 'worker'
-				? (await import('@dbsp/adapter-sqlite')).createSqliteAdapter(path)
-				: undefined;
+		owned = mode === 'worker' ? await openOwnedFixture(path) : undefined;
 		// Its start reads the file, so it must be over before the test writes there.
 		await owned?.executeRaw('SELECT 1');
 		return {
@@ -1528,6 +1540,7 @@ async function connectionFixture(
 			},
 		};
 	} catch (error) {
+		await owned?.close().catch(() => undefined);
 		database.close();
 		if (directory) rmSync(directory, { recursive: true, force: true });
 		throw error;
@@ -6113,6 +6126,7 @@ test.each(['direct', 'worker'] as const)(
 				seen: { type: 'bigint', nullable: true },
 				fixed: { type: 'boolean', default: false },
 			},
+			rooms: { code: { type: 'text', primaryKey: true } },
 		});
 		const { adapter, database, dispose } = await connectionFixture(
 			mode,
@@ -6164,6 +6178,43 @@ test.each(['direct', 'worker'] as const)(
 			{ code: 'd', seen: 5n },
 		]);
 		const before = stored();
+		// Without assignments, an update takes the proposed values.
+		const implied = (codes: readonly string[]) =>
+			orm
+				.upsert('members')
+				.values(codes.map((code, index) => ({ code, seen: BigInt(index) })))
+				.onConflict(['code'])
+				.doUpdate()
+				.returning(['code', 'seen'], matched);
+		// SQLite writes the first input before the last one fails, and undoes it.
+		database.exec(`CREATE TRIGGER stopped BEFORE INSERT ON members WHEN new.code = 'stopped'
+			BEGIN SELECT RAISE(FAIL, 'stopped here'); END`);
+		await expect(implied(['d', 'new', 'stopped']).execute()).rejects.toThrow(
+			'stopped here',
+		);
+		await expect(implied(['d', 'd']).execute()).rejects.toThrow(
+			'Multiple DO UPDATE rows repeat a conflict key.',
+		);
+		expect(() =>
+			orm
+				.upsert('members')
+				.values([{ code: 'd', seen: 1n }, { code: 'f' }])
+				.onConflict(['code'])
+				.doNothing()
+				.returning(['code'], matched)
+				.dump(),
+		).toThrow('row 1 lacks k');
+		expect(stored()).toStrictEqual(before);
+		expect(await implied(['new', 'd']).execute()).toStrictEqual([
+			{ code: 'new', seen: 0n },
+			{ code: 'd', seen: 1n },
+		]);
+		await orm.delete('members').where(eq('code', 'new')).execute();
+		await orm
+			.update('members')
+			.set({ seen: 5n })
+			.where(eq('code', 'd'))
+			.execute();
 		const ignored = [{ code: 'e' }, { code: 'blocked' }];
 		await expect(
 			orm
@@ -6203,6 +6254,31 @@ test.each(['direct', 'worker'] as const)(
 			'kept',
 			'last',
 		]);
+		// The table needs no generated key.
+		const rooms = orm
+			.insert('rooms')
+			.values([{ code: 'z' }, { code: 'y' }])
+			.returning(['code'], matched);
+		expect(await rooms.execute()).toStrictEqual([{ code: 'z' }, { code: 'y' }]);
+		if (mode === 'worker') return;
+		// Nothing can undo the first write, so none is made.
+		const unjournaled = new DatabaseSync(':memory:', { defensive: false });
+		onTestFinished(() => unjournaled.close());
+		for (const statement of generateDDL(definition.model))
+			unjournaled.exec(statement);
+		unjournaled.exec('PRAGMA journal_mode = off');
+		const unsafe = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(unjournaled),
+		});
+		await expect(
+			unsafe
+				.insert('rooms')
+				.values([{ code: 'z' }, { code: 'y' }])
+				.returning(['code'], matched)
+				.execute(),
+		).rejects.toThrow('under journal_mode = off');
+		expect(await unsafe.select('rooms').all()).toStrictEqual([]);
 	},
 );
 

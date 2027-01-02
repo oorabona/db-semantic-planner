@@ -254,7 +254,10 @@ function encodeRows(
 	table: TableIR,
 	options: CompileOptions | undefined,
 ) {
-	if (intent.matchInput && !intent.returning?.length)
+	if (
+		intent.matchInput &&
+		(!intent.returning?.length || intent.returning.includes('*'))
+	)
 		throw new InvalidOperationError(
 			intent.type,
 			'returning({ matchInput }) needs explicit returning columns; name the columns to return',
