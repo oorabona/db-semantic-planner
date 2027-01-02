@@ -3293,6 +3293,116 @@ export default { ...schema({}), model: new ModelIRImpl(
 		expect((await changes(desired)).changes).toEqual([]);
 	});
 
+	it('keeps the identity and the collation of a column added to a table with rows (#2404)', async () => {
+		const pool = await getTestPool();
+		const employees = (...columns: readonly ColumnIR[]) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: model([
+					table('employees', [column('id', 'integer'), ...columns], {
+						primaryKey: 'id',
+					}),
+				]),
+				schema: SCHEMA,
+			});
+		const live = async () =>
+			createPgPhysicalModel({
+				mode: 'physical',
+				model: await adapter.introspect({ schema: SCHEMA }),
+				schema: SCHEMA,
+			});
+		const catalogue = async () =>
+			(
+				await pool.query(
+					`SELECT a.attname::text AS name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+					        a.attnotnull AS required, a.attidentity::text AS identity, c.collname::text AS collation
+					   FROM pg_catalog.pg_attribute a
+					   LEFT JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation
+					  WHERE a.attrelid = '${SCHEMA}.employees'::pg_catalog.regclass
+					    AND a.attnum > 0 AND NOT a.attisdropped
+					  ORDER BY a.attnum`,
+				)
+			).rows;
+		const code = column('code', 'text', {
+			nullable: true,
+			originalDbType: 'varchar(20)',
+			collation: 'C',
+		});
+		for (const statement of generatePhysicalDDL(employees(code)))
+			await pool.query(statement);
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.employees (id, code) VALUES (1, 'a'), (2, 'B')`,
+		);
+		const before = await live();
+		const catalogueBefore = await catalogue();
+
+		const after = employees(
+			{ ...code, originalDbType: 'text' },
+			column('badge', 'integer', { identity: 'always' }),
+			column('number', 'bigint', { identity: 'byDefault' }),
+			column('label', 'text', { nullable: true, collation: 'C' }),
+		);
+		const diff = comparePhysicalSchemata(after, before);
+		for (const statement of generatePhysicalMigrationSQL(diff))
+			await pool.query(statement);
+
+		expect(await catalogue()).toEqual([
+			{
+				name: 'id',
+				type: 'integer',
+				required: true,
+				identity: '',
+				collation: null,
+			},
+			{
+				name: 'code',
+				type: 'text',
+				required: false,
+				identity: '',
+				collation: 'C',
+			},
+			{
+				name: 'badge',
+				type: 'integer',
+				required: true,
+				identity: 'a',
+				collation: null,
+			},
+			{
+				name: 'number',
+				type: 'bigint',
+				required: true,
+				identity: 'd',
+				collation: null,
+			},
+			{
+				name: 'label',
+				type: 'text',
+				required: false,
+				identity: '',
+				collation: 'C',
+			},
+		]);
+		await pool.query(`INSERT INTO ${SCHEMA}.employees (id) VALUES (3)`);
+		expect(
+			(
+				await pool.query(
+					`SELECT id, badge, number::integer AS number FROM ${SCHEMA}.employees ORDER BY id`,
+				)
+			).rows,
+		).toEqual([
+			{ id: 1, badge: 1, number: 1 },
+			{ id: 2, badge: 2, number: 2 },
+			{ id: 3, badge: 3, number: 3 },
+		]);
+		expect(comparePhysicalSchemata(after, await live()).changes).toEqual([]);
+
+		for (const statement of generatePhysicalDownSQL(diff))
+			await pool.query(statement);
+		expect(await catalogue()).toEqual(catalogueBefore);
+		expect(comparePhysicalSchemata(before, await live()).changes).toEqual([]);
+	});
+
 	it('converges emitted original and neutral PostgreSQL column types', async () => {
 		const desired = model([
 			table('type_fixed_points', [

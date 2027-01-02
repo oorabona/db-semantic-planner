@@ -49,6 +49,7 @@ import {
 } from '../validate.js';
 import {
 	assertPartitionStrategy,
+	generateColumnDef,
 	generateCreatePolicy,
 } from './ddl-generator.js';
 import {
@@ -101,7 +102,7 @@ import {
 	createSchemaScopeAccumulator,
 	MIGRATION_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
-import { impliesNotNull, mapColumnType } from './type-mapping.js';
+import { mapColumnType } from './type-mapping.js';
 import {
 	addUniqueConstraintSQL,
 	dropUniqueConstraintSQL,
@@ -1203,14 +1204,11 @@ function enumTransitionSQL(
 ): string[] {
 	const target = qualifyTable(table, schemaName);
 	const name = quoteIdent(column.name, 'alias');
-	const collation = column.collation
-		? ` COLLATE ${quoteCollation(column.collation)}`
-		: '';
 	return [
 		...(hasLiveDefault
 			? [`ALTER TABLE ONLY ${target} ALTER COLUMN ${name} DROP DEFAULT;`]
 			: []),
-		`ALTER TABLE ${target} ALTER COLUMN ${name} TYPE ${mapColumnType(column, schemaName)}${collation};`,
+		`ALTER TABLE ${target} ALTER COLUMN ${name} TYPE ${collatedColumnType(column, schemaName)};`,
 		...(column.default === undefined || column.default === null
 			? []
 			: [
@@ -1233,20 +1231,24 @@ function upAddColumn(
 ): string | undefined {
 	const col = change.meta?.column as ColumnIR | undefined;
 	if (!col) return undefined;
-	const typeName = mapColumnType(col, schemaName);
-	const notNull = !col.nullable && !impliesNotNull(typeName) ? ' NOT NULL' : '';
-	const def =
-		col.default !== undefined
-			? ` DEFAULT ${formatDefault(col.default, schemaName)}`
-			: '';
-	const unique = col.unique ? ' UNIQUE' : '';
-	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD COLUMN ${quoteIdent(col.name, 'alias')} ${typeName}${notNull}${def}${unique};`;
+	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD COLUMN ${generateColumnDef(col, schemaName)};`;
+}
+
+/**
+ * The type of `ALTER COLUMN … TYPE`, with the collation of the column: without
+ * `COLLATE`, PostgreSQL gives the column the default collation of the type.
+ */
+function collatedColumnType(column: ColumnIR, schemaName?: string): string {
+	const collation = column.collation
+		? ` COLLATE ${quoteCollation(column.collation)}`
+		: '';
+	return `${mapColumnType(column, schemaName)}${collation}`;
 }
 
 function upAlterColumnType(change: SchemaChange, schemaName?: string): string {
 	const col = change.meta?.column as ColumnIR | undefined;
 	const toType = col
-		? mapColumnType(col, schemaName)
+		? collatedColumnType(col, schemaName)
 		: validateDbTypeName(change.meta?.toType as string);
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} TYPE ${toType};`;
 }
@@ -1655,14 +1657,7 @@ function upAlterColumnCollation(
 ): string | undefined {
 	const col = change.meta?.column as ColumnIR;
 	if (!col) return undefined;
-	// S-2: validate collation name before quoting — uses quoteCollation which
-	// accepts locale strings like `en_US.utf8`, `en-US-x-icu`, `C.UTF-8`
-	// that contain dots/hyphens rejected by the standard identifier validator.
-	const collation = col.collation
-		? ` COLLATE ${quoteCollation(col.collation)}`
-		: '';
-	const typeName = mapColumnType(col, schemaName);
-	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} TYPE ${typeName}${collation};`;
+	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} TYPE ${collatedColumnType(col, schemaName)};`;
 }
 
 function upAlterColumnIdentity(
@@ -1937,7 +1932,7 @@ function changeToDownSQL(
 			const fromColumn = change.meta?.fromColumn as ColumnIR | undefined;
 			if (fromColumn !== undefined) {
 				return {
-					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} TYPE ${mapColumnType(fromColumn, schemaName)};`,
+					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} TYPE ${collatedColumnType(fromColumn, schemaName)};`,
 					destructive: true,
 				};
 			}
@@ -2605,21 +2600,7 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 
 	// Columns
 	for (const col of table.columns) {
-		const typeName = mapColumnType(col, schemaName);
-		const parts: string[] = [quoteIdent(col.name, 'alias'), typeName];
-		if (!col.nullable && !impliesNotNull(typeName)) parts.push('NOT NULL');
-		if (col.default !== undefined)
-			parts.push(`DEFAULT ${formatDefault(col.default, schemaName)}`);
-		if (col.unique) parts.push('UNIQUE');
-		// S-2: validate collation name before quoting — uses quoteCollation which
-		// accepts locale strings like `en_US.utf8`, `en-US-x-icu`, `C.UTF-8`
-		// that contain dots/hyphens rejected by the standard identifier validator.
-		if (col.collation) parts.push(`COLLATE ${quoteCollation(col.collation)}`);
-		if (col.identity) {
-			const gen = col.identity === 'always' ? 'ALWAYS' : 'BY DEFAULT';
-			parts.push(`GENERATED ${gen} AS IDENTITY`);
-		}
-		elements.push(parts.join(' '));
+		elements.push(generateColumnDef(col, schemaName));
 	}
 
 	// Primary key
