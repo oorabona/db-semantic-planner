@@ -1,4 +1,5 @@
 import {
+	type AdapterCompilerDeps,
 	compileBatchUpdate,
 	compileDelete,
 	compiledStatementAst,
@@ -53,7 +54,7 @@ import type { SqliteReadProjection } from './read.js';
 import { checkSqliteAssignment, checkSqliteExpressions } from './refusals.js';
 import { renderDefault } from './schema/defaults.js';
 import { unsupportedCollation } from './schema/feature-admission.js';
-import { hasUniqueKey } from './schema/introspect.js';
+import { hasUniqueKey, primaryColumns } from './schema/introspect.js';
 import { keyColumnProblem } from './schema/keys.js';
 import {
 	classifySqliteColumn,
@@ -77,23 +78,89 @@ export type SqliteWriteScope = {
 	readonly nqlSource?: true;
 };
 
-export function sqliteNqlSelectWrite(
+/** Copy a table by name, as a read of its columns that the write then names. */
+function declaredTableSource(
 	intent: NqlBindingWrite,
 	ctes: SelectWriteCtes,
+	model: ModelIR,
+) {
+	const columnNames = (name: string) => {
+		const table = model.getTable(name);
+		if (!table)
+			throw new InvalidOperationError(
+				intent.type,
+				`Declare table "${name}" in the ORM schema.`,
+			);
+		return table.columns.map((column) => column.name);
+	};
+	const columns = new Set(columnNames(intent.source));
+	const targets = new Set(columnNames(intent.table));
+	if (!intent.columns) {
+		const unmatched = [
+			...[...columns].filter((name) => !targets.has(name)),
+			...[...targets].filter((name) => !columns.has(name)),
+		];
+		if (unmatched.length)
+			throw new InvalidOperationError(
+				intent.type,
+				`"${intent.source}" and "${intent.table}" do not both have ${unmatched.map((name) => `"${name}"`).join(', ')}. Use a binding with an explicit projection.`,
+			);
+	}
+	const taken = new Set(
+		[...model.tables.keys(), ...ctes.map(({ name }) => name)].map(
+			foldSqliteIdentifier,
+		),
+	);
+	let source = '__dbsp_source';
+	while (taken.has(source)) source += '_';
+	const fields = [...new Set(intent.columns ?? columns)];
+	return {
+		source,
+		columns: fields,
+		ctes: [
+			...ctes,
+			{
+				kind: 'simpleCte' as const,
+				name: source,
+				query: {
+					type: 'select' as const,
+					from: intent.source,
+					select: { type: 'fields' as const, fields },
+					...(intent.where && { where: intent.where }),
+					...(intent.limit !== undefined && { limit: intent.limit }),
+				},
+			},
+		],
+	};
+}
+
+export function sqliteNqlSelectWrite(
+	written: NqlBindingWrite,
+	bindings: SelectWriteCtes,
 	schema: NqlBindingOutputSchema | undefined,
+	model: ModelIR,
 ): SelectWriteIntent {
-	const operation = intent.type === 'upsert_from' ? 'upsert' : 'insert';
+	const operation = written.type === 'upsert_from' ? 'upsert' : 'insert';
+	const copied =
+		written.sourceKind === 'declared'
+			? declaredTableSource(written, bindings, model)
+			: undefined;
+	const ctes = copied?.ctes ?? bindings;
+	const { where, limit, ...rest } = written;
+	const intent: NqlBindingWrite = copied
+		? { ...rest, source: copied.source, columns: copied.columns }
+		: written;
 	if (!ctes.some(({ name }) => name === intent.source))
 		throw new InvalidOperationError(
 			operation,
 			`NQL binding "${intent.source}" is unavailable in this statement.`,
 		);
-	if (!schema?.columns.length || schema.openPhysicalWildcard)
+	if (!copied && (!schema?.columns.length || schema.openPhysicalWildcard))
 		throw new InvalidOperationError(
 			operation,
 			`Select named columns of NQL binding "${intent.source}" before using it as a write source.`,
 		);
-	const columns = [...new Set(intent.columns ?? schema.columns)];
+	const columns = [...new Set(intent.columns ?? schema?.columns)];
 	const write = {
 		table: intent.table,
 		columns,
@@ -220,18 +287,72 @@ function encodeRows(
 	};
 }
 
+/** The columns of the declared key with this name. An index is no constraint, as in PostgreSQL. */
+function namedKeyColumns(
+	table: TableIR,
+	name: string,
+): readonly string[] | undefined {
+	const declared = table.uniqueConstraints?.find(
+		(constraint) => constraint.name === name,
+	);
+	if (declared) return declared.columns;
+	if (name === table.primaryKeyName) return primaryColumns(table);
+	const unique = table.columns.filter((column) => column.unique === true);
+	const named = unique.find((column) => column.uniqueConstraintName === name);
+	if (named) return [named.name];
+	// PostgreSQL gives a key without a name another one when this one is taken.
+	const others = [
+		...(table.checkConstraints ?? []),
+		...table.indexes,
+		...table.foreignKeys,
+	];
+	if (others.some((other) => other.name === name)) return;
+	if (table.primaryKeyName === undefined && name === `pk_${table.name}`)
+		return primaryColumns(table);
+	const column = unique.find(
+		(entry) =>
+			entry.uniqueConstraintName === undefined &&
+			name === `${table.name}_${entry.name}_key`,
+	);
+	return column && [column.name];
+}
+
+/** SQLite names a conflict target by its columns only. */
+function conflictColumns(
+	table: TableIR,
+	target: UpsertIntent['onConflict'],
+): readonly string[] {
+	if ('columns' in target) return target.columns;
+	const columns = namedKeyColumns(table, target.constraint);
+	if (!columns?.length)
+		throw new InvalidOperationError(
+			'upsert',
+			`Table "${table.name}" declares no primary key or unique constraint named "${target.constraint}".`,
+		);
+	return columns;
+}
+
+function withConflictColumns(
+	table: TableIR,
+	deps: AdapterCompilerDeps,
+): AdapterCompilerDeps {
+	return {
+		...deps,
+		conflictColumns: (_table, target) => conflictColumns(table, target),
+	};
+}
+
 function validateConflictTarget(
 	table: TableIR,
 	target: UpsertIntent['onConflict'],
 ): readonly ColumnIR[] {
-	if (!('columns' in target) || !hasUniqueKey(table, target.columns))
+	const names = conflictColumns(table, target);
+	if (!hasUniqueKey(table, names))
 		throw new InvalidOperationError(
 			'upsert',
 			'Use onConflict() with the columns of one declared primary key or complete unique key.',
 		);
-	const columns = target.columns.map((name) =>
-		writeColumn(table, name, 'upsert'),
-	);
+	const columns = names.map((name) => writeColumn(table, name, 'upsert'));
 	for (const column of columns) {
 		if (unsupportedCollation(column.collation))
 			throw new InvalidOperationError(
@@ -351,15 +472,18 @@ function compileSqliteSelectWrite(
 	const isMulti =
 		intent.ctes !== undefined ||
 		(intent.select.batchValuesSource?.data[0]?.length ?? 0) > 1;
-	const deps = sqliteMutationCompiler(
-		options,
-		upsert && isMulti ? table.name : undefined,
-		{
-			isRoot: (plan) => plan === root,
-			accept: (projection) => {
-				readProjection = projection;
+	const deps = withConflictColumns(
+		table,
+		sqliteMutationCompiler(
+			options,
+			upsert && isMulti ? table.name : undefined,
+			{
+				isRoot: (plan) => plan === root,
+				accept: (projection) => {
+					readProjection = projection;
+				},
 			},
-		},
+		),
 	);
 	const named =
 		intent.ctes &&
@@ -496,13 +620,14 @@ export function compileSqliteWrite(
 	projection: SqliteReadProjection | undefined;
 	mixedInsert?: readonly MixedInsertStep[];
 } {
-	const deps = sqliteWriteDeps(intent, options, scope?.ctes);
-	const table = deps.model.getTable(intent.table);
+	const compiler = sqliteWriteDeps(intent, options, scope?.ctes);
+	const table = compiler.model.getTable(intent.table);
 	if (!table)
 		throw new InvalidOperationError(
 			intent.type,
 			'Declare the written table in the ORM schema.',
 		);
+	const deps = withConflictColumns(table, compiler);
 	const operation =
 		intent.type === 'insert_select'
 			? 'insert'

@@ -69,6 +69,7 @@ export const sqliteIntegerArithmetic = 'dbsp_integer_arithmetic';
 export const sqliteFloatArithmetic = 'dbsp_float_arithmetic';
 export const sqliteFloatValue = 'dbsp_float_value';
 export const sqliteBatchAssignment = 'dbsp_batch_assignment';
+export const sqliteStoredValue = 'dbsp_stored_value';
 export const sqliteUniqueBatchKeys = 'dbsp_unique_batch_keys';
 export const sqliteJsonbFunctions = {
 	extract: 'dbsp_jsonb_extract',
@@ -131,6 +132,28 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 				},
 				value,
 			);
+		},
+		[sqliteStoredValue]: (
+			value: unknown,
+			name: unknown,
+			declaration: unknown,
+		) => {
+			if (value === null) return null;
+			const column = {
+				name: String(name),
+				type: 'string',
+				originalDbType: String(declaration),
+				nullable: true,
+			} as const;
+			let encoded: unknown;
+			try {
+				encoded = encodeSqliteValue(column, value);
+			} catch {}
+			if (typeof encoded !== 'string' || encoded !== value)
+				throw new TypeError(
+					`Invalid SQLite ${declaration} storage for "${name}".`,
+				);
+			return encoded;
 		},
 		[sqliteUniqueBatchKeys]: (count: unknown, keys: unknown) => {
 			if (typeof count !== 'number' || typeof keys !== 'string')

@@ -307,6 +307,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				mutation,
 				ctes,
 				bundle.bindingOutputSchemas?.get(mutation.source),
+				model,
 			);
 			compileSqliteWrite(write, options, { nqlSource: true });
 			return;
@@ -330,6 +331,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 						mutation,
 						ctes,
 						bundle.bindingOutputSchemas?.get(mutation.source),
+						model,
 					);
 					return this.compileWrite(write, options, {
 						nqlSource: true,
