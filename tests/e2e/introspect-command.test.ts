@@ -143,6 +143,22 @@ describe('dbsp introspect', { concurrent: false }, () => {
 		return name;
 	}
 
+	it('exports a bit column without a length as one (#1888)', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`CREATE TABLE "${source}".flags (bits "bit", one bit)`);
+		const { model } = await exportCatalog(source);
+		for (const statement of generateDDL(
+			createPgPhysicalModel({ mode: 'logical', model, schema: target }),
+		))
+			await pool.query(statement);
+		await pool.query(`INSERT INTO "${target}".flags VALUES (B'1010', B'1')`);
+		await expect(
+			pool.query(`INSERT INTO "${target}".flags (one) VALUES (B'1010')`),
+		).rejects.toMatchObject({ code: '22026' });
+	});
+
 	it('exports a zero-column table as a loadable schema with no database drift (#1392)', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
@@ -11856,14 +11872,11 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 				'Change type of "regular" from int4 to int2',
 			]);
 			// SERIAL makes the column NOT NULL: the two parts disagree.
-			expect(
-				await changesFor({
+			await expect(
+				changesFor({
 					regular: { type: 'integer', dbType: 'serial', nullable: true },
 				}),
-			).toEqual([
-				'Disable generated auto-increment for "regular"',
-				'Change nullable of "regular" from false to true',
-			]);
+			).rejects.toMatchObject({ name: 'AutoIncrementNullableColumnError' });
 		} finally {
 			await dropSchema(live);
 		}

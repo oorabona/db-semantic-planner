@@ -12,7 +12,7 @@ import type {
 import { canonicalResourceParent } from '@dbsp/types';
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
-	dbTypesEqual,
+	isPgBuiltInTypeName,
 	pgBuiltInTypeFamily,
 	renderColumnDbType,
 } from '../db-type.js';
@@ -421,7 +421,7 @@ function columnDeclaration(
 			? pgBuiltInTypeFamily(type)
 			: undefined;
 	return {
-		type: width === undefined || dbTypesEqual(type, width) ? type : width,
+		type: width === undefined || isPgBuiltInTypeName(type) ? type : width,
 		nullable: primaryKey ? false : column.nullable,
 		authoredCollation: column.collation ?? null,
 		default: state,

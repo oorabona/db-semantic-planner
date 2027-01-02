@@ -702,30 +702,33 @@ changed | select observedAt`.all(),
 		).resolves.toStrictEqual([{ observedAt: 9007199254740993n }]);
 	});
 
-	it('retains the declared decimal mode after a materialized NQL write (#351)', async () => {
-		const pool = await getTestPool();
-		await pool.query(
-			`CREATE TABLE ${SCHEMA}.nql_decimal_binding (id integer PRIMARY KEY, amount numeric(12,4)); INSERT INTO ${SCHEMA}.nql_decimal_binding VALUES (1, 0.125)`,
-		);
-		try {
-			const definition = schema({
-				nql_decimal_binding: {
-					id: { type: 'integer', primaryKey: true },
-					amount: { type: 'decimal', dbType: 'numeric(12,4)', js: 'number' },
-				},
-			});
-			const orm = createOrm({
-				schema: definition,
-				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
-			});
-			await expect(
-				orm.nql`update nql_decimal_binding set id = ${1} where id = ${1} | select amount | bind changed
+	it.each(['numeric(12,4)', 'dec', 'dec(12,4)'])(
+		'retains the declared decimal mode of %s after a materialized NQL write (#351)',
+		async (dbType) => {
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE ${SCHEMA}.nql_decimal_binding (id integer PRIMARY KEY, amount ${dbType}); INSERT INTO ${SCHEMA}.nql_decimal_binding VALUES (1, 0.125)`,
+			);
+			try {
+				const definition = schema({
+					nql_decimal_binding: {
+						id: { type: 'integer', primaryKey: true },
+						amount: { type: 'decimal', dbType, js: 'number' },
+					},
+				});
+				const orm = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+				});
+				await expect(
+					orm.nql`update nql_decimal_binding set id = ${1} where id = ${1} | select amount | bind changed
 changed | select amount`.all(),
-			).resolves.toStrictEqual([{ amount: 0.125 }]);
-		} finally {
-			await pool.query(`DROP TABLE ${SCHEMA}.nql_decimal_binding`);
-		}
-	});
+				).resolves.toStrictEqual([{ amount: 0.125 }]);
+			} finally {
+				await pool.query(`DROP TABLE ${SCHEMA}.nql_decimal_binding`);
+			}
+		},
+	);
 
 	it('keeps an explicit bigint conversion across an NQL union (#350)', async () => {
 		const orm = createOrm({

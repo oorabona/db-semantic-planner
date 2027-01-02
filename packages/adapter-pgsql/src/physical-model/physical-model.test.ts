@@ -1,4 +1,4 @@
-import { ref, schema } from '@dbsp/core';
+import { createOrm, ref, schema } from '@dbsp/core';
 import {
 	declarationSetFromModel,
 	recordForeignKeyName,
@@ -7,6 +7,7 @@ import type { ModelIR, TableIR } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
 import {
 	compareSchemata,
+	createPgCompileOnlyAdapter,
 	generateDDL,
 	generateDownSQL,
 	generateMigrationSQL,
@@ -702,13 +703,12 @@ describe('createPgPhysicalModel', () => {
 				name: 'idx_orderItems_ownerId',
 			}),
 		).toBe('idx_order_items_owner_id');
+		// PostgreSQL gives the name of this sequence, which can be another one.
 		expect(
-			physical.inventory.get({
-				kind: 'sequence',
-				schema: 'app',
-				name: 'orderItems_id_seq',
-			}),
-		).toBe('order_items_id_seq');
+			physical.inventory.entries.filter(
+				({ logical }) => logical.kind === 'sequence',
+			),
+		).toEqual([]);
 	});
 
 	it('leaves physical input unchanged and refuses incompatible options before model work', () => {
@@ -930,20 +930,78 @@ describe('createPgPhysicalModel', () => {
 		expect(() => generateDDL(physical)).toThrow(PgPhysicalNameCollisionError);
 	});
 
-	it('claims collisions caused by row types, enum arrays, and generated sequences', () => {
-		const table = {
-			name: 'items',
-			columns: [
-				{
-					name: 'id',
-					type: 'integer' as const,
-					nullable: false,
-					autoIncrement: true,
-				},
-			],
-			foreignKeys: [],
-			indexes: [],
-		};
+	const nullable =
+		'generator planning refuses autoIncrement: int4 emits SMALLSERIAL/SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable. Remove nullable: true from the column "n", or write its integer type without autoIncrement and without a serial word';
+
+	describe.each([
+		{ type: 'integer', dbType: 'serial' },
+		{ type: 'integer', dbType: 'int4', autoIncrement: true },
+	] as const)('a generated column declared %j', (n) => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const items =
+			'CREATE TABLE "app"."items" (\n  "id" INTEGER NOT NULL,\n  "n" SERIAL,\n  CONSTRAINT "pk_items" PRIMARY KEY ("id")\n);';
+		const ddl = (declared: { readonly model: ModelIR }) =>
+			generateDDL(
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: declared.model,
+					schema: 'app',
+				}),
+			);
+
+		it('leaves the name of its sequence to a table', () => {
+			expect(ddl(schema({ items_n_seq: { id }, items: { id, n } }))).toEqual([
+				'CREATE TABLE "app"."items_n_seq" (\n  "id" INTEGER NOT NULL,\n  CONSTRAINT "pk_items_n_seq" PRIMARY KEY ("id")\n);',
+				items,
+			]);
+		});
+
+		it('leaves the name of its sequence to a sequence', () => {
+			expect(
+				ddl(
+					schema({ items: { id, n } }, undefined, undefined, {
+						sequences: { items_n_seq: {} },
+					}),
+				),
+			).toEqual(['CREATE SEQUENCE "app"."items_n_seq";', items]);
+		});
+
+		it('writes an index of that name after the table, where PostgreSQL refuses it', () => {
+			expect(
+				ddl(
+					schema(
+						{ items: { id, n } },
+						{ items: { indexes: [{ name: 'items_n_seq', columns: ['n'] }] } },
+					),
+				),
+			).toEqual([items, 'CREATE INDEX "items_n_seq" ON "app"."items" ("n");']);
+		});
+
+		it('can have the name that another column gives to its sequence', () => {
+			expect(
+				ddl(schema({ a_b: { id, c: n }, a: { id, b_c: n } })),
+			).toHaveLength(2);
+		});
+
+		it('is refused with nullable: true, and a query still accepts it', () => {
+			const declared = schema({ items: { id, n: { ...n, nullable: true } } });
+			// Here, and not when the DDL is written: a comparison needs no DDL.
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: declared.model,
+					schema: 'app',
+				}),
+			).toThrow(nullable);
+			expect(
+				createOrm({ schema: declared, adapter: createPgCompileOnlyAdapter() })
+					.select('items')
+					.dump().sql,
+			).toBe('SELECT items.* FROM items');
+		});
+	});
+
+	it('claims collisions caused by row types and enum arrays', () => {
 		const withEnums = (
 			enums: ReadonlyMap<
 				string,
@@ -969,16 +1027,6 @@ describe('createPgPhysicalModel', () => {
 						['status', { name: 'status', values: [] }],
 						['_status', { name: '_status', values: [] }],
 					]),
-				},
-				schema: 'app',
-			}),
-		).toThrow(PgPhysicalNameCollisionError);
-		expect(() =>
-			createPgPhysicalModel({
-				mode: 'logical',
-				model: {
-					...model([table]),
-					sequences: new Map([['items_id_seq', { name: 'items_id_seq' }]]),
 				},
 				schema: 'app',
 			}),

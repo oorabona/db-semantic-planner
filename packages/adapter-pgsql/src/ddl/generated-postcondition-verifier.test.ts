@@ -297,6 +297,37 @@ vi.mock('../transition/generated-ddl-settings.js', () => ({
 }));
 
 describe('generated postcondition verifier', () => {
+	it.each([
+		['pg_catalog.int4', 'integer', 'pg_catalog', true],
+		['pg_catalog.int4', 'int4', 'public', false],
+		['pg_catalog.int4[]', 'int4[]', 'public', false],
+		['"public".int4', 'int4', 'public', true],
+		['"public".int4', 'integer', 'pg_catalog', false],
+		['int4', 'int4', 'public', true],
+		['pg_catalog.pg_enum', 'pg_enum', 'pg_catalog', true],
+		['pg_catalog.char', 'character(1)', 'pg_catalog', false],
+		['pg_catalog.interval(4)', 'interval(4)', 'pg_catalog', false],
+	])(
+		'checks a plan with %s against the live type %s of %s: %s',
+		async (type, live, typeSchema, same) => {
+			const verified = verifyGeneratedTablePostcondition({
+				session: tableSession([
+					{
+						column_name: 'n',
+						column_type: live,
+						column_type_schema: typeSchema,
+						is_not_null: true,
+					},
+				]),
+				postcondition: v3Table([{ name: 'n', type, nullable: false }]),
+				address: tableAddress,
+			});
+			if (same)
+				await expect(verified).resolves.toMatchObject({ kind: 'table' });
+			else await expect(verified).rejects.toThrow('columns[0].type');
+		},
+	);
+
 	it('compares user-defined column types by their catalog namespace while preserving format_type in projections', async () => {
 		for (const example of [
 			{
