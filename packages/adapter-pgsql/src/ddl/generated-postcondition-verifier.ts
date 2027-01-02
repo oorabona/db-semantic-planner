@@ -2,8 +2,12 @@ import type { LedgerAddress, ResourceAddress } from '@dbsp/types';
 import { renderCheckConstraintClause } from '../check-expression.js';
 import {
 	dbTypesEqual,
+	isBuiltInType,
+	normalizeIdentifierForComparison,
 	quoteTypeSchemaIdentifier,
 	spellingAdvice,
+	splitDbType,
+	splitQualifiedIdentifier,
 	stripDbTypeSchema,
 } from '../db-type.js';
 import {
@@ -1785,6 +1789,15 @@ function columnDbTypesEqual(
 		actual.typeSchema === 'pg_catalog'
 			? actual.type
 			: `${quoteTypeSchemaIdentifier(actual.typeSchema)}.${stripDbTypeSchema(actual.type)}`;
+	// A schema written in the plan is a part of the type.
+	const written = splitQualifiedIdentifier(splitDbType(expected).base)?.schema;
+	if (written !== undefined)
+		return (
+			normalizeIdentifierForComparison(written) === actual.typeSchema &&
+			(actual.typeSchema === 'pg_catalog'
+				? isBuiltInType(actual.type, expected)
+				: dbTypesEqual(catalogRendering, expected))
+		);
 	if (dbTypesEqual(catalogRendering, expected)) return true;
 	// A plan saved by an earlier release names a type of `public` without its
 	// schema; the catalog says that this is the type the column has.

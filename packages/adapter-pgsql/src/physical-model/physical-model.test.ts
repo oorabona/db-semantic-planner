@@ -930,20 +930,32 @@ describe('createPgPhysicalModel', () => {
 		expect(() => generateDDL(physical)).toThrow(PgPhysicalNameCollisionError);
 	});
 
-	it('claims collisions caused by row types, enum arrays, and generated sequences', () => {
-		const table = {
-			name: 'items',
-			columns: [
-				{
-					name: 'id',
-					type: 'integer' as const,
-					nullable: false,
-					autoIncrement: true,
-				},
-			],
-			foreignKeys: [],
-			indexes: [],
-		};
+	it.each([
+		{ type: 'integer', dbType: 'serial' },
+		{ type: 'integer', autoIncrement: true },
+	] as const)(
+		'leaves the name of the sequence of %j to the object that has it',
+		(n) => {
+			const id = { type: 'integer', primaryKey: true } as const;
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: schema(
+					{ items_n_seq: { id }, items: { id, n } },
+					undefined,
+					undefined,
+					{ sequences: { items_m_seq: {} } },
+				).model,
+				schema: 'app',
+			});
+			expect(generateDDL(physical)).toEqual([
+				'CREATE SEQUENCE "app"."items_m_seq";',
+				'CREATE TABLE "app"."items_n_seq" (\n  "id" INTEGER NOT NULL,\n  CONSTRAINT "pk_items_n_seq" PRIMARY KEY ("id")\n);',
+				'CREATE TABLE "app"."items" (\n  "id" INTEGER NOT NULL,\n  "n" SERIAL,\n  CONSTRAINT "pk_items" PRIMARY KEY ("id")\n);',
+			]);
+		},
+	);
+
+	it('claims collisions caused by row types and enum arrays', () => {
 		const withEnums = (
 			enums: ReadonlyMap<
 				string,
@@ -969,16 +981,6 @@ describe('createPgPhysicalModel', () => {
 						['status', { name: 'status', values: [] }],
 						['_status', { name: '_status', values: [] }],
 					]),
-				},
-				schema: 'app',
-			}),
-		).toThrow(PgPhysicalNameCollisionError);
-		expect(() =>
-			createPgPhysicalModel({
-				mode: 'logical',
-				model: {
-					...model([table]),
-					sequences: new Map([['items_id_seq', { name: 'items_id_seq' }]]),
 				},
 				schema: 'app',
 			}),

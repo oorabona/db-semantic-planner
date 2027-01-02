@@ -29,7 +29,8 @@ describe('db-type utilities', () => {
 		['char varying(8)', 'varchar'],
 		['national character varying(8)[]', 'varchar[]'],
 		['dec(10,2)', 'numeric'],
-		['nchar(4)', 'text'],
+		['nchar(4)', 'pg_catalog.bpchar'],
+		['bigserial', 'pg_catalog.int8'],
 		['dec', 'dec'],
 	])(
 		'accepts %s, and casts a compared value to %s so that it is not shortened',
@@ -704,6 +705,11 @@ describe('db-type utilities', () => {
 		['float(54)', 'double precision', false],
 		['float(0)', 'real', false],
 		['float(54)', 'float(54)', true],
+		['float(2.5)', 'real', false],
+		['float(1e1)', 'real', false],
+		['pg_catalog.interval(4)', 'interval(4)', false],
+		['pg_catalog."interval"(4)', 'interval(4)', false],
+		['pg_catalog.interval', 'interval', true],
 	])(
 		'compares %s with %s as PostgreSQL reads the names',
 		(left, right, equal) => {

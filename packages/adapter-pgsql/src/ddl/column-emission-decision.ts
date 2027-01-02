@@ -60,6 +60,7 @@ export function withoutSerialWord(
 	column: ColumnIR,
 	targetSchema?: string,
 ): ColumnIR {
+	if (column.originalDbType === undefined) return column;
 	validatePgSerialDefault(column, targetSchema);
 	const storage = serialTransportType(renderColumnDbType(column, targetSchema));
 	return storage === undefined
@@ -69,6 +70,17 @@ export function withoutSerialWord(
 				originalDbType: catalogTypeFromDeclaration(storage),
 				autoIncrement: true,
 			};
+}
+
+/** Refused for the comparison too: it would drop the NOT NULL that SERIAL gives. */
+export function refuseNullableSerial(
+	column: ColumnIR,
+	targetSchema: string,
+): void {
+	if (!column.nullable || column.originalDbType === undefined) return;
+	const { originalDbType } = withoutSerialWord(column, targetSchema);
+	if (originalDbType !== undefined && originalDbType !== column.originalDbType)
+		throw new AutoIncrementNullableColumnError(originalDbType, column.name);
 }
 
 /**

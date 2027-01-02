@@ -7412,9 +7412,12 @@ describe('declared column types, through the physical model', () => {
 			);
 		});
 
-		it('refuses to create a nullable column, which PostgreSQL makes NOT NULL', () => {
-			expect(() => generateDDL(declared({ dbType, nullable: true }))).toThrow(
-				`generator planning refuses autoIncrement: ${originalDbType} emits SMALLSERIAL/SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable. Remove nullable: true from the column "n", or write its integer type without autoIncrement and without a serial word`,
+		it('refuses nullable: true before any comparison or creation, as PostgreSQL makes the column NOT NULL', () => {
+			expect(() => declared({ dbType, nullable: true })).toThrow(
+				expect.objectContaining({
+					name: 'AutoIncrementNullableColumnError',
+					message: `generator planning refuses autoIncrement: ${originalDbType} emits SMALLSERIAL/SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable. Remove nullable: true from the column "n", or write its integer type without autoIncrement and without a serial word`,
+				}),
 			);
 		});
 	});
@@ -7451,6 +7454,7 @@ describe('declared column types, through the physical model', () => {
 		['bit', 'bit(1)'],
 		['pg_catalog.bit', '"bit"'],
 		['pg_catalog.pg_enum', 'pg_enum'],
+		['pg_catalog.interval', 'interval'],
 		['numeric(5)', 'numeric(5,0)'],
 		['dec(5,2)', 'numeric(5,2)'],
 		['char varying(8)', 'character varying(8)'],
@@ -7478,6 +7482,8 @@ describe('declared column types, through the physical model', () => {
 		['bit', '"bit"'],
 		['pg_catalog.bit', 'bit(1)'],
 		['pg_catalog.pg_enum', 'pg_type'],
+		['pg_catalog.interval(4)', 'interval(4)'],
+		['pg_catalog.interval(4)[]', 'interval(4)[]'],
 	])(
 		'reports the declared %s against the live %s (#1888)',
 		(dbType, originalDbType) => {
@@ -7499,6 +7505,10 @@ describe('declared column types, through the physical model', () => {
 		['"int4"', 'int4', 'integer'],
 		['"text"', 'text', 'text'],
 		['"varchar"(20)', 'character varying(20)', 'varchar(20)'],
+		['"varchar"(20)[]', 'character varying(20)[]', 'varchar(20)[]'],
+		['pg_catalog._varchar(20)', 'character varying(20)[]', 'varchar(20)[]'],
+		['_numeric(5,2)', 'numeric(5,2)[]', 'numeric(5,2)[]'],
+		['_bpchar(3)', 'character(3)[]', 'bpchar(3)[]'],
 	])(
 		'reports the declared %s against the live %s, and says to write %s',
 		(dbType, originalDbType, plain) => {
@@ -7512,6 +7522,24 @@ describe('declared column types, through the physical model', () => {
 			]);
 		},
 	);
+
+	// Written without its quotes or its underscore, each could be another type.
+	it.each([
+		'"BIT"',
+		'"dec"',
+		'"integer"',
+		'_bit(3)',
+		'_char',
+		'"interval"(4)',
+		'"int4x"',
+	])('gives no spelling in place of %s', (dbType) => {
+		expect(
+			comparePhysicalSchemata(
+				declared({ dbType }),
+				live({ originalDbType: 'text' }),
+			).changes.map(({ details }) => details),
+		).toEqual([`Change type of "n" from text to ${dbType}`]);
+	});
 
 	it('keeps a type of another schema apart from the built-in type of its name', () => {
 		const other = { originalDbType: 'int4', originalDbTypeSchema: 'other' };

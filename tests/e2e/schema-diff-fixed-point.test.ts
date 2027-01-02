@@ -3696,6 +3696,19 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 			).rows
 				.slice(1)
 				.map(({ fact }) => fact);
+		/** The type with its modifier, and whether a sequence gives the values. */
+		const splitFact = (fact: string) => {
+			const [oid, modifier, , origin] = fact.split(' ');
+			return [`${oid} ${modifier}`, origin];
+		};
+		const columnsOfItems = async () =>
+			(
+				await (
+					await getTestPool()
+				).query<{ name: string }>(
+					`SELECT attname AS name FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass('${SCHEMA}.items') AND attnum > 0 ORDER BY attnum`,
+				)
+			).rows.map(({ name }) => name);
 		const migrated = async (
 			physical: PgPhysicalModel,
 			mode: 'apply' | 'check' = 'apply',
@@ -3727,7 +3740,7 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 			'real', 'float4', 'float(10)', 'float', 'float8', 'float(53)', 'double precision',
 			'varchar', 'character varying', 'varchar(20)', 'character varying(20)', 'pg_catalog.varchar(20)', 'char varying', 'char varying(20)', 'nchar varying(20)', 'national character varying(20)',
 			'char', 'character', 'nchar', 'char(1)', 'char(4)', 'character(4)', 'nchar(4)', 'bpchar', 'bpchar(4)', 'pg_catalog.bpchar', '"char"', 'pg_catalog."char"', 'pg_catalog.char',
-			'text', 'pg_catalog.text', 'boolean', 'bool', 'pg_catalog.bool', 'uuid', 'UUID', 'pg_catalog.uuid', 'oid', 'json', 'jsonb', 'pg_catalog.jsonb', 'bytea',
+			'text', 'pg_catalog.text', 'boolean', 'bool', 'pg_catalog.bool', 'uuid', 'UUID', 'pg_catalog.uuid', 'oid', 'regdictionary', 'pg_catalog.regdictionary', 'json', 'jsonb', 'pg_catalog.jsonb', 'bytea',
 			'date', 'time', 'time without time zone', 'timetz', 'time with time zone', 'timestamp', 'timestamp without time zone', 'timestamptz', 'timestamp with time zone', 'pg_catalog.timestamptz', 'timestamptz(3)', 'timestamp(3) with time zone',
 			'interval', 'interval(3)', 'interval day to second', 'bit', 'bit(1)', 'bit(8)', 'varbit', 'bit varying', 'varbit(8)', 'pg_catalog.bit', '"bit"', 'int4range',
 			'integer[]', 'int4[]', 'pg_catalog.int4[]', 'int8[]', 'text[]', 'varchar(20)[]', 'char[]', 'char(1)[]', '"char"[]',
@@ -3769,15 +3782,28 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 								),
 							),
 						)
-					).map(({ table: name, column: of }) =>
-						name === 'items' ? of : undefined,
+					).map(({ table: name, column: of, kind }) =>
+						name === 'items' ? `${of} ${kind}` : undefined,
 					),
 				);
+				const [type, generated] = splitFact(made[index]!);
 				for (const [position, fact] of live.entries()) {
-					const same = fact === made[index];
-					if (same && changed.has(`c${position}`)) reported.add(dbType);
-					if (!same && !changed.has(`c${position}`))
-						silent.push(`${dbType} = ${spellings[position]}`);
+					const [liveType, liveGenerated] = splitFact(fact);
+					for (const [same, kind] of [
+						[type === liveType, 'alter_column_type'],
+						[generated === liveGenerated, 'alter_column_auto_increment'],
+					] as const) {
+						const change = changed.has(`c${position} ${kind}`);
+						if (
+							same &&
+							change &&
+							type === liveType &&
+							generated === liveGenerated
+						)
+							reported.add(dbType);
+						if (!same && !change)
+							silent.push(`${dbType} = ${spellings[position]}: ${kind}`);
+					}
 				}
 			}
 			expect(silent).toEqual([]);
@@ -3809,7 +3835,7 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 			expect(await stored('items')).toEqual(await stored('made'));
 		});
 
-		it('reads a bit column without a length as one, and creates it again as one (#1888)', async () => {
+		it('keeps a bit column without a length when it is read and created again, and tells it from bit (#1888)', async () => {
 			await run(
 				'CREATE TABLE items (id int CONSTRAINT pk_items PRIMARY KEY, c "bit" NOT NULL)',
 			);
@@ -3822,6 +3848,11 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 					)
 				).map(({ details }) => details),
 			).toEqual(['Change type of "c" from "bit" to bit(1)']);
+			expect(
+				await migrated(
+					declaring('items', { c: { type: 'string', dbType: 'bit' } }),
+				),
+			).toBe('declared adoption for items refuses live shape mismatch');
 			const copy = createPgPhysicalModel({
 				mode: 'logical',
 				model: read,
@@ -3857,22 +3888,37 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 			);
 
 			// The database gives way, with the statements of the upgrading guide.
-			await run(
-				`INSERT INTO items (id, n) VALUES (1, 7);
-				 CREATE SEQUENCE items_n_seq AS integer OWNED BY items.n;
-				 SELECT setval('items_n_seq', COALESCE((SELECT max(n) FROM items), 0) + 1, false);
-				 ALTER TABLE items ALTER COLUMN n SET DEFAULT nextval('items_n_seq')`,
-			);
-			expect(await migrated(serial, 'check')).toBe('no-drift');
-			await run('INSERT INTO items (id) VALUES (2)');
+			const repair = `BEGIN;
+				LOCK TABLE items IN ACCESS EXCLUSIVE MODE;
+				CREATE SEQUENCE items_n_seq AS integer OWNED BY items.n;
+				SELECT setval('items_n_seq', GREATEST(max(n)::bigint, 0) + 1, false) FROM items;
+				ALTER TABLE items ALTER COLUMN n SET DEFAULT nextval('items_n_seq');
+				COMMIT`;
 			const pool = await getTestPool();
-			expect(
-				(await pool.query(`SELECT id, n FROM ${SCHEMA}.items ORDER BY id`))
-					.rows,
-			).toEqual([
-				{ id: 1, n: 7 },
-				{ id: 2, n: 8 },
-			]);
+			for (const [values, next] of [
+				['(1, 2147483647)', undefined],
+				['(1, -1)', 1],
+				['(1, 7)', 8],
+				[undefined, 1],
+			] as const) {
+				await run(
+					'ALTER TABLE items ALTER COLUMN n DROP DEFAULT; DROP SEQUENCE IF EXISTS items_n_seq; TRUNCATE items',
+				);
+				if (values !== undefined)
+					await run(`INSERT INTO items VALUES ${values}`);
+				if (next === undefined) {
+					await expect(run(repair)).rejects.toMatchObject({ code: '22003' });
+					await pool.query('ROLLBACK; RESET search_path');
+					expect(await stored('items')).toEqual(['23 -1 t']);
+					continue;
+				}
+				await run(repair);
+				expect(await migrated(serial, 'check')).toBe('no-drift');
+				await run('INSERT INTO items (id) VALUES (2)');
+				expect(
+					(await pool.query(`SELECT n FROM ${SCHEMA}.items WHERE id = 2`)).rows,
+				).toEqual([{ n: next }]);
+			}
 			const live = await adapter.introspect({ schema: SCHEMA });
 			expect(live.getTable('items')?.columns[1]).toMatchObject({
 				name: 'n',
@@ -3904,22 +3950,25 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 			},
 		);
 
-		it('refuses a nullable serial column, and creates nothing (#2194)', async () => {
-			expect(
-				await migrated(
-					declaring('items', { n: { ...ofSerial, nullable: true } }),
-				),
-			).toBe(
-				'generator planning refuses autoIncrement: int4 emits SMALLSERIAL/SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable. Remove nullable: true from the column "n", or write its integer type without autoIncrement and without a serial word',
-			);
-			const pool = await getTestPool();
-			expect(
-				(
-					await pool.query(
-						`SELECT to_regclass('${SCHEMA}.items')::text AS made`,
-					)
-				).rows,
-			).toEqual([{ made: null }]);
+		it('keeps an existing schema where the name of the sequence was taken (#2194)', async () => {
+			const id = { type: 'integer', primaryKey: true } as const;
+			for (const n of [
+				ofSerial,
+				{ type: 'integer', autoIncrement: true },
+			] as const) {
+				await dropSchema(SCHEMA);
+				await createSchema(SCHEMA);
+				const physical = createPgPhysicalModel({
+					mode: 'logical',
+					model: schema({ items_n_seq: { id }, items: { id, n } }).model,
+					schema: SCHEMA,
+				});
+				for (const sql of generatePhysicalDDL(physical)) await run(sql);
+				expect(await stored('items')).toEqual(['23 -1 t sequence']);
+				expect(await compared(physical)).toEqual([]);
+				expect(await migrated(physical)).toBe('applied');
+				expect(await migrated(physical, 'check')).toBe('no-drift');
+			}
 		});
 
 		it.each([
@@ -3933,15 +3982,34 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 				expect(await migrated(physical)).toBe(
 					`generated table items structural postcondition differs at columns[1].type: value mismatch (values redacted). ${advice}`,
 				);
-				const plainly = declaring('items', {
-					n: { type: 'text', dbType: plain },
-				});
-				expect(await migrated(plainly)).toBe('applied');
-				expect(await migrated(plainly, 'check')).toBe('no-drift');
-				expect(await migrated(physical, 'check')).toMatch(
-					new RegExp(
-						`^converge refuses change alter_column_type; items: Change type of "n" from .*\\. ${advice.replace(/[[\]()]/g, '\\$&')}$`,
-					),
+				expect(await columnsOfItems()).toEqual([]);
+
+				const ids = declaring('items', {});
+				expect(await migrated(ids)).toBe('applied');
+				const added = { type: 'text', dbType, nullable: true } as const;
+				expect(await migrated(declaring('items', { n: added }))).toBe(
+					`generated column n type postcondition differs. ${advice}`,
+				);
+				expect(await columnsOfItems()).toEqual(['id']);
+
+				await run(
+					`CREATE TABLE notes (id int CONSTRAINT pk_notes PRIMARY KEY, n ${plain} NOT NULL)`,
+				);
+				const notes = (type: string) =>
+					declaring('notes', { n: { type: 'text', dbType: type } });
+				const detail = (await compared(notes(dbType)))
+					.filter(({ table: name }) => name === 'notes')
+					.map(({ details }) => details);
+				expect(detail).toEqual([
+					expect.stringMatching(/^Change type of "n" from /),
+				]);
+				expect(detail[0]?.endsWith(`. ${advice}`)).toBe(true);
+				expect(await migrated(notes(dbType))).toBe(
+					`declared adoption for notes refuses live shape mismatch; ${detail[0]}`,
+				);
+				expect(await migrated(notes(plain))).toBe('applied');
+				expect(await migrated(notes(dbType), 'check')).toBe(
+					`converge refuses change alter_column_type; notes: ${detail[0]}`,
 				);
 			},
 		);

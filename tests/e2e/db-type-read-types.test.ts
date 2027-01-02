@@ -84,6 +84,7 @@ const VALUES: { readonly [N in keyof DbTypeValues]: Sample<DbTypeValues[N]> } =
 		bytea: ['\\xdeadbeef', 'bytes'],
 		point: ['(1,2)', 'point'],
 		circle: ['<(1,2),3>', 'circle'],
+		dec: ['1.50', 'string'],
 	};
 const ELEMENTS: {
 	readonly [N in keyof DbTypeArrayElements]: Sample<DbTypeArrayElements[N]>;
@@ -132,6 +133,11 @@ const ELEMENTS: {
 	'time with time zone': ['03:04:05+00', 'string'],
 	numrange: ['[1,3)', 'string'],
 	regproc: ['now', 'string'],
+	dec: ['1234567890.12345678901', 'string'],
+	'char varying': ['a', 'string'],
+	'nchar varying': ['a', 'string'],
+	'national char varying': ['a', 'string'],
+	'national character varying': ['a', 'string'],
 };
 
 const TYPES = [
@@ -262,6 +268,10 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 		expectTypeOf<Read<'"int8"'>>().toEqualTypeOf<bigint>();
 		expectTypeOf<Read<'"pg_catalog"."int8"'>>().toEqualTypeOf<bigint>();
 		expectTypeOf<Read<'numeric(10, 2)'>>().toEqualTypeOf<string>();
+		expectTypeOf<Read<'dec(5,2)'>>().toEqualTypeOf<string>();
+		expectTypeOf<Read<'char varying(8)[]'>>().toEqualTypeOf<
+			(string | null)[]
+		>();
 		expectTypeOf<Read<'double  precision'>>().toEqualTypeOf<number>();
 		expectTypeOf<Read<'timestamp(3) with time zone'>>().toEqualTypeOf<Date>();
 		expectTypeOf<

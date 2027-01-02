@@ -54,6 +54,7 @@ export interface DbTypeValues {
 	serial8: bigint;
 	numeric: string;
 	decimal: string;
+	dec: string;
 	boolean: boolean;
 	bool: boolean;
 	date: Date;
@@ -86,6 +87,7 @@ export interface DbTypeArrayElements {
 	int8: bigint;
 	numeric: string;
 	decimal: string;
+	dec: string;
 	boolean: boolean;
 	bool: boolean;
 	date: Date;
@@ -101,6 +103,10 @@ export interface DbTypeArrayElements {
 	text: string;
 	varchar: string;
 	'character varying': string;
+	'char varying': string;
+	'nchar varying': string;
+	'national char varying': string;
+	'national character varying': string;
 	char: string;
 	character: string;
 	bpchar: string;

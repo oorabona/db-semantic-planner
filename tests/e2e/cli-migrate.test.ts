@@ -614,3 +614,96 @@ export default schema({
 		expect(table.rows[0]?.table_name).toBeNull();
 	});
 });
+
+describe('a column declared with a serial word (#2194)', () => {
+	const noSequence =
+		'Enable generated auto-increment for "n": the column has no sequence of its own in the database. Write an integer type without autoIncrement and without a serial word, or create a sequence owned by the column and make it the default';
+	const nullable =
+		'Remove nullable: true from the column "n", or write its integer type without autoIncrement and without a serial word';
+	const plain = 'int NOT NULL';
+	const serial = "nextval('items_n_seq'::regclass)";
+
+	const mismatch = 'declared adoption for items refuses live shape mismatch';
+	const optional = ', nullable: true';
+
+	it.each([
+		{ command: 'verify', live: plain, status: 1, says: noSequence },
+		{
+			command: 'verify',
+			live: `${plain} DEFAULT 1`,
+			status: 1,
+			says: noSequence,
+		},
+		{ command: 'verify', live: 'serial', status: 0, says: 'No issues found' },
+		{
+			command: 'verify',
+			live: 'serial',
+			option: optional,
+			status: 1,
+			says: nullable,
+		},
+		{
+			command: 'migrate',
+			live: plain,
+			status: 62,
+			says: `${mismatch}; ${noSequence}`,
+		},
+		{ command: 'migrate', live: '', status: 0, says: 'applied', made: serial },
+		{
+			command: 'migrate',
+			live: 'serial',
+			option: optional,
+			status: 29,
+			says: nullable,
+		},
+		{ command: 'apply', live: plain, status: 62, says: mismatch },
+		{ command: 'apply', live: '', status: 0, says: 'completed', made: serial },
+		{
+			command: 'apply',
+			live: 'serial',
+			option: optional,
+			status: 29,
+			says: nullable,
+		},
+	])(
+		'dbsp $command, live "$live", exits with $status and says "$says"',
+		async ({ command, live, option = '', status, says, made }) => {
+			const { databaseUrl, directory, pool, schema, schemaFile } =
+				await fixtures.prepared(`import { schema } from '@dbsp/core';
+export default schema(
+  { items: { id: { type: 'integer', primaryKey: true }, n: { type: 'integer', dbType: 'serial'${option} } } },
+  { items: { adopt: ${live !== ''} } },
+);
+`);
+			if (live !== '')
+				await pool.query(
+					`CREATE TABLE "${schema}".items (id int CONSTRAINT pk_items PRIMARY KEY, n ${live})`,
+				);
+			const column = async () =>
+				(
+					await pool.query(
+						`SELECT a.attnotnull AS required, replace(pg_get_expr(d.adbin, d.adrelid), $2, '') AS value
+						   FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+						  WHERE a.attrelid = to_regclass($1) AND a.attname = 'n'`,
+						[`${schema}.items`, `${schema}.`],
+					)
+				).rows;
+			const before = await column();
+			const at = ['--db', databaseUrl, '--schema'];
+			const completed = execute(
+				directory,
+				{
+					verify: ['verify', ...at, schemaFile, '--schema-name', schema],
+					migrate: ['migrate', schemaFile, ...at, schema],
+					apply: ['apply', ...at, schema, '--schema-file', schemaFile, '--yes'],
+				}[command]!,
+			);
+			const output = completed.stdout + completed.stderr;
+			expect(output).toContain(says);
+			expect(completed.status, output).toBe(status);
+			expect(await column()).toEqual(
+				made === undefined ? before : [{ required: true, value: made }],
+			);
+		},
+	);
+});
