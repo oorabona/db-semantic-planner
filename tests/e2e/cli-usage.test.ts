@@ -2860,6 +2860,16 @@ export default schema({ employees: { id: { type: 'integer', primaryKey: true }, 
 			'',
 			'SQLite migration: failed\ndestructive-plan-not-accepted: This SQLite migration rounds the decimals of "prices"."amount". Run in check mode and pass its current planDigest as acceptedPlanDigest.\nFor changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.\n',
 		]);
+		expect(
+			sqliteMigrate(directory, 'shop.db', 'scale2.ts', 1, '--apply'),
+		).toStrictEqual({
+			outcome: 'failed',
+			exitCode: 1,
+			code: 'destructive-plan-not-accepted',
+			error:
+				'This SQLite migration rounds the decimals of "prices"."amount". Run in check mode and pass its current planDigest as acceptedPlanDigest.',
+			hint: 'For changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.',
+		});
 		expect(await readFile(join(directory, 'shop.db'))).toStrictEqual(before);
 	}, 120_000);
 

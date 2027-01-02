@@ -498,6 +498,7 @@ function verifyColumnReferences(
 	observed: SqliteIntrospectedModel,
 	removed: ColumnRemoval,
 	dropping: ReadonlySet<string>,
+	wanted: ReadonlyMap<string, TableIR>,
 ): void {
 	const key = sqliteName(removed.table);
 	const column = sqliteName(removed.column);
@@ -547,7 +548,10 @@ function verifyColumnReferences(
 					);
 				referenced ||= parentKey.some((name) => sqliteName(name) === column);
 			}
-			if (keysById.size > 0 && !referenced) continue;
+			// A schema cannot declare a reference to a column that it omits, so a
+			// declared table loses this one in its replacement.
+			if (keysById.size > 0 && (!referenced || wanted.has(sqliteName(source))))
+				continue;
 		}
 		dependent(
 			removed.table,
@@ -997,7 +1001,7 @@ export function planNativeMigration(
 	}
 	for (const removed of columns) {
 		const { table, column, definition } = removed;
-		verifyColumnReferences(database, observed, removed, dropping);
+		verifyColumnReferences(database, observed, removed, dropping, wanted);
 		if (late.has(sqliteName(table))) continue;
 		const proofs = proveTableDependencies(
 			database,
