@@ -1,5 +1,6 @@
 /** Public physical-model DDL facade.  The rendering engines remain ModelIR-only. */
 
+import { refuseDialectCapabilities } from '@dbsp/core/internal';
 import type { PgAdapter } from '../pgsql-adapter.js';
 import { withPgAutomaticIndexEntries } from '../physical-model/automatic-indexes.js';
 import {
@@ -73,6 +74,9 @@ export class PgPhysicalModelSchemaMismatchError extends Error {
 	}
 }
 
+const EVERY_CHANGE =
+	'Remove the option: every change is compared and written. generateMigrationSQL() and generateDownSQL() return a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.';
+
 function stamp(diff: SchemaDiff, physical: PgPhysicalModel): PgSchemaDiff {
 	return Object.freeze({
 		...diff,
@@ -116,6 +120,7 @@ export function compareSchemata(
 	database: PgPhysicalModel,
 	options?: CompareSchemataOptions,
 ): PgSchemaDiff {
+	refuseDialectCapabilities(options, 'compareSchemata', EVERY_CHANGE);
 	if (desired.schema !== database.schema)
 		throw new PgPhysicalModelSchemaMismatchError(
 			desired.schema,
@@ -143,6 +148,7 @@ export async function comparePgDatabaseSchema(
 	desired: PgPhysicalModel,
 	options?: ComparePgDatabaseSchemaOptions,
 ): Promise<PgSchemaDiff> {
+	refuseDialectCapabilities(options, 'comparePgDatabaseSchema', EVERY_CHANGE);
 	return stamp(
 		await comparePgsqlDatabaseSchemaForModel(adapter, desired.model, {
 			...options,
@@ -160,6 +166,7 @@ export function generateMigrationSQL(
 	diff: PgSchemaDiff,
 	options?: MigrationSQLOptions,
 ): readonly string[] {
+	refuseDialectCapabilities(options, 'generateMigrationSQL', EVERY_CHANGE);
 	return generateMigrationSQLForDiff(diff, {
 		...publicMigrationOptions(options),
 		schemaName: diff.physical.schema,
@@ -171,6 +178,7 @@ export function generateDownSQL(
 	diff: PgSchemaDiff,
 	options?: MigrationSQLOptions,
 ): readonly string[] {
+	refuseDialectCapabilities(options, 'generateDownSQL', EVERY_CHANGE);
 	return generateDownSQLForDiff(diff, {
 		...publicMigrationOptions(options),
 		schemaName: diff.physical.schema,

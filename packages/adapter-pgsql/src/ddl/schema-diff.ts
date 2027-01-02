@@ -17,7 +17,6 @@ import type {
 	CheckConstraintIR,
 	ColumnIR,
 	DbCasing,
-	DialectCapabilities,
 	EnumIR,
 	ForeignKeyIR,
 	IndexIR,
@@ -316,8 +315,6 @@ export interface CompareSchemataOptions {
 	dbCasing?: DbCasing;
 	/** Authored standalone-sequence names retained by the physical-model boundary. */
 	readonly declaredSequenceNames?: ReadonlyMap<string, string>;
-	/** Dialect capabilities — comparisons for unsupported features will be skipped */
-	readonly dialectCapabilities?: DialectCapabilities;
 	/**
 	 * When extension comparison is enabled, defaults to `true` and preserves
 	 * installed extensions absent from the model. Pass `false` to emit destructive
@@ -489,17 +486,6 @@ export function compareSchemata(
 	db: ModelIR,
 	options?: CompareSchemataOptions,
 ): SchemaDiff {
-	const caps = options?.dialectCapabilities;
-	// Helper: feature is supported if no caps provided (backward compat) OR flag is true
-	/**
-	 * Check whether a DDL feature is supported.
-	 *
-	 * - `undefined`: capability flag not set → feature is on by default (no caps = all features).
-	 * - `false`: capability explicitly disabled → feature is skipped.
-	 * - `true`: capability explicitly enabled → feature is included.
-	 */
-	const sup = (flag: boolean | undefined) => !caps || flag === true;
-	const supportsCheckConstraints = sup(caps?.supportsDDLCheckConstraints);
 	const fkMatches: {
 		table: string;
 		declared: ForeignKeyIR;
@@ -510,18 +496,14 @@ export function compareSchemata(
 		[];
 
 	if (options?.requireExpressionCanonicalization) {
-		assertNoExpressionSurfaces(schema, db, {
-			includeCheckConstraints: supportsCheckConstraints,
-		});
+		assertNoExpressionSurfaces(schema, db);
 	}
 
 	const changes: SchemaChange[] = [];
 
 	const schemaNaming = identityNaming;
-	if (supportsCheckConstraints) {
-		for (const table of schema.tables.values()) {
-			assertNoCheckConstraintNameCollisions(table);
-		}
+	for (const table of schema.tables.values()) {
+		assertNoCheckConstraintNameCollisions(table);
 	}
 	const namespace = options?.observedIndexInventory ?? observedPgIndexes(db);
 	const logicalSources = logicalIndexSources(options?.physicalIndexModel);
@@ -565,29 +547,23 @@ export function compareSchemata(
 	);
 	const externalTables = new Set([...(schema.externalTables ?? [])]);
 	// 0. Compare ENUM types (schema-level, before tables)
-	if (sup(caps?.supportsDDLEnumTypes)) {
-		assertDeclaredEnumMapIdentity(schema.enums);
-		compareEnums(schema, db, schemaTables, dbTables, changes);
-	}
+	assertDeclaredEnumMapIdentity(schema.enums);
+	compareEnums(schema, db, schemaTables, dbTables, changes);
 
 	// 0a. Compare extensions (schema-level)
-	if (sup(caps?.supportsDDLExtensions)) {
-		compareExtensions(schema, db, changes, {
-			ignoreUnmanaged: options?.ignoreUnmanagedExtensions ?? true,
-		});
-	}
+	compareExtensions(schema, db, changes, {
+		ignoreUnmanaged: options?.ignoreUnmanagedExtensions ?? true,
+	});
 
 	// 0b. Compare sequences (schema-level, before tables)
-	if (sup(caps?.supportsDDLSequences)) {
-		compareSequences(
-			schema,
-			db,
-			changes,
-			schemaNaming,
-			options?.declaredSequenceNames,
-			options?.schema,
-		);
-	}
+	compareSequences(
+		schema,
+		db,
+		changes,
+		schemaNaming,
+		options?.declaredSequenceNames,
+		options?.schema,
+	);
 
 	// One key per declared foreign key, whether its table is created or compared.
 	for (const schemaTable of schemaTables.values())
@@ -746,16 +722,14 @@ export function compareSchemata(
 			for (const item of automaticByTable.get(name) ?? [])
 				changes.push(createAutomaticIndexChange(item));
 			// Emit CHECK constraints for new table (phase 12, after indexes)
-			if (supportsCheckConstraints) {
-				for (const check of schemaTable.checkConstraints ?? []) {
-					changes.push({
-						kind: 'add_check_constraint',
-						table: name,
-						destructive: false,
-						details: `Add CHECK constraint "${check.name}" ${check.expression}`,
-						meta: { check },
-					});
-				}
+			for (const check of schemaTable.checkConstraints ?? []) {
+				changes.push({
+					kind: 'add_check_constraint',
+					table: name,
+					destructive: false,
+					details: `Add CHECK constraint "${check.name}" ${check.expression}`,
+					meta: { check },
+				});
 			}
 			changes.push(...rowSecurityChanges(schemaTable, undefined));
 			// Reuse the ordinary comment diff against a comment-free version of the
@@ -763,14 +737,12 @@ export function compareSchemata(
 			// emit: a new table has no existing comment for a falsy value to drop.
 			// Retaining its columns lets compareComments emit COMMENT ON COLUMN
 			// changes as well as the table-level comment.
-			if (sup(caps?.supportsDDLComments)) {
-				const tableWithCreatableComments = withoutFalsyComments(schemaTable);
-				compareComments(
-					tableWithCreatableComments,
-					withoutComments(tableWithCreatableComments),
-					changes,
-				);
-			}
+			const tableWithCreatableComments = withoutFalsyComments(schemaTable);
+			compareComments(
+				tableWithCreatableComments,
+				withoutComments(tableWithCreatableComments),
+				changes,
+			);
 			continue;
 		}
 
@@ -864,12 +836,8 @@ export function compareSchemata(
 			removedColumns,
 			keysAddedAgain,
 		);
-		if (supportsCheckConstraints) {
-			compareCheckConstraints(schemaTable, dbTable, changes);
-		}
-		if (sup(caps?.supportsDDLComments)) {
-			compareComments(schemaTable, dbTable, changes);
-		}
+		compareCheckConstraints(schemaTable, dbTable, changes);
+		compareComments(schemaTable, dbTable, changes);
 		comparePartitions(schemaTable, dbTable, changes);
 		changes.push(...rowSecurityChanges(schemaTable, dbTable));
 	}

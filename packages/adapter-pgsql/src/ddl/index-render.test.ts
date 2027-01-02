@@ -773,32 +773,7 @@ describe('PostgreSQL version-derived index capabilities', () => {
 		},
 	);
 
-	it('refuses UP index replacement with an explicitly disabled feature', () => {
-		const diff = replaceIndexDiff(
-			{ name: 'idx_users_email', columns: ['email'] },
-			{
-				name: 'uk_users_email_nulls',
-				columns: ['email'],
-				unique: true,
-				nullsNotDistinct: true,
-			},
-		);
-
-		expect(() =>
-			generateMigrationSQL(diff, {
-				dialectCapabilities: withoutNullsNotDistinct,
-			}),
-		).toThrow(IndexFeatureUnsupportedError);
-		expect(() =>
-			generateMigrationSQL(diff, {
-				dialectCapabilities: withoutNullsNotDistinct,
-			}),
-		).toThrow(
-			'index `uk_users_email_nulls`: NULLS NOT DISTINCT is not enabled in the supplied dialect capabilities',
-		);
-	});
-
-	it('does not gate DOWN for a forward create_index because rollback is a pure drop', () => {
+	it('rolls a created index back with a plain drop', () => {
 		const diff = createIndexDiff({
 			name: 'uk_users_email_nulls',
 			columns: ['email'],
@@ -806,25 +781,8 @@ describe('PostgreSQL version-derived index capabilities', () => {
 			nullsNotDistinct: true,
 		});
 
-		expect(
-			generateDownSQL(diff, {
-				dialectCapabilities: withoutNullsNotDistinct,
-			}),
-		).toEqual(['DROP INDEX IF EXISTS "uk_users_email_nulls";']);
-	});
-
-	it('gates DOWN recreation for a forward drop_index', () => {
-		const diff = dropIndexDiff({
-			name: 'uk_users_email_nulls',
-			columns: ['email'],
-			unique: true,
-			nullsNotDistinct: true,
-		});
-
-		expect(() =>
-			generateDownSQL(diff, {
-				dialectCapabilities: withoutNullsNotDistinct,
-			}),
-		).toThrow(IndexFeatureUnsupportedError);
+		expect(generateDownSQL(diff)).toEqual([
+			'DROP INDEX IF EXISTS "uk_users_email_nulls";',
+		]);
 	});
 });
