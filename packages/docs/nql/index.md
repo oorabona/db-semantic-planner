@@ -124,10 +124,10 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | Projected scalar literals | Preserve the text, Boolean, NULL, integer or exact decimal result. A projected range literal is normalized by NQL and returned as text. |
 | Projected JSON extraction | Supports `->` and `->>` on a declared root JSONB column in an ungrouped read without joins. To sort an ordinary NQL read by a selected text extract, use an alias that also names a declared source column. The fluent builder also accepts an alias defined only in the projection. |
 | Calculations | Supports `+`, `-`, `*`, `/` and `%` on integers, exact decimals and double precision numbers in a projection, a sort, a `where` and a `case`. The result type is that of PostgreSQL. A zero divisor and a result outside the type raise an error. `%` on double precision numbers is refused. |
-| Decimal predicates | Supports scalar decimal predicates in `where` and in `case` conditions, and comparisons of a decimal with a calculation. |
+| Decimal predicates | Supports scalar decimal predicates in `where` and in `case` conditions, and comparisons of a decimal with a calculation or with another number column. |
 | JSON extraction on a plain text column, in a joined read or in a grouped projection | Refused. Select the declared JSONB column from a single root table without grouping. |
 | `DISTINCT` on a decimal or JSONB output, or with a literal output as the sort key | Refused. A text extraction supports `DISTINCT` and follows the alias rules above when used for ordering. |
-| A decimal column compared with a bare integer field, or decimals with `IS DISTINCT FROM` | Refused. Compare the decimal column with a calculation in an ordinary comparison. |
+| Decimals with `IS DISTINCT FROM` | Refused. Use an ordinary comparison, and `is null` for a NULL. |
 | PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
 | A flat include with a per-parent limit | Supports direct relations to targets with declared non-null primary keys, including direct hops along a nested path. A parent without a selected child has null child fields. A query with `WITH` needs a separate read for this include. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
@@ -136,7 +136,8 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. An INSERT uses live defaults for omitted fields. Use the same fields in every UPSERT row. A final `select` returns the declared columns. |
 | Computed UPDATE assignments | Supports the calculations above, `coalesce`, and `lower` and `upper` for text. An integer column takes an integer expression. Use the admitted typed scalar predicates in `CASE` conditions. Each assignment reads the old row. An unused conditional branch can raise an error on one engine only. |
 | Ordered programs with scalar bindings | Run the statements in one transaction through the `orm.nql` tag. Use named columns for a consumed write result. A later statement can read captured columns or use them in `WHERE IN`. A read captured before a write keeps its earlier values. |
-| `INSERT` or `UPSERT` from a binding | Matches the binding's named output columns to the destination by name. Other destination columns use their defaults. Use an explicit read binding to copy from a declared table. |
+| `INSERT` or `UPSERT` from a binding | Matches the binding's named output columns to the destination by name. Other destination columns use their defaults. |
+| `INSERT` or `UPSERT` from a declared table | Copies the columns by name when both tables have the same column names, with the default filter of the source table. Otherwise it is refused: bind a read with the columns to copy. |
 | Final `WITH` or set result after a write | Reads earlier scalar bindings in the same transaction. Use the `orm.nql` tag for the ordered program. |
 | Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
 | `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
