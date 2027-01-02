@@ -21,7 +21,7 @@ import {
 } from '@dbsp/core';
 import { createNqlProgram } from '@dbsp/core/internal';
 import pg from 'pg';
-import { showIncluded } from './exact-values.js';
+import { reportedValue, showIncluded } from './exact-values.js';
 import type { NqlCompileOptions } from './nql-executor.js';
 import { FileFailure, firstFailure, TransferFailure } from './transfer.js';
 
@@ -134,16 +134,16 @@ export interface ExecutionResult {
 
 type ColumnDescription = Pick<pg.FieldDef, 'name' | 'dataTypeID'>;
 
-/** Read the rows as the driver does, from the text of their values. */
+/** Read the rows from the text of their values. */
 function readRows(
 	texts: (string | null)[][],
 	fields: readonly ColumnDescription[],
 ): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated' | 'columns' | 'types'> {
-	const parsers = fields.map(({ dataTypeID }) =>
-		pg.types.getTypeParser(dataTypeID),
-	);
+	const types = fields.map(({ dataTypeID }) => dataTypeID);
 	const rows = texts.map((row) =>
-		row.map((text, i) => (text === null ? null : parsers[i]?.(text))),
+		row.map((text, i) =>
+			text === null ? null : reportedValue(types[i] as number, text),
+		),
 	);
 	// Like the driver, put the last value of a name where the name comes first.
 	const named = [...new Map(fields.map(({ name }, i) => [name, i]))];
@@ -156,7 +156,7 @@ function readRows(
 		texts: byName(texts),
 		...(named.length < fields.length && { repeated: { rows, texts } }),
 		columns: fields.map(({ name }) => name),
-		types: fields.map(({ dataTypeID }) => dataTypeID),
+		types,
 	};
 }
 

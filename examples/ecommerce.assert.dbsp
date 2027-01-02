@@ -92,11 +92,11 @@ db.rows.equals: 5
 db.output:
 | id | sku           | name            | description                               | price   | stock | category_id | active | created_at               |
 |----|---------------|-----------------|-------------------------------------------|---------|-------|-------------|--------|--------------------------|
-| 1  | LAPTOP-001    | ProBook 15      | High-performance laptop for professionals | 1299.99 | 50    | 11          | true   | 2024-01-01T08:00:00.000Z |
-| 2  | LAPTOP-002    | UltraLight 13   | Lightweight laptop for travel             | 999.99  | 30    | 11          | true   | 2024-01-01T08:00:00.000Z |
-| 3  | PHONE-001     | SmartPhone X    | Latest flagship smartphone                | 899.99  | 100   | 13          | true   | 2024-01-01T08:00:00.000Z |
-| 4  | PHONE-002     | SmartPhone SE   | Budget-friendly smartphone                | 449.99  | 200   | 13          | true   | 2024-01-01T08:00:00.000Z |
-| 5  | HEADPHONE-001 | NoiseCancel Pro | Premium noise-canceling headphones        | 349.99  | 75    | 14          | true   | 2024-01-01T08:00:00.000Z |
+| 1  | LAPTOP-001    | ProBook 15      | High-performance laptop for professionals | 1299.99 | 50    | 11          | true   | 2024-01-01 08:00:00+00   |
+| 2  | LAPTOP-002    | UltraLight 13   | Lightweight laptop for travel             | 999.99  | 30    | 11          | true   | 2024-01-01 08:00:00+00   |
+| 3  | PHONE-001     | SmartPhone X    | Latest flagship smartphone                | 899.99  | 100   | 13          | true   | 2024-01-01 08:00:00+00   |
+| 4  | PHONE-002     | SmartPhone SE   | Budget-friendly smartphone                | 449.99  | 200   | 13          | true   | 2024-01-01 08:00:00+00   |
+| 5  | HEADPHONE-001 | NoiseCancel Pro | Premium noise-canceling headphones        | 349.99  | 75    | 14          | true   | 2024-01-01 08:00:00+00   |
 
 # ─────────────────────────────────────────
 # Query 8 customers
@@ -108,11 +108,11 @@ db.rows.equals: 5
 db.output:
 | id | email             | first_name | last_name | phone       | created_at               |
 |----|-------------------|------------|-----------|-------------|--------------------------|
-| 1  | alice@example.com | Alice      | Johnson   | +1-555-0101 | 2024-01-01T09:00:00.000Z |
-| 2  | bob@example.com   | Bob        | Smith     | +1-555-0102 | 2024-01-01T09:00:00.000Z |
-| 3  | carol@example.com | Carol      | Williams  | NULL        | 2024-01-02T10:00:00.000Z |
-| 4  | david@example.com | David      | Brown     | +1-555-0104 | 2024-01-03T11:00:00.000Z |
-| 5  | emma@example.com  | Emma       | Davis     | +1-555-0105 | 2024-01-04T12:00:00.000Z |
+| 1  | alice@example.com | Alice      | Johnson   | +1-555-0101 | 2024-01-01 09:00:00+00   |
+| 2  | bob@example.com   | Bob        | Smith     | +1-555-0102 | 2024-01-01 09:00:00+00   |
+| 3  | carol@example.com | Carol      | Williams  | NULL        | 2024-01-02 10:00:00+00   |
+| 4  | david@example.com | David      | Brown     | +1-555-0104 | 2024-01-03 11:00:00+00   |
+| 5  | emma@example.com  | Emma       | Davis     | +1-555-0105 | 2024-01-04 12:00:00+00   |
 
 # ─────────────────────────────────────────
 # Query 9 orders
@@ -124,13 +124,13 @@ db.rows.equals: 7
 db.output:
 | id | order_number | customer_id | status    | total   | shipping_address_id | billing_address_id | created_at               | updated_at |
 |----|--------------|-------------|-----------|---------|---------------------|--------------------|--------------------------|------------|
-| 1  | ORD-2024-001 | 1           | delivered | 1499.98 | 1                   | 2                  | 2024-01-05T10:00:00.000Z | NULL       |
-| 2  | ORD-2024-002 | 2           | shipped   | 349.99  | 3                   | 4                  | 2024-01-10T14:30:00.000Z | NULL       |
-| 3  | ORD-2024-003 | 1           | paid      | 94.98   | 1                   | 2                  | 2024-01-12T09:00:00.000Z | NULL       |
-| 4  | ORD-2024-004 | 3           | pending   | 999.99  | 5                   | 6                  | 2024-01-15T11:00:00.000Z | NULL       |
-| 5  | ORD-2024-005 | 4           | delivered | 179.97  | 7                   | 8                  | 2024-01-08T16:00:00.000Z | NULL       |
-| 6  | ORD-2024-006 | 5           | shipped   | 1099.98 | 9                   | 10                 | 2024-01-18T08:00:00.000Z | NULL       |
-| 7  | ORD-2024-007 | 2           | cancelled | 449.99  | 3                   | 4                  | 2024-01-20T12:00:00.000Z | NULL       |
+| 1  | ORD-2024-001 | 1           | delivered | 1499.98 | 1                   | 2                  | 2024-01-05 10:00:00+00   | NULL       |
+| 2  | ORD-2024-002 | 2           | shipped   | 349.99  | 3                   | 4                  | 2024-01-10 14:30:00+00   | NULL       |
+| 3  | ORD-2024-003 | 1           | paid      | 94.98   | 1                   | 2                  | 2024-01-12 09:00:00+00   | NULL       |
+| 4  | ORD-2024-004 | 3           | pending   | 999.99  | 5                   | 6                  | 2024-01-15 11:00:00+00   | NULL       |
+| 5  | ORD-2024-005 | 4           | delivered | 179.97  | 7                   | 8                  | 2024-01-08 16:00:00+00   | NULL       |
+| 6  | ORD-2024-006 | 5           | shipped   | 1099.98 | 9                   | 10                 | 2024-01-18 08:00:00+00   | NULL       |
+| 7  | ORD-2024-007 | 2           | cancelled | 449.99  | 3                   | 4                  | 2024-01-20 12:00:00+00   | NULL       |
 
 # ─────────────────────────────────────────
 # Query 10 categories | select *, products.* | flat
@@ -160,11 +160,11 @@ db.rows.equals: 5
 db.output:
 | id | email             | first_name | last_name | phone       | created_at               | orders_json                                                                                                                                                                                                                                                                                                                                                                               |
 |----|-------------------|------------|-----------|-------------|--------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 1  | alice@example.com | Alice      | Johnson   | +1-555-0101 | 2024-01-01T09:00:00.000Z | [{"id":1,"total":"1499.98","status":"delivered","createdAt":"2024-01-05 10:00:00+00","updatedAt":null,"customerId":1,"orderNumber":"ORD-2024-001","billingAddressId":2,"shippingAddressId":1},{"id":3,"total":"94.98","status":"paid","createdAt":"2024-01-12 09:00:00+00","updatedAt":null,"customerId":1,"orderNumber":"ORD-2024-003","billingAddressId":2,"shippingAddressId":1}]    |
-| 2  | bob@example.com   | Bob        | Smith     | +1-555-0102 | 2024-01-01T09:00:00.000Z | [{"id":2,"total":"349.99","status":"shipped","createdAt":"2024-01-10 14:30:00+00","updatedAt":null,"customerId":2,"orderNumber":"ORD-2024-002","billingAddressId":4,"shippingAddressId":3},{"id":7,"total":"449.99","status":"cancelled","createdAt":"2024-01-20 12:00:00+00","updatedAt":null,"customerId":2,"orderNumber":"ORD-2024-007","billingAddressId":4,"shippingAddressId":3}] |
-| 3  | carol@example.com | Carol      | Williams  | NULL        | 2024-01-02T10:00:00.000Z | [{"id":4,"total":"999.99","status":"pending","createdAt":"2024-01-15 11:00:00+00","updatedAt":null,"customerId":3,"orderNumber":"ORD-2024-004","billingAddressId":6,"shippingAddressId":5}]                                                                                                                                                                                              |
-| 4  | david@example.com | David      | Brown     | +1-555-0104 | 2024-01-03T11:00:00.000Z | [{"id":5,"total":"179.97","status":"delivered","createdAt":"2024-01-08 16:00:00+00","updatedAt":null,"customerId":4,"orderNumber":"ORD-2024-005","billingAddressId":8,"shippingAddressId":7}]                                                                                                                                                                                            |
-| 5  | emma@example.com  | Emma       | Davis     | +1-555-0105 | 2024-01-04T12:00:00.000Z | [{"id":6,"total":"1099.98","status":"shipped","createdAt":"2024-01-18 08:00:00+00","updatedAt":null,"customerId":5,"orderNumber":"ORD-2024-006","billingAddressId":10,"shippingAddressId":9}]                                                                                                                                                                                            |
+| 1  | alice@example.com | Alice      | Johnson   | +1-555-0101 | 2024-01-01 09:00:00+00   | [{"id":1,"total":"1499.98","status":"delivered","createdAt":"2024-01-05 10:00:00+00","updatedAt":null,"customerId":1,"orderNumber":"ORD-2024-001","billingAddressId":2,"shippingAddressId":1},{"id":3,"total":"94.98","status":"paid","createdAt":"2024-01-12 09:00:00+00","updatedAt":null,"customerId":1,"orderNumber":"ORD-2024-003","billingAddressId":2,"shippingAddressId":1}]    |
+| 2  | bob@example.com   | Bob        | Smith     | +1-555-0102 | 2024-01-01 09:00:00+00   | [{"id":2,"total":"349.99","status":"shipped","createdAt":"2024-01-10 14:30:00+00","updatedAt":null,"customerId":2,"orderNumber":"ORD-2024-002","billingAddressId":4,"shippingAddressId":3},{"id":7,"total":"449.99","status":"cancelled","createdAt":"2024-01-20 12:00:00+00","updatedAt":null,"customerId":2,"orderNumber":"ORD-2024-007","billingAddressId":4,"shippingAddressId":3}] |
+| 3  | carol@example.com | Carol      | Williams  | NULL        | 2024-01-02 10:00:00+00   | [{"id":4,"total":"999.99","status":"pending","createdAt":"2024-01-15 11:00:00+00","updatedAt":null,"customerId":3,"orderNumber":"ORD-2024-004","billingAddressId":6,"shippingAddressId":5}]                                                                                                                                                                                              |
+| 4  | david@example.com | David      | Brown     | +1-555-0104 | 2024-01-03 11:00:00+00   | [{"id":5,"total":"179.97","status":"delivered","createdAt":"2024-01-08 16:00:00+00","updatedAt":null,"customerId":4,"orderNumber":"ORD-2024-005","billingAddressId":8,"shippingAddressId":7}]                                                                                                                                                                                            |
+| 5  | emma@example.com  | Emma       | Davis     | +1-555-0105 | 2024-01-04 12:00:00+00   | [{"id":6,"total":"1099.98","status":"shipped","createdAt":"2024-01-18 08:00:00+00","updatedAt":null,"customerId":5,"orderNumber":"ORD-2024-006","billingAddressId":10,"shippingAddressId":9}]                                                                                                                                                                                            |
 
 # ─────────────────────────────────────────
 # Query 13 orders | group by status | select sum(total)
@@ -237,20 +237,20 @@ sql.equals: SELECT products.*, rank() OVER ( PARTITION BY products.category_id O
 db.output:
 | id | sku           | name             | description                               | price   | stock | category_id | active | created_at               | priceRank |
 |----|---------------|------------------|-------------------------------------------|---------|-------|-------------|--------|--------------------------|-----------|
-| 1  | LAPTOP-001    | ProBook 15       | High-performance laptop for professionals | 1299.99 | 50    | 11          | true   | 2024-01-01T08:00:00.000Z | 1          |
-| 2  | LAPTOP-002    | UltraLight 13    | Lightweight laptop for travel             | 999.99  | 30    | 11          | true   | 2024-01-01T08:00:00.000Z | 2          |
-| 13 | DESKTOP-001   | PowerStation     | High-end desktop workstation              | 2499.99 | 20    | 12          | true   | 2024-01-01T08:00:00.000Z | 1          |
-| 14 | PHONE-003     | SmartPhone Max   | Premium smartphone (discontinued)         | 1099.99 | 0     | 13          | false  | 2024-01-01T08:00:00.000Z | 1          |
-| 3  | PHONE-001     | SmartPhone X     | Latest flagship smartphone                | 899.99  | 100   | 13          | true   | 2024-01-01T08:00:00.000Z | 2          |
-| 4  | PHONE-002     | SmartPhone SE    | Budget-friendly smartphone                | 449.99  | 200   | 13          | true   | 2024-01-01T08:00:00.000Z | 3          |
-| 5  | HEADPHONE-001 | NoiseCancel Pro  | Premium noise-canceling headphones        | 349.99  | 75    | 14          | true   | 2024-01-01T08:00:00.000Z | 1          |
-| 6  | HEADPHONE-002 | BudsPro          | True wireless earbuds                     | 199.99  | 150   | 14          | true   | 2024-01-01T08:00:00.000Z | 2          |
-| 7  | SPEAKER-001   | SoundBar 500     | Home theater soundbar                     | 299.99  | 40    | 15          | true   | 2024-01-01T08:00:00.000Z | 1          |
-| 8  | TSHIRT-001    | Classic Tee      | 100% cotton t-shirt                       | 29.99   | 500   | 16          | true   | 2024-01-01T08:00:00.000Z | 1          |
-| 9  | JEANS-001     | Slim Fit Denim   | Modern slim fit jeans                     | 79.99   | 200   | 17          | true   | 2024-01-01T08:00:00.000Z | 1          |
-| 10 | DRESS-001     | Summer Dress     | Lightweight summer dress                  | 89.99   | 100   | 18          | true   | 2024-01-01T08:00:00.000Z | 1          |
-| 11 | BOOK-001      | Dune             | Classic science fiction novel             | 14.99   | 1000  | 19          | true   | 2024-01-01T08:00:00.000Z | 1          |
-| 12 | BOOK-002      | PostgreSQL Guide | Complete database guide                   | 49.99   | 200   | 20          | true   | 2024-01-01T08:00:00.000Z | 1          |
+| 1  | LAPTOP-001    | ProBook 15       | High-performance laptop for professionals | 1299.99 | 50    | 11          | true   | 2024-01-01 08:00:00+00   | 1          |
+| 2  | LAPTOP-002    | UltraLight 13    | Lightweight laptop for travel             | 999.99  | 30    | 11          | true   | 2024-01-01 08:00:00+00   | 2          |
+| 13 | DESKTOP-001   | PowerStation     | High-end desktop workstation              | 2499.99 | 20    | 12          | true   | 2024-01-01 08:00:00+00   | 1          |
+| 14 | PHONE-003     | SmartPhone Max   | Premium smartphone (discontinued)         | 1099.99 | 0     | 13          | false  | 2024-01-01 08:00:00+00   | 1          |
+| 3  | PHONE-001     | SmartPhone X     | Latest flagship smartphone                | 899.99  | 100   | 13          | true   | 2024-01-01 08:00:00+00   | 2          |
+| 4  | PHONE-002     | SmartPhone SE    | Budget-friendly smartphone                | 449.99  | 200   | 13          | true   | 2024-01-01 08:00:00+00   | 3          |
+| 5  | HEADPHONE-001 | NoiseCancel Pro  | Premium noise-canceling headphones        | 349.99  | 75    | 14          | true   | 2024-01-01 08:00:00+00   | 1          |
+| 6  | HEADPHONE-002 | BudsPro          | True wireless earbuds                     | 199.99  | 150   | 14          | true   | 2024-01-01 08:00:00+00   | 2          |
+| 7  | SPEAKER-001   | SoundBar 500     | Home theater soundbar                     | 299.99  | 40    | 15          | true   | 2024-01-01 08:00:00+00   | 1          |
+| 8  | TSHIRT-001    | Classic Tee      | 100% cotton t-shirt                       | 29.99   | 500   | 16          | true   | 2024-01-01 08:00:00+00   | 1          |
+| 9  | JEANS-001     | Slim Fit Denim   | Modern slim fit jeans                     | 79.99   | 200   | 17          | true   | 2024-01-01 08:00:00+00   | 1          |
+| 10 | DRESS-001     | Summer Dress     | Lightweight summer dress                  | 89.99   | 100   | 18          | true   | 2024-01-01 08:00:00+00   | 1          |
+| 11 | BOOK-001      | Dune             | Classic science fiction novel             | 14.99   | 1000  | 19          | true   | 2024-01-01 08:00:00+00   | 1          |
+| 12 | BOOK-002      | PostgreSQL Guide | Complete database guide                   | 49.99   | 200   | 20          | true   | 2024-01-01 08:00:00+00   | 1          |
 
 # ─────────────────────────────────────────
 # Query 18 orders | select orderNumber, total, sum(total) over (order by createdAt) as runningTotal

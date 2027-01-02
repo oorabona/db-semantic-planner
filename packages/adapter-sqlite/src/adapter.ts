@@ -128,6 +128,8 @@ type EmptyResultColumnsObserver = (columns: readonly string[]) => void;
 interface BorrowedSqliteAdapterOptions {
 	/** Observe projected column names after every typed statement that returned no rows. */
 	readonly onEmptyResultColumns?: EmptyResultColumnsObserver;
+	/** Read dates and timestamps as the text that SQLite stores, not as `Date`. */
+	readonly storedDates?: boolean;
 }
 
 export interface OwnedSqliteAdapterOptions
@@ -187,7 +189,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		private readonly scope?: SqliteScope,
 		private readonly statements = new WeakMap<CompiledQuery, BoundStatement>(),
 		private readonly allowRaw = true,
-		private readonly onEmptyResultColumns?: EmptyResultColumnsObserver,
+		private readonly options: BorrowedSqliteAdapterOptions = {},
 	) {
 		enableCountReads(this);
 		enableCursorReads(this);
@@ -295,8 +297,13 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				snapshotBinding(value),
 			]),
 		);
+		const { projection } = statement;
 		this.statements.set(query, {
 			...statement,
+			...(projection &&
+				this.options.storedDates && {
+					projection: { ...projection, storedDates: true },
+				}),
 			issuer: this.issuer,
 			parameters,
 		});
@@ -570,7 +577,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		const producer = issuedValueMark(query, NQL_BINDING_PRODUCER) as
 			| NqlBindingProducer
 			| undefined;
-		const observeColumns = this.onEmptyResultColumns;
+		const observeColumns = this.options.onEmptyResultColumns;
 		const options =
 			producer || observeColumns
 				? {
@@ -985,7 +992,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			scope,
 			this.statements,
 			this.allowRaw,
-			this.onEmptyResultColumns,
+			this.options,
 		);
 	}
 
@@ -1049,20 +1056,14 @@ export function createSqliteAdapter<DB = unknown>(
 			undefined,
 			undefined,
 			true,
-			options?.onEmptyResultColumns,
+			options,
 		);
 	}
 	const connection = new SqliteConnection(
 		new SqliteWorkerPort(database, options?.extensions, options?.existingOnly),
 	);
 	const adapter = Object.assign(
-		new SqliteAdapter<DB>(
-			connection,
-			undefined,
-			undefined,
-			true,
-			options?.onEmptyResultColumns,
-		),
+		new SqliteAdapter<DB>(connection, undefined, undefined, true, options),
 		{ close: () => connection.close() },
 	);
 	ownedConnections.set(adapter, connection);

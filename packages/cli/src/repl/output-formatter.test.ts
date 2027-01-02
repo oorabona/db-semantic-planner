@@ -118,33 +118,6 @@ describe('formatOutput', () => {
 		);
 	});
 
-	it('writes the arrays of a column in one form', () => {
-		const rows = [
-			{ days: [], ids: [] },
-			{ days: [null], ids: [null] },
-			{ days: [new Date('2026-01-01T23:00:00Z')], ids: [1] },
-			{ days: [[new Date('2026-01-01T23:00:00Z')]], ids: [[1]] },
-			{ days: null, ids: null },
-		];
-		const texts = [
-			{ days: '{}', ids: '{}' },
-			{ days: '{NULL}', ids: '{NULL}' },
-			{ days: '{2026-01-02}', ids: '{1}' },
-			{ days: '{{2026-01-02}}', ids: '{{1}}' },
-			{ days: null, ids: null },
-		];
-		expect(
-			formatOutput(rows, ['days', 'ids'], 'csv', { texts }).split('\n'),
-		).toEqual([
-			'days,ids',
-			'{},[]',
-			'{NULL},[null]',
-			'{2026-01-02},[1]',
-			'{{2026-01-02}},[[1]]',
-			'null,null',
-		]);
-	});
-
 	it.each([
 		['object', '{"a":', '}', `v${'_a'.repeat(2500)}`, '1'],
 		['array', '[', ']', 'v', `${'['.repeat(2500)}1${']'.repeat(2500)}`],

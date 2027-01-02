@@ -1,5 +1,9 @@
 export function presentSqliteValue(value: unknown): unknown {
 	if (typeof value === 'bigint') return value.toString();
+	if (value instanceof Uint8Array)
+		return `X'${Buffer.from(value).toString('hex')}'`;
+	if (typeof value === 'number' && !Number.isFinite(value))
+		return String(value);
 	if (Array.isArray(value)) return value.map(presentSqliteValue);
 	if (value !== null && typeof value === 'object') {
 		const prototype: unknown = Object.getPrototypeOf(value);
@@ -10,10 +14,6 @@ export function presentSqliteValue(value: unknown): unknown {
 }
 
 export function presentSqliteTerminalCell(value: unknown): unknown {
-	if (value instanceof Uint8Array)
-		return `X'${Buffer.from(value).toString('hex')}'`;
-	if (typeof value === 'number' && !Number.isFinite(value))
-		return String(value);
 	const presented = presentSqliteValue(value);
 	return presented !== null && typeof presented === 'object'
 		? JSON.stringify(presented)

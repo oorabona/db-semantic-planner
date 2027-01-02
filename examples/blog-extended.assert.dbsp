@@ -104,14 +104,14 @@ db.rows.equals: 8
 db.output:
 | id | title                   | content                | author_id | category_id | published | featured | view_count | created_at               |
 |----|-------------------------|------------------------|-----------|-------------|-----------|----------|------------|--------------------------|
-| 1  | TypeScript Fundamentals | Learn TS basics...     | 1         | 2           | true      | true     | 1500       | 2024-01-15T00:00:00.000Z |
-| 2  | Advanced TypeScript     | Generics and beyond... | 1         | 2           | true      | false    | 800        | 2024-02-20T00:00:00.000Z |
-| 3  | PostgreSQL Deep Dive    | Master PostgreSQL...   | 2         | 3           | true      | true     | 2000       | 2024-03-10T00:00:00.000Z |
-| 4  | MongoDB vs PostgreSQL   | Comparison guide...    | 2         | 3           | true      | false    | 600        | 2024-03-15T00:00:00.000Z |
-| 5  | Work-Life Balance       | Tips for developers... | 1         | 4           | true      | false    | 300        | 2024-04-01T00:00:00.000Z |
-| 6  | Draft: React Patterns   | WIP...                 | 1         | 2           | false     | false    | 0          | 2024-04-10T00:00:00.000Z |
-| 7  | Draft: Redis Caching    | Coming soon...         | 2         | 3           | false     | false    | 0          | 2024-04-15T00:00:00.000Z |
-| 8  | Inactive Author Post    | Old content...         | 3         | 1           | true      | false    | 50         | 2023-12-01T00:00:00.000Z |
+| 1  | TypeScript Fundamentals | Learn TS basics...     | 1         | 2           | true      | true     | 1500       | 2024-01-15 00:00:00+00   |
+| 2  | Advanced TypeScript     | Generics and beyond... | 1         | 2           | true      | false    | 800        | 2024-02-20 00:00:00+00   |
+| 3  | PostgreSQL Deep Dive    | Master PostgreSQL...   | 2         | 3           | true      | true     | 2000       | 2024-03-10 00:00:00+00   |
+| 4  | MongoDB vs PostgreSQL   | Comparison guide...    | 2         | 3           | true      | false    | 600        | 2024-03-15 00:00:00+00   |
+| 5  | Work-Life Balance       | Tips for developers... | 1         | 4           | true      | false    | 300        | 2024-04-01 00:00:00+00   |
+| 6  | Draft: React Patterns   | WIP...                 | 1         | 2           | false     | false    | 0          | 2024-04-10 00:00:00+00   |
+| 7  | Draft: Redis Caching    | Coming soon...         | 2         | 3           | false     | false    | 0          | 2024-04-15 00:00:00+00   |
+| 8  | Inactive Author Post    | Old content...         | 3         | 1           | true      | false    | 50         | 2023-12-01 00:00:00+00   |
 
 # ─────────────────────────────────────────
 # Query 10 comments | limit 10
@@ -124,16 +124,16 @@ db.rows.equals: 10
 db.output:
 | id | post_id | author_name | content                | approved | created_at               |
 |----|---------|-------------|------------------------|----------|--------------------------|
-| 1  | 1       | David       | Great intro!           | true     | 2024-01-16T00:00:00.000Z |
-| 2  | 1       | Eva         | Very helpful!          | true     | 2024-01-17T00:00:00.000Z |
-| 3  | 1       | Spam Bot    | Buy crypto now!!!      | false    | 2024-01-18T00:00:00.000Z |
-| 4  | 2       | Frank       | Mind-blowing!          | true     | 2024-02-21T00:00:00.000Z |
-| 5  | 2       | Grace       | Need more examples     | true     | 2024-02-22T00:00:00.000Z |
-| 6  | 3       | Henry       | PostgreSQL FTW!        | true     | 2024-03-11T00:00:00.000Z |
-| 7  | 3       | Ivy         | Clear explanation      | true     | 2024-03-12T00:00:00.000Z |
-| 8  | 3       | Jack        | More DB content please | true     | 2024-03-13T00:00:00.000Z |
-| 9  | 3       | Spammer     | Visit my site!!!       | false    | 2024-03-14T00:00:00.000Z |
-| 10 | 4       | Kate        | Good comparison        | true     | 2024-03-16T00:00:00.000Z |
+| 1  | 1       | David       | Great intro!           | true     | 2024-01-16 00:00:00+00   |
+| 2  | 1       | Eva         | Very helpful!          | true     | 2024-01-17 00:00:00+00   |
+| 3  | 1       | Spam Bot    | Buy crypto now!!!      | false    | 2024-01-18 00:00:00+00   |
+| 4  | 2       | Frank       | Mind-blowing!          | true     | 2024-02-21 00:00:00+00   |
+| 5  | 2       | Grace       | Need more examples     | true     | 2024-02-22 00:00:00+00   |
+| 6  | 3       | Henry       | PostgreSQL FTW!        | true     | 2024-03-11 00:00:00+00   |
+| 7  | 3       | Ivy         | Clear explanation      | true     | 2024-03-12 00:00:00+00   |
+| 8  | 3       | Jack        | More DB content please | true     | 2024-03-13 00:00:00+00   |
+| 9  | 3       | Spammer     | Visit my site!!!       | false    | 2024-03-14 00:00:00+00   |
+| 10 | 4       | Kate        | Good comparison        | true     | 2024-03-16 00:00:00+00   |
 
 # ─────────────────────────────────────────
 # Query 11 categories | where parentId is null
@@ -192,8 +192,8 @@ db.rows.equals: 2
 db.output:
 | id | title                   | content              | author_id | category_id | published | featured | view_count | created_at               |
 |----|-------------------------|----------------------|-----------|-------------|-----------|----------|------------|--------------------------|
-| 1  | TypeScript Fundamentals | Learn TS basics...   | 1         | 2           | true      | true     | 1500       | 2024-01-15T00:00:00.000Z |
-| 3  | PostgreSQL Deep Dive    | Master PostgreSQL... | 2         | 3           | true      | true     | 2000       | 2024-03-10T00:00:00.000Z |
+| 1  | TypeScript Fundamentals | Learn TS basics...   | 1         | 2           | true      | true     | 1500       | 2024-01-15 00:00:00+00   |
+| 3  | PostgreSQL Deep Dive    | Master PostgreSQL... | 2         | 3           | true      | true     | 2000       | 2024-03-10 00:00:00+00   |
 
 # ─────────────────────────────────────────
 # Query 15 posts | where viewCount > 1000
@@ -206,8 +206,8 @@ db.rows.equals: 2
 db.output:
 | id | title                   | content              | author_id | category_id | published | featured | view_count | created_at               |
 |----|-------------------------|----------------------|-----------|-------------|-----------|----------|------------|--------------------------|
-| 1  | TypeScript Fundamentals | Learn TS basics...   | 1         | 2           | true      | true     | 1500       | 2024-01-15T00:00:00.000Z |
-| 3  | PostgreSQL Deep Dive    | Master PostgreSQL... | 2         | 3           | true      | true     | 2000       | 2024-03-10T00:00:00.000Z |
+| 1  | TypeScript Fundamentals | Learn TS basics...   | 1         | 2           | true      | true     | 1500       | 2024-01-15 00:00:00+00   |
+| 3  | PostgreSQL Deep Dive    | Master PostgreSQL... | 2         | 3           | true      | true     | 2000       | 2024-03-10 00:00:00+00   |
 
 # ─────────────────────────────────────────
 # Query 16 posts | where featured = true and viewCount > 1500
@@ -220,7 +220,7 @@ db.rows.equals: 1
 db.output:
 | id | title                | content              | author_id | category_id | published | featured | view_count | created_at               |
 |----|----------------------|----------------------|-----------|-------------|-----------|----------|------------|--------------------------|
-| 3  | PostgreSQL Deep Dive | Master PostgreSQL... | 2         | 3           | true      | true     | 2000       | 2024-03-10T00:00:00.000Z |
+| 3  | PostgreSQL Deep Dive | Master PostgreSQL... | 2         | 3           | true      | true     | 2000       | 2024-03-10 00:00:00+00   |
 
 # ─────────────────────────────────────────
 # Query 17 authors | where active = true | select *, posts.*
@@ -245,14 +245,14 @@ db.rows.equals: 8
 db.output:
 | id | title                   | content                | author_id | category_id | published | featured | view_count | created_at               |
 |----|-------------------------|------------------------|-----------|-------------|-----------|----------|------------|--------------------------|
-| 3  | PostgreSQL Deep Dive    | Master PostgreSQL...   | 2         | 3           | true      | true     | 2000       | 2024-03-10T00:00:00.000Z |
-| 1  | TypeScript Fundamentals | Learn TS basics...     | 1         | 2           | true      | true     | 1500       | 2024-01-15T00:00:00.000Z |
-| 2  | Advanced TypeScript     | Generics and beyond... | 1         | 2           | true      | false    | 800        | 2024-02-20T00:00:00.000Z |
-| 4  | MongoDB vs PostgreSQL   | Comparison guide...    | 2         | 3           | true      | false    | 600        | 2024-03-15T00:00:00.000Z |
-| 5  | Work-Life Balance       | Tips for developers... | 1         | 4           | true      | false    | 300        | 2024-04-01T00:00:00.000Z |
-| 8  | Inactive Author Post    | Old content...         | 3         | 1           | true      | false    | 50         | 2023-12-01T00:00:00.000Z |
-| 6  | Draft: React Patterns   | WIP...                 | 1         | 2           | false     | false    | 0          | 2024-04-10T00:00:00.000Z |
-| 7  | Draft: Redis Caching    | Coming soon...         | 2         | 3           | false     | false    | 0          | 2024-04-15T00:00:00.000Z |
+| 3  | PostgreSQL Deep Dive    | Master PostgreSQL...   | 2         | 3           | true      | true     | 2000       | 2024-03-10 00:00:00+00   |
+| 1  | TypeScript Fundamentals | Learn TS basics...     | 1         | 2           | true      | true     | 1500       | 2024-01-15 00:00:00+00   |
+| 2  | Advanced TypeScript     | Generics and beyond... | 1         | 2           | true      | false    | 800        | 2024-02-20 00:00:00+00   |
+| 4  | MongoDB vs PostgreSQL   | Comparison guide...    | 2         | 3           | true      | false    | 600        | 2024-03-15 00:00:00+00   |
+| 5  | Work-Life Balance       | Tips for developers... | 1         | 4           | true      | false    | 300        | 2024-04-01 00:00:00+00   |
+| 8  | Inactive Author Post    | Old content...         | 3         | 1           | true      | false    | 50         | 2023-12-01 00:00:00+00   |
+| 6  | Draft: React Patterns   | WIP...                 | 1         | 2           | false     | false    | 0          | 2024-04-10 00:00:00+00   |
+| 7  | Draft: Redis Caching    | Coming soon...         | 2         | 3           | false     | false    | 0          | 2024-04-15 00:00:00+00   |
 
 # ─────────────────────────────────────────
 # Query 19 posts | order by viewCount desc | limit 3
@@ -265,9 +265,9 @@ db.rows.equals: 3
 db.output:
 | id | title                   | content                | author_id | category_id | published | featured | view_count | created_at               |
 |----|-------------------------|------------------------|-----------|-------------|-----------|----------|------------|--------------------------|
-| 3  | PostgreSQL Deep Dive    | Master PostgreSQL...   | 2         | 3           | true      | true     | 2000       | 2024-03-10T00:00:00.000Z |
-| 1  | TypeScript Fundamentals | Learn TS basics...     | 1         | 2           | true      | true     | 1500       | 2024-01-15T00:00:00.000Z |
-| 2  | Advanced TypeScript     | Generics and beyond... | 1         | 2           | true      | false    | 800        | 2024-02-20T00:00:00.000Z |
+| 3  | PostgreSQL Deep Dive    | Master PostgreSQL...   | 2         | 3           | true      | true     | 2000       | 2024-03-10 00:00:00+00   |
+| 1  | TypeScript Fundamentals | Learn TS basics...     | 1         | 2           | true      | true     | 1500       | 2024-01-15 00:00:00+00   |
+| 2  | Advanced TypeScript     | Generics and beyond... | 1         | 2           | true      | false    | 800        | 2024-02-20 00:00:00+00   |
 
 # ─────────────────────────────────────────
 # Query 20 insert into categories set name = 'DevOps'
