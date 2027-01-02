@@ -10,6 +10,7 @@ import {
 import type {
 	Adapter,
 	AdapterCapabilities,
+	AdapterStreamOptions,
 	AdapterTypedStreamOptions,
 	AlterColumnOptions,
 	BatchUpdateIntent,
@@ -27,12 +28,14 @@ import type {
 	Dump,
 	DumpMeta,
 	ExplainReadOptions,
+	ExpressionIntent,
 	IncludeStrategyDecision,
 	IncludeStrategyRequest,
 	IndexInfo,
 	InsertIntent,
 	InsertSelectIntent,
 	ModelIR,
+	PinnedConnectionOptions,
 	PlanReport,
 	SetOperationIntent,
 	TransactionOptions,
@@ -64,6 +67,7 @@ import {
 } from './nql-read.js';
 import {
 	compileSqliteCteRead,
+	compileSqliteExpression,
 	compileSqliteRead,
 	deferredRead,
 	deferredWrite,
@@ -127,6 +131,7 @@ const capabilities: AdapterCapabilities = {
 	supportsStreaming: true,
 	supportsTransactions: true,
 	supportsTransactionOptions: true,
+	supportsPinnedConnections: true,
 	supportsSetOperationTail: true,
 };
 
@@ -212,11 +217,21 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				operation,
 				'a SQLite migration callback cannot run a transfer. Use typed ORM operations.',
 			);
+		if (this.scope && !this.scope.root)
+			throw new InvalidOperationError(
+				operation,
+				'a pinned connection runs a transfer inside a transaction(). Open one in the callback.',
+			);
 		return connection;
 	}
 
 	get inTransaction(): boolean {
-		return this.scope?.open === true && this.scope.root.failure === undefined;
+		const { scope } = this;
+		return (
+			scope?.root !== undefined &&
+			scope.open &&
+			scope.root.failure === undefined
+		);
 	}
 
 	getSchemaName(): string {
@@ -491,7 +506,16 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 		return this.capture(query, { kind: 'read', projection });
 	}
-	compileSelectExpression = () => deferredRead('Standalone SQL expression');
+	compileSelectExpression<T>(
+		expression: ExpressionIntent,
+		options?: CompileOptions,
+	): CompiledQuery<T> {
+		const { query, projection } = compileSqliteExpression<T>(
+			expression,
+			options,
+		);
+		return this.capture(query, { kind: 'read', projection });
+	}
 
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {
 		return {
@@ -632,6 +656,27 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			},
 			prepared.projection,
 			prepared.lockTable,
+			options,
+		);
+	}
+
+	/** Read the caller's SELECT row by row, with the values that `executeRaw()` gives. */
+	streamRaw<T = unknown>(
+		sql: string,
+		parameters: readonly unknown[] = [],
+		options?: AdapterStreamOptions,
+	): AsyncIterableIterator<T> {
+		validateSqliteStreamOptions(options);
+		return streamSqliteRows<T>(
+			this.requireNativeSql(),
+			this.scope,
+			{
+				sql,
+				parameters: {},
+				raw: Array.from(parameters, (value) => snapshotBinding(value, true)),
+			},
+			undefined,
+			undefined,
 			options,
 		);
 	}
@@ -787,9 +832,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return imported;
 	}
 
-	private checkedTableWrite(action: SqliteTableWrite): Promise<void> {
+	private async checkedTableWrite(action: SqliteTableWrite): Promise<void> {
 		const connection = this.requireNativeSql();
-		return connection.transaction(this.scope, undefined, (scope) =>
+		return connection.atomically(this.scope, undefined, (scope) =>
 			connection.execute(scope, () =>
 				connection.port.call('tableWrite', action),
 			),
@@ -856,21 +901,52 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		});
 	}
 
-	async transaction<T>(
+	// Not async: the promise of the connection tells whether the callback awaits it.
+	transaction<T>(
 		fn: (adapter: Adapter<DB>) => Promise<T>,
 		options?: TransactionOptions,
 	): Promise<T> {
-		const connection = this.requireConnection();
+		let connection: SqliteConnection;
+		try {
+			connection = this.requireConnection();
+		} catch (error) {
+			return Promise.reject(error);
+		}
 		return connection.transaction(this.scope, options, (scope) =>
-			fn(
-				new SqliteAdapter<DB>(
-					connection,
-					scope,
-					this.statements,
-					this.allowRaw,
-					this.onEmptyResultColumns,
-				),
-			),
+			fn(this.inScope(connection, scope)),
+		);
+	}
+
+	withPinnedConnection<T>(
+		fn: (adapter: Adapter<DB>) => Promise<T>,
+		options?: PinnedConnectionOptions,
+	): Promise<T> {
+		let connection: SqliteConnection;
+		try {
+			connection = this.requireConnection('withPinnedConnection');
+			if (options?.signal !== undefined)
+				throw new InvalidOperationError(
+					'withPinnedConnection',
+					'signal needs a connection that can be taken back from the callback. This adapter has one connection: check the signal in the callback.',
+				);
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		return connection.pinned(this.scope, (scope) =>
+			fn(this.inScope(connection, scope)),
+		);
+	}
+
+	private inScope(
+		connection: SqliteConnection,
+		scope: SqliteScope,
+	): SqliteAdapter<DB> {
+		return new SqliteAdapter<DB>(
+			connection,
+			scope,
+			this.statements,
+			this.allowRaw,
+			this.onEmptyResultColumns,
 		);
 	}
 
@@ -887,6 +963,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 
 type ConnectedSqliteAdapter<DB> = Adapter<DB> & {
 	executeDDL(sql: string): Promise<void>;
+	streamRaw: NonNullable<Adapter<DB>['streamRaw']>;
 };
 
 export interface OwnedSqliteAdapter<DB = unknown>

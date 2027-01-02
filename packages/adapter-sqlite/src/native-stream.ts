@@ -12,6 +12,8 @@ import {
 import { SqliteConnectionCleanupError } from './driver-errors.js';
 import { prepareSqliteStatement } from './metadata-statement.js';
 import { checkSqliteWildcard, type SqliteWildcardGuard } from './read.js';
+import { afterStatementTrivia } from './schema/sql.js';
+import { prepareRawStatement } from './statement.js';
 import type { SqliteValue } from './values/encode.js';
 
 export const sqliteStreamBlockSize = 512;
@@ -24,6 +26,8 @@ export interface SqliteStreamRequest {
 	readonly cancellation: Int32Array;
 	/** Write the rows as the chunks of this export. */
 	readonly csv?: SqliteCsvTarget;
+	/** The values of the caller's own SQL, whose rows are objects. */
+	readonly raw?: readonly SqliteValue[];
 }
 
 export interface SqliteStreamBlock {
@@ -52,17 +56,29 @@ export function prepareNativeStream(
 	request: SqliteStreamRequest,
 ) {
 	if (request.csv) checkSqliteCsvTable(database, 'exportCsv', request.csv);
-	const statement = prepareSqliteStatement(
-		database,
-		request.sql,
-		request.usesVectorDistances,
-	);
+	const { raw } = request;
+	if (
+		raw &&
+		!/^(?:SELECT|VALUES|WITH)(?![\w$\u0080-\uFFFF])/i.test(
+			request.sql.slice(afterStatementTrivia(request.sql)),
+		)
+	)
+		throw new Error('SQLite streamRaw() reads one SELECT, VALUES or WITH.');
+	const statement = raw
+		? prepareRawStatement(database, request.sql)
+		: prepareSqliteStatement(
+				database,
+				request.sql,
+				request.usesVectorDistances,
+			);
 	assertNativeStreamClose(statement);
 	try {
-		statement.setReadBigInts(true);
-		statement.setReturnArrays(true);
+		if (!raw) statement.setReadBigInts(true);
+		statement.setReturnArrays(raw === undefined);
 		checkSqliteWildcard(statement, request.wildcardGuard);
-		const iterator = statement.iterate(request.parameters);
+		const iterator = raw
+			? statement.iterate(...raw)
+			: statement.iterate(request.parameters);
 		const csv = request.csv && sqliteCsvWriter(request.csv);
 		let first = true;
 		return {
@@ -83,6 +99,12 @@ export function prepareNativeStream(
 					}
 					count += 1;
 					const row: unknown = item.value;
+					if (raw) {
+						rows.push(row);
+						for (const value of Object.values(item.value))
+							bytes += valueBytes(value);
+						continue;
+					}
 					if (!Array.isArray(row))
 						throw new Error('SQLite returned an unexpected positional row.');
 					if (csv) {

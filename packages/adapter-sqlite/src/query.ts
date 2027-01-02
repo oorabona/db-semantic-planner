@@ -9,9 +9,11 @@ import {
 	createPlanReportForCteQuery,
 	deduplicateRootProjection,
 	defaultFkDerivation,
+	deparseSqlite,
 	finalizeEnvelope,
 	funcCall,
 	queryLocal,
+	shiftParameters,
 	sqlColumnRef,
 	sqlResTarget,
 	unwrapIssuedParamIntent,
@@ -21,6 +23,8 @@ import {
 	getRelationalReadPolicy,
 	includeStrategyOf,
 	isRewrittenSubqueryPredicate,
+	planInScope,
+	resolveFromlessExpression,
 	resolveReadWhereColumn,
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
@@ -53,6 +57,7 @@ import {
 	type UnnestCteIntent,
 	type WindowIntent,
 } from '@dbsp/types';
+import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
 import {
 	type CursorRead,
 	cursorReadRequested,
@@ -2060,6 +2065,11 @@ function prepareReadTargets(
 		const scalar = computed.output(item.val);
 		if (scalar) {
 			const output = item.name || scalar.name;
+			if (!output)
+				throw new InvalidOperationError(
+					'SQLite computed read',
+					'Name the cast with .as().',
+				);
 			const fields = referenceFields(scalar.node);
 			const field = outputName(fields?.at(-1));
 			const collation =
@@ -3807,6 +3817,51 @@ export function compileSqliteRead<T>(
 			lowered.projection.cursor.keys.map(({ slot }) => slot),
 		);
 	return { query, ...lowered, requiresWriter: plan.intent?.lock !== undefined };
+}
+
+/** The alias of the one row that a FROM-less SELECT is compiled over. */
+const fromlessRow = '__dbsp_row';
+
+/** Compile `SELECT expression` as a read of one row, without the row. */
+export function compileSqliteExpression<T>(
+	expression: ExpressionIntent,
+	options: CompileOptions | undefined,
+): { query: CompiledQuery<T>; projection: SqliteReadProjection } {
+	const model = requireSqliteModel(options);
+	const filters = options?.defaultFilters && {
+		defaultFilters: options.defaultFilters,
+	};
+	// Refuse a column, a relation or a star outside a subquery: there is no row.
+	resolveFromlessExpression(expression, model, filters);
+	const plan = planInScope(
+		{
+			type: 'select',
+			from: fromlessRow,
+			batchValuesSource: {
+				alias: fromlessRow,
+				columns: ['value'],
+				data: [[1]],
+				types: ['int4'],
+				ordinality: false,
+			},
+			select: { type: 'expressions', columns: [expression] },
+		},
+		model,
+		{ dialectCapabilities: SQLITE_CAPABILITIES, ...filters },
+		{},
+	);
+	const { query, projection, ast } = compileSqliteRead<T>(plan, options, true);
+	const { fromClause: _row, ...statement } = ast.SelectStmt;
+	// The first parameter is the row.
+	const [, ...parameters] = query.parameters;
+	return {
+		query: compiledQueryFromProjection<T>({
+			sql: deparseSqlite(shiftParameters({ SelectStmt: statement }, -1)),
+			parameters,
+			columnMetadata: query.columnMetadata ?? new Map(),
+		}),
+		projection,
+	};
 }
 
 function explicitSqliteReadOutputs(

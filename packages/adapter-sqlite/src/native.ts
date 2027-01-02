@@ -233,7 +233,42 @@ export class SqliteNative {
 			this.checkRoot();
 		}
 		if (Atomics.load(request.cancellation, 0) !== 0) return;
-		this.readStream = prepareNativeStream(this.database, request);
+		if (!request.raw) {
+			this.readStream = prepareNativeStream(this.database, request);
+			return;
+		}
+		// The caller's SELECT can hold a write, such as WITH ... INSERT ... RETURNING.
+		const queryOnly = this.getFlag('query_only');
+		/** End what had the connection read-only, and keep both failures. */
+		const giveBack = (failure?: { readonly error: unknown }): void => {
+			try {
+				this.setFlag('query_only', queryOnly);
+			} catch (cleanup) {
+				throw new SqliteConnectionCleanupError(
+					failure ? [failure.error, cleanup] : [cleanup],
+				);
+			}
+		};
+		let stream: ReturnType<typeof prepareNativeStream>;
+		try {
+			this.setFlag('query_only', 1);
+			stream = prepareNativeStream(this.database, request);
+		} catch (error) {
+			giveBack({ error });
+			throw error;
+		}
+		this.readStream = {
+			pull: stream.pull,
+			close() {
+				try {
+					stream.close();
+				} catch (error) {
+					giveBack({ error });
+					throw error;
+				}
+				giveBack();
+			},
+		};
 	}
 
 	pullReadStream(size: number) {

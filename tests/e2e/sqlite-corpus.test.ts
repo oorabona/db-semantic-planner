@@ -15269,6 +15269,227 @@ it('calculates with every numeric type and chooses between typed values on both 
 	}
 });
 
+it('selects an expression without a table and pins a connection on both databases', async () => {
+	// A pinned connection of its own needs the pool, and so a real schema.
+	const pool = await getTestPool();
+	const schemaName = 'sqlite_pinned';
+	await pool.query(
+		`DROP SCHEMA IF EXISTS ${schemaName} CASCADE; CREATE SCHEMA ${schemaName}`,
+	);
+	onTestFinished(async () => {
+		await pool.query(`DROP SCHEMA ${schemaName} CASCADE`);
+	});
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const definition = schema(
+		{
+			books: {
+				id: { type: 'integer', primaryKey: true },
+				title: 'text',
+				price: { type: 'decimal', dbType: 'numeric(10,2)' },
+			},
+		},
+		{},
+		{ defaultFilters: { books: neq('title', 'hidden') } },
+	);
+	for (const statement of generatePgDDL(
+		createPgPhysicalModel({
+			mode: 'logical',
+			schema: schemaName,
+			model: definition.model,
+		}),
+	))
+		await pool.query(statement);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(pool, { schemaName }),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	for (const orm of [postgres, sqlite])
+		await orm
+			.insert('books')
+			.values([
+				{ id: 1, title: 'a', price: '10.50' },
+				{ id: 2, title: 'b', price: '9.00' },
+				{ id: 3, title: 'hidden', price: '1.00' },
+			])
+			.execute();
+
+	const books = subquery('books');
+	for (const [expression, sql, params, expected] of [
+		[literal(42).as('v'), '42 AS "v"', [], { v: 42 }],
+		[param('x').as('v'), '$1 AS "v"', ['x'], { v: 'x' }],
+		[param(null).as('v'), '$1 AS "v"', [null], { v: null }],
+		[param('x'), '$1', ['x'], { '?column?': 'x' }],
+		[cast(param(null), 'int').as('v'), '$1 AS "v"', [null], { v: null }],
+		[cast(param(true), 'boolean').as('v'), '$1 AS "v"', [1n], { v: true }],
+		[cast(param(5), 'smallint').as('v'), '$1 AS "v"', [5n], { v: 5 }],
+		[cast(param(1.5), 'float8').as('v'), '$1 AS "v"', [1.5], { v: 1.5 }],
+		[cast(param('abc'), 'text').as('v'), '$1 AS "v"', ['abc'], { v: 'abc' }],
+		[cast(param(null), 'TEXT').as('v'), '$1 AS "v"', [null], { v: null }],
+		// The nearest double, as on PostgreSQL.
+		[
+			cast(cast(param(9007199254740993n), 'bigint'), 'float8').as('v'),
+			'"dbsp_float_value"($1) AS "v"',
+			[9007199254740993n],
+			{ v: 9007199254740992 },
+		],
+		// A timestamp without a time zone leaves the offset out.
+		[
+			cast(param('2024-01-31T12:34:56+02:00'), 'timestamp').as('v'),
+			'$1 AS "v"',
+			['2024-01-31T12:34:56.000000'],
+			{ v: new Date('2024-01-31T12:34:56Z') },
+		],
+		[
+			books.where(eq('id', 99)).max('price').asExpr('v'),
+			'(SELECT "dbsp_decimal_max"("books"."price") FROM "main"."books" WHERE "books"."title" <> $1 AND "books"."id" = $2) AS "v"',
+			['hidden', 99n],
+			{ v: null },
+		],
+		[
+			cast(param('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'), 'uuid').as('v'),
+			'$1 AS "v"',
+			['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'],
+			{ v: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' },
+		],
+		[
+			cast(param('09:30'), 'time').as('v'),
+			'$1 AS "v"',
+			['09:30:00.000000'],
+			{ v: '09:30:00' },
+		],
+		[
+			cast(param('2024-01-31T12:34:56+02:00'), 'timestamptz').as('v'),
+			'$1 AS "v"',
+			['2024-01-31T10:34:56.000000Z'],
+			{ v: new Date('2024-01-31T10:34:56Z') },
+		],
+		[cast(param(5), 'int').as('v'), '$1 AS "v"', [5n], { v: 5 }],
+		[cast(param(5), 'bigint').as('v'), '$1 AS "v"', [5n], { v: 5n }],
+		[
+			cast(param('1.50'), 'numeric').as('v'),
+			'$1 AS "v"',
+			['1.50'],
+			{ v: '1.50' },
+		],
+		[
+			cast(literal('2024-01-31'), 'date').as('v'),
+			`'2024-01-31' AS "v"`,
+			[],
+			{ v: new Date('2024-01-31') },
+		],
+		[
+			op('+', literal(1), literal(2)),
+			'"dbsp_int32_result"(1 + 2)',
+			[],
+			{ '?column?': 3 },
+		],
+		[
+			op('/', literal(1.5), param(2)).as('v'),
+			`"dbsp_decimal_arithmetic"('1.5', '/', $1) AS "v"`,
+			['2'],
+			{ v: '0.75000000000000000000' },
+		],
+		[fn('upper', literal('a')), `"upper"('a')`, [], { upper: 'A' }],
+		[
+			fn('coalesce', param(null), param('z')).as('v'),
+			'COALESCE($1, $2) AS "v"',
+			[null, 'z'],
+			{ v: 'z' },
+		],
+		[
+			books.count().asExpr('v'),
+			'(SELECT "count"(*) FROM "main"."books" WHERE "books"."title" <> $1) AS "v"',
+			['hidden'],
+			{ v: 2n },
+		],
+	] as const) {
+		const dump = sqlite.selectExpression(expression);
+		expect([dump.sql, dump.parameters]).toStrictEqual([
+			`SELECT ${sql}`,
+			params,
+		]);
+		for (const orm of [postgres, sqlite])
+			expect(
+				await orm.selectExpression(expression).execute(),
+				sql,
+			).toStrictEqual([expected]);
+	}
+	for (const orm of [postgres, sqlite]) {
+		// The same casts in a read of a table.
+		expect(
+			await orm
+				.select('books')
+				.columns([
+					cast(exprRef('id'), 'bigint').as('wide'),
+					cast(exprRef('id'), 'numeric').as('exact'),
+					cast(exprRef('price'), 'float8').as('double'),
+					cast(exprRef('price'), 'numeric').as('same'),
+					cast(exprRef('title'), 'text').as('title'),
+				])
+				.where(eq('id', 1))
+				.all(),
+		).toStrictEqual([
+			{ wide: 1n, exact: '1', double: 10.5, same: '10.50', title: 'a' },
+		]);
+		// As text, 10.50 comes before 9.00.
+		expect(
+			await orm
+				.select('books')
+				.columns(['id'])
+				.orderBy(cast(exprRef('price'), 'numeric'))
+				.limit(1)
+				.all(),
+		).toStrictEqual([{ id: 2 }]);
+		expect(
+			await orm
+				.update('books')
+				.set({ price: cast(exprRef('id'), 'numeric') })
+				.where(eq('id', 2))
+				.returning(['price'])
+				.execute(),
+		).toStrictEqual([{ price: '2.00' }]);
+		expect(() => orm.selectExpression(exprRef('title')).sql).toThrow(
+			"selectExpression() cannot read column 'title'",
+		);
+
+		const ids = async (on: typeof orm) =>
+			(await on.select('books').orderBy('id').all()).map(({ id }) => id);
+		const add = (on: typeof orm, id: number) =>
+			on.insert('books').values({ id, title: 't', price: '1.00' }).execute();
+		const failure = new Error('stop');
+		let kept: typeof orm | undefined;
+		// Each statement commits by itself. A transaction inside undoes only its own.
+		await expect(
+			orm.withPinnedConnection(async (pinned) => {
+				kept = pinned;
+				expect(pinned.inTransaction).toBe(false);
+				await add(pinned, 4);
+				await expect(
+					pinned.transaction(async (tx) => {
+						await add(tx, 5);
+						throw failure;
+					}),
+				).rejects.toBe(failure);
+				await pinned.transaction((tx) => add(tx, 6));
+				expect(await ids(pinned)).toStrictEqual([1, 2, 4, 6]);
+				throw failure;
+			}),
+		).rejects.toBe(failure);
+		expect(await ids(orm)).toStrictEqual([1, 2, 4, 6]);
+		await expect(kept?.select('books').all()).rejects.toThrow(
+			/pinned connection .*has ended\./,
+		);
+		expect(await orm.withPinnedConnection(ids)).toStrictEqual([1, 2, 4, 6]);
+	}
+});
+
 it('numbers a named source, names a conflict key, copies a table and walks UUID keys on both databases', async () => {
 	const client = await (await getTestPool()).connect();
 	onTestFinished(() => client.release(true));
