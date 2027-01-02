@@ -714,23 +714,18 @@ export default schema({
 				],
 				['no_start', 'timestamptz', '-infinity', { no_start: '-infinity' }],
 				['badge', 'bytea', '\\x00ff', { badge: '\\x00ff' }],
-				[
-					'leave',
-					'interval',
-					'1 day 02:00:00',
-					{ leave_days: '1', leave_hours: '2' },
-				],
+				['leave', 'interval', '1 day 02:00:00', { leave: '1 day 02:00:00' }],
 				['no_leave', 'interval', '00:00:00', { no_leave: '00:00:00' }],
-				['desk', 'point', '(1,2)', { desk_x: '1', desk_y: '2' }],
+				['desk', 'point', '(1,2)', { desk: '(1,2)' }],
 				['teams', 'integer[]', '{1,2}', { teams: '[1,2]' }],
 				['names', 'text[]', '{a,"b,c"}', { names: '["a","b,c"]' }],
 				[
 					'days',
 					'date[]',
 					'{2026-01-02,infinity}',
-					{ days: '{2026-01-02,infinity}' },
+					{ days: '["2026-01-02","infinity"]' },
 				],
-				['badges', 'bytea[]', '{"\\\\x00ff"}', { badges: '{"\\\\x00ff"}' }],
+				['badges', 'bytea[]', '{"\\\\x00ff"}', { badges: '["\\\\x00ff"]' }],
 				['active', 'boolean', 'true', { active: 'true' }],
 				[
 					'salary',
@@ -745,10 +740,12 @@ export default schema({
 				['nothing', 'jsonb', '{}', { nothing: '{}' }],
 				['unset', 'jsonb', 'null', { unset: 'null' }],
 			];
-			const run = async (lines: string[]) => {
+			const run = async (lines: string[], asserts?: string[]) => {
 				const databaseUrl = process.env.DATABASE_URL;
 				if (!databaseUrl)
 					throw new Error('DATABASE_URL is required for CLI E2E');
+				const url = new URL(databaseUrl);
+				if (asserts) url.searchParams.set('options', '-c TimeZone=UTC');
 				const directory = await mkdtemp(
 					join(repositoryRoot, '.dbsp-cli-usage-'),
 				);
@@ -758,9 +755,17 @@ export default schema({
 					"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: 'integer' } });\n",
 				);
 				await writeFile(join(directory, 'input.dbsp'), lines.join('\n'));
+				const options = asserts
+					? ['--format', 'json', '--assert', 'input.assert.dbsp']
+					: [];
+				if (asserts)
+					await writeFile(
+						join(directory, 'input.assert.dbsp'),
+						asserts.join('\n'),
+					);
 				const result = execute(
 					directory,
-					['repl', '--db', databaseUrl, '--input', 'input.dbsp'],
+					['repl', '--db', url.toString(), '--input', 'input.dbsp', ...options],
 					timeZone,
 				);
 				expect(result.status, result.stderr).toBe(0);
@@ -796,10 +801,10 @@ export default schema({
 				).toEqual(expected);
 
 				const csv = lines.indexOf(
-					'day,no_end,local,instant,no_start,badge,no_leave,teams,names,days,badges,active,salary,ratio,attributes_tier,attributes,note,nothing,unset,leave_days,leave_hours,desk_x,desk_y',
+					'day,no_end,local,instant,no_start,badge,leave,no_leave,desk,teams,names,days,badges,active,salary,ratio,attributes_tier,attributes,note,nothing,unset',
 				);
 				expect(lines[csv + 1]).toBe(
-					String.raw`2026-01-02,infinity,2026-01-02 00:00:00.123456,2026-01-02 03:04:05.678901+00,-infinity,\x00ff,00:00:00,"[1,2]","[""a"",""b,c""]","{2026-01-02,infinity}","{""\\x00ff""}",true,12345678901234567890.10,Infinity,gold,"{""tier"": 1}",text,{},null,1,2,1,2`,
+					String.raw`2026-01-02,infinity,2026-01-02 00:00:00.123456,2026-01-02 03:04:05.678901+00,-infinity,\x00ff,1 day 02:00:00,00:00:00,"(1,2)","[1,2]","[""a"",""b,c""]","[""2026-01-02"",""infinity""]","[""\\x00ff""]",true,12345678901234567890.10,Infinity,gold,"{""tier"": 1}",text,{},null`,
 				);
 			}, 60_000);
 
@@ -873,8 +878,12 @@ export default schema({
 						],
 					],
 					[
-						['list,list', '{infinity},"[1,2]"'],
-						['list       | list ', '-----------+------', '{infinity} | [1,2]'],
+						['list,list', '"[""infinity""]","[1,2]"'],
+						[
+							'list         | list ',
+							'-------------+------',
+							'["infinity"] | [1,2]',
+						],
 					],
 				] as const) {
 					expect(report).toContain(`\n${csv.join('\n')}\n`);
@@ -915,7 +924,7 @@ export default schema({
 					].join('\n')}\n`,
 				);
 				expect(report).toMatch(
-					/\nunknown +\n-+\n\{Infinity,9007199254740993\}\n/,
+					/\nunknown +\n-+\n\["Infinity",9007199254740993\]\n/,
 				);
 				expect(report).toContain('[\n  {\n    "id": 5\n  }\n]');
 				expect(report).toContain(
@@ -930,7 +939,7 @@ export default schema({
 				expect(report).toContain(
 					'\nid,id_x\n9007199254740993,9007199254740993\n',
 				);
-				expect(report).toContain('\nunknown\n"{NaN,9007199254740993}"\n');
+				expect(report).toContain('\nunknown\n"[""NaN"",9007199254740993]"\n');
 				expect(report).toContain(
 					'\n0.1234567890123456789 | [[9007199254740993,null],[0.1234567890123456789,2.50]] | [{"n":9007199254740993},null] | 1.5   | 9007199254740993 | [1.50,{"x":-1e400}]\n',
 				);
@@ -961,17 +970,55 @@ export default schema({
 				);
 			}, 60_000);
 
-			it('keep the form of the driver in a JSON report', async () => {
-				const report = await run([
-					"!SELECT DATE '2026-01-02' AS day, 'infinity'::date AS no_end",
-				]);
-				const day = {
-					'Europe/Paris': '2026-01-01T23:00:00.000Z',
-					'America/New_York': '2026-01-02T05:00:00.000Z',
-				}[timeZone];
-				expect(report).toContain(
-					`[\n  {\n    "day": "${day}",\n    "no_end": null\n  }\n]`,
+			it('are the text of PostgreSQL in a JSON report and in an assertion, where JSON has no such value (#2041)', async () => {
+				const expected = {
+					day: '2026-01-02',
+					no_end: 'infinity',
+					local: '2026-01-02 00:00:00.123456',
+					instant: '2026-01-02 03:04:05.678901+00',
+					no_start: '-infinity',
+					badge: '\\x00ff',
+					leave: '1 day 02:00:00',
+					no_leave: '00:00:00',
+					desk: '(1,2)',
+					teams: [1, 2],
+					names: ['a', 'b,c'],
+					days: ['2026-01-02', 'infinity'],
+					badges: ['\\x00ff'],
+					active: true,
+					salary: '12345678901234567890.10',
+					ratio: 'Infinity',
+					attributes_tier: 'gold',
+					attributes: { tier: 1 },
+					note: 'text',
+					nothing: {},
+					unset: null,
+					rate: 1.5,
+					unknown: 'NaN',
+					rates: ['NaN', 1.5, null],
+					missing: null,
+				};
+				const read = `!SELECT ${values
+					.map(([name, type, value]) => `'${value}'::${type} AS ${name}`)
+					.join(
+						', ',
+					)}, 1.5::float8 AS rate, 'NaN'::float8 AS unknown, '{NaN,1.5,NULL}'::float8[] AS rates, NULL::date AS missing`;
+				const report = JSON.parse(
+					await run(
+						[read],
+						[
+							'--- query: 0',
+							...Object.entries(expected).map(
+								([column, value]) =>
+									`db.value.equals: ${JSON.stringify({ row: 0, column, value })}`,
+							),
+						],
+					),
 				);
+				expect(report.queries[0].rows).toStrictEqual([expected]);
+				expect(report.assertions).toMatchObject({ passed: 25, failed: 0 });
+				const printed = await run(['!SET TIME ZONE 0', '.output json', read]);
+				expect(printed).toContain(`\n${JSON.stringify([expected], null, 2)}\n`);
 			}, 60_000);
 
 			it('are the same for a read in a transaction, in another DateStyle, and past the 100th row', async () => {
@@ -989,14 +1036,14 @@ export default schema({
 				).split('\n');
 				const start = lines.indexOf('day,days');
 				expect(lines.slice(start + 1, start + 3)).toEqual([
-					'2026-01-02,{2026-01-02}',
-					'2026-01-01,{}',
+					'2026-01-02,"[""2026-01-02""]"',
+					'2026-01-01,[]',
 				]);
-				expect(lines[start + 102]).toBe('2025-09-23,{2026-01-02}');
+				expect(lines[start + 102]).toBe('2025-09-23,"[""2026-01-02""]"');
 				expect(
 					lines[lines.indexOf('british,list,local,instant,unset') + 1],
 				).toBe(
-					'02/01/2026,{02/01/2026},"{""02/01/2026 03:04:00""}","{""02/01/2026 03:04:00 UTC""}",{NULL}',
+					'02/01/2026,"[""02/01/2026""]","[""02/01/2026 03:04:00""]","[""02/01/2026 03:04:00 UTC""]",[null]',
 				);
 			}, 60_000);
 		},
@@ -2212,6 +2259,80 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		]);
 		expect(rollback.queries[0]).not.toHaveProperty('affectedRows');
 	}, 120_000);
+
+	it.each(['Europe/Paris', 'America/New_York'])(
+		'reads the stored text of dates and the bytes, with the time zone %s (#2041)',
+		async (timeZone) => {
+			const { directory } = await fixture();
+			await writeFile(
+				join(directory, 'dbsp.schema.ts'),
+				`import { ref, schema } from '@dbsp/core';
+				export default schema({
+					departments: { id: { type: 'integer', primaryKey: true } },
+					employees: {
+						id: { type: 'integer', primaryKey: true },
+						departmentId: ref('departments', { inverse: 'employees' }),
+						born: 'date',
+						hired: { type: 'timestamp', dbType: 'timestamp without time zone' },
+						seen: { type: 'timestamp', dbType: 'timestamptz' },
+						badge: { type: 'string', dbType: 'bytea' },
+						active: 'boolean',
+						score: { type: 'number', dbType: 'double precision' },
+						left: { type: 'date', nullable: true },
+					},
+				});`,
+			);
+			const database = new DatabaseSync(join(directory, 'values.db'));
+			database.exec(`
+				CREATE TABLE departments (id INTEGER PRIMARY KEY);
+				CREATE TABLE employees (id INTEGER PRIMARY KEY, departmentId INTEGER, born TEXT, hired TEXT, seen TEXT, badge BLOB, active INTEGER, score REAL, left TEXT);
+				INSERT INTO departments VALUES (1);
+				INSERT INTO employees VALUES (1, 1, '2026-01-02', '2026-01-02T03:04:05.123456', '2026-01-02T03:04:05.123456Z', x'00ff', 1, 1.5, NULL);
+			`);
+			database.close();
+			const columns = 'born, hired, seen, badge, active, score, left';
+			const row = {
+				born: '2026-01-02',
+				hired: '2026-01-02T03:04:05.123456',
+				seen: '2026-01-02T03:04:05.123456Z',
+				badge: "X'00ff'",
+				active: true,
+				score: 1.5,
+				left: null,
+			};
+			await writeFile(
+				join(directory, 'input.dbsp'),
+				`employees | select ${columns}\ndepartments | select id, employees.${columns.replaceAll(', ', ', employees.')}\n`,
+			);
+			await writeFile(
+				join(directory, 'input.assert.dbsp'),
+				'--- query: 0\ndb.value.equals: {"row":0,"column":"born","value":"2026-01-02"}\n',
+			);
+			const result = execute(
+				directory,
+				[
+					'repl',
+					'--db',
+					'sqlite:values.db',
+					'--input',
+					'input.dbsp',
+					'--assert',
+					'input.assert.dbsp',
+					'--format',
+					'json',
+				],
+				timeZone,
+			);
+			expect(result.status, result.stderr || result.stdout).toBe(0);
+			const report = JSON.parse(result.stdout);
+			expect(report.queries[0].rows).toStrictEqual([row]);
+			expect(report.queries[1].rows).toStrictEqual([
+				{ id: 1, employees: [row] },
+			]);
+			expect(report.assertions).toMatchObject({ passed: 1, failed: 0 });
+		},
+		60_000,
+	);
 
 	it('evaluates assertions only on observed database results', async () => {
 		const { directory } = await fixture();
@@ -4610,7 +4731,7 @@ export default schema({
 		expect(ran.rows).toEqual([
 			{
 				id: 1,
-				hired: new Date('2026-01-02T03:04:05.678Z'),
+				hired: '2026-01-02 03:04:05.678901+00',
 				doc: { n: 9007199254740992 },
 			},
 		]);

@@ -40,6 +40,7 @@ interface SqliteBatchAdapter {
 		database: DatabaseSync,
 		options: {
 			readonly onEmptyResultColumns: (columns: readonly string[]) => void;
+			readonly storedDates: true;
 		},
 	): SqliteNativeAdapter;
 	createSqliteAdapter(
@@ -47,6 +48,7 @@ interface SqliteBatchAdapter {
 		options: {
 			readonly existingOnly: true;
 			readonly onEmptyResultColumns: (columns: readonly string[]) => void;
+			readonly storedDates: true;
 		},
 	): SqliteSessionAdapter;
 	createSqliteCompileOnlyAdapter(): Adapter;
@@ -242,13 +244,17 @@ export async function openSqliteSession(
 			worker = driver.createSqliteAdapter(file.path, {
 				existingOnly: true,
 				onEmptyResultColumns,
+				storedDates: true,
 			});
 			await worker.executeRawStatement('SELECT 1');
 		}
 		const connected =
 			worker ??
 			(database &&
-				driver.createSqliteAdapter(database, { onEmptyResultColumns }));
+				driver.createSqliteAdapter(database, {
+					onEmptyResultColumns,
+					storedDates: true,
+				}));
 		const adapter = connected ?? driver.createSqliteCompileOnlyAdapter();
 		const orm = createOrm({ model, adapter, hooks });
 

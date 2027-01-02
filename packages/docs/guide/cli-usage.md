@@ -274,17 +274,30 @@ Commands that support JSON emit one JSON document to stdout. Human diagnostics
 escape control and terminal-control sequences in database-controlled names;
 SQL text, credentials, and declarations are not logged by default.
 
-In the PostgreSQL REPL, the JSON report and `db.value.equals` hold a date as an instant, such as
-`2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
-infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
-column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
+In the PostgreSQL REPL, every report, `db.value.equals` and `db.output` show what the database contains. Numbers, booleans,
+arrays and JSON documents keep their form in JSON. The other values are the text of PostgreSQL:
+
+| Value | In JSON |
+|---|---|
+| a `date`, a `timestamp`, a `timestamptz` | `"2026-01-02"`, `"2026-01-02 03:04:05.123456"`, `"2026-01-02 03:04:05.123456+00"` |
+| an infinite date, `NaN`, an infinite number | `"infinity"`, `"NaN"`, `"Infinity"` |
+| a `bigint`, a `numeric` | `"9007199254740993"`, `"0.12345678901234567890"` |
+| a `bytea`, an `interval`, a `point` | `"\\x00ff"`, `"1 day 02:00:00"`, `"(1.5,2)"` |
+| a `date[]` | `["2026-01-02"]` |
+
+The time zone of your computer changes none of them. PostgreSQL writes a `timestamptz` in the time zone of the session,
+which is the one of the server, the database or the role if you choose none: `2024-01-01 08:00:00+00` in UTC is
+`2024-01-01 09:00:00+01` in Paris. An assertion on a `timestamptz` needs a fixed time zone. Choose it in the connection URL:
+
+```bash
+dbsp repl --db "postgres://localhost/company?options=-c%20TimeZone%3DUTC" --input queries.dbsp --assert queries.assert.dbsp
+```
 
 The reports write a number inside a JSON value or a `numeric[]` with the digits that PostgreSQL sent,
 also when JavaScript cannot hold it, unless the value is nested thousands of levels deep.
-In `db.value.equals` and the `rows` of `--format json`, such a number can be rounded, or `null` in
-`rows` when it is too large. The rest of such a value can change in a report: `NaN`
-can be `null`, a key written twice can have one value, and an array can lose its bounds. Cast the
-column to text to get exactly what PostgreSQL holds.
+In `db.value.equals` and the `rows` of `--format json`, such a number can be rounded, and it is a text
+when it is too large. The rest of such a value can change in a report: a key written twice can have
+one value, and an array can lose its bounds. Cast the column to text to get exactly what PostgreSQL holds.
 
 When columns of a result have the same name, the CSV and table reports write each of them, in the
 order of the query, if the result has rows. The JSON report and the assertions `db.value.equals` and

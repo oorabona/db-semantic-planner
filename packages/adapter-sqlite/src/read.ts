@@ -123,6 +123,8 @@ export type SqliteReadProjection = SqliteOutputLayout<
 	Extract<SqliteReadOutput, NamedOutput>
 > & {
 	readonly usesVectorDistances?: true;
+	/** Keep the stored text of dates and timestamps. */
+	readonly storedDates?: boolean;
 	readonly cursor?: {
 		readonly keys: readonly Pick<CursorOrder, 'slot' | 'declaration'>[];
 		readonly lookahead: number;
@@ -271,6 +273,7 @@ function readValue(
 	js: ColumnIR['js'],
 	value: unknown,
 	windowOutput = false,
+	storedDates = false,
 ): unknown {
 	if (value === null) return null;
 	const context = windowOutput
@@ -351,10 +354,10 @@ function readValue(
 				context,
 			);
 		case 'date':
-			return new Date(`${value}T00:00:00`);
+			return storedDates ? value : new Date(`${value}T00:00:00`);
 		case 'timestamp':
 		case 'timestamptz':
-			return new Date(value);
+			return storedDates ? value : new Date(value);
 		case 'time':
 			return value.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
 		default:
@@ -382,6 +385,7 @@ function includeStorageValue(value: unknown, type: SqliteColumnType): unknown {
 function decodeIncludedRows(
 	rows: unknown,
 	include: SqliteIncludedRows,
+	storedDates?: boolean,
 ): unknown[] {
 	if (!Array.isArray(rows))
 		throw new TypeError(`Invalid SQLite include rows for "${include.table}".`);
@@ -401,11 +405,13 @@ function decodeIncludedRows(
 					key,
 					column.js,
 					includeStorageValue(record[key], type),
+					false,
+					storedDates,
 				),
 			]),
 			...Array.from(include.children, ([key, child]) => [
 				key,
-				decodeIncludedRows(record[key], child),
+				decodeIncludedRows(record[key], child, storedDates),
 			]),
 		]);
 		if (include.privateFields) {
@@ -615,6 +621,7 @@ export function sqliteRowDecoder<T>(
 	bindingColumns?: readonly string[],
 ): (row: unknown) => T {
 	const wildcard = projection.outputs.findIndex(({ kind }) => kind === 'star');
+	const { storedDates } = projection;
 	const prefix = projection.privatePrefix ?? 0;
 	const wildcardPrivatePrefix = projection.wildcardPrivatePrefix ?? 0;
 	const cursor = projection.cursor?.keys.map(({ slot, declaration }) => ({
@@ -676,7 +683,10 @@ export function sqliteRowDecoder<T>(
 					if (included) {
 						if (typeof value !== 'string')
 							throw new TypeError(`Invalid SQLite include output "${output}".`);
-						return [output, decodeIncludedRows(JSON.parse(value), included)];
+						return [
+							output,
+							decodeIncludedRows(JSON.parse(value), included, storedDates),
+						];
 					}
 					return [
 						output,
@@ -689,6 +699,7 @@ export function sqliteRowDecoder<T>(
 									js,
 									value,
 									windowOutput,
+									storedDates,
 								)
 							: value,
 					];

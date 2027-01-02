@@ -1971,6 +1971,33 @@ const db = schema({
 const flagged = eq(db.tables.reports.exportCsv, true);
 ```
 
+### The reports of `dbsp repl` show the text of PostgreSQL
+
+In the reports of `dbsp repl`, a value for which JSON has no form of its own is now the text of PostgreSQL
+([#2041](https://github.com/oorabona/db-semantic-planner/issues/2041)). Before, a date was the day before for a reader east of
+Greenwich, and `db.value.equals` with `"value": null` passed for an infinite date and for `NaN`. Numbers, booleans, texts,
+JSON documents, `NULL`, and the rows of an include do not change.
+
+| Value, in `.output json`, `--format json`, `db.value.equals` and `db.output` | Before | Now |
+|---|---|---|
+| a `date` | `"2026-01-01T23:00:00.000Z"` in Paris | `"2026-01-02"` |
+| a `timestamp` | `"2026-01-02T02:04:05.123Z"` in Paris | `"2026-01-02 03:04:05.123456"` |
+| a `timestamptz` | `"2026-01-02T03:04:05.123Z"` | `"2026-01-02 03:04:05.123456+00"`, in the time zone of the session |
+| an infinite date, `NaN`, an infinite number | `null` | `"infinity"`, `"NaN"`, `"Infinity"` |
+| a `bytea` | `{"type":"Buffer","data":[0,255]}` | `"\\x00ff"` |
+| an `interval`, a `point`, a `circle` | `{"days":1,"hours":2}`, `{"x":1.5,"y":2}`, `{"x":1,"y":2,"radius":3}` | `"1 day 02:00:00"`, `"(1.5,2)"`, `"<(1,2),3>"` |
+| an array of dates, of `bytea`, of intervals or of points | an array of these forms | an array of these texts |
+
+| Also changed | Before | Now |
+|---|---|---|
+| An `interval`, a `point` or a `circle` in a table or a CSV report | a column for each part, such as `leave_days` and `leave_hours` | one column, `leave`, with the text |
+| An array of dates, of `bytea`, of intervals or of points, or an array with `NaN`, in a table or a CSV report | `{2026-01-02}` | `["2026-01-02"]`, like the other arrays |
+| A number inside a JSON value that is too large for JavaScript, such as `1e400`, in `db.value.equals` and `--format json` | `null` | its digits, as a text |
+| `results[].rows` of `executeBatch()` of `@dbsp/cli/batch` | `Date`, `Buffer` and objects | the same texts as in JSON |
+
+Correct the expected values of your assertion files: `grep -rnE "T[0-9:.]+Z|Buffer" --include='*.assert.dbsp' .` finds most of
+them. An assertion on a `timestamptz` now needs a fixed time zone: add `?options=-c%20TimeZone%3DUTC` to the connection URL.
+
 ### `.dump` and `.load` of `dbsp repl`
 
 Both commands now use [`exportCsv()` and `importCsv()`](./ddl-helpers.md#table-transfer-csv), and a dump comes back as the
