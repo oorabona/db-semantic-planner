@@ -2,6 +2,7 @@ import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { SqliteConnectionCleanupError } from './driver-errors.js';
 import {
+	lacksSqliteJournal,
 	prepareSqliteMetadata,
 	prepareSqliteStatement,
 } from './metadata-statement.js';
@@ -50,6 +51,8 @@ export interface SqliteMixedInsert {
 		readonly parameters: Record<string, SqliteValue>;
 	}[];
 	readonly projection?: SqliteReadProjection;
+	/** Give one row for each step: null for a step that wrote none, where it can. */
+	readonly matchInput?: 'inserted' | 'maybe skipped' | undefined;
 }
 
 export type SqliteStatement = SqliteSingleStatement | SqliteMixedInsert;
@@ -172,13 +175,17 @@ function stepMixedInsert(
 	database: DatabaseSync,
 	request: SqliteMixedInsert,
 ): NativeResult {
-	const { projection } = request;
+	const { projection, matchInput } = request;
 	if (!projection) {
 		let count = 0;
 		for (const { sql, parameters } of request.steps)
 			count += Number(database.prepare(sql).run(parameters).changes);
 		return { kind: 'count', count };
 	}
+	if (matchInput && lacksSqliteJournal(database))
+		throw new Error(
+			'returning({ matchInput }): SQLite cannot undo a refused write under journal_mode = off. Use another journal mode.',
+		);
 	const wildcard = sqliteWildcardGuard(projection);
 	const rows: unknown[] = [];
 	let columns: SqlitePositionalRows['columns'] | undefined;
@@ -198,6 +205,12 @@ function stepMixedInsert(
 			decode(row);
 			rows.push(row);
 		}
+		if (!matchInput || data.rows.length) continue;
+		if (matchInput === 'inserted')
+			throw new Error(
+				`returning({ matchInput }): input row ${rows.length + 1} has no inserted row. A trigger or a conflict rule of the table ignored it.`,
+			);
+		rows.push(null);
 	}
 	if (!columns)
 		throw new Error('A mixed SQLite insert requires at least one statement.');

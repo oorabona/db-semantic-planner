@@ -96,7 +96,11 @@ import { restoreCatalogueData } from './schema/model-transfer.js';
 import { requireMain } from './schema/sql.js';
 import type { SqliteTableWrite } from './schema/table-operations.js';
 import { compileSqliteSetOperation } from './set-operations.js';
-import type { SqliteStatement, SqliteStatementResult } from './statement.js';
+import type {
+	SqliteMixedInsert,
+	SqliteStatement,
+	SqliteStatementResult,
+} from './statement.js';
 import { streamSqliteRows, validateSqliteStreamOptions } from './stream.js';
 import {
 	exportSqliteCsv,
@@ -121,6 +125,7 @@ type BoundStatement = {
 	readonly atomicWrite?: true;
 	readonly savepoint?: true;
 	readonly mixedInsert?: ReturnType<typeof compileSqliteWrite>['mixedInsert'];
+	readonly matchInput?: SqliteMixedInsert['matchInput'];
 };
 
 type EmptyResultColumnsObserver = (columns: readonly string[]) => void;
@@ -446,6 +451,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			return this.capture(query, {
 				kind: 'write',
 				mixedInsert,
+				...(query.answers?.includes('matchInput') && {
+					matchInput: intent.type === 'insert' ? 'inserted' : 'maybe skipped',
+				}),
 				...(projection && {
 					projection: captureSqliteMutationProjection(projection),
 				}),
@@ -594,6 +602,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				kind: 'mixed-insert',
 				sql: query.sql,
 				steps,
+				...(prepared.matchInput && { matchInput: prepared.matchInput }),
 				...(prepared.projection && { projection: prepared.projection }),
 			};
 		} else {

@@ -8088,7 +8088,7 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 		'SELECT employees.id, sum(employees.floating) OVER (PARTITION BY employees.team ORDER BY employees.id ASC) AS total, avg(employees.floating) OVER (PARTITION BY employees.team ORDER BY employees.id ASC) AS mean, rank() OVER (PARTITION BY employees.team ORDER BY employees.amount ASC) AS position FROM pg_temp.employees ORDER BY employees.id ASC',
 		[],
 	]);
-	await expect(postgresOrder.all()).resolves.toStrictEqual([
+	const orderedRows = [
 		{
 			id: 1,
 			total: 0.1,
@@ -8114,7 +8114,12 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 			position: 3n,
 		},
 		{ id: 5, total: null, mean: null, position: 1n },
-	]);
+	];
+	await expect(postgresOrder.all()).resolves.toStrictEqual(orderedRows);
+	const sqliteOrder = liteDecimal
+		.columns(['id', floatTotal, floatMean, amountRank])
+		.orderBy('id');
+	await expect(sqliteOrder.all()).resolves.toStrictEqual(orderedRows);
 	expect(
 		database
 			.prepare(`SELECT id, sum(floating) OVER (PARTITION BY team ORDER BY id) AS total,
@@ -8147,15 +8152,6 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 		{ id: 4, position: 3n },
 		{ id: 5, position: 1n },
 	]);
-	const prepare = vi.spyOn(database, 'prepare');
-	for (const query of [
-		liteDecimal.columns(['id', floatTotal]).orderBy('id'),
-		liteDecimal.columns(['id', floatMean]).orderBy('id'),
-	])
-		await expect(query.all()).rejects.toThrow(
-			'Use an integer or decimal column for SUM or AVG.',
-		);
-	expect(prepare).not.toHaveBeenCalled();
 });
 
 it('matches declared wildcard column collisions and case-distinct window aliases', async () => {
@@ -12812,6 +12808,592 @@ it('returns related records beside a named source, DISTINCT and a set operation 
 			{ id: 14, author: { name: 'Ada' } },
 			{ id: 13, author: { name: 'Ada' } },
 		]);
+});
+
+it('adds doubles in the order of the rows and gives decimal extrema in a window on both databases', async () => {
+	const definition = schema(
+		{
+			stations: {
+				id: { type: 'integer', primaryKey: true },
+				code: { type: 'text', unique: true },
+				factor: { type: 'number', dbType: 'double precision' },
+			},
+			readings: {
+				id: { type: 'integer', primaryKey: true },
+				stationId: ref('stations', { as: 'station' }),
+				batch: { type: 'integer', nullable: true },
+				level: { type: 'number', dbType: 'double precision', nullable: true },
+				fixed: { type: 'decimal', dbType: 'numeric(8,2)', nullable: true },
+				free: { type: 'decimal', dbType: 'numeric', nullable: true },
+				phase: { type: 'text', dbType: { enum: 'phase' }, nullable: true },
+			},
+		},
+		{ readings: { indexes: [] } },
+		undefined,
+		{ enums: { phase: ['late', 'early'] } },
+	);
+	const lite = openSqliteDatabase();
+	onTestFinished(() => lite.close());
+	for (const sql of generateDDL(definition.model)) lite.exec(sql);
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	await client.query(`
+		CREATE TEMP TABLE stations (id INTEGER PRIMARY KEY, code TEXT UNIQUE, factor DOUBLE PRECISION);
+		CREATE TEMP TABLE readings (id INTEGER PRIMARY KEY, "stationId" INTEGER REFERENCES stations, batch INTEGER,
+			level DOUBLE PRECISION, fixed NUMERIC(8,2), free NUMERIC);
+		CREATE TYPE pg_temp.phase AS ENUM ('late', 'early');
+		ALTER TABLE readings ADD COLUMN phase pg_temp.phase;`);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(lite),
+	});
+	for (const orm of [postgres, sqlite]) {
+		await orm
+			.insert('stations')
+			.values([
+				{ id: 1, code: 'n', factor: 0.1 },
+				{ id: 2, code: 's', factor: 0.7 },
+			])
+			.execute();
+		await orm
+			.insert('readings')
+			.values([
+				{
+					id: 1,
+					stationId: 1,
+					batch: null,
+					level: 0.1,
+					fixed: '10',
+					free: '1.0',
+				},
+				{
+					id: 2,
+					stationId: 1,
+					batch: 2,
+					level: 0.2,
+					fixed: '9.5',
+					free: '1.00',
+				},
+				{ id: 3, stationId: 2, batch: 1, level: 0.3, fixed: null, free: null },
+				{
+					id: 4,
+					stationId: 1,
+					batch: null,
+					level: 1e16,
+					fixed: '100',
+					free: '0.50',
+				},
+				{
+					id: 5,
+					stationId: 1,
+					batch: 3,
+					level: -1e16,
+					fixed: '-3',
+					free: '0.5',
+				},
+				{
+					id: 6,
+					stationId: 2,
+					batch: null,
+					level: null,
+					fixed: '2',
+					free: '1.000',
+				},
+			])
+			.execute();
+	}
+	type Orm = typeof sqlite;
+	const level = exprRef('readings.level');
+	for (const { query, sql, rows } of [
+		{
+			// 0.1 + 0.2 + 0.3 is lost beside 1e16, and not in the other order.
+			query: (orm: Orm) =>
+				orm
+					.select('readings')
+					.columns([
+						fn('sum', level, aggOrderBy('id')).as('up'),
+						fn('sum', level, aggOrderBy('id', 'desc')).as('down'),
+						fn('avg', level, aggOrderBy('batch'), aggOrderBy('id')).as('mean'),
+						fn('sum', level, aggOrderBy('id')).filter(lt('id', 4)).as('first'),
+					]),
+			sql: 'SELECT "dbsp_float_sum"("readings"."level" ORDER BY "id" ASC NULLS LAST) AS "up", "dbsp_float_sum"("readings"."level" ORDER BY "id" DESC NULLS FIRST) AS "down", "dbsp_float_avg"("readings"."level" ORDER BY "batch" ASC NULLS LAST, "id" ASC NULLS LAST) AS "mean", "dbsp_float_sum"("readings"."level" ORDER BY "id" ASC NULLS LAST) FILTER (WHERE "readings"."id" < $1) AS "first" FROM "main"."readings"',
+			rows: [{ up: 0, down: 0.6, mean: 0, first: 0.6000000000000001 }],
+		},
+		{
+			query: (orm: Orm) =>
+				orm
+					.select('readings')
+					.columns([
+						'stationId',
+						fn('sum', level, aggOrderBy('id')).as('total'),
+					])
+					.groupBy(['stationId'])
+					.having(fn('sum', level, aggOrderBy('id')).gt(0.2))
+					.orderBy('total', 'desc'),
+			sql: 'SELECT "readings"."stationId", "dbsp_float_sum"("readings"."level" ORDER BY "id" ASC NULLS LAST) AS "total" FROM "main"."readings" GROUP BY "readings"."stationId" HAVING "dbsp_float_sum"("readings"."level" ORDER BY "readings"."id" ASC NULLS LAST) > $1 ORDER BY "dbsp_float_sum"("readings"."level" ORDER BY "id" ASC NULLS LAST) DESC NULLS FIRST',
+			rows: [{ stationId: 2, total: 0.3 }],
+		},
+		{
+			// The value is from the joined table, and its key gives the order.
+			query: (orm: Orm) =>
+				orm
+					.select('readings')
+					.join('station')
+					.columns([
+						fn(
+							'sum',
+							exprRef('station.factor'),
+							aggOrderBy('station.code', 'desc'),
+						).as('total'),
+					]),
+			sql: 'SELECT "dbsp_float_sum"("station"."factor" ORDER BY "station"."code" DESC NULLS FIRST) AS "total" FROM "main"."readings" JOIN "main"."stations" AS "station" ON "readings"."stationId" = "station"."id"',
+			rows: [{ total: 1.8000000000000003 }],
+		},
+		{
+			query: (orm: Orm) =>
+				orm
+					.select('readings')
+					.columns([
+						'id',
+						wSum('level').orderBy('id').as('total'),
+						wAvg('level').partitionBy('id').as('own'),
+						wMin('fixed').orderBy('id').as('low'),
+						wMax('fixed').partitionBy('stationId').as('high'),
+						wMax('free').orderBy('id').as('last'),
+					])
+					.orderBy('id'),
+			sql: 'SELECT "readings"."id", "dbsp_float_sum"("readings"."level") OVER (ORDER BY "readings"."id" ASC NULLS LAST) AS "total", "dbsp_float_avg"("readings"."level") OVER (PARTITION BY "readings"."id") AS "own", "dbsp_decimal_min"("readings"."fixed") OVER (ORDER BY "readings"."id" ASC NULLS LAST) AS "low", "dbsp_decimal_max"("readings"."fixed") OVER (PARTITION BY "readings"."stationId") AS "high", "dbsp_decimal_max"("readings"."free") OVER (ORDER BY "readings"."id" ASC NULLS LAST) AS "last" FROM "main"."readings" ORDER BY "readings"."id" ASC NULLS LAST',
+			rows: [
+				{
+					id: 1,
+					total: 0.1,
+					own: 0.1,
+					low: '10.00',
+					high: '100.00',
+					last: '1.0',
+				},
+				{
+					id: 2,
+					total: 0.30000000000000004,
+					own: 0.2,
+					low: '9.50',
+					high: '100.00',
+					last: '1.00',
+				},
+				{
+					id: 3,
+					total: 0.6000000000000001,
+					own: 0.3,
+					low: '9.50',
+					high: '2.00',
+					last: '1.00',
+				},
+				{
+					id: 4,
+					total: 1e16,
+					own: 1e16,
+					low: '9.50',
+					high: '100.00',
+					last: '1.00',
+				},
+				{
+					id: 5,
+					total: 0,
+					own: -1e16,
+					low: '-3.00',
+					high: '100.00',
+					last: '1.00',
+				},
+				{
+					id: 6,
+					total: 0,
+					own: null,
+					low: '-3.00',
+					high: '2.00',
+					last: '1.000',
+				},
+			],
+		},
+	]) {
+		expect(query(sqlite).dump().sql).toBe(sql);
+		for (const orm of [postgres, sqlite])
+			expect(await query(orm).all(), sql).toStrictEqual(rows);
+	}
+	// The order is the one of the type: 'late' is before 'early', and 9.50 before 10.00.
+	for (const orm of [postgres, sqlite]) {
+		for (const [phase, late] of [
+			['late', gte],
+			['early', lt],
+		] as const)
+			await orm
+				.update('readings')
+				.set({ phase })
+				.where(late('id', 4))
+				.execute();
+		expect(
+			await orm
+				.select('readings')
+				.columns([
+					fn('sum', level, aggOrderBy('phase'), aggOrderBy('id')).as('phases'),
+					fn('sum', level, aggOrderBy('fixed')).as('amounts'),
+				])
+				.all(),
+		).toStrictEqual([{ phases: 0.6000000000000001, amounts: 0.3 }]);
+		expect(
+			await orm.nql`readings | where id < 4 | select id,
+				sum(level) over (order by id) as total, avg(level) over (order by id) as mean,
+				min(free) over (order by id) as low | order by id`.all(),
+		).toStrictEqual([
+			{ id: 1, total: 0.1, mean: 0.1, low: '1.0' },
+			{
+				id: 2,
+				total: 0.30000000000000004,
+				mean: 0.15000000000000002,
+				low: '1.00',
+			},
+			{
+				id: 3,
+				total: 0.6000000000000001,
+				mean: 0.20000000000000004,
+				low: '1.00',
+			},
+		]);
+	}
+	for (const orm of [postgres, sqlite]) {
+		const huge = orm
+			.select('readings')
+			.where(inArray('id', [4, 5]))
+			.columns([avg('level').as('mean')]);
+		for (const value of [1.7e308, -1.7e308, 1e155]) {
+			await orm
+				.update('readings')
+				.set({ level: value })
+				.where(inArray('id', [4, 5]))
+				.execute();
+			// The sum of the last two is a double, and their squares are not.
+			if (value === 1e155)
+				expect(await huge.all()).toStrictEqual([{ mean: 1e155 }]);
+			else
+				for (const fold of ['sum', 'avg'])
+					await expect(
+						orm
+							.select('readings')
+							.columns([fn(fold, level, aggOrderBy('id')).as('value')])
+							.all(),
+					).rejects.toThrow('value out of range: overflow');
+		}
+	}
+	// Without an order the values are added as the rows come, and not by SQLite's own functions.
+	const unordered = sqlite.select('readings');
+	expect([
+		unordered
+			.columns([sum('level').as('total'), avg('level').as('mean')])
+			.dump().sql,
+		unordered
+			.columns([
+				wSum('level').as('total'),
+				wAvg('level').partitionBy('stationId').as('mean'),
+			])
+			.dump().sql,
+	]).toStrictEqual([
+		'SELECT "dbsp_float_sum"("readings"."level") AS "total", "dbsp_float_avg"("readings"."level") AS "mean" FROM "main"."readings"',
+		'SELECT "dbsp_float_sum"("readings"."level") OVER () AS "total", "dbsp_float_avg"("readings"."level") OVER (PARTITION BY "readings"."stationId") AS "mean" FROM "main"."readings"',
+	]);
+	expect(
+		unordered
+			.columns(['stationId'])
+			.groupBy(['stationId'])
+			.having(count().lt(sum('level')))
+			.dump().sql,
+	).toBe(
+		'SELECT "readings"."stationId" FROM "main"."readings" GROUP BY "readings"."stationId" HAVING "dbsp_float_value"("count"(*)) < "dbsp_float_sum"("readings"."level")',
+	);
+	// These sums are exact in any order.
+	for (const orm of [postgres, sqlite]) {
+		for (const [id, value] of [0.5, 0.25, 8, 0.5, 0.75].entries())
+			await orm
+				.update('readings')
+				.set({ level: value })
+				.where(eq('id', id + 1))
+				.execute();
+		const readings = orm.select('readings');
+		expect(
+			await readings
+				.join('station')
+				.columns([
+					sum('level').as('total'),
+					avg('level').as('mean'),
+					sum('level').filter(lt('id', 3)).as('some'),
+					fn('sum', level, aggOrderBy('station.code')).as('partly'),
+					fn('sum', op('*', level, literal(2))).as('twice'),
+					op('/', sum('level'), count()).as('each'),
+					avg('level').filter(lt('id', 3)).as('few'),
+					fn('avg', op('*', level, literal(2))).as('double'),
+				])
+				.all(),
+		).toStrictEqual([
+			{
+				total: 10,
+				mean: 2,
+				some: 0.75,
+				partly: 10,
+				twice: 20,
+				each: 1.6666666666666667,
+				few: 0.375,
+				double: 4,
+			},
+		]);
+		expect(
+			await readings
+				.columns(['stationId', sum('level').as('total')])
+				.groupBy(['stationId'])
+				.having(sum('level').gt(1))
+				.orderBy('total', 'desc')
+				.all(),
+		).toStrictEqual([
+			{ stationId: 2, total: 8 },
+			{ stationId: 1, total: 2 },
+		]);
+		// 4 rows with 0.5 on average, and 1 row with 8.
+		const means = readings
+			.columns(['stationId', avg('level').as('mean')])
+			.groupBy(['stationId']);
+		const near = [{ stationId: 1, mean: 0.5 }];
+		expect(await means.having(avg('level').lt(1)).all()).toStrictEqual(near);
+		expect(
+			await means.having(sum('level').gt(avg('level'))).all(),
+		).toStrictEqual(near);
+		expect(
+			await means.having(min('level').lt(max('level'))).all(),
+		).toStrictEqual(near);
+		// An integer is compared as a double.
+		expect(
+			await means.having(avg('level').lt(exprRef('stationId'))).all(),
+		).toStrictEqual(near);
+		expect(await means.having(count().lt(sum('level'))).all()).toStrictEqual([
+			{ stationId: 2, mean: 8 },
+		]);
+		expect(
+			await readings
+				.where(eq('id', 99))
+				.columns([sum('level').as('total'), avg('level').as('mean')])
+				.all(),
+		).toStrictEqual([{ total: null, mean: null }]);
+		expect(
+			await readings
+				.columns([
+					'id',
+					wSum('level').partitionBy('stationId').as('total'),
+					wAvg('level').as('mean'),
+					// The rows that are equal in the order count together.
+					wSum('level').orderBy('stationId').as('up'),
+					wAvg('level').orderBy('stationId').as('upMean'),
+				])
+				.orderBy('id')
+				.limit(3)
+				.all(),
+		).toStrictEqual([
+			{ id: 1, total: 2, mean: 2, up: 2, upMean: 0.5 },
+			{ id: 2, total: 2, mean: 2, up: 2, upMean: 0.5 },
+			{ id: 3, total: 8, mean: 2, up: 10, upMean: 2 },
+		]);
+		const fixed = (id: number) =>
+			readings
+				.where(eq('id', id))
+				.columns([
+					wMin('fixed').as('low'),
+					wMax('fixed').as('high'),
+					wMax('fixed').as('n', { js: 'number' }),
+				])
+				.all();
+		expect([await fixed(2), await fixed(3)]).toStrictEqual([
+			[{ low: '9.50', high: '9.50', n: 9.5 }],
+			[{ low: null, high: null, n: null }],
+		]);
+		expect(
+			await orm.nql`readings | select id, level | bind named
+named | select sum(level) as total, avg(level) as mean`.all(),
+		).toStrictEqual([{ total: 10, mean: 2 }]);
+		expect(
+			await readings
+				.columns([
+					'stationId',
+					min('level').as('low'),
+					max('level').filter(lt('id', 5)).as('high'),
+					fn('max', op('*', level, literal(2))).as('twice'),
+				])
+				.groupBy(['stationId'])
+				.having(max('level').gt(0.5))
+				.orderBy('low')
+				.all(),
+		).toStrictEqual([
+			{ stationId: 1, low: 0.25, high: 0.5, twice: 1.5 },
+			{ stationId: 2, low: 8, high: 8, twice: 16 },
+		]);
+		// A first value of -0 keeps its sign in a sum, and not in an average.
+		await orm.update('readings').set({ level: 0 }).where(eq('id', 1)).execute();
+		const negated = op('*', level, literal(-1));
+		expect(
+			await readings
+				.where(eq('id', 1))
+				.columns([
+					fn('sum', negated).as('total'),
+					fn('avg', negated).as('mean'),
+				])
+				.all(),
+		).toStrictEqual([{ total: -0, mean: 0 }]);
+		// Distinct values are added in ascending order: 0.3 + 0.2 + 0.1 is 0.6.
+		for (const [id, value] of [0.3, 0.2, 0.1, 0.2, 0.3].entries())
+			await orm
+				.update('readings')
+				.set({ level: value })
+				.where(eq('id', id + 1))
+				.execute();
+		expect(
+			await readings
+				.columns([
+					sum(distinct('level')).as('total'),
+					avg(distinct('level')).as('mean'),
+					count(distinct('level')).as('n'),
+					fn('sum', distinct('level'), aggOrderBy('level', 'desc')).as('down'),
+					fn('avg', distinct('level'), aggOrderBy('level', 'desc')).as('least'),
+					fn('min', distinct('level')).as('low'),
+					fn('max', distinct('level')).as('high'),
+				])
+				.all(),
+		).toStrictEqual([
+			{
+				total: 0.6000000000000001,
+				mean: 0.20000000000000004,
+				n: 3n,
+				down: 0.6,
+				least: 0.19999999999999998,
+				low: 0.1,
+				high: 0.3,
+			},
+		]);
+	}
+});
+
+it('gives one returned row for each input on both databases', async () => {
+	const definition = schema({
+		members: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			code: { type: 'text', unique: true },
+			rate: { type: 'decimal', dbType: 'numeric(8,2)', nullable: true },
+		},
+	});
+	const lite = openSqliteDatabase();
+	onTestFinished(() => lite.close());
+	for (const sql of generateDDL(definition.model)) lite.exec(sql);
+	lite.exec(`CREATE TRIGGER blocked BEFORE INSERT ON members WHEN new.code = 'blocked'
+		BEGIN SELECT RAISE(IGNORE); END`);
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	await client.query(`
+		CREATE TEMP TABLE members (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, code TEXT UNIQUE, rate NUMERIC(8,2));
+		CREATE FUNCTION pg_temp.ignore_blocked() RETURNS trigger LANGUAGE plpgsql AS
+			$$ BEGIN IF new.code = 'blocked' THEN RETURN NULL; END IF; RETURN new; END $$;
+		CREATE TRIGGER blocked BEFORE INSERT ON members FOR EACH ROW EXECUTE FUNCTION pg_temp.ignore_blocked();`);
+	const counts: unknown[] = [];
+	const hooks = createHookManager().afterMutation(
+		({ affectedRows }, result) => {
+			counts.push([affectedRows, result.length]);
+		},
+	);
+	const postgres = createOrm({
+		schema: definition,
+		hooks,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		hooks,
+		adapter: createSqliteAdapter(lite),
+	});
+	const matched = { matchInput: true } as const;
+	const insert = (orm: typeof sqlite, codes: readonly string[]) =>
+		orm
+			.insert('members')
+			.values(
+				codes.map((code) => ({ code, rate: code === 'b' ? null : '1.5' })),
+			)
+			.returning(['code', 'rate'], matched);
+	const upsert = (orm: typeof sqlite, codes: readonly string[]) =>
+		orm
+			.upsert('members')
+			.values(codes.map((code) => ({ code, rate: '2' })))
+			.onConflict(['code'])
+			.doNothing()
+			.returning(['code', 'rate'], matched);
+	const row = (code: string, rate: string | null) => ({ code, rate });
+	const stored = (orm: typeof sqlite) =>
+		orm.select('members').columns(['code']).orderBy('code').all();
+	for (const orm of [postgres, sqlite]) {
+		counts.length = 0;
+		expect(await insert(orm, ['c', 'a', 'b']).execute()).toStrictEqual([
+			row('c', '1.50'),
+			row('a', '1.50'),
+			row('b', null),
+		]);
+		// The first, a middle and the last input write nothing.
+		expect(
+			await upsert(orm, ['a', 'z', 'blocked', 'y', 'c']).execute(),
+		).toStrictEqual([null, row('z', '2.00'), null, row('y', '2.00'), null]);
+		expect(await upsert(orm, ['a']).execute()).toStrictEqual([null]);
+		expect(counts).toStrictEqual([
+			[3, 3],
+			[2, 5],
+			[0, 1],
+		]);
+		// A plain insert has a row for each input, or writes none of them.
+		await expect(insert(orm, ['d', 'blocked', 'e']).execute()).rejects.toThrow(
+			orm === sqlite
+				? 'input row 2 has no inserted row'
+				: 'insert on members: 1 input rows have no inserted row',
+		);
+		expect(await stored(orm)).toStrictEqual(
+			['a', 'b', 'c', 'y', 'z'].map((code) => ({ code })),
+		);
+	}
+	// The rows are those that a hook gives, in its order.
+	const received: unknown[] = [];
+	const reversing = createHookManager()
+		.beforeMutation((context) => ({
+			...context,
+			data: [...(context.data as never[])].reverse() as never,
+		}))
+		.afterMutation((_, rows) => {
+			received.push([...rows]);
+		});
+	for (const adapter of [
+		createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+		createSqliteAdapter(lite),
+	])
+		await upsert(createOrm({ schema: definition, hooks: reversing, adapter }), [
+			'n',
+			'a',
+			'm',
+		]).execute();
+	const reversed = [row('m', '2.00'), null, row('n', '2.00')];
+	expect(received).toStrictEqual([reversed, reversed]);
+	const dump = upsert(sqlite, ['a', 'z']).dump();
+	const sql = (code: number) =>
+		`INSERT INTO "main"."members" ("code", "rate") VALUES ($${code}, $${code + 1}) ON CONFLICT ("code") DO NOTHING RETURNING "members"."code" AS "code", "members"."rate" AS "rate"`;
+	expect([dump.sql, dump.params]).toStrictEqual([
+		`${sql(1)};\n${sql(3)}`,
+		['a', '2.00', 'z', '2.00'],
+	]);
 });
 
 it('reads a schema with its relations from PostgreSQL and from a SQLite file', async () => {

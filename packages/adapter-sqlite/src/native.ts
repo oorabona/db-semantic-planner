@@ -5,7 +5,10 @@ import {
 	SqliteConnectionCleanupError,
 	writeDriverError,
 } from './driver-errors.js';
-import { prepareSqliteMetadata } from './metadata-statement.js';
+import {
+	lacksSqliteJournal,
+	prepareSqliteMetadata,
+} from './metadata-statement.js';
 import {
 	prepareNativeStream,
 	type SqliteStreamRequest,
@@ -103,12 +106,8 @@ export class SqliteNative {
 			throw new Error(`SQLite did not set PRAGMA ${pragma} to ${value}.`);
 	}
 
-	/** Whether SQLite keeps nothing to undo the writes of a statement or a savepoint. */
 	lacksJournal(): boolean {
-		return (
-			prepareSqliteMetadata(this.database, 'PRAGMA main.journal_mode').get()
-				?.journal_mode === 'off'
-		);
+		return lacksSqliteJournal(this.database);
 	}
 
 	isTransaction(): boolean {

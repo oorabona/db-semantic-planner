@@ -44,6 +44,7 @@ import {
 } from './values/decimal-aggregates.js';
 import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
 import { sourceSqliteModel, sqliteEnumType } from './values/enum.js';
+import { registerSqliteFloatAggregates } from './values/float-aggregates.js';
 import {
 	registerSqliteIntegerAggregates,
 	sqliteIntegerAggregates,
@@ -238,6 +239,7 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 	}
 	registerSqliteIntegerAggregates(database);
 	registerSqliteDecimalAggregates(database);
+	registerSqliteFloatAggregates(database);
 }
 
 export function sqliteJsonbKey(value: unknown): string | null {

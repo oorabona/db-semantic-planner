@@ -210,14 +210,17 @@ export function lowerSqliteWindow(
 				result: { ...input.column, nullable: true },
 				js: input.js,
 			};
-		return invalidWindow(
-			'Use an integer, finite double, binary text, date, time or timestamp column for MIN or MAX.',
-		);
+		if (kind !== 'decimal')
+			return invalidWindow(
+				'Use an integer, decimal, finite double, binary text, date, time or timestamp column for MIN or MAX.',
+			);
 	}
 	if (name === 'sum' || name === 'avg') {
 		const kind = input && classifySqliteColumn(input.column).kind;
-		if (kind !== 'integer' && kind !== 'decimal')
-			return invalidWindow('Use an integer or decimal column for SUM or AVG.');
+		if (kind !== 'integer' && kind !== 'decimal' && kind !== 'float')
+			return invalidWindow(
+				'Use an integer, decimal or double column for SUM or AVG.',
+			);
 	}
 	const lowered = sqliteAggregate({ FuncCall: call }, lookup);
 	if (!lowered || !('FuncCall' in lowered.node))

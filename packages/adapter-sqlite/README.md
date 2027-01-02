@@ -139,6 +139,9 @@ Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
 file stays alongside the package. Node applications can use ESM `import`
 or CommonJS `require`.
 
+The adapter of a path starts in the background. While another connection keeps the file locked, a call fails with
+`database is locked`, and the next call starts the adapter again. The `lockTimeoutMs` of a transaction does not cover this start.
+
 A worker failure ends the adapter. The error indicates when a commit or a
 raw SQL statement may have run before the worker lost its acknowledgement.
 `close()` refuses new root work, and the availability checks still describe the
@@ -1353,19 +1356,29 @@ Use `groupBy()` with named columns and `count`, `sum`, `avg`, `min` or
 column outside an aggregate must appear in `groupBy()`. List the grouped
 outputs in `.columns(...)`. Grouping and aggregate
 `DISTINCT` accept integers, booleans, binary text, enums, UUIDs, dates, times,
-timestamps and canonical fixed-scale decimals. Two timestamps with a time zone are
+timestamps and canonical fixed-scale decimals. Aggregate `DISTINCT` also accepts double precision numbers. Two timestamps with a time zone are
 one group when they are the same instant. NULL is one group. A value that you write with
 raw SQL must already be in the stored representation: the adapter compares dates, times,
 timestamps and UUIDs as text. It encodes the values that you give to a typed write. A
 computed SQL default can leave another form, and the grouping then stops with an error.
 
-`sum` and `avg` accept integers and decimals. `min` and `max` also accept
+`sum`, `avg`, `min` and `max` accept integers, decimals and double precision numbers.
+`min` and `max` also accept
 binary text and SQL `date`. Date extrema decode to JavaScript `Date` using
 the runtime's local time zone. Counts are bigint by default. Decimal
 aggregates, integer averages and sums of bigint columns return decimal text
 by default. A decimal sum keeps the greatest input scale. An average uses
 PostgreSQL's numeric rounding and display scale. Equal decimal extrema may
 return either stored spelling.
+
+`sum` and `avg` of double precision numbers add the values one after the other, as PostgreSQL does, in the order of
+the rows. Another order can give other last digits: 0.1, 1e16 and -1e16 give 0, and 1e16, -1e16 and 0.1 give 0.1.
+Without an order that says everything, the last digits can differ between the two databases, and between two runs on
+PostgreSQL. To fix them, give an order that ends with a key: `fn('sum', exprRef('level'), aggOrderBy('id'))`, or
+`.orderBy('id')` on `wSum()` and `wAvg()`. With `distinct()` and no order, the values are added in ascending order,
+as on PostgreSQL. An order of a `distinct()` aggregate can only name its own argument.
+PostgreSQL stops on the average of some lists of very large numbers, because of a variance that it computes with it. SQLite
+gives the average.
 
 Use `having()` with a typed aggregate alias or a direct aggregate expression.
 Use safe JavaScript integers as numeric literals. Bind a bigint or integer
@@ -1380,8 +1393,7 @@ CASE, a COALESCE or a NULLIF. In return, an aggregate can be an operand of these
 expressions, also in the condition of a CASE. So
 `fn('coalesce', sum('units'), literal(0))` is a total without NULL. With integers,
 `op('/', sum('units'), count())` is a whole quotient: use `avg('units')` for the mean.
-Both forms work in `having()` too. An aggregate cannot contain another aggregate, and sums and
-averages of double precision numbers are refused.
+Both forms work in `having()` too. An aggregate cannot contain another aggregate.
 For a filtered aggregate in a `DISTINCT` projection, order by its projected alias.
 
 Use `fn('json_build_array', ...)`, `fn('json_build_object', ...)` and their
@@ -1439,12 +1451,12 @@ PostgreSQL's default NULL order. Text order follows SQLite's binary collation
 on generated tables.
 
 `wCount()` counts rows and `wCount(column)` counts non-NULL input. Ranking and
-counts return bigint by default. `wSum()` and `wAvg()` accept integer and
-decimal columns. A decimal sum, bigint sum or average returns exact decimal
-text by default.
+counts return bigint by default. `wSum()` and `wAvg()` accept integer,
+decimal and double precision columns. A decimal sum, a bigint sum and the average of integers or decimals
+return exact decimal text by default. The sum and the average of double precision numbers are JavaScript numbers.
 With a window order, a running aggregate includes the current row's peers.
 Without it, the frame is the whole partition. `wMin()` and `wMax()` accept
-integer, finite double, binary text, date, time and timestamp columns. `lag()`
+integer, decimal, finite double, binary text, date, time and timestamp columns. `lag()`
 and `lead()` read a single previous or following value of the declared type,
 with NULL at the edge. Bigint and exact decimal window outputs accept the
 existing numeric read options in `.as()`. Other results use the declared
@@ -1818,7 +1830,9 @@ Ask for declared columns with `.returning(...)`. For a write with `RETURNING`,
 `.affectedRows()` counts the returned rows. Without `RETURNING`, it counts
 native changes, summed across the statements of a mixed-field insert. A
 mixed-field insert with `RETURNING` yields rows in input order. Other writes
-use SQLite's native return order. If the adapter cannot decode returned values,
+use SQLite's native return order. `returning(columns, { matchInput: true })` gives one entry for each input, in
+their order: an upsert gives `null` for an input that wrote no row, and a plain insert fails and writes nothing. It
+cannot be combined with `.affectedRows()`; the hooks receive the number of written rows. If the adapter cannot decode returned values,
 it rolls back the write.
 Counted writes run in a statement savepoint on the connection that executes
 them. A one-row `.values()` insert without `RETURNING` uses SQLite's native
@@ -1929,7 +1943,8 @@ same fields uses one statement. A mixed-field INSERT uses ordered statements in
 one atomic write and one worker request. Its `.dump()` exposes those statements
 with the parameters in order. A table's `ON CONFLICT ROLLBACK` policy can end
 the surrounding transaction. For an immediate foreign key within a mixed
-insert, put the parent first or specify the same fields in every row.
+insert, put the parent first or specify the same fields in every row. An insert
+with `matchInput` writes one row after the other, so its parent always comes first.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';
@@ -2338,7 +2353,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Include in a set-operation arm | `\| flat` in NQL. Nested rows are refused | Same flat rows, with a per-parent limit too. Nested rows are refused | Available for flat includes |
 | Include in a named read | Any include in the receiver, and `\| flat` in a producer. Nested rows in a producer are refused | Same rule | Available for a receiver that reads a table, and for flat includes in a producer |
 | `rowNumber`, `rank`, `denseRank` | `row_number()`, `rank()`, `dense_rank()` over column partitions and sorts | Native bigint results, peer groups and PostgreSQL default NULL placement | Available in named read projections |
-| `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input. Floating SUM/AVG and decimal window extrema are refused |
+| `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input |
 | `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |
 | Ordering or predicates on exact decimal window outputs | Numeric ordering and predicates | Sort the decimal output or filter it in the receiver of a named read | Available for declared read operands |
 | Window output and `.distinctOn()` in one SELECT | The window is evaluated before rows are reduced by DISTINCT ON | Evaluate the window over its complete input before keeping the representative rows | Available in ordinary SELECTs |
@@ -2368,7 +2383,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Insert SQL expressions | Expressions in VALUES with target coercion | `fn('now')` evaluates statement time for a timestamp assignment | Available for admitted expressions |
 | Multi-row insert | Multi-row VALUES or typed array batching | One native VALUES statement for rows with the same fields. Mixed fields use live defaults. With `RETURNING`, mixed inserts yield rows in input order | Available |
 | `.returning()` and typed conversions | Top-level `RETURNING` with target names, expressions and row images | Declared columns with typed decoding. SQLite returns the row image before AFTER triggers | Available for declared columns |
-| `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | `DO NOTHING` can yield no row and raw RETURNING order is arbitrary. Prove input identity or run bounded writes inside one transaction | Refused |
+| `.returning(columns, { matchInput: true })` | Input-aligned rows under validated identity rules | One INSERT for each input, in order and as one unit. An upsert gives `null` for an input that wrote no row, and a plain insert fails and writes nothing. The rows can set the key, and `doUpdate()` is accepted | Available |
 | `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |
 | `insert(table).from(...)` | INSERT from a typed SELECT, with projection and assignment checks | `INSERT … SELECT` with typed JSON rows or named SELECT outputs | Available for admitted sources |
 | `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE with calculated, text and temporal assignments, typed filters and unrestricted-write protection | Available for admitted assignments and filters |

@@ -79,9 +79,14 @@ function decimalExtreme(direction: 'min' | 'max'): AggregateOptions {
 			const left =
 				candidate.coefficient * 10n ** BigInt(scale - candidate.scale);
 			const right = best.coefficient * 10n ** BigInt(scale - best.scale);
-			return (direction === 'min' ? left < right : left > right)
+			// PostgreSQL gives the last one of equal values.
+			return (direction === 'min' ? left <= right : left >= right)
 				? candidate
 				: best;
+		},
+		// SQLite asks for it in a window. A default frame never loses a row.
+		inverse(): never {
+			throw new Error('SQLite decimal extrema need a frame that only grows.');
 		},
 		result: (best: StoredDecimal | null) => best?.text ?? null,
 		directOnly: true,

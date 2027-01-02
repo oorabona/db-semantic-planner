@@ -2841,16 +2841,12 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 		[read.columns([lag('units').as('previous')]), 'Add .orderBy() to lag()'],
 		[read.columns([lead('units').as('following')]), 'Add .orderBy() to lead()'],
 		[
-			read.columns([wAvg('price').as('mean')]),
-			'Use an integer or decimal column for SUM or AVG',
-		],
-		[
-			read.columns([wMax('amount').as('highest')]),
-			'Use an integer, finite double, binary text, date, time or timestamp',
+			read.columns([wAvg('active').as('mean')]),
+			'Use an integer, decimal or double column for SUM or AVG',
 		],
 		[
 			read.columns([wMin('active').as('lowest')]),
-			'Use an integer, finite double, binary text, date, time or timestamp',
+			'Use an integer, decimal, finite double, binary text, date, time or timestamp',
 		],
 		[
 			read.columns([rank().partitionBy('amount').as('n')]),
@@ -3031,14 +3027,18 @@ test('reuses the exact callbacks across windows, grouped reads and borrowed hand
 		adapter: createSqliteAdapter(database),
 	});
 	expect(
-		aggregate.mock.calls.map(([name, options]) => [name, options.directOnly]),
+		aggregate.mock.calls
+			.map(([name, options]) => [name, options.directOnly])
+			.sort(),
 	).toStrictEqual([
-		['dbsp_integer_sum', true],
-		['dbsp_integer_avg', true],
-		['dbsp_decimal_sum', true],
 		['dbsp_decimal_avg', true],
-		['dbsp_decimal_min', true],
 		['dbsp_decimal_max', true],
+		['dbsp_decimal_min', true],
+		['dbsp_decimal_sum', true],
+		['dbsp_float_avg', true],
+		['dbsp_float_sum', true],
+		['dbsp_integer_avg', true],
+		['dbsp_integer_sum', true],
 	]);
 	const native = database.prepare(`SELECT id,
 		dbsp_integer_sum(units) OVER step AS total, dbsp_integer_avg(units) OVER step AS mean
@@ -4123,7 +4123,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([max('joinedAt').as('latest')]),
-				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
+				'Use an integer, decimal or double precision column, or use MIN and MAX with a text or date column.',
 			],
 			[
 				read.columns([op('*', param(1), param(2)).as('value')]),
@@ -6021,7 +6021,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			],
 			[
 				grouped.having(gt('n', exprRef('team'))),
-				'Compare two integer values or two text values.',
+				'Compare two numbers, integer or double precision, or two text values.',
 			],
 			[
 				grouped.orderBy('id'),
@@ -6079,9 +6079,30 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				'Give an aggregate a calculation without an aggregate.',
 			],
 			[
-				read.columns([fn('sum', op('*', exprRef('rate'), 2)).as('value')]),
-				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
+				read.columns([fn('sum', exprRef('label')).as('value')]),
+				'Use an integer, decimal or double precision column, or use MIN and MAX with a text or date column.',
 			],
+			[
+				read.columns([
+					fn('sum', exprRef('units'), aggOrderBy('id')).as('value'),
+				]),
+				'Give an order only to a sum or an average of double precision numbers',
+			],
+			[
+				read.columns([
+					fn('min', exprRef('rate'), aggOrderBy('id')).as('value'),
+				]),
+				'Give an order only to a sum or an average of double precision numbers',
+			],
+			...['sum', 'avg'].map(
+				(fold) =>
+					[
+						read.columns([
+							fn(fold, distinct('rate'), aggOrderBy('id')).as('value'),
+						]),
+						'Order the values of a distinct() aggregate by its own argument.',
+					] as const,
+			),
 			[
 				read.columns([
 					fn('sum', op('*', exprRef('units'), 2))
@@ -6089,10 +6110,6 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 						.as('value'),
 				]),
 				'Computed predicate in this filter',
-			],
-			[
-				read.columns([fn('avg', op('*', exprRef('rate'), 2)).as('value')]),
-				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
 			],
 			[
 				read
@@ -6122,13 +6139,6 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				]),
 				/subquery/i,
 			],
-			...[sum('rate').as('value'), avg('rate').as('value')].map(
-				(fold) =>
-					[
-						read.columns([fold]),
-						'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
-					] as const,
-			),
 			[
 				read.columns([avg('units').as('mean')]).having(gt('mean', 2)),
 				'Comparison or ordering of decimal column "avg"',
@@ -6174,6 +6184,29 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 	} finally {
 		database.close();
 	}
+});
+
+test('refuses a text that raw SQL stored among the doubles of a sum', async ({
+	onTestFinished,
+}) => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	database.exec(
+		"CREATE TABLE readings (id INTEGER, level REAL); INSERT INTO readings VALUES (1, 2), (2, 'x')",
+	);
+	const read = createOrm({
+		schema: schema({
+			readings: {
+				id: 'integer',
+				level: { type: 'number', dbType: 'double precision' },
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	}).select('readings');
+	for (const fold of [sum('level'), avg('level'), wSum('level').as('sum')])
+		await expect(read.columns([fold]).all()).rejects.toThrow(
+			'SQLite double aggregates require REAL storage.',
+		);
 });
 
 test('preserves narrow extrema and uses the type of an explicit integer literal', async () => {
@@ -8313,12 +8346,14 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 			.onConflict(['id'])
 			.doNothing();
 		for (const [operation, write] of [
-			['insert', insert.returning(['id'], { matchInput: true })],
-			['upsert', upsert.returning(['id'], { matchInput: true })],
+			['insert', insert.returning([], { matchInput: true })],
+			['upsert', upsert.returning([], { matchInput: true })],
+			['insert', insert.returning(['*'] as never, { matchInput: true })],
+			['upsert', upsert.returning(['*'] as never, { matchInput: true })],
 		] as const) {
 			const refusal = new InvalidOperationError(
 				operation,
-				'SQLite does not match returned rows to their inputs. Return the key and match the rows in your application.',
+				'returning({ matchInput }) needs explicit returning columns; name the columns to return',
 			);
 			expect(() => write.dump()).toThrow(refusal);
 			await expect(write.execute()).rejects.toThrow(refusal);

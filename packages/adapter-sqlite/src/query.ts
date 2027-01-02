@@ -1735,7 +1735,7 @@ type SqlNode = Parameters<CompilerDialect['render']>[0];
 type SelectStatement = Extract<SqlNode, { SelectStmt: unknown }>['SelectStmt'];
 type Sort = Extract<SqlNode, { SortBy: unknown }>['SortBy'];
 
-function readOrderKeys(
+export function readOrderKeys(
 	sort: Sort,
 	column: ColumnIR,
 	decimalReads: boolean,
