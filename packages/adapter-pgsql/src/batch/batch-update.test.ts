@@ -21,6 +21,7 @@ import {
 	sql,
 	subquery,
 } from '@dbsp/core';
+import { rebuildCompiledQuery } from '@dbsp/types/adapter-sdk';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { stringMutationOrm } from '../test-compat/issue-441.js';
@@ -937,6 +938,20 @@ describe('batchSet duplicate match check (#1178)', () => {
 		updates: rows,
 		duplicateMatchCheck: true,
 	} as const;
+
+	it('refuses to rebuild a checked batch, whose rows carry no data', () => {
+		const checked = adapter().compileBatchUpdate(base);
+		expect(() => rebuildCompiledQuery(checked, checked)).toThrow(
+			'batchSet duplicateMatchCheck: recompile the mutation',
+		);
+		const returning = adapter().compileBatchUpdate({
+			...base,
+			returning: ['id'],
+		});
+		expect(rebuildCompiledQuery(returning, returning).answers).toEqual([
+			'duplicateMatchCheck',
+		]);
+	});
 
 	it('compiles the duplicate match check around the batch update', () => {
 		const plain = adapter().compileBatchUpdate(base);

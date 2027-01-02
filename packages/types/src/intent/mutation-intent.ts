@@ -382,9 +382,8 @@ export interface BatchUpdateIntent {
 	 * When `true`, the statement carries a check run by the database: it fails,
 	 * changing no row, when an updated row was matched by a batch row whose key
 	 * equals another batch row's key for the match columns. Present only when
-	 * requested. A caller of `adapter.compileBatchUpdate()` checks
-	 * `adapter.capabilities.supportsBatchDuplicateMatchCheck === true` before
-	 * passing it: an adapter that does not declare the capability may ignore it.
+	 * requested. A caller of `adapter.compileBatchUpdate()` reads `answers` of
+	 * the compiled query: an adapter that does not know the check leaves it out.
 	 */
 	readonly duplicateMatchCheck?: true;
 }

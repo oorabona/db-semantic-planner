@@ -75,8 +75,6 @@ export interface AdapterLogger {
  * Used for feature detection and graceful degradation.
  */
 export interface AdapterCapabilities {
-	/** Withhold this adapter's NQL path before planning. */
-	readonly nqlRefusal?: { readonly position: string; readonly issue: number };
 	readonly supportsStreaming: boolean;
 	readonly supportsTransactions: boolean;
 	/**
@@ -91,22 +89,6 @@ export interface AdapterCapabilities {
 	 * withPinnedConnection().
 	 */
 	readonly supportsPinnedConnections?: boolean;
-	/**
-	 * When true, compileBatchUpdate() honours `duplicateMatchCheck: true` on a
-	 * batch update intent. When absent/false, core refuses the option for the
-	 * mutation builders; a direct caller of compileBatchUpdate() checks this
-	 * flag itself.
-	 */
-	readonly supportsBatchDuplicateMatchCheck?: boolean;
-	/** Whether values inserts and do-nothing upserts support matching RETURNING rows to inputs. */
-	readonly supportsInsertMatchInput?: boolean;
-	/**
-	 * When true, compileSetOperation() honours `orderBy`, `limit` and
-	 * `offset` on a set-operation intent. When absent/false, core refuses
-	 * those methods on the set-operation builder; a direct caller of
-	 * compileSetOperation() checks this flag itself.
-	 */
-	readonly supportsSetOperationTail?: boolean;
 }
 
 /**
@@ -138,6 +120,17 @@ export interface CompiledColumnMetadata {
 }
 
 /**
+ * A demand that a compiled statement meets: rows returned in the order of the
+ * inputs, the adapter's check for rows matched twice, with the bounds that its
+ * guide gives, or every `orderBy`, `limit` and `offset` of a set operation and
+ * of its operands.
+ */
+export type CompiledAnswer =
+	| 'matchInput'
+	| 'duplicateMatchCheck'
+	| 'setOperationTail';
+
+/**
  * A compiled query ready for execution.
  *
  * @typeParam T - The expected result type (phantom type for inference)
@@ -162,6 +155,13 @@ export interface CompiledQuery<T = unknown> {
 	 * Hydration without this shape throws MissingIncludePayloadShapeError.
 	 */
 	readonly hydrationPlan?: PlanReport;
+	/**
+	 * What this statement does of the demands that an adapter may not know. The
+	 * ORM refuses a demand that the caller wrote, and that has no answer, before
+	 * it runs the statement: write an answer only when the SQL really does it. A
+	 * demand that `validateNqlBundle()` adds is the adapter's own business.
+	 */
+	readonly answers?: readonly CompiledAnswer[];
 	/** Phantom type for result inference - not used at runtime */
 	readonly __resultType?: T;
 }
@@ -179,12 +179,6 @@ export interface CompileOptionsBase {
 	readonly defaultFilters?: import('./planner.js').PlanOptions['defaultFilters'];
 	/** Schema name for schema-scoped/multi-tenant queries */
 	readonly schemaName?: string;
-
-	/**
-	 * Dialect capabilities for adapter-layer SQL surface gates.
-	 * When absent, adapters preserve historical behavior and assume supported.
-	 */
-	readonly dialectCapabilities?: DialectCapabilities;
 
 	/** Query name for logging */
 	readonly queryName?: string;
@@ -640,10 +634,9 @@ export interface CompilingAdapter extends BaseAdapter {
 	compileUpdate(intent: UpdateIntent, options?: CompileOptions): CompiledQuery;
 
 	/**
-	 * Compile a batch update intent to executable SQL (BATCH-001). An intent
-	 * carrying `duplicateMatchCheck: true` is honoured only by an adapter whose
-	 * capabilities declare `supportsBatchDuplicateMatchCheck`; a direct caller
-	 * checks that flag before passing the option.
+	 * Compile a batch update intent to executable SQL (BATCH-001). A direct
+	 * caller that asks for `duplicateMatchCheck: true` reads `answers` of the
+	 * result: an adapter that does not know the demand compiles without it.
 	 */
 	compileBatchUpdate(
 		intent: BatchUpdateIntent,
@@ -1345,12 +1338,6 @@ interface CapturedCompiler
 	> {
 	readonly schemaName: string | undefined;
 	readonly dbCasing: DbCasing;
-	readonly compileCapabilities: Pick<
-		AdapterCapabilities,
-		| 'supportsBatchDuplicateMatchCheck'
-		| 'supportsInsertMatchInput'
-		| 'supportsSetOperationTail'
-	>;
 	/** Encode the effective schema scope for a read on this captured compiler. */
 	scope(options: CompileOptions): string;
 	compileTemplate(

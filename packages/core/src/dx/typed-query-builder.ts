@@ -1,4 +1,5 @@
 import { EXPRESSION_BRAND } from '@dbsp/types';
+import { refuseDialectCapabilities } from '../removed-options.js';
 /**
  * @fileoverview Type-safe query builder using TableRef/ColumnRef.
  *
@@ -360,6 +361,7 @@ class FromBuilderImpl<
 	}
 
 	dump(meta?: DumpMetaInput): Dump {
+		refuseDialectCapabilities(meta);
 		if (!this.adapter) {
 			throw new Error(
 				'Cannot dump query without adapter. Create ORM with an adapter to use dump().',

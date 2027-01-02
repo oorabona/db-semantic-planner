@@ -174,6 +174,7 @@ export {
 	getRelationalReadPlan,
 	getRelationalReadPolicy,
 } from './relational-read-plans.js';
+export { refuseDialectCapabilities } from './removed-options.js';
 export {
 	isRewrittenSubqueryPredicate,
 	resolveFromlessExpression,

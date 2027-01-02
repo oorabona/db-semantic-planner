@@ -17,7 +17,6 @@ import {
 	type ColumnIR,
 	type ColumnJsReadType,
 	type ColumnReadFamily,
-	type DialectCapabilities,
 	type ExpressionIntent,
 	type IncludePayloadShape,
 	isParamIntent,
@@ -106,7 +105,6 @@ import {
 } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import { declaredColumnName } from './declared-name-resolver.js';
-import { assertDialectCapability } from './dialect-capabilities.js';
 import {
 	compileExpressionIntent,
 	compileSelectedExpression,
@@ -856,7 +854,6 @@ export interface CompilerOptions {
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly dbCasing?: import('@dbsp/types').DbCasing;
 	readonly schema?: string;
-	readonly dialectCapabilities?: DialectCapabilities;
 	/** Default primary key column name convention (default: 'id') */
 	readonly defaultPkColumnName?: string;
 	/** Convention for deriving FK column names: (tableName, pkName) => fkColumnName */
@@ -879,7 +876,6 @@ export class PlanCompiler {
 	private readonly defaultPk: string;
 	private readonly deriveFk: FkColumnDerivation;
 	private readonly model: import('@dbsp/types').ModelIR | undefined;
-	private readonly dialectCapabilities: DialectCapabilities | undefined;
 	private readonly bindingNames: BindingNameRegistry | undefined;
 	private readonly scope: QueryScope | undefined;
 	private readonly relationTargetProjections:
@@ -953,7 +949,6 @@ export class PlanCompiler {
 		this.defaultPk = options.defaultPkColumnName ?? DEFAULT_PK_COLUMN;
 		this.deriveFk = options.deriveFkColumnName ?? defaultFkDerivation;
 		this.model = options.model ?? undefined;
-		this.dialectCapabilities = options.dialectCapabilities;
 		this.bindingNames = options.bindingNames;
 		this.scope = options.scope;
 		this.relationTargetProjections = options.relationTargetProjections;
@@ -974,9 +969,6 @@ export class PlanCompiler {
 			defaultPkColumnName: this.defaultPk,
 			deriveFkColumnName: this.deriveFk,
 			...(this.schema != null && { schema: this.schema }),
-			...(this.dialectCapabilities != null && {
-				dialectCapabilities: this.dialectCapabilities,
-			}),
 			...(this.bindingNames != null && { bindingNames: this.bindingNames }),
 			...(scope !== undefined && { scope }),
 			...(this.relationTargetProjections != null && {
@@ -1114,17 +1106,6 @@ export class PlanCompiler {
 			this.defaultPk,
 			this.deriveFk,
 		);
-		if (
-			handlerDecision.strategy === 'json_agg' &&
-			!this.compilerDialect.includeJson
-		) {
-			assertDialectCapability(
-				this.dialectCapabilities,
-				'supportsJsonAgg',
-				'JSON aggregation for relation includes',
-			);
-		}
-
 		const handler = getIncludeHandler(
 			handlerDecision.strategy as 'json_agg' | 'join' | 'lateral' | 'cte',
 		);
@@ -1394,9 +1375,6 @@ export class PlanCompiler {
 			...((plan.schema ?? this.schema)
 				? { schema: plan.schema ?? this.schema }
 				: {}),
-			...(this.dialectCapabilities != null && {
-				dialectCapabilities: this.dialectCapabilities,
-			}),
 			...(this.bindingNames != null && { bindingNames: this.bindingNames }),
 			...(scope !== undefined && { scope }),
 			...(this.relationTargetProjections != null && {
@@ -1561,7 +1539,6 @@ export class PlanCompiler {
 	private compileBindingRecursiveRelationColumnSubquery(
 		fields: NonNullable<ReturnType<typeof getTrustedNqlRelationFilterFields>>,
 		plan: SimplifiedPlanReport,
-		dialectCapabilities: DialectCapabilities | undefined,
 	): Node {
 		const recursive = fields.recursive;
 		if (recursive === undefined) {
@@ -1579,21 +1556,10 @@ export class PlanCompiler {
 				`NQL binding recursive relation-column proof for '${plan.rootTable}' must carry exactly one projected seed column.`,
 			);
 		}
-		if (dialectCapabilities?.supportsRecursiveCTE === false) {
-			throw new Error(
-				`Recursive NQL binding relation columns require a dialect with supportsRecursiveCTE; current dialect (${dialectCapabilities.name}) declared it unsupported.`,
-			);
-		}
 		const bindingScalar = Boolean(
 			this.compilerDialect.recursiveIncludeCycle &&
 				this.compilerDialect.includeJson,
 		);
-		if (!bindingScalar)
-			assertDialectCapability(
-				dialectCapabilities,
-				'supportsJsonAgg',
-				'JSON aggregation for NQL binding relation columns is',
-			);
 		const seedColumn = fields.sourceColumn[0];
 		if (!seedColumn) {
 			throw new Error(
@@ -1621,7 +1587,6 @@ export class PlanCompiler {
 	private compileBindingRelationColumnSubquery(
 		fields: NonNullable<ReturnType<typeof getTrustedNqlRelationFilterFields>>,
 		plan: SimplifiedPlanReport,
-		dialectCapabilities: DialectCapabilities | undefined,
 	): Node {
 		if (fields.selectedColumn === undefined) {
 			throw new Error(
@@ -1629,11 +1594,7 @@ export class PlanCompiler {
 			);
 		}
 		if (fields.recursive !== undefined) {
-			return this.compileBindingRecursiveRelationColumnSubquery(
-				fields,
-				plan,
-				dialectCapabilities,
-			);
+			return this.compileBindingRecursiveRelationColumnSubquery(fields, plan);
 		}
 		if (this.bindingRelationNameLooksRecursive(fields)) {
 			throw new Error(
@@ -1761,11 +1722,6 @@ export class PlanCompiler {
 			) {
 				throw new Error(
 					`NQL binding relation-column proof for '${plan.rootTable}' is manyToMany but missing complete junction proof (through, throughSourceColumn, throughTargetColumn) (ref-#192).`,
-				);
-			}
-			if (dialectCapabilities?.supportsJsonAgg === false) {
-				throw new Error(
-					'JSON aggregation for NQL binding relation columns is not supported by this adapter',
 				);
 			}
 			const { relatedAlias, relatedTable, bodyRanges } =
@@ -2774,7 +2730,6 @@ export class PlanCompiler {
 						const node = this.compileBindingRelationColumnSubquery(
 							trusted,
 							plan,
-							this.dialectCapabilities,
 						);
 						const target: Node = {
 							ResTarget: {
@@ -3299,18 +3254,6 @@ export class PlanCompiler {
 
 		// Row-level locking (E15: FOR UPDATE/SHARE/etc.)
 		if (plan.lock && this.compilerDialect.emitRowLocks !== false) {
-			assertDialectCapability(
-				this.dialectCapabilities,
-				'supportsRowLevelLocks',
-				'Row-level locks are',
-			);
-			if (plan.lock.waitPolicy !== 'block') {
-				assertDialectCapability(
-					this.dialectCapabilities,
-					'supportsLockWaitPolicies',
-					'Lock wait policies are',
-				);
-			}
 			const mapped = mapLockToAst(plan.lock);
 			const lockedRels = this.lockTargets(from, plan);
 			options.lockingClause = {

@@ -12,7 +12,6 @@ import {
 import type {
 	ColumnListInput,
 	DbCasing,
-	DialectCapabilities,
 	ModelIR,
 	ParamIntent,
 } from '@dbsp/types';
@@ -86,8 +85,6 @@ export interface CompilerContext {
 	readonly dbCasing?: DbCasing;
 	/** Schema name for table qualification (optional) */
 	readonly schema?: string;
-	/** Dialect capabilities for adapter-layer SQL surface gates */
-	readonly dialectCapabilities?: DialectCapabilities;
 	/** Root table name for the query */
 	readonly rootTable: string;
 	/** Current table alias (for JOINs) */

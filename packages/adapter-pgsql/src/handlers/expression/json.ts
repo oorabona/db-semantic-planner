@@ -4,7 +4,7 @@
  */
 
 import type { Node } from '@pgsql/types';
-import { assertDialectCapability } from '../../dialect-capabilities.js';
+import { NO_JSON_OPERATORS } from '../../compiler-dialect.js';
 import { markJsonDocument } from '../../json-array-cells.js';
 import { unwrapParamIntent } from '../../param-intent.js';
 import type {
@@ -35,13 +35,8 @@ export const jsonExtractHandler: ExpressionHandler = {
 
 		const path = (decision.args ?? []) as readonly unknown[];
 		const mode = decision.jsonMode ?? 'text';
-		const assertNativeJsonOperators = () =>
-			assertDialectCapability(
-				ctx.dialectCapabilities,
-				'supportsJsonOperators',
-				'JSON operators are',
-			);
-		if (!path.length) assertNativeJsonOperators();
+		const jsonDialect = ctx.compilerDialect?.compileJsonOperator;
+		if (jsonDialect && !path.length) throw new Error(NO_JSON_OPERATORS);
 
 		let node: Node = expressionColumnRef(column, ctx);
 
@@ -49,17 +44,12 @@ export const jsonExtractHandler: ExpressionHandler = {
 			const isLast = i === path.length - 1;
 			const op = isLast && mode === 'text' ? '->>' : '->';
 			const keyNode = compileValue(path[i]!, state);
-			const lowered = ctx.compilerDialect?.compileJsonOperator?.(
-				op,
-				node,
-				keyNode,
-				state.parameters,
-			);
+			const lowered = jsonDialect?.(op, node, keyNode, state.parameters);
 			if (lowered) {
 				node = lowered;
 				continue;
 			}
-			assertNativeJsonOperators();
+			if (jsonDialect) throw new Error(NO_JSON_OPERATORS);
 			node = {
 				A_Expr: {
 					kind: 'AEXPR_OP',
@@ -109,11 +99,8 @@ export const jsonPathExtractHandler: ExpressionHandler = {
 		ctx: ExpressionCompilerContext,
 		state: CompilerState,
 	): Node {
-		assertDialectCapability(
-			ctx.dialectCapabilities,
-			'supportsJsonOperators',
-			'JSON operators are',
-		);
+		if (ctx.compilerDialect?.compileJsonOperator)
+			throw new Error(NO_JSON_OPERATORS);
 		const column = decision.column;
 		if (!column) {
 			throw new Error('JSON path extract handler requires a column');

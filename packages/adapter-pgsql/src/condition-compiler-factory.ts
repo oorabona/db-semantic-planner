@@ -183,9 +183,6 @@ export function createConditionCompiler(
 				resolvedConditions: ctx.resolvedConditions,
 			}),
 			...(ctx.schemaName !== undefined && { schema: ctx.schemaName }),
-			...(ctx.dialectCapabilities !== undefined && {
-				dialectCapabilities: ctx.dialectCapabilities,
-			}),
 			...(ctx.compilerDialect !== undefined && {
 				compilerDialect: ctx.compilerDialect,
 			}),

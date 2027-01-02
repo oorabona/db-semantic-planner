@@ -237,7 +237,7 @@
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/upgrading.md": {
-			"explicit-skip": 17,
+			"explicit-skip": 18,
 			"real-db-only": 17,
 			"heuristic-fragment": 0
 		},
