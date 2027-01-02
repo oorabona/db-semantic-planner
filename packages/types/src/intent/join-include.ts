@@ -1,5 +1,6 @@
 import { NotYetSupportedError } from '../include-errors.js';
 import type { ExpressionIntent } from './expression-intent.js';
+import { operationExpressions } from './operation.js';
 import type { QueryIntent } from './query-intent.js';
 import { NQL_SELECT_AGGREGATE_FUNCTIONS } from './select-function-allowlist.js';
 import type { WhereIntent } from './where-intent.js';
@@ -49,6 +50,8 @@ function containsAggregate(node: ExpressionIntent): boolean {
 				aggregateFunctions.has(node.name.toLowerCase()) ||
 				node.args.some(containsAggregateOperand)
 			);
+		case 'operation':
+			return operationExpressions(node).some(containsAggregate);
 		case 'cast':
 			return containsAggregate(node.expr);
 		case 'unary':

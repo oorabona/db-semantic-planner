@@ -100,6 +100,10 @@ a scalar containment position are bound as elements. An explicit array binding k
 
 `rangeType` controls the PostgreSQL constructor function emitted in SQL. It must match the column's declared type.
 
+Only the PostgreSQL adapter has range types. With `@dbsp/adapter-sqlite` the three helpers work on
+[list columns](https://github.com/oorabona/db-semantic-planner/blob/main/packages/adapter-sqlite/README.md), with a list
+or a list expression on the right, and a `[lower, upper]` tuple is refused.
+
 | `rangeType` | SQL function | Column type | Bound type |
 |-------------|--------------|-------------|------------|
 | `'daterange'` *(default)* | `daterange($1, $2)` | `daterange` | `date` |

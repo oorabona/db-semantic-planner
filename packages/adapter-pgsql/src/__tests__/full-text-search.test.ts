@@ -12,11 +12,17 @@ import {
 	and,
 	boolFn,
 	caseWhen,
+	cast,
+	createHookManager,
 	createOrm,
+	ExpressionRef,
 	eq,
+	exists,
 	exprRef,
+	fn,
 	fullTextSearch,
 	InvalidOperationError,
+	inSubquery,
 	literal,
 	NotYetSupportedError,
 	not,
@@ -24,6 +30,7 @@ import {
 	or,
 	outerRef,
 	param,
+	rangeOverlaps,
 	ref,
 	schema,
 	sql,
@@ -170,14 +177,14 @@ describe('fullTextSearch', () => {
 			tableAlias: 'symbols',
 			fields: [{ name: 'name', boost: 1.0 }],
 		});
-		const intent = (expr as unknown as { intent: unknown }).intent;
-		const op = intent as {
-			kind: string;
-			left: { kind: string; column: string };
-		};
-		expect(op.kind).toBe('customOp');
-		expect(op.left.kind).toBe('ref');
-		expect(op.left.column).toBe('symbols.*');
+		expect(expr.intent).toEqual({
+			kind: 'operation',
+			name: 'textSearch',
+			row: { kind: 'ref', column: 'symbols.*' },
+			fields: [
+				{ name: 'name', boost: 1, words: { kind: 'param', value: 'hello' } },
+			],
+		});
 	});
 
 	it('resolves tableAlias as a whole-row binding, never a same-named column', () => {
@@ -857,4 +864,558 @@ describe('the left operand of @@@ (#1084)', () => {
 			expect(run()).toBe(sql);
 		},
 	);
+});
+
+describe('a text search, a score and a range at every position of a statement (#1692)', () => {
+	const definition = {
+		users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			body: 'text',
+			hit: { type: 'boolean', nullable: true },
+			span: { type: 'text', dbType: 'daterange' },
+			startsOn: 'date',
+			endsOn: 'date',
+			authorId: ref('users', { as: 'author', inverse: 'posts' }),
+		},
+	} as const;
+	const db = schema(definition);
+	const orm = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({
+			model: db.model,
+			dbCasing: 'snake_case',
+		}),
+	});
+	/** One text search, one score and one range, each reading a column. */
+	const search = (query: unknown = exprRef('endsOn')) =>
+		fullTextSearch({
+			query,
+			tableAlias: 'posts',
+			fields: [
+				{ name: 'body', boost: 2 },
+				{ name: 'title', boost: 1.5 },
+			],
+		});
+	const score = () => textScore('authorId');
+	const range = () =>
+		rangeOverlaps('span', [exprRef('startsOn'), '2024-02-01']);
+	const all = () => and(search('ada'), score().gt(0), range());
+
+	it.each<
+		[
+			string,
+			() => { sql: string; params: readonly unknown[] },
+			string,
+			unknown[],
+		]
+	>([
+		[
+			'where, under not() and or()',
+			() =>
+				orm
+					.select('posts')
+					.columns(['id'])
+					.where(or(not(search('ada')), score().gt(0), range()))
+					.dump(),
+			"SELECT posts.id FROM posts WHERE NOT (posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))])) OR paradedb.score(posts.author_id) > $3 OR posts.span && daterange(posts.starts_on, $4)",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'select list',
+			() =>
+				orm
+					.select('posts')
+					.columns(['id', search().as('a'), score().as('b'), range().as('c')])
+					.dump(),
+			"SELECT posts.id, posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => ends_on)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => ends_on))]) AS a, paradedb.score(author_id) AS b, span && daterange(starts_on, $1) AS c FROM posts",
+			['2024-02-01'],
+		],
+		[
+			'order by',
+			() =>
+				orm
+					.select('posts')
+					.columns(['id'])
+					.orderBy(search())
+					.orderBy(score(), 'desc')
+					.orderBy(range())
+					.dump(),
+			"SELECT posts.id FROM posts ORDER BY posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => ends_on)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => ends_on))]) ASC, paradedb.score(author_id) DESC, span && daterange(starts_on, $1) ASC",
+			['2024-02-01'],
+		],
+		[
+			'CASE condition and results',
+			() =>
+				orm
+					.select('posts')
+					.columns([
+						'id',
+						caseWhen(all(), score()).else(cast(search(), 'integer')).as('c'),
+					])
+					.dump(),
+			"SELECT posts.id, CASE WHEN posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4) THEN paradedb.score(author_id) ELSE CAST(posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => ends_on)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => ends_on))]) AS integer) END AS c FROM posts",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'FILTER of an aggregate',
+			() =>
+				orm
+					.select('posts')
+					.columns([fn('count', star()).filter(all()).as('n')])
+					.dump(),
+			"SELECT count(*) FILTER (WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4)) AS n FROM posts",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'HAVING',
+			() =>
+				orm
+					.select('posts')
+					.columns(['authorId'])
+					.groupBy(['authorId'])
+					.count('*', 'n')
+					.having(all())
+					.dump(),
+			"SELECT posts.author_id, count(*) AS n FROM posts GROUP BY posts.author_id HAVING posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4)",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'argument of a function and of cast()',
+			() =>
+				orm
+					.select('posts')
+					.columns([
+						'id',
+						fn('coalesce', cast(range(), 'text'), cast(score(), 'text')).as(
+							'c',
+						),
+					])
+					.dump(),
+			'SELECT posts.id, COALESCE(CAST(span && daterange(starts_on, $1) AS text), CAST(paradedb.score(author_id) AS text)) AS c FROM posts',
+			['2024-02-01'],
+		],
+		[
+			'ON of a join',
+			() =>
+				orm
+					.select('posts')
+					.columns(['id'])
+					.join('users', {
+						as: 'u',
+						on: and(eq('posts.authorId', exprRef('u.id')), all()),
+					})
+					.dump(),
+			"SELECT posts.id FROM posts JOIN users AS u ON posts.author_id = u.id AND posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4)",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'where beside an include',
+			() =>
+				orm
+					.select('posts')
+					.include('author')
+					.columns(['id'])
+					.where(all())
+					.dump(),
+			"SELECT posts.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = posts.author_id), '[]'::json) AS author_json FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4)",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'exists() over a relation',
+			() =>
+				orm
+					.select('users')
+					.columns(['id'])
+					.where(exists('posts', { where: all() }))
+					.dump(),
+			"SELECT users.id FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts_exists_0.author_id) > $3 AND posts_exists_0.span && daterange(posts_exists_0.starts_on, $4))",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'correlated scalar subquery',
+			() =>
+				orm
+					.select('users')
+					.columns([
+						'id',
+						orm
+							.select('posts')
+							.columns([score().as('s')])
+							.where(and(eq('authorId', outerRef('id')), all()))
+							.orderBy(score(), 'desc')
+							.limit(1)
+							.asExpr('best'),
+					])
+					.dump(),
+			"SELECT users.id, (SELECT paradedb.score(author_id) AS s FROM posts WHERE posts.author_id = users.id AND posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4) ORDER BY paradedb.score(author_id) DESC LIMIT 1) AS best FROM users",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'inSubquery()',
+			() =>
+				orm
+					.select('users')
+					.columns(['id'])
+					.where(
+						inSubquery(
+							'id',
+							orm.select('posts').columns(['authorId']).where(all()),
+						),
+					)
+					.dump(),
+			"SELECT users.id FROM users WHERE users.id = ANY (SELECT posts_subq_0.author_id FROM posts AS posts_subq_0 WHERE posts_subq_0.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts_subq_0.author_id) > $3 AND posts_subq_0.span && daterange(posts_subq_0.starts_on, $4))",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'CTE',
+			() =>
+				orm
+					.withCte('best')
+					.as(
+						orm
+							.select('posts')
+							.columns(['id', score().as('s')])
+							.where(all()),
+					)
+					.query(orm.select('best' as never))
+					.dump(),
+			"WITH best AS (SELECT posts.id, paradedb.score(author_id) AS s FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4)) SELECT best.* FROM best",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'both sides of a set operation',
+			() =>
+				orm
+					.select('posts')
+					.columns(['id', score().as('s')])
+					.where(all())
+					.unionAll(orm.select('posts').columns(['id', search().as('s')]))
+					.dump(),
+			"SELECT posts.id, paradedb.score(author_id) AS s FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4) UNION ALL SELECT posts.id, posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => ends_on)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => ends_on))]) AS s FROM posts",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'value and where of an update',
+			() => orm.update('posts').set({ hit: search() }).where(all()).dump(),
+			"UPDATE posts SET hit = posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => posts.ends_on)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => posts.ends_on))]) WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4)",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'where of a delete',
+			() => orm.delete('posts').where(all()).dump(),
+			"DELETE FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $2))]) AND paradedb.score(posts.author_id) > $3 AND posts.span && daterange(posts.starts_on, $4)",
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'value and condition of an upsert',
+			() =>
+				orm
+					.upsert('posts')
+					.values({ id: 1, body: 'b' })
+					.onConflict(['id'])
+					.doUpdate({ hit: range() }, all())
+					.dump(),
+			"INSERT INTO posts (id, body) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET hit = posts.span && daterange(posts.starts_on, $3) WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $4)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => $5))]) AND paradedb.score(posts.author_id) > $6 AND posts.span && daterange(posts.starts_on, $7)",
+			[1, 'b', '2024-02-01', 'ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'value of a batch update',
+			() =>
+				orm
+					.update('posts')
+					.batchSet('id', [{ id: 1, body: 'b' }])
+					.set({ hit: search() })
+					.dump(),
+			"UPDATE posts SET body = t.body,hit = posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => posts.ends_on)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => posts.ends_on))]) FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS body) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id",
+			[[1], ['b']],
+		],
+		[
+			'subquery as an inserted value',
+			() =>
+				orm
+					.insert('posts')
+					.values({
+						id: 1,
+						hit: orm
+							.select('posts')
+							.columns([search().as('m')])
+							.limit(1)
+							.asExpr('m'),
+					})
+					.dump(),
+			"INSERT INTO posts (id, hit) VALUES ($1, (SELECT posts_1.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => ends_on)), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => ends_on))]) AS m FROM posts AS posts_1 LIMIT 1))",
+			[1],
+		],
+		[
+			'subquery as the words, once per field',
+			() =>
+				orm
+					.select('posts')
+					.columns(['id', search(subquery('posts').max('body')).as('m')])
+					.where(search(subquery('posts').max('body')))
+					.dump(),
+			"SELECT posts.id, posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => (SELECT max(posts_3.body) FROM posts AS posts_3))), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => (SELECT max(posts_4.body) FROM posts AS posts_4)))]) AS m FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => (SELECT max(posts_1.body) FROM posts AS posts_1))), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => (SELECT max(posts_2.body) FROM posts AS posts_2)))])",
+			[],
+		],
+		[
+			'default filter of a table',
+			() =>
+				(() => {
+					const filtered = schema(definition, undefined, {
+						defaultFilters: { posts: all() },
+					});
+					return createOrm({
+						schema: filtered,
+						adapter: createPgCompileOnlyAdapter({ model: filtered.model }),
+					});
+				})()
+					.select('posts')
+					.columns(['id'])
+					.dump(),
+			'SELECT posts.id FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => \'body\', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => \'title\', query_string => $2))]) AND paradedb.score(posts."authorId") > $3 AND posts.span && daterange(posts."startsOn", $4)',
+			['ada', 'ada', 0, '2024-02-01'],
+		],
+		[
+			'words that a default filter reaches',
+			() =>
+				(() => {
+					const filtered = schema(definition, undefined, {
+						defaultFilters: { users: eq('id', 7) },
+					});
+					return createOrm({
+						schema: filtered,
+						adapter: createPgCompileOnlyAdapter({ model: filtered.model }),
+					});
+				})()
+					.select('posts')
+					.columns(['id', search(subquery('users').max('name')).as('m')])
+					.dump(),
+			"SELECT posts.id, posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => (SELECT max(users.name) FROM users WHERE users.id = $1))), paradedb.boost(1.5, paradedb.parse(field => 'title', query_string => (SELECT max(users_1.name) FROM users AS users_1 WHERE users_1.id = $2)))]) AS m FROM posts",
+			[7, 7],
+		],
+	])('compiles every operation in %s', (_position, run, sql, params) => {
+		const query = run();
+		expect({ sql: query.sql, params: query.params }).toEqual({ sql, params });
+	});
+
+	it('records why a recursive role with an operation runs from each starting row', () => {
+		const tree = schema({
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				parentId: ref('posts', {
+					nullable: true,
+					roles: {
+						parent: 'parent',
+						children: 'children',
+						ancestors: 'above',
+						descendants: 'below',
+					},
+				}),
+			},
+		});
+		const query = createOrm({
+			schema: tree,
+			adapter: createPgCompileOnlyAdapter({ model: tree.model }),
+		})
+			.select('posts')
+			.columns(['id'])
+			.where(exists('above', { where: textScore().gt(0) }))
+			.dump();
+		expect({ sql: query.sql, params: query.params }).toEqual({
+			sql: 'SELECT posts.id FROM posts WHERE EXISTS (WITH RECURSIVE posts_exists_0_walk(link, key, hit) AS (SELECT posts."parentId", posts.id, false UNION SELECT posts_exists_0."parentId", posts_exists_0.id, paradedb.score(posts_exists_0.id) > $1 FROM posts_exists_0_walk JOIN posts AS posts_exists_0 ON posts_exists_0.id = posts_exists_0_walk.link WHERE posts_exists_0.id IS DISTINCT FROM NULL) SELECT 1 FROM posts_exists_0_walk WHERE posts_exists_0_walk.hit AND posts_exists_0_walk.key IS DISTINCT FROM posts.id)',
+			params: [0],
+		});
+		expect(query.plan?.decisions.map(({ reasoning }) => reasoning)).toContain(
+			"Relation 'above' is recursive: the condition holds a function call, so a recursive query runs from each starting row",
+		);
+	});
+
+	it('finds an aggregate inside a range: a joined include is refused', () => {
+		expect(() =>
+			orm
+				.select('posts')
+				.include('author', { join: 'left' })
+				.columns([
+					rangeOverlaps('span', [
+						fn('max', exprRef('startsOn')),
+						'2024-02-01',
+					]).as('m'),
+				])
+				.dump(),
+		).toThrow(
+			"Include include[0](author) cannot use 'join' with aggregation, groupBy or DISTINCT because its data would be dropped.",
+		);
+	});
+
+	it('finds a star inside an operation of a statement without a row', () => {
+		expect(() => orm.selectExpression(textScore(star()).as('s'))).toThrow(
+			"selectExpression() cannot read column '*'",
+		);
+	});
+
+	it('looks inside an operation for what a default filter cannot hold', () => {
+		expect(() =>
+			schema(definition, undefined, {
+				defaultFilters: {
+					posts: and(search(subquery('users').max('name'))),
+				},
+			}),
+		).toThrow("Default filter for table 'posts': forbidden operand 'subquery'");
+	});
+
+	it('keeps the fields and the weights given when the helper is called', () => {
+		const fields = [{ name: 'body', boost: 2 }];
+		const query = orm
+			.select('posts')
+			.columns(['id'])
+			.where(fullTextSearch({ query: 'ada', tableAlias: 'posts', fields }));
+		fields[0]!.name = 'other';
+		fields[0]!.boost = 9;
+		fields.push({ name: 'added', boost: 1 });
+		const { sql: text, params } = query.dump();
+		expect({ text, params }).toEqual({
+			text: "SELECT posts.id FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1))])",
+			params: ['ada'],
+		});
+	});
+
+	it('quotes a field name and a weight that are not what the types say', () => {
+		expect(
+			orm
+				.select('posts')
+				.columns(['id'])
+				.where(
+					fullTextSearch({
+						query: 'ada',
+						tableAlias: 'posts',
+						fields: [{ name: "a'b", boost: '1); drop' as never }],
+					}),
+				)
+				.dump().sql,
+		).toBe(
+			"SELECT posts.id FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost('1); drop', paradedb.parse(field => 'a''b', query_string => $1))])",
+		);
+		expect(() => rangeOverlaps('span', [1, 2], 'x y' as never)).toThrow(
+			'Invalid function name: x y',
+		);
+	});
+
+	it('shows a hook the three operations, and no PostgreSQL name', async () => {
+		const seen: unknown[] = [];
+		const adapter = createPgCompileOnlyAdapter({ model: db.model });
+		const hooked = createOrm({
+			schema: db,
+			adapter: Object.defineProperties(adapter, {
+				connectionAvailability: { value: { status: 'available' } },
+				execute: { value: async () => [] },
+			}),
+			hooks: createHookManager().beforeQuery(({ intent }) => {
+				seen.push(intent.where, intent.orderBy);
+				return undefined;
+			}),
+		});
+		await hooked
+			.select('posts')
+			.columns(['id'])
+			.where(
+				and(
+					fullTextSearch({
+						query: 'ada',
+						tableAlias: 'posts',
+						fields: [{ name: 'body', boost: 2 }],
+					}),
+					rangeOverlaps('span', [1, exprRef('endsOn')], 'int4range'),
+				),
+			)
+			.orderBy(textScore(), 'desc')
+			.all();
+		expect(seen).toMatchObject([
+			{
+				kind: 'and',
+				conditions: [
+					{
+						kind: 'expression',
+						expr: {
+							kind: 'operation',
+							name: 'textSearch',
+							row: { kind: 'ref', column: 'posts.*' },
+							fields: [
+								{
+									name: 'body',
+									boost: 2,
+									words: { kind: 'param', value: 'ada' },
+								},
+							],
+						},
+					},
+					{
+						kind: 'expression',
+						expr: {
+							kind: 'customOp',
+							operator: '&&',
+							left: { kind: 'ref', column: 'span' },
+							right: {
+								kind: 'operation',
+								name: 'range',
+								rangeType: 'int4range',
+								lower: { kind: 'param', value: 1 },
+								upper: { kind: 'ref', column: 'endsOn' },
+							},
+						},
+					},
+				],
+			},
+			[
+				{
+					expression: {
+						kind: 'operation',
+						name: 'textScore',
+						keyField: { kind: 'ref', column: 'id' },
+					},
+					direction: 'desc',
+				},
+			],
+		]);
+	});
+
+	it.each([
+		[{ name: 'textSearch', fields: [] }, "Operation 'textSearch' has no row."],
+		[
+			{ name: 'textSearch', row: { kind: 'ref', column: 'posts.*' } },
+			"Operation 'textSearch' has no fields.",
+		],
+		[
+			{
+				name: 'textSearch',
+				row: { kind: 'ref', column: 'posts.*' },
+				fields: [{ name: 'body', boost: 1 }],
+			},
+			"Operation 'textSearch' has no words for a field.",
+		],
+		[{ name: 'textScore' }, "Operation 'textScore' has no keyField."],
+		[
+			{ name: 'range', rangeType: 'int4range', lower: literal(1).intent },
+			"Operation 'range' has no upper.",
+		],
+		[
+			{ name: 'range', lower: literal(1).intent, upper: literal(2).intent },
+			"Operation 'range' has no rangeType.",
+		],
+		[{ name: 'soundsLike' }, "Unsupported operation 'soundsLike'"],
+	])('refuses a hand-written operation %j', (operation, message) => {
+		const expression = new ExpressionRef({
+			kind: 'operation',
+			...operation,
+		} as never);
+		expect(() => orm.select('posts').where(expression.eq(true)).dump()).toThrow(
+			message,
+		);
+		expect(() =>
+			orm
+				.select('posts')
+				.columns([expression.as('m')])
+				.dump(),
+		).toThrow(message);
+	});
 });

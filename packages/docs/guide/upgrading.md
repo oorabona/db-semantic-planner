@@ -1861,3 +1861,40 @@ options.
 | A schema file that the adapter does not accept as a whole for the `--casing` in use, such as one with a table `user-tags` | both commands worked for the other tables | both refuse every table, as NQL does; take the table out of the schema file | table names that are not SQL identifiers |
 | The messages | `Loaded 4 rows into notes (separator: ',', header: yes)` | `Loaded 4 rows into public.notes`, `Dumped 4 rows, 2 columns from public.notes to notes.csv` | `output.contains` in assertion files |
 | A `DbConnection` that a program gives to `processDotCommand` of `@dbsp/cli/batch` | no `runTransfer()` | a new operation, `runTransfer()`, which both commands need: without it, they refuse | objects typed `DbConnection` |
+
+### The intents of `fullTextSearch()`, `textScore()` and a range tuple
+
+The helpers, their imports, their calls and the SQL of the PostgreSQL adapter are the same. What changes is the intent that
+they build ([#1692](https://github.com/oorabona/db-semantic-planner/issues/1692)): it says what you ask, and no longer
+holds the PostgreSQL functions that answer it. You are concerned if a hook, or other code, reads these intents, or if you
+wrote an adapter.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `fullTextSearch({ query, tableAlias, fields })` | a `customOp` `@@@` between the row and the calls `paradedb.boolean`, `paradedb.boost` and `paradedb.parse` | `{ kind: 'operation', name: 'textSearch', row, fields }`; `row` is the reference `<tableAlias>.*`, and each field has its `name`, its `boost` and its `words`, the query as an expression | `'@@@'`, `'paradedb.` in hooks |
+| `textScore(keyField)` | a `customFn` named `paradedb.score` | `{ kind: 'operation', name: 'textScore', keyField }` | `'paradedb.score'` in hooks |
+| The tuple of `rangeOverlaps()`, `rangeContains()` and `rangeContainedBy()` | a `customFn` named like the range type, on the right of the operator | `{ kind: 'operation', name: 'range', rangeType, lower, upper }`, at the same place. The object form is unchanged | `'daterange'` and the other range types in hooks |
+| The type `ExpressionIntent` | | has one more kind, `operation`: a `switch` that must cover every kind needs a case for it | `ExpressionIntent` |
+| `op('@@@', ...)` and `fn('paradedb.score', ...)` with `@dbsp/adapter-sqlite` | refused, with the advice to use `fts5Match()` or `fts5Score()` | refused like any other expression that SQLite does not compute; `fullTextSearch()` and `textScore()` keep the advice | tests on the message |
+
+A hook that looked for a search now reads its name:
+
+```typescript
+import { createHookManager } from '@dbsp/core';
+
+const searches: string[] = [];
+const hooks = createHookManager().beforeQuery(({ intent }) => {
+  const where = intent.where;
+  if (
+    where?.kind === 'expression' &&
+    where.expr.kind === 'operation' &&
+    where.expr.name === 'textSearch'
+  ) {
+    searches.push(where.expr.fields.map((field) => field.name).join(', '));
+  }
+  return undefined;
+});
+```
+
+An adapter compiles an operation with the functions of its database, or refuses it before it runs any SQL. Core does not
+refuse for it: the refusal of a kind or of a `name` that an adapter does not know is the work of its own compiler.
