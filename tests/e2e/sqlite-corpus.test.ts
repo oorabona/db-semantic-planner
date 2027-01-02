@@ -15060,7 +15060,7 @@ it('calculates with every numeric type and chooses between typed values on both 
 				)
 				.all(),
 		).toStrictEqual([{ value: 'NONE' }]);
-		// As text, the quotient 3051.85 would come before 5.25.
+		// As text, a quotient that starts with 3051 would come before 5.25.
 		expect(
 			await orm.nql`sales | where id != 3 | select id, price / small as part | bind parts
 				parts | select id | order by part`.all(),
