@@ -1237,16 +1237,24 @@ describe('a text search, a score and a range at every position of a statement (#
 	});
 
 	it.each([
-		['lower', [fn('max', exprRef('startsOn')), '2024-02-01']],
-		['upper', ['2024-01-01', fn('max', exprRef('startsOn'))]],
-	] as const)(
-		'finds an aggregate in the %s bound of a range: a joined include is refused',
-		(_bound, bounds) => {
+		[
+			'the lower bound of a range',
+			rangeOverlaps('span', [fn('max', exprRef('startsOn')), '2024-02-01']),
+		],
+		[
+			'the upper bound of a range',
+			rangeOverlaps('span', ['2024-01-01', fn('max', exprRef('startsOn'))]),
+		],
+		['the key of a score', textScore(fn('max', exprRef('id')))],
+		['the words of a search', search(fn('max', exprRef('body')))],
+	])(
+		'finds an aggregate in %s: a joined include is refused',
+		(_operand, operation) => {
 			expect(() =>
 				orm
 					.select('posts')
 					.include('author', { join: 'left' })
-					.columns([rangeOverlaps('span', bounds).as('m')])
+					.columns([operation.as('m')])
 					.dump(),
 			).toThrow(
 				"Include include[0](author) cannot use 'join' with aggregation, groupBy or DISTINCT because its data would be dropped.",
@@ -1254,10 +1262,56 @@ describe('a text search, a score and a range at every position of a statement (#
 		},
 	);
 
-	it('finds a star inside an operation of a statement without a row', () => {
-		expect(() => orm.selectExpression(textScore(star()).as('s'))).toThrow(
-			"selectExpression() cannot read column '*'",
-		);
+	it('accepts a score without an aggregate beside a joined include', () => {
+		const query = orm
+			.select('posts')
+			.include('author', { join: 'left' })
+			.columns([textScore().as('m')])
+			.dump();
+		expect({ sql: query.sql, params: query.params }).toEqual({
+			sql: 'SELECT paradedb.score(id) AS m, author.id AS "author.id", author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts.author_id = author.id',
+			params: [],
+		});
+	});
+
+	it.each([
+		['the key of a score', textScore(star())],
+		[
+			'the lower bound of a range',
+			rangeOverlaps(literal('[1,2)'), [star(), 2], 'int4range'),
+		],
+		[
+			'the upper bound of a range',
+			rangeOverlaps(literal('[1,2)'), [1, star()], 'int4range'),
+		],
+	])(
+		'refuses a star as %s in a statement without a row',
+		(_operand, operation) => {
+			expect(() => orm.selectExpression(operation.as('s'))).toThrow(
+				"selectExpression() cannot read column '*'",
+			);
+		},
+	);
+
+	it('compiles the words of each field of a hand-written search', () => {
+		const words = new ExpressionRef({
+			kind: 'operation',
+			name: 'textSearch',
+			row: { kind: 'ref', column: 'posts.*' },
+			fields: [
+				{ name: 'body', boost: 2, words: param('ada').intent },
+				{ name: 'title', boost: 1, words: param('grace').intent },
+			],
+		});
+		const query = orm
+			.select('posts')
+			.columns(['id', words.as('m')])
+			.where(words.eq(true))
+			.dump();
+		expect({ sql: query.sql, params: query.params }).toEqual({
+			sql: "SELECT posts.id, posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $1)), paradedb.boost(1, paradedb.parse(field => 'title', query_string => $2))]) AS m FROM posts WHERE (posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'body', query_string => $3)), paradedb.boost(1, paradedb.parse(field => 'title', query_string => $4))])) = $5",
+			params: ['ada', 'grace', 'ada', 'grace', true],
+		});
 	});
 
 	it('looks inside an operation for what a default filter cannot hold', () => {
@@ -1467,6 +1521,7 @@ describe('a text search, a score and a range at every position of a statement (#
 						if (column.kind === 'customOp') seen.push(column.right);
 						else if (column.kind === 'operation') seen.push(column);
 					}
+					if (intent.where?.kind === 'expression') seen.push(intent.where.expr);
 					return undefined;
 				}),
 			});
@@ -1481,6 +1536,13 @@ describe('a text search, a score and a range at every position of a statement (#
 					textScore().as('b'),
 					helper('span', [1, exprRef('endsOn')], 'int4range').as('c'),
 				])
+				.where(
+					fullTextSearch({
+						query: 'grace',
+						tableAlias: 'posts',
+						fields: [{ name: 'title', boost: 1 }],
+					}),
+				)
 				.all();
 			expect(seen).toStrictEqual([
 				{
@@ -1504,6 +1566,18 @@ describe('a text search, a score and a range at every position of a statement (#
 					rangeType: 'int4range',
 					lower: { kind: 'param', value: 1 },
 					upper: { kind: 'ref', column: 'endsOn' },
+				},
+				{
+					kind: 'operation',
+					name: 'textSearch',
+					row: { kind: 'ref', column: 'posts.*' },
+					fields: [
+						{
+							name: 'title',
+							boost: 1,
+							words: { kind: 'param', value: 'grace' },
+						},
+					],
 				},
 			]);
 		},

@@ -653,13 +653,14 @@ function referencedArrayType(
 
 /**
  * Expression handler for custom expression intents in SELECT.
- * Dispatches customOp, customFn, ref, param, cast, unary to compileExpressionIntent.
+ * Dispatches customOp, customFn, operation, ref, param, cast, unary to compileExpressionIntent.
  */
 
 export const customExpressionHandler: ExpressionHandler = {
 	types: [
 		'customOp',
 		'customFn',
+		'operation',
 		'ref',
 		'param',
 		'cast',

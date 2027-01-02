@@ -1040,7 +1040,7 @@ test('refuses invalid FTS5 inputs and legacy search expressions before preparing
 	).rejects.toThrow('Use a distinct output alias');
 });
 
-const operationDb = schema({
+const operationTables = {
 	users: { id: { type: 'integer', primaryKey: true } },
 	posts: {
 		id: { type: 'integer', primaryKey: true },
@@ -1049,7 +1049,8 @@ const operationDb = schema({
 		hit: { type: 'integer', nullable: true },
 		authorId: ref('users', { as: 'author', inverse: 'posts' }),
 	},
-});
+} as const;
+const operationDb = schema(operationTables);
 const operationOrm = (database: DatabaseSync) =>
 	createOrm({
 		schema: operationDb,
@@ -1310,6 +1311,57 @@ test('refuses the PostgreSQL spelling of a search like any other unknown express
 		);
 	}
 });
+
+test.each([
+	[
+		'a text search',
+		fullTextSearch({
+			query: 'trail',
+			tableAlias: 'posts',
+			fields: [{ name: 'body', boost: 1 }],
+		}),
+		InvalidOperationError,
+		'Invalid fullTextSearch(): Use fts5Match() with a SQLite FTS5 table.',
+	],
+	[
+		'a score',
+		textScore().gt(0),
+		InvalidOperationError,
+		'Invalid textScore(): Use fts5Score() with a SQLite FTS5 table.',
+	],
+	[
+		'@@@',
+		op('@@@', exprRef('posts.*'), param('trail')),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'paradedb.score',
+		fn('paradedb.score', exprRef('id')).gt(0),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+])(
+	'refuses %s in a default filter before preparing SQLite',
+	async (_name, condition, refusal, message) => {
+		using database = openSqliteDatabase();
+		const prepare = vi.spyOn(database, 'prepare');
+		const orm = createOrm({
+			schema: schema(operationTables, undefined, {
+				defaultFilters: { posts: and(condition) },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		prepare.mockClear();
+		const error = await orm
+			.select('posts')
+			.all()
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(refusal);
+		expect(error).toHaveProperty('message', message);
+		expect(prepare).not.toHaveBeenCalled();
+	},
+);
 
 test.each([
 	['rangeOverlaps', rangeOverlaps],

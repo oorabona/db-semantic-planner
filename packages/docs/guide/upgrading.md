@@ -1906,7 +1906,8 @@ wrote an adapter.
 | `textScore(keyField)` | a `customFn` named `paradedb.score` | `{ kind: 'operation', name: 'textScore', keyField }` | `'paradedb.score'` in hooks |
 | The tuple of `rangeOverlaps()`, `rangeContains()` and `rangeContainedBy()` | a `customFn` named like the range type, on the right of the operator | `{ kind: 'operation', name: 'range', rangeType, lower, upper }`, at the same place. The object form is unchanged | `'daterange'` and the other range types in hooks |
 | The type `ExpressionIntent` | | has one more kind, `operation`: a `switch` that must cover every kind needs a case for it | `ExpressionIntent` |
-| `fullTextSearch()` with `fields: []`, or an array with a missing field | `ARRAY[]` in the SQL for an empty list | refused: `Operation 'textSearch' has no field to search.` | `fields` built by a program |
+| `fullTextSearch()` with `fields: []` | `ARRAY[]` in the SQL | refused: `Operation 'textSearch' has no field to search.` | `fields` built by a program |
+| `fullTextSearch()` with an array that has a hole | refused with another message | refused: `Operation 'textSearch' has no field at index 0.`, with the index of the hole | the same |
 | `star()` as the key of `textScore()` or as a bound of a tuple, in `orm.selectExpression()` | `paradedb.score(*)` in the SQL | refused: `selectExpression() cannot read column '*'` | `star()` in `selectExpression(` |
 | `op('@@@', ...)` and `fn('paradedb.score', ...)` with `@dbsp/adapter-sqlite` | refused, with the advice to use `fts5Match()` or `fts5Score()` | refused like any other expression that SQLite does not compute; `fullTextSearch()` and `textScore()` keep the advice | tests on the message |
 
@@ -1929,6 +1930,7 @@ const hooks = createHookManager().beforeQuery(({ intent }) => {
 });
 ```
 
-Core refuses an operation whose `name` it does not know, or that lacks a part. An adapter compiles an operation that core
-knows with the functions of its database, or refuses it before it runs any SQL. Core does not know what an adapter can do:
-if you wrote an adapter, its compiler must refuse the operations that it does not write.
+An adapter compiles an operation with the functions of its database, or refuses it before it runs any SQL. If you wrote an
+adapter, its compiler must check each operation that it compiles, and refuse a `name` that it does not know and an operation
+that lacks a part. Core makes these checks only where it resolves the expression, such as a condition: an operation in the
+list of columns reaches the adapter unchecked.
