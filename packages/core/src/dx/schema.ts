@@ -623,21 +623,8 @@ export type InferColumn<C extends ColumnDef> =
 	| NullOf<C>;
 
 /**
- * Infers the FK column type from a RefDefinition.
- *
- * Without an explicit type, FK columns are typed as `number | string` because
- * inferring the target PK type at compile time would require resolving cross-table
- * references, which creates circular type dependencies in TypeScript.
- *
- * **Why not infer from target table?**
- * Given `ref('users')`, we'd need to:
- * 1. Find `users` table in the schema
- * 2. Find column with `primaryKey: true`
- * 3. Get its type
- *
- * This creates circular refs when tables reference each other (A→B→A).
- *
- * **Pragmatic trade-off:** `number | string` covers 99% of PKs (auto-increment int or UUID).
+ * Infers the FK column type from a single table's ref options. With a complete
+ * schema, InferDB can also incorporate the referenced column's declaration.
  *
  * @example
  * authorId: ref('users')                        // Type: number | string

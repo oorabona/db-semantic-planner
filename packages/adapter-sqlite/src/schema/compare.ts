@@ -107,7 +107,13 @@ export function retainingFormerRefTypes(
 	);
 	const columns = table.columns.map((column) => {
 		const actual = observed.get(sqliteName(column.name));
-		if (!column.dbTypeInherited || !actual) return column;
+		// A logical-only ref could not have declared a named SQLite enum.
+		if (
+			!column.dbTypeInherited ||
+			!actual ||
+			actual.originalDbTypeSchemaScope === 'target'
+		)
+			return column;
 		const {
 			originalDbType: _dbType,
 			originalDbTypeSchema: _schema,

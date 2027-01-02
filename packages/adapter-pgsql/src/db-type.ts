@@ -1017,7 +1017,7 @@ export function isBuiltInType(live: string, declared: string): boolean {
 }
 
 /**
- * True when a declared type and the live type of a column differ. The live
+ * True when the declaration requires a type change on the live column. The live
  * column gives its schema from the catalog, so a declaration that names the
  * target schema is the same address as one that leaves it out.
  */

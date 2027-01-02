@@ -136,6 +136,49 @@ it('creates an inherited BIGINT ref and retains a former INT ref during a rebuil
 	});
 });
 
+it('retains the enum storage of an inherited ref during a SQLite rebuild', async (test) => {
+	const database = open(test);
+	const definition = (nullable: boolean) =>
+		schema(
+			{
+				departments: {
+					id: { type: 'text', dbType: { enum: 'teams' }, primaryKey: true },
+				},
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					department_id: ref('departments'),
+					note: { type: 'text', nullable },
+				},
+			},
+			undefined,
+			undefined,
+			{ enums: { teams: ['sales', 'engineering'] } },
+		);
+	provision(database, definition(false).model);
+	database.exec(
+		"INSERT INTO departments VALUES ('sales'); INSERT INTO employees VALUES (1, 'sales', 'Ada')",
+	);
+	const program = { schema: definition(true) };
+	await expect(migrateSqlite(database, program)).resolves.toMatchObject({
+		kind: 'applied',
+		applied: ['rebuild_table:employees'],
+	});
+	expect(database.prepare('SELECT * FROM employees ORDER BY id').all()).toEqual(
+		[{ id: 1, department_id: 'sales', note: 'Ada' }],
+	);
+	expect(
+		introspect(database)
+			.sqlite.get('employees')
+			?.enumColumns?.get('department_id'),
+	).toEqual({
+		name: 'teams',
+		values: ['sales', 'engineering'],
+	});
+	await expect(migrateSqlite(database, program)).resolves.toMatchObject({
+		kind: 'no-drift',
+	});
+});
+
 interface Fixture {
 	name?: string;
 	noEmployees?: true;
