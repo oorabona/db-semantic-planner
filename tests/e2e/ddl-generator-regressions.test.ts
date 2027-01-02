@@ -429,15 +429,17 @@ export default withRowSecurity(
 					source({ policies: [{ name: 'own', using: 'true' }] }),
 				);
 				const { databaseUrl, directory, pool, schema, schemaFile } = fixture;
-				const cli = (...args: string[]) =>
-					executeCli(directory, [...args, '--db', databaseUrl]);
+				const cliAt = (url: string, ...args: string[]) =>
+					executeCli(directory, [...args, '--db', url]);
+				const cli = (...args: string[]) => cliAt(databaseUrl, ...args);
 				return {
 					...fixture,
 					cli,
 					write: (text: string) => writeFile(schemaFile, text),
-					plan: () =>
+					plan: (url = databaseUrl) =>
 						JSON.parse(
-							cli(
+							cliAt(
+								url,
 								'plan',
 								schemaFile,
 								'--schema',
@@ -566,12 +568,14 @@ export default withRowSecurity(
 						},
 					},
 				);
-				const physical = createPgPhysicalModel({
-					mode: 'logical',
-					schema: fixture.schema,
-					model,
-					dbCasing: 'snake_case',
-				});
+				const physicalOf = (wanted: typeof model) =>
+					createPgPhysicalModel({
+						mode: 'logical',
+						schema: fixture.schema,
+						model: wanted,
+						dbCasing: 'snake_case',
+					});
+				const physical = physicalOf(model);
 				await executeDdl(generatePhysicalDDL(physical));
 				expect(await fixture.tables()).toEqual([
 					{ relname: 'employees', relrowsecurity: true },
@@ -587,45 +591,118 @@ export default withRowSecurity(
 					physical,
 				);
 				expect(diff.changes).toEqual([]);
+
+				const adopted = {
+					physical: physicalOf(
+						new ModelIRImpl(
+							new Map(
+								[...model.tables].map(([name, item]) => [
+									name,
+									{ ...item, adopt: true },
+								]),
+							),
+							new Map(),
+						) as unknown as typeof model,
+					),
+				};
+				expect(
+					await migratePg(fixture.pool, adopted, {
+						initialize: 'adopt-existing',
+					}),
+				).toEqual({ kind: 'applied', applied: ['adopt_table'] });
+				expect(await migratePg(fixture.pool, adopted)).toMatchObject({
+					kind: 'no-drift',
+				});
 			}, 60_000);
 
-			it('reads a name of the path in the plan as in the comparison (#2365)', async () => {
-				const fixture = await prepared();
-				const { pool, schema } = fixture;
-				const known = `${schema}_known`;
-				await pool.query(`
-					CREATE FUNCTION public.${known}(integer) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+			it.each([
+				['public', 'a function of public'],
+				[
+					'own',
+					'a function of a schema that only the connection has in its path',
+				],
+			])(
+				'reads in the plan as in the comparison %s: %s (#2365)',
+				async (place) => {
+					const fixture = await prepared();
+					const { databaseUrl, schema } = fixture;
+					const known = `${schema}_known`;
+					const owner =
+						place === 'public' ? 'public' : cliFixtures.schemaName();
+					if (owner !== 'public') await createSchema(owner);
+					await fixture.pool.query(`
+					CREATE FUNCTION ${owner}.${known}(integer) RETURNS boolean LANGUAGE sql AS 'SELECT true';
 					CREATE TABLE ${schema}.employees (badge integer NOT NULL);
 					ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
-					CREATE POLICY own ON ${schema}.employees USING (public.${known}(badge) AND badge > 0)`);
-				onTestFinished(async () => {
-					await pool.query(`DROP FUNCTION public.${known} CASCADE`);
-				});
-				const answers = async (using: string) => {
-					const entry = { policies: [{ name: 'own', using }] };
-					await fixture.write(source(entry));
-					const { compareKind, proveKind } = fixture.plan();
+					CREATE POLICY own ON ${schema}.employees USING (${owner}.${known}(badge) AND badge > 0)`);
+					const url = new URL(databaseUrl);
+					if (owner !== 'public')
+						url.searchParams.set('options', `-c search_path=${owner}`);
+					const pool = new pg.Pool({ connectionString: url.href });
+					onTestFinished(async () => {
+						await pool.end();
+						await fixture.pool.query(
+							`DROP FUNCTION IF EXISTS ${owner}.${known} CASCADE`,
+						);
+					});
+					const answers = async (using: string) => {
+						const entry = { policies: [{ name: 'own', using }] };
+						await fixture.write(source(entry));
+						const { compareKind, proveKind } = fixture.plan(url.href);
+						const { model } = withRowSecurity(
+							declaring({ employees: { badge: 'integer' } }),
+							{ employees: entry },
+						);
+						const { changes } = await comparePgDatabaseSchema(
+							createPgAdapter(pool),
+							createPgPhysicalModel({ mode: 'logical', schema, model }),
+						);
+						return [compareKind, proveKind, changes.map(({ kind }) => kind)];
+					};
+					const answerBoth = async () => {
+						expect(await answers(`${known}(badge) and badge>0`)).toEqual([
+							'no-drift',
+							'no-drift',
+							[],
+						]);
+						expect(await answers(`${known}(badge) and badge>1`)).toEqual([
+							'unsupported',
+							'blocked',
+							['drop_policy', 'create_policy'],
+						]);
+					};
+					await answerBoth();
+					// The same on a table that dbsp manages.
 					const { model } = withRowSecurity(
-						declaring({ employees: { badge: 'integer' } }),
-						{ employees: entry },
+						declaring(
+							{ employees: { badge: 'integer' } },
+							{ employees: { adopt: true } },
+						),
+						{
+							employees: {
+								policies: [
+									{ name: 'own', using: `${known}(badge) and badge>0` },
+								],
+							},
+						},
 					);
-					const { changes } = await comparePgDatabaseSchema(
-						createPgAdapter(pool),
-						createPgPhysicalModel({ mode: 'logical', schema, model }),
-					);
-					return [compareKind, proveKind, changes.map(({ kind }) => kind)];
-				};
-				expect(await answers(`${known}(badge) and badge>0`)).toEqual([
-					'no-drift',
-					'no-drift',
-					[],
-				]);
-				expect(await answers(`${known}(badge) and badge>1`)).toEqual([
-					'unsupported',
-					'blocked',
-					['drop_policy', 'create_policy'],
-				]);
-			}, 60_000);
+					expect(
+						await migratePg(
+							pool,
+							{
+								physical: createPgPhysicalModel({
+									mode: 'logical',
+									schema,
+									model,
+								}),
+							},
+							{ initialize: 'adopt-existing' },
+						),
+					).toEqual({ kind: 'applied', applied: ['adopt_table'] });
+					await answerBoth();
+				},
+				120_000,
+			);
 
 			it('plans another change only beside row-level security that is the same', async () => {
 				const fixture = await prepared();
@@ -1549,6 +1626,31 @@ export default withRowSecurity(
 			).toEqual(changed);
 		});
 
+		it('reports two calls that are exchanged in the same text', async () => {
+			const mark = `${target}.mark`;
+			const casts = (ofText: string, ofVarchar: string) => [
+				`CREATE CAST (text AS ${mark}) WITH FUNCTION ${target}.${ofText}(text)`,
+				`CREATE CAST (varchar AS ${mark}) WITH FUNCTION ${target}.${ofVarchar}(text)`,
+			];
+			await executeDdl([
+				`CREATE TYPE ${mark} AS (ok boolean)`,
+				...['yes', 'no'].map(
+					(name) =>
+						`CREATE FUNCTION ${target}.${name}(text) RETURNS ${mark} IMMUTABLE LANGUAGE sql AS 'SELECT ROW(${name === 'yes'})::${mark}'`,
+				),
+				...casts('yes', 'no'),
+			]);
+			await live('USING ((kind::@.mark).ok AND ((kind::varchar)::@.mark).ok)');
+			const using = `(kind::${mark}).ok and ((kind::varchar)::${mark}).ok`;
+			expect(await kinds([declare({ using })])).toEqual([]);
+			await executeDdl([
+				`DROP CAST (text AS ${mark})`,
+				`DROP CAST (varchar AS ${mark})`,
+				...casts('no', 'yes'),
+			]);
+			expect(await kinds([declare({ using })])).toEqual(changed);
+		});
+
 		describe('when PostgreSQL does not answer', () => {
 			const policy = { using: `${lib}.known(id) and a` };
 			const both = async (pool: pg.Pool) => [
@@ -1653,7 +1755,7 @@ export default withRowSecurity(
 						canonicalizeExpressions: false,
 					}),
 				).toEqual(changed);
-				expect(views(sent)).toBe(0);
+				expect(sent.filter((sql) => /\bCREATE\b/i.test(sql))).toEqual([]);
 				// The option holds for its call only.
 				expect(await kinds([declare(policy)], pool)).toEqual([]);
 				expect(views(sent)).toBe(2);
@@ -1675,57 +1777,70 @@ export default withRowSecurity(
 			},
 		);
 
-		it('reports a policy that changed after it was read', async () => {
-			await live('USING (tenant_id = 2)');
-			let alterations = 0;
-			const pool = session();
-			recorded(pool, async (sql) => {
-				if (alterations > 0 || !sql.startsWith('CREATE TEMP VIEW')) return;
-				alterations += 1;
-				await executeDdl([
-					`ALTER POLICY p ON ${namespace}.employees USING (tenant_id = 1)`,
-				]);
-			});
-			const declared = [declare({ using: 'tenant_id=1' })];
-			expect(await kinds(declared, pool)).toEqual(changed);
-			expect(alterations).toBe(1);
-			expect(await kinds(declared, pool)).toEqual([]);
-		});
+		it.each([
+			[2, 1, []],
+			[1, 2, changed],
+		])(
+			'reports a policy that changed after it was read, from %i to %i',
+			async (before, after, next) => {
+				await live(`USING (tenant_id = ${before})`);
+				let alterations = 0;
+				const pool = session();
+				recorded(pool, async (sql) => {
+					if (alterations > 0 || !sql.startsWith('CREATE TEMP VIEW')) return;
+					alterations += 1;
+					await executeDdl([
+						`ALTER POLICY p ON ${namespace}.employees USING (tenant_id = ${after})`,
+					]);
+				});
+				const declared = [declare({ using: 'tenant_id=1' })];
+				expect(await kinds(declared, pool)).toEqual(changed);
+				expect(alterations).toBe(1);
+				expect(await kinds(declared, pool)).toEqual(next);
+			},
+		);
 
 		it('makes a change of the policy wait for the end of the proof', async () => {
 			await live('USING (tenant_id = 1)');
 			const observer = await getTestPool();
-			const other = await session().connect();
+			const other = await session('lock_timeout=20s').connect();
+			const { rows } = await other.query('SELECT pg_backend_pid() AS pid');
+			const waitsForProof = async () => {
+				const blocking = await observer.query(
+					'SELECT application_name AS by FROM pg_stat_activity WHERE pid = ANY(pg_blocking_pids($1))',
+					[rows[0].pid],
+				);
+				expect(blocking.rows).toEqual([{ by: 'proof' }]);
+			};
 			let altered: Promise<unknown> | undefined;
-			let waited = false;
-			const pool = session();
 			let created = 0;
+			let readings = 0;
+			const pool = session('application_name=proof');
 			recorded(pool, async (sql) => {
-				if (!sql.startsWith('CREATE TEMP VIEW')) return;
-				created += 1;
+				if (sql.startsWith('CREATE TEMP VIEW')) created += 1;
 				// The first view is there, and the second one is not.
-				if (created !== 2) return;
-				const { rows } = await other.query('SELECT pg_backend_pid() AS pid');
-				altered = other.query(
-					`ALTER POLICY p ON ${namespace}.employees USING (tenant_id = 2)`,
-				);
-				await vi.waitFor(
-					async () => {
-						const blocked = await observer.query(
-							'SELECT cardinality(pg_blocking_pids($1)) AS by',
-							[rows[0].pid],
+				if (created === 2 && altered === undefined) {
+					altered = other
+						.query(
+							`ALTER POLICY p ON ${namespace}.employees USING (tenant_id = 2)`,
+						)
+						.then(
+							() => 'done',
+							(error: unknown) => error,
 						);
-						expect(blocked.rows).toEqual([{ by: 1 }]);
-					},
-					{ timeout: 10_000, interval: 50 },
-				);
-				waited = true;
+					await vi.waitFor(waitsForProof, { timeout: 10_000, interval: 50 });
+				}
+				// Until the last reading of the proof.
+				if (altered !== undefined && sql.includes('pg_get_viewdef(ev_class')) {
+					await waitsForProof();
+					readings += 1;
+				}
 			});
 			try {
 				const declared = [declare({ using: 'tenant_id=1' })];
 				expect(await kinds(declared, pool)).toEqual([]);
-				expect(waited).toBe(true);
-				await altered;
+				expect(readings).toBe(2);
+				expect(await altered).toBe('done');
 				expect(await kinds(declared)).toEqual(changed);
 			} finally {
 				await altered;
@@ -1741,6 +1856,7 @@ export default withRowSecurity(
 				await client.query(`SET LOCAL search_path TO ${target}, ${lib}`);
 				await client.query('SET LOCAL extra_float_digits TO 0');
 				await client.query(`SET LOCAL DateStyle TO 'SQL, DMY'`);
+				await client.query('SET LOCAL IntervalStyle TO iso_8601');
 				await client.query('CREATE TEMP VIEW own_view AS SELECT 1 AS one');
 				await client.query(
 					`INSERT INTO ${namespace}.employees (id) VALUES (7)`,
@@ -1749,7 +1865,8 @@ export default withRowSecurity(
 					(
 						await client.query(
 							`SELECT current_setting('search_path') AS path, current_setting('extra_float_digits') AS digits,
-							        current_setting('DateStyle') AS dates,
+							        current_setting('DateStyle') AS dates, current_setting('IntervalStyle') AS intervals,
+							        (SELECT one FROM pg_temp.own_view) AS one,
 							        ARRAY(SELECT relname::text FROM pg_class WHERE relnamespace = pg_my_temp_schema()) AS temporary,
 							        ARRAY(SELECT id FROM ${namespace}.employees) AS ids`,
 						)
@@ -1758,6 +1875,8 @@ export default withRowSecurity(
 					path: `${target}, ${lib}`,
 					digits: '0',
 					dates: 'SQL, DMY',
+					intervals: 'iso_8601',
+					one: 1,
 					temporary: ['own_view'],
 					ids: [7],
 				};
@@ -1770,9 +1889,12 @@ export default withRowSecurity(
 					await kinds([declare({ using: 'no_such_function(id)' })], client),
 				).toEqual(changed);
 				expect(await state()).toEqual(expected);
-				// The server ends the statement of the proof, and the error is thrown.
+				// The server ends the second view of the proof, and the error is thrown.
 				await executeDdl([
-					`CREATE FUNCTION ${lib}.on_view() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_cancel_backend(pg_backend_pid()); PERFORM pg_sleep(20); END $$`,
+					`CREATE FUNCTION ${lib}.on_view() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+						IF EXISTS (SELECT FROM pg_catalog.pg_class WHERE relnamespace = pg_my_temp_schema() AND relname LIKE '\\_dbsp\\_policy\\_%') THEN
+							PERFORM pg_cancel_backend(pg_backend_pid()); PERFORM pg_sleep(20);
+						END IF; END $$`,
 					`CREATE EVENT TRIGGER view_${suffix} ON ddl_command_start WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION ${lib}.on_view()`,
 				]);
 				try {
