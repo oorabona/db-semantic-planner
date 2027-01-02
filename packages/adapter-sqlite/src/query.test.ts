@@ -4239,6 +4239,8 @@ test('compares stored dates and UUIDs as keys only when a default cannot spell t
 	for (const read of [
 		second.intersectAll(first),
 		second.exceptAll(first),
+		first.intersectAll(second),
+		first.exceptAll(second),
 		visits
 			.join('stamps', { on: eq('stamps.id', 1) })
 			.columns(['id'])
@@ -4264,10 +4266,10 @@ test('compares stored dates and UUIDs as keys only when a default cannot spell t
 		[{ instant: '2024-02-01T01:30:00.000000Z' }],
 	);
 	await orm.delete('copies').where(gt('id', 0)).execute();
-	database.exec("UPDATE visits SET instant = 'never' WHERE id = 2");
+	database.exec("UPDATE visits SET seen = 'never' WHERE id = 2");
 	await expect(
 		orm.nql`insert into copies from visits | select id`.all(),
-	).rejects.toThrow('instant');
+	).rejects.toThrow('seen: expected a valid timestamptz assignment');
 	expect(await orm.select('copies').all()).toStrictEqual([]);
 	for (const [type, sql, dbType] of [
 		['date', "'2024-02-30'"],
@@ -4378,7 +4380,7 @@ test('copies an enum only to the same enum and finds a conflict key by its own n
 		expect(() => target(change, 'tasks_code_key')).toThrow(
 			'declares no primary key or unique constraint named "tasks_code_key"',
 		);
-	// A model read from a database names the key of a column.
+	// The model already holds a name for the key of the column.
 	expect(
 		target(
 			{
