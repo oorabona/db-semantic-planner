@@ -8717,10 +8717,10 @@ test('refuses the removed option dialectCapabilities first, at every compile ent
 				o,
 			),
 		compileSetOperation: (o) => adapter.compileSetOperation(both, model, o),
+		compileSelectExpression: (o) =>
+			adapter.compileSelectExpression(literal(1).intent, o),
 	};
 	const never = undefined as never;
-	written.compileSelectExpression = (o) =>
-		adapter.compileSelectExpression(literal(1).as('value').intent, o);
 	const deferred: Record<string, Call> = {
 		compileInsertFrom: (o) => adapter.compileInsertFrom(never, o),
 		compileUpsertFrom: (o) => adapter.compileUpsertFrom(never, o),

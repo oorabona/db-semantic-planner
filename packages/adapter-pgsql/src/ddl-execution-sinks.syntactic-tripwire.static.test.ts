@@ -42,6 +42,7 @@ const DDL_TRIPWIRE_ALLOWLIST: Readonly<Record<string, string>> = {
 	'ddl/index-definition-proof.ts': 'rollback-only managed DDL proof',
 	'expression-canonicalizer.ts': 'rollback-only managed DDL proof',
 	'pgsql-adapter.ts': 'explicitly unmanaged API',
+	'policy-proof.ts': 'rollback-only managed DDL proof',
 	'transition/ledger.ts': 'ledger bootstrap and explicitly managed storage API',
 	'transition/observation-issuer.ts': 'token-gated managed DDL',
 	'transition/outcome-protocol.ts': 'token-gated managed DDL',

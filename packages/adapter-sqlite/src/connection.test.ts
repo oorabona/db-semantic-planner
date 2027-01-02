@@ -9377,17 +9377,15 @@ test.each(['direct', 'worker'] as const)(
 				'Table "large" is left out of the schema, with the foreign keys that refer to it: "size": SQLite enum CHECKs disagree on the ordered label list',
 				'Table "small" is left out of the schema, with the foreign keys that refer to it: "size": SQLite enum CHECKs disagree on the ordered label list',
 				'View "names" is left out of the schema.',
-				'"audit.2026": SQLite does not check the values of "note". A read stops on a value that is not of the declared type.',
-				'"audit_2026": SQLite does not check the values of "note". A read stops on a value that is not of the declared type.',
 				`"authors": CHECK (rate <> '0.00') has no name, so the schema does not declare it.`,
-				'"authors": SQLite does not check the values of "id", "name", "rate". A read stops on a value that is not of the declared type.',
-				'"books": SQLite does not check the values of "isbn", "copy", "author_id". A read stops on a value that is not of the declared type.',
+				'"authors": SQLite does not check the values of "id", "rate". A read stops on a value that is not of the declared type.',
+				'"books": SQLite does not check the values of "copy", "author_id". A read stops on a value that is not of the declared type.',
 				'"firm": SQLite does not check the values of "code". A read stops on a value that is not of the declared type.',
 				'"lines": SQLite does not check the values of "orderId". A read stops on a value that is not of the declared type.',
 				'"loose": the primary key accepts NULL in "code". The table that this schema creates declares NOT NULL.',
 				'"loose": SQLite does not check the values of "code", "body". A read stops on a value that is not of the declared type.',
 				'"native": CHECK (n >= 0) has the name "dbsp_n_type", which the DDL gives to its own CHECK, so the schema does not declare it.',
-				'"native": SQLite does not check the values of "id", "n", "body". A read stops on a value that is not of the declared type.',
+				'"native": SQLite does not check the values of "id", "n". A read stops on a value that is not of the declared type.',
 			],
 		});
 		const orm = createOrm({ schema: read, adapter });
@@ -9407,6 +9405,14 @@ test.each(['direct', 'worker'] as const)(
 				schema: read,
 				adapter: createSqliteAdapter(copied),
 			});
+			// A file of this adapter has all its CHECKs, and a text column needs none.
+			expect(
+				(
+					await getSchemaFromDb(createSqliteAdapter(copied), {
+						tables: ['native', 'books', 'authors'],
+					})
+				).warnings,
+			).toBeUndefined();
 			await copy.insert('native').values({ n: 1, body: 'x' }).execute();
 			expect(await copy.select('native').all()).toStrictEqual([
 				{ id: 1, n: 1, body: 'x' },
@@ -9459,16 +9465,8 @@ test.each(['direct', 'worker'] as const)(
 		const unchecked = (table: string, ...columns: string[]) =>
 			`"${table}": SQLite does not check the values of ${columns.map((name) => `"${name}"`).join(', ')}. A read stops on a value that is not of the declared type.`;
 		for (const [options, names, warnings] of [
-			[
-				{ tables: ['audit?*'] },
-				['audit.2026', 'audit_2026'],
-				[unchecked('audit.2026', 'note'), unchecked('audit_2026', 'note')],
-			],
-			[
-				{ tables: ['audit.*'] },
-				['audit.2026'],
-				[unchecked('audit.2026', 'note')],
-			],
+			[{ tables: ['audit?*'] }, ['audit.2026', 'audit_2026'], undefined],
+			[{ tables: ['audit.*'] }, ['audit.2026'], undefined],
 			[{ tables: ['audit?2026'] }, [], undefined],
 			// Another table has the same enum with another order of labels.
 			[{ tables: ['small'] }, ['small'], undefined],
@@ -9481,8 +9479,7 @@ test.each(['direct', 'worker'] as const)(
 				['audit_2026', 'books'],
 				[
 					'View "names" is left out of the schema.',
-					unchecked('audit_2026', 'note'),
-					unchecked('books', 'isbn', 'copy', 'author_id'),
+					unchecked('books', 'copy', 'author_id'),
 				],
 			],
 		] as const) {

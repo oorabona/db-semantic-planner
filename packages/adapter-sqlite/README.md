@@ -275,8 +275,9 @@ can give the number of a deleted row again.
 
 - what is left out: these tables, views, indexes on expressions or with another collation, and CHECK constraints
   without a name or with the name that the DDL gives to its own CHECK;
-- the columns whose values SQLite does not check, text columns included. A read stops on a value of another type,
-  such as an integer above 32 bits or bytes in a text column;
+- the columns that should have a storage CHECK of this adapter and do not. A read stops on a value of another type,
+  such as an integer above 32 bits. A text column never has such a CHECK, so it is not named: SQLite can hold bytes
+  there, and a read stops on them;
 - a primary key that accepts NULL in the file, as SQLite allows outside `INTEGER PRIMARY KEY`. A table that the schema
   creates declares it NOT NULL;
 - what a schema does not declare, such as `STRICT`.

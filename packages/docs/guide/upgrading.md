@@ -1703,6 +1703,7 @@ only one of them can show a difference in `dbsp verify`.
 | A policy read from one schema and refused for another | listed in `boundTo.uses` of the model | `boundTo` is in the policy | `boundTo.uses` with `policy` |
 | `introspect({ unsaid: true })` | facts of the kinds `rowSecurity` and `forcedRowSecurity` | one kind, `accessControl`; `inModel` is true for a fact that the model has | `forcedRowSecurity` |
 | `PolicyIR` of `@dbsp/types` | the type of a policy | `PgPolicy` of `@dbsp/adapter-pgsql`, with `PgRowSecurity` and `PgTableIR` | `PolicyIR` |
+| A policy whose declared SQL is not written as PostgreSQL stores it, compared with a database | a difference, which `migratePg()` and `dbsp apply` refused | no difference when PostgreSQL proves that it is the stored policy: [the cases without an answer](./rls-policies.md#_3-change-the-policies) | |
 | `supportsDDLRowLevelSecurity`, and the DDL feature `rowLevelSecurity` | flags of a dialect | removed: only the PostgreSQL adapter has row-level security | custom dialects |
 | `generateMigrationSQL()` with `includeDestructive: false`, and the migration SQL of the desktop app | removed a policy, changed it and turned row-level security off | leaves these changes out; the comparison lists them with `destructive: true` | `includeDestructive: false` |
 | `hasDestructive` of a comparison and of `dbsp verify --json` | `false` for these changes | `true` | scripts that read it |
