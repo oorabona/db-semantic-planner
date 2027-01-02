@@ -3887,7 +3887,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 						.else(literal('queued'))
 						.as('value'),
 				]),
-				'Use a declared number, text, Boolean, UUID, date or time column in this expression.',
+				'Use a declared number, text, Boolean, UUID, date, time or JSONB column in this expression.',
 			],
 			[
 				orm
@@ -4100,13 +4100,13 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				]),
 				'Give nullif() exactly two arguments.',
 			],
-			...(['detail', 'tags', 'bytes'] as const).map(
+			...(['tags', 'bytes'] as const).map(
 				(field) =>
 					[
 						read.columns([
 							fn('coalesce', exprRef(field), literal(null)).as('value'),
 						]),
-						'Use a declared number, text, Boolean, UUID, date or time column in this expression.',
+						'Use a declared number, text, Boolean, UUID, date, time or JSONB column in this expression.',
 					] as const,
 			),
 			[
@@ -4778,54 +4778,130 @@ test('copies an enum only to the same enum and finds a conflict key by its own n
 	);
 });
 
-test.each(['bound Boolean key', 'CTE document'] as const)(
-	'refuses a scalar JSONB extraction from a %s before preparing SQL',
-	async (input) => {
-		const database = openSqliteDatabase();
-		try {
-			database.exec(`
+test('computes a JSONB extraction from a CTE document and refuses a bound Boolean key before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
 				CREATE TABLE employees (detail jsonb_text);
 				INSERT INTO employees VALUES ('{"true":"Bound","nested":{"name":"Local"}}');
 			`);
-			const orm = createOrm({
-				schema: schema({ employees: { detail: 'jsonb' } }),
-				adapter: createSqliteAdapter(database),
-			});
-			const read = orm.select('employees');
-			const bound = op('->>', exprRef('detail'), param(true));
-			const named = orm
+		const orm = createOrm({
+			schema: schema({ employees: { detail: 'jsonb' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const bound = op('->>', exprRef('detail'), param(true));
+		const named = orm
+			.withCte('picked')
+			.as(
+				read.columns([
+					op('->', exprRef('detail'), literal('nested')).as('item'),
+				]),
+			);
+		const local = op('->>', exprRef('item'), literal('name'));
+		const query = read.columns([fn('lower', bound).as('name')]);
+		const prepare = vi.spyOn(database, 'prepare');
+		const refusal = 'Apply any resulting filters or sorting before pagination.';
+		expect(() => query.dump()).toThrow(refusal);
+		await expect(query.all()).rejects.toThrow(refusal);
+		expect(prepare).not.toHaveBeenCalled();
+		expect(await read.columns([bound.as('name')]).all()).toStrictEqual([
+			{ name: 'Bound' },
+		]);
+		expect(
+			await named
+				.query((from) => from.select('picked').columns([local.as('name')]))
+				.all(),
+		).toStrictEqual([{ name: 'Local' }]);
+		expect(
+			await named
+				.query((from) =>
+					from.select('picked').columns([fn('lower', local).as('name')]),
+				)
+				.all(),
+		).toStrictEqual([{ name: 'local' }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses whole documents as keys and fields of a group before preparing SQL', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const orm = createOrm({
+		schema: schema({
+			documents: {
+				id: { type: 'integer', primaryKey: true },
+				payload: 'jsonb',
+				plain: { type: 'json', dbType: 'json' },
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const read = orm.select('documents');
+	const payload = exprRef('payload');
+	const bound = cast(param('{}'), 'jsonb');
+	const chosen = fn('coalesce', payload, bound).as('value');
+	const label = op('->>', payload, literal('label'));
+	const grouped = read.columns(['id', count().as('n')]).groupBy(['id']);
+	const comparison =
+		'JSONB document comparison in a SQLite read is not supported yet (#2341). Use ->> on a declared JSONB value to extract and compare a scalar field.';
+	const inGroup =
+		'JSONB extraction outside an aggregate of a grouped projection in a SQLite read is not supported yet (#2341). Extract the field in a named read, then group that read by its name.';
+	const ordering = (name: string) =>
+		`Ordering of JSONB document "${name}" in a SQLite read is not supported yet (#2341). Order by a field that ->> extracts.`;
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const [query, message] of [
+		[read.columns(['id']).orderBy('payload'), ordering('payload')],
+		[
+			read.columns(['id']).orderBy(op('->', payload, literal('a'))),
+			ordering('computed value'),
+		],
+		[read.columns([chosen]).orderBy('value'), ordering('value')],
+		[
+			read.columns([chosen]).distinct(),
+			'DISTINCT on jsonb output "value" in a SQLite read is not supported yet (#2341).',
+		],
+		[
+			read.columns([chosen]).union(read.columns([chosen])),
+			'Set operation equality of "value" in a SQLite read is not supported yet (#2341). Use unionAll() or compare the values in your application.',
+		],
+		[
+			orm
 				.withCte('picked')
-				.as(
-					read.columns([
-						op('->', exprRef('detail'), literal('nested')).as('item'),
-					]),
-				);
-			const local = op('->>', exprRef('item'), literal('name'));
-			const query =
-				input === 'bound Boolean key'
-					? read.columns([fn('lower', bound).as('name')])
-					: named.query((from) =>
-							from.select('picked').columns([fn('lower', local).as('name')]),
-						);
-			const prepare = vi.spyOn(database, 'prepare');
-			const refusal =
-				'Apply any resulting filters or sorting before pagination.';
-			expect(() => query.dump()).toThrow(refusal);
-			await expect(query.all()).rejects.toThrow(refusal);
-			expect(prepare).not.toHaveBeenCalled();
-			expect(await read.columns([bound.as('name')]).all()).toStrictEqual([
-				{ name: 'Bound' },
-			]);
-			expect(
-				await named
-					.query((from) => from.select('picked').columns([local.as('name')]))
-					.all(),
-			).toStrictEqual([{ name: 'Local' }]);
-		} finally {
-			database.close();
-		}
-	},
-);
+				.as(read.columns([chosen]))
+				.query((from) =>
+					from
+						.select('picked')
+						.columns(['value', count().as('n')])
+						.groupBy(['value']),
+				),
+			'Grouping by JSONB document "value" in a SQLite read is not supported yet (#2341). Group by a field that ->> extracts in a named read.',
+		],
+		[read.columns([fn('nullif', payload, bound).as('value')]), comparison],
+		[read.where(fn('coalesce', payload, bound).eq(bound)), comparison],
+		[read.where(fn('coalesce', payload, bound).eq(param('{}'))), comparison],
+		[grouped.columns([label.as('label')]), inGroup],
+		[grouped.columns([fn('lower', label).as('label')]), inGroup],
+		[grouped.orderBy(label), inGroup],
+		[
+			read.columns([fn('coalesce', exprRef('plain'), bound).as('value')]),
+			'Use a declared number, text, Boolean, UUID, date, time or JSONB column in this expression.',
+		],
+		[
+			read.columns([fn('coalesce', payload, literal(1)).as('value')]),
+			'Use values of one type in coalesce().',
+		],
+		[
+			read.columns([fn('coalesce', payload, param('{')).as('value')]),
+			'Use a valid jsonb value in this expression.',
+		],
+	] as const) {
+		expect(() => query.dump(), message).toThrow(message);
+		await expect(query.all(), message).rejects.toThrow(message);
+	}
+	expect(prepare).not.toHaveBeenCalled();
+});
 
 test('refuses computed JSONB chains without declared provenance or a supported text selector', async () => {
 	const database = openSqliteDatabase();
@@ -4909,7 +4985,6 @@ test('refuses computed JSONB chains without declared provenance or a supported t
 				'Invalid SQLite computed read',
 			],
 			[read.columns([forged.as('value')]), 'Invalid SQLite computed read'],
-			[local, 'Invalid SQLite computed read'],
 		] as const) {
 			expect(() => select.dump()).toThrow(expected);
 			await expect(select.all()).rejects.toThrow(expected);
@@ -4927,6 +5002,7 @@ test('refuses computed JSONB chains without declared provenance or a supported t
 			);
 		}
 		expect(prepare).not.toHaveBeenCalled();
+		expect(await local.all()).toStrictEqual([{ value: 'nested' }]);
 	} finally {
 		database.close();
 	}
@@ -5934,7 +6010,7 @@ test('refuses a standalone expression whose value or name would differ', () => {
 				cast(literal(1), 'text').as('v'),
 				'Select the typed value and format it in the application.',
 			],
-			[cast(param('{}'), 'jsonb').as('v'), otherCast],
+			[cast(param('{}'), 'json').as('v'), otherCast],
 			[cast(param('2024-02-30'), 'date').as('v'), 'Use a valid date value'],
 			[cast(param(5), 'int'), 'Name the cast with .as().'],
 			[fn('now').as('v'), 'not supported yet'],
@@ -6030,7 +6106,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			[grouped.having(gt('n', '0.5')), 'expected a valid bigint assignment'],
 			[
 				read.columns(['details', count().as('n')]).groupBy(['details']),
-				'Use a column with a supported SQLite equality in place of "details".',
+				'Grouping by JSONB document "details" in a SQLite read is not supported yet (#2341). Group by a field that ->> extracts in a named read.',
 			],
 			[
 				read.columns([count(distinct('pay')).as('n')]),
@@ -6042,7 +6118,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([count(distinct('details')).as('n')]),
-				'Use a column with a supported SQLite equality in place of "details".',
+				'Grouping by JSONB document "details" in a SQLite read is not supported yet (#2341). Group by a field that ->> extracts in a named read.',
 			],
 			...(['tags', 'pay'] as const).map(
 				(field) =>

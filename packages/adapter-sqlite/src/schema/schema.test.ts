@@ -605,6 +605,13 @@ it('runs the JSONB and DISTINCT ON README example using the package exports', ()
 	);
 });
 
+it('runs the JSON field grouping README example', () => {
+	expect(runReadmeExample('Group rows by a JSON field')).toStrictEqual([
+		{ city: 'Lyon', orders: 2 },
+		{ city: 'Paris', orders: 1 },
+	]);
+});
+
 it('runs the typed JSONB and list filter README example', () => {
 	expect(runReadmeExample('Filter typed JSONB and lists')).toStrictEqual([
 		{ id: 2, name: 'guide' },

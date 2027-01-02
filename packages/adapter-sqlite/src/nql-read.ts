@@ -21,7 +21,8 @@ import {
 	type NqlProgramStepScope,
 } from '@dbsp/types/internal';
 import { checkSqliteNqlBindingRelations } from './nql-relation-scope.js';
-import { deferredRead, deferredWrite } from './query.js';
+import { deferredWrite } from './query.js';
+import { deferredRead } from './refusals.js';
 
 type NqlReadBundle = Omit<CompiledNqlQuery, 'mutation'>;
 export type NqlBindingWrite = InsertFromIntent | UpsertFromIntent;

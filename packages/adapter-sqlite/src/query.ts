@@ -94,6 +94,7 @@ import {
 	isComputedReadIntent,
 	isInt32CountCast,
 	literalValue,
+	refuseGroupedExtraction,
 	sqliteComputedRead,
 	sqliteProjectedLiteral,
 } from './computed-read.js';
@@ -164,6 +165,7 @@ import {
 import {
 	checkSqliteCompileSchema,
 	checkSqliteExpressions,
+	deferredRead,
 } from './refusals.js';
 import { unsupportedCollation } from './schema/feature-admission.js';
 import { typedJsonPredicates } from './typed-json-predicates.js';
@@ -196,12 +198,6 @@ const sqlitePredicateComparison = {
 		NonNullable<CompilerDialect['encodeComparison']>['predicate']
 	>,
 };
-
-export function deferredRead(construct: string, rewrite?: string): never {
-	const error = new NotYetSupportedError(construct, 'SQLite read', 2341);
-	if (rewrite) error.message += ` ${rewrite}`;
-	throw error;
-}
 
 /** Refuse an input that the caller has to correct, and say what to write instead. */
 export function refusedRead(reason: string): never {
@@ -292,7 +288,7 @@ function lowerSqlitePredicateBody(
 	predicate: SqlNode,
 	parameters: unknown[],
 	resolveColumn: ResolveColumn,
-	isJsonText?: (node: SqlNode) => boolean,
+	extractionType?: (node: SqlNode) => 'jsonb' | 'text' | undefined,
 ): SqlNode {
 	const computed = sqliteComputedRead(
 		(field, qualifier) => {
@@ -308,7 +304,7 @@ function lowerSqlitePredicateBody(
 		range.alias,
 		parameters,
 		undefined,
-		{ localPredicate: true, ...(isJsonText && { isJsonText }) },
+		{ localPredicate: true, ...(extractionType && { extractionType }) },
 	);
 	const lowered = computed.predicate(predicate);
 	computed.bind();
@@ -332,6 +328,11 @@ export function checkComparison(
 	sorting: boolean,
 ): SqliteColumnType['kind'] {
 	const { kind } = classifySqliteColumn(column);
+	if (kind === 'jsonb' && sorting)
+		deferredRead(
+			`Ordering of JSONB document "${column.name}"`,
+			'Order by a field that ->> extracts.',
+		);
 	if (kind === 'json' || kind === 'jsonb') refuseJsonDocumentComparison();
 	if (kind === 'list') refuseListPredicate();
 	if (kind === 'vector')
@@ -512,7 +513,6 @@ function checkPredicateSubquery(
 	body: Extract<ResolvedSubqueryBody, { use: 'exists' | 'in' }>,
 	resolveColumn: ResolveColumn,
 	ranges: ReadonlyMap<string, ResolvedRange>,
-	rootId: string,
 	scope: SubqueryScope | undefined,
 ): void {
 	if (!scope || scope.allowNestedPredicates === false)
@@ -562,24 +562,13 @@ function checkPredicateSubquery(
 		scalarFieldComparison: false,
 		computedRange: body.range,
 	};
-	const predicateRoot =
-		scope.typedJsonPredicates === false ? rootId : body.range.id;
 	if (body.where)
-		checkCondition(
-			body.where,
-			resolveColumn,
-			inner,
-			predicateRoot,
-			true,
-			nested,
-			true,
-		);
+		checkCondition(body.where, resolveColumn, inner, true, nested, true);
 	if (body.defaultFilter)
 		checkCondition(
 			body.defaultFilter,
 			resolveColumn,
 			inner,
-			predicateRoot,
 			true,
 			nested,
 			true,
@@ -751,7 +740,6 @@ function checkScalarRead(
 				return resolveColumn(operand);
 			},
 			qualifiers,
-			rootRange.id,
 			false,
 			undefined,
 			false,
@@ -798,13 +786,14 @@ function checkCondition(
 	condition: ResolvedCondition,
 	resolveColumn: ResolveColumn,
 	ranges: ReadonlyMap<string, ResolvedRange>,
-	rootId: string,
 	allowRelation = true,
 	subqueries?: SubqueryScope,
 	allowComputed = false,
 	decimalWhere = subqueries?.decimalWhere ?? subqueries?.decimalReads ?? false,
 ): void {
 	const typedPredicates = subqueries?.typedJsonPredicates !== false;
+	const columnType = (operand: ResolvedColumnOperand) =>
+		classifySqliteColumn(resolveColumn(operand));
 	switch (condition.kind) {
 		case 'and':
 		case 'or':
@@ -813,7 +802,6 @@ function checkCondition(
 					item,
 					resolveColumn,
 					ranges,
-					rootId,
 					allowRelation,
 					subqueries,
 					allowComputed,
@@ -825,7 +813,6 @@ function checkCondition(
 				condition.condition,
 				resolveColumn,
 				ranges,
-				rootId,
 				allowRelation,
 				subqueries,
 				allowComputed,
@@ -833,17 +820,7 @@ function checkCondition(
 			);
 			return;
 		case 'expression': {
-			if (
-				checkJsonExpressionCondition(
-					condition,
-					rootId,
-					(operand) => {
-						if (operand.range.id !== rootId) return;
-						return classifySqliteColumn(resolveColumn(operand));
-					},
-					typedPredicates,
-				)
-			)
+			if (checkJsonExpressionCondition(condition, columnType, typedPredicates))
 				return;
 			const { comparison, expression } = condition;
 			if (
@@ -896,7 +873,6 @@ function checkCondition(
 						predicate,
 						resolveInPlace(resolveColumn, place),
 						ranges,
-						rootId,
 						false,
 						undefined,
 						place !== 'aggregateFilter',
@@ -917,7 +893,6 @@ function checkCondition(
 				{ kind: 'comparison', left: expression.operand, ...comparison },
 				resolveColumn,
 				ranges,
-				rootId,
 				allowRelation,
 				subqueries,
 				allowComputed,
@@ -928,8 +903,6 @@ function checkCondition(
 		case 'like': {
 			const { left } = condition;
 			if (condition.jsonPath?.length) {
-				if (left.range.id !== rootId)
-					deferredRead('JSONB path outside the root table');
 				requireJsonbColumn(resolveColumn(left));
 				for (const key of condition.jsonPath) sqliteJsonbKey(key.value);
 				return;
@@ -950,7 +923,7 @@ function checkCondition(
 				);
 			if (condition.kind === 'in' && condition.operand.kind === 'subquery') {
 				const { body } = condition.operand;
-				checkPredicateSubquery(body, resolveColumn, ranges, rootId, subqueries);
+				checkPredicateSubquery(body, resolveColumn, ranges, subqueries);
 				if (
 					body.select.range.id !== body.range.id ||
 					body.select.column === '*'
@@ -979,13 +952,7 @@ function checkCondition(
 		case 'subquery':
 			if (condition.use === 'scalar')
 				refuseScalarSubquery(condition.body.select.kind);
-			checkPredicateSubquery(
-				condition.body,
-				resolveColumn,
-				ranges,
-				rootId,
-				subqueries,
-			);
+			checkPredicateSubquery(condition.body, resolveColumn, ranges, subqueries);
 			return;
 		case 'null':
 		case 'comparison': {
@@ -1035,11 +1002,7 @@ function checkCondition(
 							expression: { kind: 'ref', operand: left },
 							comparison: { operator: condition.operator, right },
 						},
-						rootId,
-						(operand) =>
-							operand.range.id === rootId
-								? classifySqliteColumn(resolveColumn(operand))
-								: undefined,
+						columnType,
 						typedPredicates,
 					)
 				)
@@ -1063,7 +1026,6 @@ function checkCondition(
 						predicate,
 						resolveColumn,
 						ranges,
-						rootId,
 						false,
 						undefined,
 						true,
@@ -1102,8 +1064,6 @@ function checkCondition(
 				return;
 			}
 			if (condition.jsonPath?.length) {
-				if (left.range.id !== rootId)
-					deferredRead('JSONB path outside the root table');
 				requireJsonbColumn(declaration);
 				for (const key of condition.jsonPath) sqliteJsonbKey(key.value);
 				if (condition.jsonMode === 'json') {
@@ -1111,11 +1071,7 @@ function checkCondition(
 					if (
 						typedPredicates &&
 						(operator === 'eq' || operator === 'neq') &&
-						jsonOperandType(right, rootId, (operand) =>
-							operand.range.id === rootId
-								? classifySqliteColumn(resolveColumn(operand))
-								: undefined,
-						) === 'jsonb'
+						jsonOperandType(right, columnType) === 'jsonb'
 					)
 						return;
 					refuseJsonDocumentComparison();
@@ -1211,13 +1167,11 @@ function checkCondition(
 				allowNestedPredicates: isRewrittenSubqueryPredicate(condition),
 				computedRange: hop.to,
 			};
-			const predicateRoot = typedPredicates ? hop.to.id : rootId;
 			if (hop.defaultFilter)
 				checkCondition(
 					hop.defaultFilter,
 					resolveColumn,
 					inner,
-					predicateRoot,
 					false,
 					nested,
 					nested !== undefined,
@@ -1228,7 +1182,6 @@ function checkCondition(
 					condition.predicate,
 					resolveColumn,
 					inner,
-					predicateRoot,
 					false,
 					nested,
 					nested !== undefined,
@@ -1237,8 +1190,6 @@ function checkCondition(
 			return;
 		}
 		case 'jsonContains':
-			if (condition.left.range.id !== rootId)
-				deferredRead('JSONB containment outside the root table');
 			requireJsonbColumn(resolveColumn(condition.left));
 			if (condition.reversed) {
 				throw new InvalidOperationError(
@@ -1287,7 +1238,7 @@ function checkCondition(
 			const membershipColumn = resolveColumn(condition.left);
 			const membershipType = classifySqliteColumn(membershipColumn).kind;
 			if (membershipType === 'vector') checkComparison(membershipColumn, false);
-			if (condition.left.range.id === rootId && membershipType === 'list') {
+			if (membershipType === 'list') {
 				if (
 					typedPredicates &&
 					condition.operandRole === 'array' &&
@@ -1302,8 +1253,6 @@ function checkCondition(
 		case 'jsonExists':
 			if (!typedPredicates)
 				deferredRead('JSONB key existence in this mutation');
-			if (condition.left.range.id !== rootId)
-				deferredRead('JSONB key outside the root table');
 			requireJsonbColumn(resolveColumn(condition.left));
 			sqliteJsonbTextKey(condition.key.value);
 			return;
@@ -1388,7 +1337,6 @@ export function validateSqliteUpdateAssignment(
 				return columnFromTable(column, table);
 			},
 			ranges,
-			root.id,
 			false,
 			undefined,
 			true,
@@ -1580,7 +1528,6 @@ function checkReadConditions(
 	const ranges = new Map<string, ResolvedRange>();
 	if (!execution) return ranges;
 	addQualifier(ranges, execution.rootRange);
-	const rootId = execution.rootRange.id;
 	const subqueries: SubqueryScope = {
 		model,
 		depth: 0,
@@ -1607,9 +1554,9 @@ function checkReadConditions(
 				join.range,
 				resolveColumn,
 			);
-		if (join.on) checkCondition(join.on, resolveColumn, ranges, rootId);
+		if (join.on) checkCondition(join.on, resolveColumn, ranges);
 		if (join.defaultFilter)
-			checkCondition(join.defaultFilter, resolveColumn, ranges, rootId);
+			checkCondition(join.defaultFilter, resolveColumn, ranges);
 	}
 	const addJoinedIncludes = (includes: readonly ResolvedIncludeNode[]) => {
 		for (const include of includes) {
@@ -1681,7 +1628,6 @@ function checkReadConditions(
 						condition,
 						resolveColumn,
 						new Map([[foldSqliteIdentifier(range.alias), range]]),
-						range.id,
 						true,
 						{ ...subqueries, computedRange: range },
 						true,
@@ -1693,7 +1639,6 @@ function checkReadConditions(
 					include.defaultFilter,
 					resolveColumn,
 					scope,
-					include.targetRange.id,
 					true,
 					{ ...subqueries, computedRange: include.targetRange },
 					true,
@@ -1703,7 +1648,6 @@ function checkReadConditions(
 					include.predicate.condition,
 					resolveColumn,
 					scope,
-					include.targetRange.id,
 					true,
 					subqueries,
 					true,
@@ -1723,7 +1667,6 @@ function checkReadConditions(
 			execution.where,
 			resolveColumn,
 			ranges,
-			rootId,
 			true,
 			{ ...subqueries, fts5Read },
 			true,
@@ -1795,20 +1738,12 @@ function checkHaving(
 	condition: ResolvedCondition,
 	resolveColumn: ResolveColumn,
 	ranges: ReadonlyMap<string, ResolvedRange>,
-	rootId: string,
 	checkGrouped: CheckGrouped,
 	decimalReads: boolean,
 ): void {
 	if (condition.kind === 'and' || condition.kind === 'or') {
 		for (const item of condition.conditions)
-			checkHaving(
-				item,
-				resolveColumn,
-				ranges,
-				rootId,
-				checkGrouped,
-				decimalReads,
-			);
+			checkHaving(item, resolveColumn, ranges, checkGrouped, decimalReads);
 		return;
 	}
 	if (condition.kind === 'not') {
@@ -1816,7 +1751,6 @@ function checkHaving(
 			condition.condition,
 			resolveColumn,
 			ranges,
-			rootId,
 			checkGrouped,
 			decimalReads,
 		);
@@ -1842,7 +1776,6 @@ function checkHaving(
 			predicate,
 			resolveInPlace(resolveGroupedColumn, place),
 			ranges,
-			rootId,
 			false,
 			undefined,
 			place !== 'aggregateFilter',
@@ -1896,7 +1829,6 @@ function checkHaving(
 						operand.filter,
 						resolveColumn,
 						ranges,
-						rootId,
 						false,
 						undefined,
 						false,
@@ -1915,7 +1847,6 @@ function checkHaving(
 		condition,
 		resolveGroupedColumn,
 		ranges,
-		rootId,
 		false,
 		undefined,
 		true,
@@ -2112,7 +2043,7 @@ function prepareReadTargets(
 		}
 		const jsonType = jsonOutputType(item.val);
 		if (jsonType) {
-			if (checkGrouped) deferredRead('JSONB output in a grouped projection');
+			if (checkGrouped) refuseGroupedExtraction();
 			const output = item.name || '?column?';
 			outputs.push({
 				kind: 'value',
@@ -2147,6 +2078,7 @@ function prepareReadTargets(
 					...(collation !== undefined && { collation }),
 				},
 				computed: 'expression',
+				...(scalar.column.type === 'jsonb' && { inlineJsonb: true }),
 			});
 			return { ResTarget: { ...item, val: scalar.node } };
 		}
@@ -2362,7 +2294,9 @@ function lowerReadOrdering(
 		const scalar =
 			output?.kind === 'value' && output.computed === 'expression'
 				? { node: sourceNode, column: output.column }
-				: computed.output(sourceNode, false);
+				: output?.kind === 'value' && output.computed === 'json'
+					? undefined
+					: computed.output(sourceNode, false);
 		if (scalar) {
 			checkComputedOrdering();
 			const column = {
@@ -2374,6 +2308,7 @@ function lowerReadOrdering(
 				materialize ||= decimalReads;
 				return order({ ...sort, node: scalar.node }, column);
 			}
+			checkComparison(column, true);
 			const value = scalar.node;
 			// SQLite renders Boolean literals as 0 or 1. In ORDER BY, a bare
 			// integer means an output position even when it came from an expression.
@@ -3134,10 +3069,8 @@ function prepareSqliteRead(
 				expression.kind !== 'relationColumn' &&
 				expression.kind !== 'window' &&
 				!(closedReceiverStar && expression.kind === 'star') &&
-				!(
-					ordinaryRead &&
-					(expression.kind === 'literal' || expression.kind === 'jsonExtract')
-				) &&
+				!(ordinaryRead && expression.kind === 'literal') &&
+				expression.kind !== 'jsonExtract' &&
 				!(
 					recursiveArm &&
 					expression.kind === 'literal' &&
@@ -3161,17 +3094,11 @@ function prepareSqliteRead(
 	let projection: SqliteReadProjection | undefined;
 	let lowered: SqlNode | undefined;
 	let cursorOrder: readonly CursorOrder[] | undefined;
-	const jsonText = new WeakSet<SqlNode>();
-	const jsonExtraction = new WeakMap<
-		SqlNode,
-		{
-			readonly kind: 'jsonb' | 'text';
-			readonly range?: ResolvedRange;
-			readonly scalarTextSource: boolean;
-		}
-	>();
+	const jsonExtraction = new WeakMap<SqlNode, 'jsonb' | 'text'>();
 	const resolvedColumns = resolvedColumnOrigins();
-	const jsonTextOperand = { isJsonText: (node: SqlNode) => jsonText.has(node) };
+	const scalarExtraction = new WeakSet<SqlNode>();
+	const extractedInput = (node: SqlNode) =>
+		scalarExtraction.has(node) ? jsonExtraction.get(node) : undefined;
 	const includeOutputs = new Map<string, NamedReadOutput>();
 	const collectInclude = (shape: IncludePayloadShape) => {
 		if (shape.strategy === 'json_agg' || shape.recursive) {
@@ -3315,7 +3242,7 @@ function prepareSqliteRead(
 					predicate,
 					parameters,
 					resolveColumn,
-					jsonTextOperand.isJsonText,
+					extractedInput,
 				);
 			},
 			encodeAggregateComparison(call, value, { literal, operator }) {
@@ -3356,25 +3283,16 @@ function prepareSqliteRead(
 					operator !== '?'
 				)
 					return;
-				const fields = referenceFields(left);
-				const operand = resolvedColumns.get(left);
-				const extraction = jsonExtraction.get(left);
-				const range = operand?.range ?? extraction?.range;
-				const fromRoot =
-					range === undefined || range.id === execution?.rootRange.id;
-				if (operator !== '?' && fromRoot && joinedRoot)
-					deferredRead(
-						'JSONB operators over joined ranges',
-						'Select from one root table when using a JSONB operator.',
-					);
 				if (jsonOutputType(left) !== 'jsonb') {
+					const operand = resolvedColumns.get(left);
+					const fields = referenceFields(left);
 					const name = outputName(fields?.at(-1));
 					requireJsonbColumn(
 						operand
 							? resolveColumn(operand)
 							: name === undefined
 								? undefined
-								: columnFromTable(name, table),
+								: outputColumn(name, outputName(fields?.at(-2))).column,
 					);
 				}
 				// Check the terminal key before the native operator normalizes its bind.
@@ -3389,23 +3307,9 @@ function prepareSqliteRead(
 				);
 				if (!compiled || (operator !== '->' && operator !== '->>'))
 					return compiled;
-				const scalarTextSource =
-					extraction?.scalarTextSource === true ||
-					((fromRoot
-						? !local || targetIntent.batchValuesSource !== undefined
-						: operand?.range.source === 'declared' &&
-							computedRanges.has(operand.range.id)) &&
-						jsonTextSourceColumn(
-							left,
-							operand?.range.alias ?? rootQualifier,
-						) !== undefined);
-				jsonExtraction.set(compiled, {
-					kind: operator === '->' ? 'jsonb' : 'text',
-					...(range && { range }),
-					scalarTextSource: operator === '->' && scalarKey && scalarTextSource,
-				});
-				if (operator === '->>' && scalarKey && scalarTextSource)
-					jsonText.add(compiled);
+				if (scalarKey && (referenceFields(left) || extractedInput(left)))
+					scalarExtraction.add(compiled);
+				jsonExtraction.set(compiled, operator === '->' ? 'jsonb' : 'text');
 				return compiled;
 			},
 			render(node, parameters = []) {
@@ -3492,7 +3396,6 @@ function prepareSqliteRead(
 								condition,
 								resolveColumn,
 								ranges,
-								execution.rootRange.id,
 								checkGrouped,
 								decimalReads,
 							);
@@ -3510,7 +3413,6 @@ function prepareSqliteRead(
 											return resolveColumn(operand);
 										},
 								ranges,
-								execution.rootRange.id,
 								false,
 								undefined,
 								!intentPath.endsWith('.filter'),
@@ -3523,7 +3425,10 @@ function prepareSqliteRead(
 					rootQualifier,
 					parameters,
 					checkGrouped,
-					aggregateRead ? { allowAggregateOperands: true } : jsonTextOperand,
+					{
+						allowAggregateOperands: aggregateRead,
+						extractionType: extractedInput,
+					},
 				);
 				// A scalar body was checked with its enclosing ranges. Its WHERE
 				// uses ordinary predicates, whose compiled references are already scoped.
@@ -3534,7 +3439,7 @@ function prepareSqliteRead(
 								rootQualifier,
 								parameters,
 								undefined,
-								jsonTextOperand,
+								{ extractionType: extractedInput },
 							)
 						: computed
 					: undefined;
@@ -3545,7 +3450,10 @@ function prepareSqliteRead(
 								rootQualifier,
 								parameters,
 								checkGrouped,
-								{ allowAggregateOperands: true },
+								{
+									allowAggregateOperands: true,
+									extractionType: extractedInput,
+								},
 							)
 						: undefined;
 				const scoresUsed = { vectorDistances: false };
@@ -3585,7 +3493,7 @@ function prepareSqliteRead(
 					windows,
 					decimalReads,
 					parameters,
-					(node) => jsonExtraction.get(node)?.kind,
+					(node) => jsonExtraction.get(node),
 					checkGrouped,
 					includeOutputs,
 					ordinaryRead ? 'ordinary' : recursiveArm ? 'recursive' : undefined,
@@ -4481,7 +4389,7 @@ export function sqliteMutationCompiler(
 					predicate,
 					parameters,
 					resolveColumn,
-					(node) => jsonText.has(node),
+					(node) => (jsonText.has(node) ? 'text' : undefined),
 				);
 			},
 			compileJsonOperator(operator, left, right, parameters) {
@@ -4542,7 +4450,6 @@ export function sqliteMutationCompiler(
 				condition,
 				resolveColumn,
 				ranges,
-				root.id,
 				true,
 				{
 					model: deps.model,

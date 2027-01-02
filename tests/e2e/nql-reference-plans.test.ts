@@ -1204,7 +1204,7 @@ describe('SQLite NQL reference guide reads', () => {
 			[
 				() =>
 					sqlite.nql`employees | select details -> 'ip' as details_text | order by details_text`.all(),
-				'Use ->> on a declared JSONB value',
+				'Ordering of JSONB document "details_text" in a SQLite read is not supported yet (#2341)',
 			],
 			[
 				() => employees.columns([literal('\uD800').as('x')]).all(),

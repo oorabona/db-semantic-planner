@@ -12,6 +12,7 @@ import {
 	sqliteJsonbTextKey,
 } from './dialect.js';
 import { isSqliteListOperator } from './json-predicates.js';
+import { deferredRead } from './refusals.js';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
@@ -78,23 +79,18 @@ function boundCastType(value: ResolvedRhs) {
 		return value.typeName.toLowerCase().replace(/^pg_catalog\./, '');
 }
 
-export function jsonOperandType(
-	value: ResolvedRhs,
-	root: string,
-	typeOf: DeclaredType,
-) {
+export function jsonOperandType(value: ResolvedRhs, typeOf: DeclaredType) {
 	const reference = referencedType(value, typeOf);
 	if (reference?.kind === 'json' || reference?.kind === 'jsonb')
 		return reference.kind;
 	if (boundCastType(value) === 'jsonb') return 'jsonb';
 	return value.kind === 'operator'
-		? jsonExpressionType(value, root, typeOf)
+		? jsonExpressionType(value, typeOf)
 		: undefined;
 }
 
 function checkKeyCall(
 	expression: Extract<ResolvedExpression, { kind: 'call' }>,
-	root: string,
 	typeOf: DeclaredType,
 ) {
 	const operator = jsonbKeyOperator(expression.name);
@@ -109,7 +105,7 @@ function checkKeyCall(
 		expression.orderBy?.length
 	)
 		refuse('Supply one JSONB document and one text key argument.');
-	if (jsonOperandType(document, root, typeOf) !== 'jsonb')
+	if (jsonOperandType(document, typeOf) !== 'jsonb')
 		refuse('Use a declared JSONB document for key existence.');
 	const reference = referencedType(keys, typeOf);
 	if (keys.kind === 'parameter' || keys.kind === 'literal') {
@@ -141,7 +137,8 @@ export function refuseListPredicate(): never {
 }
 
 export function refuseJsonDocumentComparison(): never {
-	return refuse(
+	return deferredRead(
+		'JSONB document comparison',
 		'Use ->> on a declared JSONB value to extract and compare a scalar field.',
 	);
 }
@@ -171,18 +168,17 @@ function refuseJsonEquality(
 
 function requireDocument(
 	expression: JsonExpression,
-	root?: string,
 	declaredType?: DeclaredType,
 ): void {
 	if (
 		expression.kind === 'ref' &&
 		(!('operand' in expression) ||
-			(expression.operand.range.id === root &&
-				(!declaredType || declaredType(expression.operand)?.kind === 'jsonb')))
+			!declaredType ||
+			declaredType(expression.operand)?.kind === 'jsonb')
 	)
 		return;
-	if (jsonExpressionType(expression, root, declaredType) === 'jsonb') return;
-	refuse('Use a declared root JSONB column or a -> extraction.');
+	if (jsonExpressionType(expression, declaredType) === 'jsonb') return;
+	refuse('Use a declared JSONB column or a -> extraction.');
 }
 
 export function admitJsonbLiteralKey(value: unknown): boolean {
@@ -227,7 +223,6 @@ function checkContainmentOperand(expression: JsonExpression): void {
 
 export function jsonExpressionType(
 	expression: JsonExpression,
-	root?: string,
 	declaredType?: DeclaredType,
 ): JsonResult | undefined {
 	if (expression.kind !== 'customOp' && expression.kind !== 'operator') return;
@@ -243,7 +238,7 @@ export function jsonExpressionType(
 			? [expression.left, expression.right]
 			: expression.operands;
 	if (!left || !right) return refuse('Give the JSONB operator two operands.');
-	requireDocument(left, root, declaredType);
+	requireDocument(left, declaredType);
 	if (operator === '@>') {
 		checkContainmentOperand(right);
 		return 'boolean';
@@ -275,7 +270,6 @@ export function isJsonSqlNullTest(
 
 export function checkJsonExpressionCondition(
 	condition: Extract<ResolvedCondition, { kind: 'expression' }>,
-	root: string,
 	columnType: DeclaredType,
 	typedPredicates = true,
 ): boolean {
@@ -284,7 +278,7 @@ export function checkJsonExpressionCondition(
 		typedPredicates &&
 		!comparison &&
 		expression.kind === 'call' &&
-		checkKeyCall(expression, root, columnType)
+		checkKeyCall(expression, columnType)
 	)
 		return true;
 	const isList = (value: ResolvedRhs) =>
@@ -313,8 +307,7 @@ export function checkJsonExpressionCondition(
 			!isJsonSqlNullTest(comparison.operator, comparison.right))
 	)
 		return refuseListPredicate();
-	const typeOf = (value: ResolvedRhs) =>
-		jsonOperandType(value, root, columnType);
+	const typeOf = (value: ResolvedRhs) => jsonOperandType(value, columnType);
 	const document = (type: string | undefined) =>
 		type === 'json' || type === 'jsonb';
 	const result = typeOf(expression);
