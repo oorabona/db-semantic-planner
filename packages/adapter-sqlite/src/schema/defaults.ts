@@ -106,7 +106,7 @@ export function renderDefault(
 		const sql = explicitSql ? value.sql : value;
 		if (typeof sql !== 'string')
 			throw new Error('Expected a SQL expression for the default');
-		const normalized = portableDefault(sql);
+		const normalized = portableDefault(defaultExpression(sql));
 		if (normalized === 'now()' || normalized === 'current_timestamp') {
 			const { kind } = classifySqliteColumn(column);
 			if (kind === 'timestamptz') return `(${UTC_NOW})`;

@@ -20,7 +20,7 @@ import {
 	type SqliteIntrospectedModel,
 	type SqliteSchemaWarning,
 } from './introspect.js';
-import { portableDefault, sqliteName } from './sql.js';
+import { defaultExpression, portableDefault, sqliteName } from './sql.js';
 import { columnStorage, guardName } from './storage.js';
 
 /** How a schema declares what the catalogue reader gives. */
@@ -99,7 +99,8 @@ function isClockDefault(column: ColumnIR): boolean {
 	const { kind } = classifySqliteColumn(column);
 	return (
 		(kind === 'timestamp' || kind === 'timestamptz') &&
-		portableDefault(String(value.sql)) === 'current_timestamp'
+		portableDefault(defaultExpression(String(value.sql))) ===
+			'current_timestamp'
 	);
 }
 
@@ -138,31 +139,44 @@ function tableEnums(names: Iterable<string>, source: SqliteIntrospectedModel) {
 	return { enums, conflicts };
 }
 
+function ddlRefusal(
+	tables: Map<string, TableIR>,
+	source: SqliteIntrospectedModel,
+): string | undefined {
+	const { enums } = tableEnums(tables.keys(), source);
+	try {
+		generateDDL(new ModelIRImpl(tables, new Map(), enums));
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+}
+
 /** Why the DDL of this adapter cannot create a table that was read. */
 function creationRefusal(
 	table: TableIR,
 	tables: ReadonlyMap<string, TableIR>,
 	source: SqliteIntrospectedModel,
 ): string | undefined {
-	const created = new Map<string, TableIR>();
 	// The tables that it refers to, with their keys only.
+	const parents = new Map<string, TableIR>();
 	for (const { references } of table.foreignKeys) {
 		const parent = tables.get(references.table);
-		if (parent)
-			created.set(parent.name, {
+		if (parent && parent !== table)
+			parents.set(parent.name, {
 				...parent,
 				columns: parent.columns.map(({ default: _, ...column }) => column),
 				foreignKeys: [],
 				checkConstraints: [],
 			});
 	}
-	created.set(table.name, table);
-	const { enums } = tableEnums(created.keys(), source);
-	try {
-		generateDDL(new ModelIRImpl(created, new Map(), enums));
-	} catch (error) {
-		return error instanceof Error ? error.message : String(error);
-	}
+	// The table comes first, so its own refusal does too. A refusal of a parent has its own line.
+	const refusal = ddlRefusal(
+		new Map([[table.name, table], ...parents]),
+		source,
+	);
+	return refusal !== undefined && refusal !== ddlRefusal(parents, source)
+		? refusal
+		: undefined;
 }
 
 /** What the generic introspection of an adapter gives, from the SQLite catalogue. */
@@ -255,7 +269,7 @@ export function sqliteIntrospectionResult(
 		const unchecked = uncheckedColumns(table, source);
 		if (unchecked.length)
 			warn(
-				`${quoted(table.name)}: SQLite does not check the values of ${unchecked.map(quoted).join(', ')}. A read stops on a value that is not of the declared type.`,
+				`${quoted(table.name)}: the file has no storage CHECK of this adapter for ${unchecked.map(quoted).join(', ')}. A read stops on a value that is not of the declared type.`,
 			);
 	}
 	for (const table of tables.values()) {
