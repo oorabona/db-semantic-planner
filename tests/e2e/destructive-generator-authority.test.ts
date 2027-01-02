@@ -956,6 +956,18 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				left: [{ parent: null, leaf: null }],
 			},
 			{
+				name: 'a removed table with row security goes',
+				ddl: [
+					'CREATE TABLE $S.secured (id integer)',
+					'ALTER TABLE $S.secured ENABLE ROW LEVEL SECURITY',
+				],
+				managed: [['table', 'secured']] as const,
+				tables: [],
+				outcome: { outcome: 'completed' },
+				read: "SELECT to_regclass('$S.secured') AS secured",
+				left: [{ secured: null }],
+			},
+			{
 				name: 'a parent and its partition go when the name of the parent comes first',
 				ddl: nullable.map((sql) => sql.replaceAll('.parent', '.a_parent')),
 				managed: [

@@ -1,11 +1,20 @@
 import { createHash } from 'node:crypto';
-import type { LedgerAddress, LedgerClaimKind, LedgerHome } from '@dbsp/types';
+import { canonicalJsonDigest } from '@dbsp/core/internal';
+import type {
+	LedgerAddress,
+	LedgerClaimKind,
+	LedgerHome,
+	LedgerPayload,
+	NormalizedManagedStep,
+	TableIR,
+} from '@dbsp/types';
 import { sameLedgerAddress } from '@dbsp/types';
 import type {
 	ContainmentClosureDestructiveOutcome,
 	LedgerReservationRow,
 } from '@dbsp/types/internal';
 import { ledgerAddressKey } from '@dbsp/types/internal';
+import { rowSecurityOf } from '../row-security.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 
 type Queryable = {
@@ -685,6 +694,76 @@ export async function readPgPartitionRemovalRefusal(input: {
 		};
 	}
 	return undefined;
+}
+
+/**
+ * What the removal step of a replacement says when the schema declares
+ * row-level security off: the execution of a stored plan has no schema to read.
+ */
+export function pgRowSecurityOffDeclaration(
+	table: TableIR,
+): LedgerPayload | undefined {
+	if (rowSecurityOf(table)?.enabled !== false) return undefined;
+	const value = { kind: 'table', name: table.name, rowSecurity: false };
+	return { value, digest: canonicalJsonDigest(value) };
+}
+
+/** The tables of removal steps that no declaration allows to open. */
+export function pgReplacedTablesToCheck(
+	steps: readonly NormalizedManagedStep[],
+): LedgerAddress[] {
+	return steps.flatMap(
+		({ classification, selection, address, closure, expectedDeclaration }) => {
+			const removed = address ?? closure?.root;
+			return classification === 'removal' &&
+				selection?.kind === 'replacement' &&
+				removed !== undefined &&
+				(expectedDeclaration?.value as { rowSecurity?: unknown } | undefined)
+					?.rowSecurity !== false
+				? [removed]
+				: [];
+		},
+	);
+}
+
+/**
+ * The first of these replaced tables whose row-level security is on in the
+ * database. The replacement creates the table again with CREATE TABLE alone,
+ * which leaves row-level security off and opens every row to the roles that
+ * read the table.
+ */
+export async function readPgReplacementRowSecurityRefusal<
+	Table extends Pick<LedgerAddress, 'schema' | 'name'>,
+>(input: {
+	readonly executor: Queryable;
+	readonly tables: readonly Table[];
+}): Promise<
+	| {
+			readonly address: Table;
+			readonly detail: string;
+			readonly withheldAuthority: string;
+	  }
+	| undefined
+> {
+	if (input.tables.length === 0) return undefined;
+	const { rows } = await input.executor.query(
+		`SELECT replaced.position::pg_catalog.int4 AS position ` +
+			`FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS replaced(schema, name, position) JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = replaced.schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = replaced.name ` +
+			`WHERE relation.relrowsecurity ORDER BY replaced.position LIMIT 1`,
+		[
+			input.tables.map(({ schema }) => schema),
+			input.tables.map(({ name }) => name),
+		],
+	);
+	const row = rows[0];
+	if (row === undefined) return undefined;
+	const address = input.tables[Number(row.position) - 1]!;
+	const table = qualifiedName(address.schema, address.name);
+	return {
+		address,
+		detail: `table ${table} cannot be replaced: its row-level security is on in the database and the schema does not declare it, and the replacement would create the table again with row-level security off. Remove replace: true to keep the table, or, if it has no policy and every row may be open, declare its row-level security with enabled: false`,
+		withheldAuthority: 'destructive containment authority',
+	};
 }
 
 function qualifiedName(schema: unknown, name: unknown): string {
