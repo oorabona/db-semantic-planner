@@ -128,8 +128,8 @@ The option requires an explicit, nonempty returning column list without
 `null` for an explicitly empty cell. The option refuses `from()`, `affectedRows()`,
 `doUpdate()`, and a conflict target that is empty or names the key. An
 `ALWAYS` identity key requires an override, so rows that also set another
-`ALWAYS` identity column are refused. The adapter must declare
-`supportsInsertMatchInput` and implement `executeWithMeta()` to execute it.
+`ALWAYS` identity column are refused. The compiled statement of the adapter must
+answer `matchInput`, and the adapter must implement `executeWithMeta()` to execute it.
 Compiled matching queries use `execute()` or `executeWithMeta()`. Use the
 builder to recompile a matching mutation. The SDK rejects rebuilding it with
 `rebuildCompiledQuery()`.
@@ -468,7 +468,7 @@ Bounds:
 - The cost table holds for keys PostgreSQL can hash or sort to join the updated rows with the batch. Under a nondeterministic collation, or with a type that has neither a hash nor a btree operator class, that join is a nested loop: its cost grows with the number of updated rows times the number of batch rows.
 - The batch key is cast to the type the model declares for the column (`dbType`, normalised: `varchar(25)` travels as `text[]`). When that is not the column's physical type, batch keys are compared under the cast's type.
 - A target whose rewrite rules forbid a data-modifying `WITH` or `UPDATE … RETURNING` (a `DO ALSO` rule, a conditional or multi-statement `DO INSTEAD` rule) cannot take the option: PostgreSQL refuses the statement with `0A000`.
-- An adapter declares the check with `capabilities.supportsBatchDuplicateMatchCheck`; the builders refuse the option for an adapter that does not. Code calling `adapter.compileBatchUpdate()` directly checks that flag itself.
+- An adapter that writes the check adds `duplicateMatchCheck` to `answers` of the compiled query; without it, the builders refuse the option before the statement runs. Code calling `adapter.compileBatchUpdate()` directly reads `answers` itself.
 
 A row or match column of type `box`, `geometry` or `geography` is refused (its array form cannot travel in a column array); a column that appears only in `.set()` keeps its scalar assignment.
 

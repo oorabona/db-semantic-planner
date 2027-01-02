@@ -25,6 +25,7 @@ import type {
 	SetOperationType,
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
+import { demandsOf, requireAnswers } from './compiled-answers.js';
 import { ExecutionError, InvalidOperationError } from './errors.js';
 import { hasAfterQueryHooks, hasHooks, type QueryResultType } from './hooks.js';
 import { validateLimit } from './limit-validation.js';
@@ -279,6 +280,18 @@ export class SetOperationBuilderImpl<TResult = unknown>
 					'orderBy',
 					'a set operation is ordered by the name of an output column of its first query',
 				);
+			for (const [name, value, accepted] of [
+				['direction', spec.direction, ['asc', 'desc']],
+				['nulls', spec.nulls, ['first', 'last']],
+			] as const)
+				if (
+					value !== undefined &&
+					!(accepted as readonly unknown[]).includes(value)
+				)
+					throw new InvalidOperationError(
+						'orderBy',
+						`${name} of '${spec.column}' must be '${accepted[0]}' or '${accepted[1]}'`,
+					);
 			return {
 				field: spec.column,
 				direction: spec.direction === undefined ? 'asc' : spec.direction,
@@ -307,14 +320,6 @@ export class SetOperationBuilderImpl<TResult = unknown>
 	private with(
 		fields: Partial<Pick<SetOperationIntent, 'orderBy' | 'limit' | 'offset'>>,
 	): SetOperationBuilder<TResult> {
-		if (
-			this.adapter !== undefined &&
-			this.adapter.capabilities.supportsSetOperationTail !== true
-		)
-			throw new InvalidOperationError(
-				Object.keys(fields)[0] ?? 'orderBy',
-				'ordering, limiting or offsetting a set operation is not supported by this adapter; it does not declare supportsSetOperationTail',
-			);
 		return new SetOperationBuilderImpl<TResult>(
 			{ ...this.intent, ...fields },
 			this.model,
@@ -346,9 +351,21 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		);
 	}
 
+	/** Compile, and refuse a statement that leaves out a tail it was asked for. */
+	private compile<T>(
+		adapter: Adapter,
+		intent: SetOperationIntent,
+	): CompiledQuery<T> {
+		const demands = demandsOf(intent);
+		return requireAnswers(
+			demands,
+			adapter.compileSetOperation<T>(intent, this.model),
+		);
+	}
+
 	dump(): Dump {
 		const adapter = this.requireAdapter();
-		const compiled = adapter.compileSetOperation(this.intent, this.model);
+		const compiled = this.compile(adapter, this.intent);
 		// Each builder leaf retains its plan; the set envelope has no combined PlanReport.
 		// compiledAt is always included so observability hooks that read
 		// dump.meta?.compiledAt receive a consistent shape regardless of query type.
@@ -389,7 +406,6 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		const store = this.hooks?.hookStore;
 		const limitFirst =
 			resultType === 'first' &&
-			adapter.capabilities.supportsSetOperationTail === true &&
 			!(store && hasAfterQueryHooks(store) && hasHooks(store));
 		const intent = limitFirst
 			? { ...this.intent, limit: Math.min(this.intent.limit ?? 1, 1) }
@@ -401,7 +417,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 			resultType,
 			schemaName: this.schemaName,
 			explain,
-			compile: () => adapter.compileSetOperation<TResult>(intent, this.model),
+			compile: () => this.compile<TResult>(adapter, intent),
 			execute: (compiled) =>
 				executeCompiledQuery(
 					adapter,

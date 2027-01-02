@@ -15,6 +15,7 @@ export type {
 	AdapterStreamOptions,
 	AlterColumnOptions,
 	BaseAdapter,
+	CompiledAnswer,
 	CompiledQuery,
 	CompileOptions,
 	CompilingAdapter,

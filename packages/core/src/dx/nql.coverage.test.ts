@@ -15,10 +15,10 @@
  */
 
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, CompiledQuery } from '../adapter.js';
 import type { ModelIR, TableIR } from '../model-ir.js';
-import { createNqlTag, extractPseudoColumnKeywords } from './nql.js';
+import { createNqlTag, extractPseudoColumnKeywords, nqlRaw } from './nql.js';
 import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
 
@@ -290,6 +290,91 @@ describe('NqlBuilder.dump() with adapter (coverage)', () => {
 		expect(dump.plan.rootTable).toBe('users');
 		expect(dump.sql).toBe('SELECT "id", "name" FROM "users"');
 		expect(dump.params).toEqual([]);
+	});
+});
+
+describe('a set operation in NQL asks the compiled statement for its tails', () => {
+	const limited = (nql: ReturnType<typeof createNqlTag>, before = '') =>
+		nql<{
+			id: string;
+		}>`${nqlRaw(before)}users | select id | union all (users | select id | limit 1)`;
+
+	it('refuses a limit that the statement does not answer, before it runs', async () => {
+		const s = createTestSchema();
+		const execute = vi.fn(async () => []);
+		const explain = vi.fn(async () => '');
+		const transaction = vi.fn();
+		const adapter = {
+			...createCompilableAdapter(),
+			execute,
+			explain,
+			transaction,
+		};
+		adapter.capabilities = {
+			...adapter.capabilities,
+			supportsTransactions: true,
+		};
+		const nql = createNqlTag(s.definition, s.model, adapter);
+		const refused = {
+			name: 'InvalidOperationError',
+			operation: 'limit',
+		};
+		expect(() => limited(nql).dump()).toThrow(expect.objectContaining(refused));
+		for (const run of ['all', 'first', 'explain'] as const)
+			await expect(limited(nql)[run](), run).rejects.toMatchObject(refused);
+		// Each clause alone, on the first SELECT and on an operand. NQL has no
+		// clause for the result of the whole operation.
+		for (const [operation, clause] of [
+			['limit', 'limit 0'],
+			['offset', 'offset 0'],
+			['orderBy', 'order by id'],
+		] as const)
+			for (const text of [
+				`users | select id | ${clause} | union all (users | select id)`,
+				`users | select id | union all (users | select id | ${clause})`,
+			])
+				expect(() => nql`${nqlRaw(text)}`.dump(), text).toThrow(
+					expect.objectContaining({ ...refused, operation }),
+				);
+		// The SELECT can be at the end of a longer chain.
+		expect(() =>
+			nql`users | select id | union all (users | select id | union all (users | select id | limit 1))`.dump(),
+		).toThrow(expect.objectContaining(refused));
+		// The program is refused before its write opens a transaction.
+		const program = limited(
+			nql,
+			"insert into users set name = 'a' | select id | bind written\n",
+		);
+		expect(() => program.dump()).toThrow(expect.objectContaining(refused));
+		await expect(program.all()).rejects.toMatchObject(refused);
+		expect(execute).not.toHaveBeenCalled();
+		expect(explain).not.toHaveBeenCalled();
+		expect(transaction).not.toHaveBeenCalled();
+	});
+});
+
+describe('NQL on an adapter that compiles nothing', () => {
+	it('plans a table and gives its intent, whatever the adapter declared', () => {
+		const s = createTestSchema();
+		const adapter = createMockAdapter();
+		const nqlRefusal = { position: 'in a query', issue: 1 };
+		Object.assign(adapter, {
+			capabilities: { ...adapter.capabilities, nqlRefusal },
+		});
+		const nql = createNqlTag(s.definition, s.model, adapter);
+		expect(nql`users | select id`.plan().rootTable).toBe('users');
+		expect(nql`users | select id`.toIntentIR().from).toBe('users');
+	});
+
+	it('gives the refusal of validateNqlBundle() from toIntentIR()', () => {
+		const s = createTestSchema();
+		const nql = createNqlTag(s.definition, s.model, {
+			...createMockAdapter(),
+			validateNqlBundle: () => {
+				throw new Error('refused bundle');
+			},
+		});
+		expect(() => nql`users | select id`.toIntentIR()).toThrow('refused bundle');
 	});
 });
 

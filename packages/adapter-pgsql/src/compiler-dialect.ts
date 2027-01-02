@@ -46,6 +46,10 @@ export interface IncludeJsonDialect {
 	) => Node[];
 }
 
+/** A dialect that writes its own JSON operators has none for this one. */
+export const NO_JSON_OPERATORS =
+	'JSON operators are not supported by this adapter';
+
 export interface CompilerDialect {
 	readonly render: (statement: Node, parameters?: unknown[]) => string;
 	readonly foldIdentifier?: (identifier: string) => string;
