@@ -61,8 +61,10 @@ export function withoutSerialWord(
 	targetSchema?: string,
 ): ColumnIR {
 	if (column.originalDbType === undefined) return column;
-	validatePgSerialDefault(column, targetSchema);
 	const storage = serialTransportType(renderColumnDbType(column, targetSchema));
+	if (column.dbTypeInherited && storage !== undefined)
+		return { ...column, originalDbType: catalogTypeFromDeclaration(storage) };
+	validatePgSerialDefault(column, targetSchema);
 	return storage === undefined
 		? column
 		: {

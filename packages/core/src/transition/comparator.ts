@@ -365,6 +365,7 @@ function columnForComparison(
 ): unknown {
 	const {
 		js: _js,
+		dbTypeInherited: _dbTypeInherited,
 		logicalIdentity: _logicalIdentity,
 		uniqueConstraintName: _uniqueConstraintName,
 		...rest

@@ -58,7 +58,7 @@ export function generateDDL(
 	return [...tables.values(), ...indexes.values()];
 }
 
-export function schemaStatements(model: ModelIR) {
+export function schemaStatements(model: ModelIR, replacement?: TableIR) {
 	if ('sqlite' in model) {
 		throw new Error(
 			'Use an authored model to generate SQLite DDL. The snapshot can contain unread catalogue facts',
@@ -85,7 +85,8 @@ export function schemaStatements(model: ModelIR) {
 	const indexes = schemaIndexes(model);
 	const tables = new Map<string, TypedTable>();
 	const usedEnums = new Set<string>();
-	for (const table of model.tables.values()) {
+	for (const declared of model.tables.values()) {
+		const table = replacement?.name === declared.name ? replacement : declared;
 		const definition = bindSqliteEnumColumns(table, model.enums);
 		const types = readTypes(definition);
 		for (const type of types.values()) {

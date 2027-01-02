@@ -30,7 +30,9 @@ import {
 	any,
 	type ColumnDef,
 	createOrm,
+	getSchemaFromDb,
 	ModelIRImpl,
+	ref,
 	schema,
 } from '@dbsp/core';
 import type {
@@ -3759,6 +3761,185 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 	});
 
 	describe('declared column types', () => {
+		const refKey = {
+			type: 'integer',
+			dbType: 'int8',
+			primaryKey: true,
+		} as const;
+		const refId = { type: 'integer', primaryKey: true } as const;
+		const refs = (legacy: boolean) =>
+			schema(
+				{
+					departments: { id: refKey },
+					employees: {
+						id: refId,
+						department_id: ref('departments', {
+							...(legacy && { type: 'integer' as const }),
+							default: 7,
+						}),
+						note: 'text',
+					},
+				},
+				{
+					employees: {
+						checkConstraints: [
+							{ name: 'positive_department', expression: 'department_id > 0' },
+						],
+					},
+				},
+			);
+		const refPhysical = (model: ModelIR) =>
+			createPgPhysicalModel({ mode: 'logical', model, schema: SCHEMA });
+
+		it('creates an inherited int8 reference and reads a key above the integer range', async () => {
+			const authored = refs(false);
+			const physical = refPhysical(authored.model);
+			const ddl = generatePhysicalDDL(physical);
+			expect(ddl).toEqual([
+				`CREATE TABLE "${SCHEMA}"."departments" (
+  "id" INT8 NOT NULL,
+  CONSTRAINT "pk_departments" PRIMARY KEY ("id")
+);`,
+				`CREATE TABLE "${SCHEMA}"."employees" (
+  "id" INTEGER NOT NULL,
+  "department_id" INT8 NOT NULL DEFAULT 7,
+  "note" TEXT NOT NULL,
+  CONSTRAINT "pk_employees" PRIMARY KEY ("id")
+);`,
+				`ALTER TABLE "${SCHEMA}"."employees" ADD CONSTRAINT "fk_employees_department_id" FOREIGN KEY ("department_id") REFERENCES "${SCHEMA}"."departments" ("id");`,
+				`ALTER TABLE "${SCHEMA}"."employees" ADD CONSTRAINT "positive_department" CHECK (department_id > 0);`,
+				`CREATE INDEX "idx_employees_department_id" ON "${SCHEMA}"."employees" ("department_id");`,
+			]);
+			const pool = await getTestPool();
+			for (const statement of ddl) await pool.query(statement);
+			await pool.query(
+				`INSERT INTO "${SCHEMA}".departments VALUES (5000000000); INSERT INTO "${SCHEMA}".employees VALUES (1, 5000000000, 'Ada')`,
+			);
+			const orm = createOrm({ schema: authored, adapter }).withSchema(SCHEMA);
+			await expect(orm.select('employees').all()).resolves.toEqual([
+				{ id: 1, department_id: 5000000000n, note: 'Ada' },
+			]);
+			expect(
+				(await comparePhysicalDatabase(adapter, physical)).changes,
+			).toEqual([]);
+		});
+
+		it('copies a UUID through a reference chain and a serial key without its sequence', async () => {
+			const authored = schema({
+				departments: {
+					id: { type: 'string', dbType: 'uuid', primaryKey: true },
+				},
+				employees: { id: ref('departments', { isPrimaryKey: true }) },
+				tickets: {
+					id: { type: 'integer', dbType: 'serial', primaryKey: true },
+				},
+				assignments: {
+					id: refId,
+					employee_id: ref('employees'),
+					ticket_id: ref('tickets', { nullable: true, default: 7 }),
+				},
+			});
+			const physical = refPhysical(authored.model);
+			const pool = await getTestPool();
+			await expect(
+				migratePg(pool, { physical }, { initialize: 'adopt-existing' }),
+			).resolves.toMatchObject({ kind: 'applied' });
+			const facts = await pool.query<{
+				name: string;
+				type: string;
+				default_text: string | null;
+			}>(
+				`SELECT column_name AS name, data_type AS type, column_default AS default_text FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'assignments' ORDER BY ordinal_position`,
+				[SCHEMA],
+			);
+			expect(facts.rows).toEqual([
+				{ name: 'id', type: 'integer', default_text: null },
+				{ name: 'employee_id', type: 'uuid', default_text: null },
+				{ name: 'ticket_id', type: 'integer', default_text: '7' },
+			]);
+			expect(
+				(await comparePhysicalDatabase(adapter, physical)).changes,
+			).toEqual([]);
+		});
+
+		it('keeps an existing integer reference and adds a nullable inherited reference', async () => {
+			const pool = await getTestPool();
+			const legacy = refs(true);
+			const authored = refs(false);
+			const physical = refPhysical(authored.model);
+			await expect(
+				migratePg(
+					pool,
+					{ physical: refPhysical(legacy.model) },
+					{ initialize: 'adopt-existing' },
+				),
+			).resolves.toMatchObject({ kind: 'applied' });
+			await pool.query(
+				`INSERT INTO "${SCHEMA}".departments VALUES (7); INSERT INTO "${SCHEMA}".employees VALUES (1, 7, 'Ada')`,
+			);
+			expect(
+				(await comparePhysicalDatabase(adapter, physical)).changes,
+			).toEqual([]);
+			await expect(migratePg(pool, { physical })).resolves.toMatchObject({
+				kind: 'no-drift',
+			});
+			const exported = await getSchemaFromDb(createPgAdapter(pool), {
+				schema: SCHEMA,
+			});
+			expect(exported.definition.employees?.department_id).toMatchObject({
+				options: { type: 'integer' },
+			});
+			const both = schema(
+				{
+					departments: authored.definition.departments,
+					employees: {
+						...authored.definition.employees,
+						department_id: ref('departments', { as: 'department', default: 7 }),
+						backup_department_id: ref('departments', {
+							as: 'backup',
+							nullable: true,
+						}),
+					},
+				},
+				{
+					employees: {
+						...authored.constraints?.employees,
+						indexes: [{ columns: ['backup_department_id'] }],
+					},
+				},
+			);
+			const program = {
+				physical: refPhysical(both.model),
+				existingTableIndexes: 'build-in-transaction',
+			} as const;
+			await expect(migratePg(pool, program)).resolves.toMatchObject({
+				kind: 'applied',
+				applied: [
+					'add_column',
+					'create_index',
+					'add_foreign_key',
+					'validate_constraint',
+				],
+			});
+			const stored = await pool.query<{ name: string; type: string }>(
+				`SELECT attname AS name, format_type(atttypid, atttypmod) AS type FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 ORDER BY attnum`,
+				[`${SCHEMA}.employees`],
+			);
+			expect(stored.rows).toEqual([
+				{ name: 'id', type: 'integer' },
+				{ name: 'department_id', type: 'integer' },
+				{ name: 'note', type: 'text' },
+				{ name: 'backup_department_id', type: 'bigint' },
+			]);
+			const orm = createOrm({ schema: both, adapter }).withSchema(SCHEMA);
+			await expect(orm.select('employees').all()).resolves.toEqual([
+				{ id: 1, department_id: 7, note: 'Ada', backup_department_id: null },
+			]);
+			await expect(migratePg(pool, program)).resolves.toMatchObject({
+				kind: 'no-drift',
+			});
+		});
+
 		const declaring = (
 			name: string,
 			columns: Readonly<Record<string, ColumnDef>>,

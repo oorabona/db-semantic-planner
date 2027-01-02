@@ -224,25 +224,31 @@ type ResolveColumn<
 	S extends SchemaDefinition,
 	C,
 	Depth extends readonly unknown[],
+	Field extends 'type' | 'dbType',
 > = Depth['length'] extends 13
-	? 'unresolved'
+	? UnknownTarget<Field, 'unresolved'>
 	: C extends RefDefinition
-		? ResolveRef<S, C['target'], C['options'], Depth>
-		: ExtractColumnType<C>;
+		? ResolveRef<S, C['target'], C['options'], Depth, Field>
+		: Field extends 'type'
+			? ExtractColumnType<C>
+			: Extract<Held<C, 'dbType'>, string>;
+
+type UnknownTarget<Field, Reason> = Field extends 'type' ? Reason : never;
 
 type ResolveInTable<
 	S extends SchemaDefinition,
 	Table,
 	References,
 	Depth extends readonly unknown[],
+	Field extends 'type' | 'dbType',
 > = Table extends TableDef
 	? References extends readonly string[]
 		? References extends readonly [infer Name extends string]
 			? string extends Name
-				? 'unresolved'
-				: ResolveNamed<S, Table, Name, Depth>
-			: 'unresolved'
-		: ResolveNamed<S, Table, 'id', Depth>
+				? UnknownTarget<Field, 'unresolved'>
+				: ResolveNamed<S, Table, Name, Depth, Field>
+			: UnknownTarget<Field, 'unresolved'>
+		: ResolveNamed<S, Table, 'id', Depth, Field>
 	: never;
 
 type ResolveNamed<
@@ -250,18 +256,20 @@ type ResolveNamed<
 	Table extends TableDef,
 	Name,
 	Depth extends readonly unknown[],
+	Field extends 'type' | 'dbType',
 > = Name extends keyof Table
-	? ResolveColumn<S, Table[Name], [...Depth, unknown]>
-	: 'missing';
+	? ResolveColumn<S, Table[Name], [...Depth, unknown], Field>
+	: UnknownTarget<Field, 'missing'>;
 
 type ResolveTarget<
 	S extends SchemaDefinition,
 	Target,
 	References,
 	Depth extends readonly unknown[],
+	Field extends 'type' | 'dbType' = 'type',
 > = Target extends keyof S
-	? ResolveInTable<S, S[Target], References, Depth>
-	: 'missing';
+	? ResolveInTable<S, S[Target], References, Depth, Field>
+	: UnknownTarget<Field, 'missing'>;
 
 type ResolveDeclared<
 	S extends SchemaDefinition,
@@ -278,15 +286,51 @@ type ResolveRef<
 	Target,
 	Options,
 	Depth extends readonly unknown[],
+	Field extends 'type' | 'dbType' = 'type',
 > = Options extends unknown
-	? ResolveDeclared<
-			S,
-			Target,
-			Held<Options, 'type'>,
-			Held<Options, 'references'>,
-			Depth
-		>
+	? Field extends 'dbType'
+		? RefDbTypeOf<Options> extends infer D
+			? D extends undefined
+				? InheritedRefDbType<S, Target, Options, Depth, D>
+				: Extract<D, string>
+			: never
+		: ResolveDeclared<
+				S,
+				Target,
+				Held<Options, 'type'>,
+				Held<Options, 'references'>,
+				Depth
+			>
 	: never;
+
+type NonblankDbType<D> = D extends
+	| ` ${infer Rest}`
+	| `\t${infer Rest}`
+	| `\n${infer Rest}`
+	| `\r${infer Rest}`
+	? NonblankDbType<Rest> extends undefined
+		? undefined
+		: D
+	: D extends ''
+		? undefined
+		: D;
+
+export type RefDbTypeOf<Options> = NonblankDbType<Held<Options, 'dbType'>>;
+
+type InheritedRefDbType<
+	S extends SchemaDefinition,
+	Target,
+	Options,
+	Depth extends readonly unknown[],
+	D = RefDbTypeOf<Options>,
+	T = Held<Options, 'type'>,
+> = T extends undefined
+	? D extends undefined
+		? ResolveTarget<S, Target, Held<Options, 'references'>, Depth, 'dbType'>
+		: never
+	: never;
+
+type DbTypesRead<D> = D extends string ? DbTypeReadType<D, never> : never;
 
 /** The schema type of a ref, or why it is not known. */
 export type RefTypeFromSchema<
@@ -329,7 +373,7 @@ type DeclaredReadOr<Declared, Default> = Declared extends 'decimal'
  * the `dbType` may be absent, or the type is not known.
  */
 type RefStorageReadType<Options, Type, Default, Json> =
-	Held<Options, 'dbType'> extends infer D
+	RefDbTypeOf<Options> extends infer D
 		? D extends string
 			? Type extends 'json' | 'jsonb'
 				? DbTypeReadType<D, Json>
@@ -363,19 +407,20 @@ type ReadOfRefOptions<
 			RefStorageReadType<
 				Options,
 				ResolveRef<S, Target, Options, []>,
-				DeclaredReadOr<
-					Held<Options, 'type'>,
-					TargetReadOfType<
-						ResolveTarget<S, Target, Held<Options, 'references'>, []>,
-						Json
-					>
-				>,
+				| DeclaredReadOr<
+						Held<Options, 'type'>,
+						TargetReadOfType<
+							ResolveTarget<S, Target, Held<Options, 'references'>, []>,
+							Json
+						>
+				  >
+				| DbTypesRead<InheritedRefDbType<S, Target, Options, []>>,
 				Json
 			>
 		>
 	: never;
 
-/** Resolve only the source's logical type; a target's js mode is not inherited. */
+/** A ref keeps its own js mode. The former storage remains readable. */
 type InferRefNonNullReadType<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
@@ -409,6 +454,9 @@ export type InferRefSqlTypeFromSchema<
 	?
 			| SqlOfType<ResolveRef<S, R['target'], R['options'], []>>
 			| TextInputOfType<ResolveRef<S, R['target'], R['options'], []>>
+			| WritableReadType<
+					DbTypesRead<InheritedRefDbType<S, R['target'], R['options'], []>>
+			  >
 	: never;
 
 /**
@@ -458,10 +506,10 @@ type RefSqlOfChoice<
 	Options,
 > = Options extends RefDefinition['options']
 	?
-			| (undefined extends Held<Options, 'dbType'>
+			| (undefined extends RefDbTypeOf<Options>
 					? InferRefSqlTypeFromSchema<S, RefDefinition<Target, Options>>
 					: never)
-			| ([Held<Options, 'dbType'>] extends [undefined]
+			| ([RefDbTypeOf<Options>] extends [undefined]
 					? never
 					: ColumnSqlOfType<ResolveRef<S, Target, Options, []>, Options>)
 	: never;

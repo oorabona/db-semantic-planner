@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
 	compareSchemata as compareStructure,
 	shouldEmitAutoFkIndex,
@@ -94,6 +95,42 @@ export function compareSchemata(
 	return compareSqliteCatalogue(desired, observed);
 }
 
+/** Use the former ref declaration when its storage is what the catalogue has. */
+export function retainingFormerRefTypes(
+	table: TableIR,
+	live: TableIR | undefined,
+): TableIR {
+	if (!live || !table.columns.some(({ dbTypeInherited }) => dbTypeInherited))
+		return table;
+	const observed = new Map(
+		live.columns.map((column) => [sqliteName(column.name), column]),
+	);
+	const columns = table.columns.map((column) => {
+		const actual = observed.get(sqliteName(column.name));
+		if (!column.dbTypeInherited || !actual) return column;
+		const {
+			originalDbType: _dbType,
+			originalDbTypeSchema: _schema,
+			originalDbTypeSchemaScope: _scope,
+			dbTypeInherited: _inherited,
+			...former
+		} = column;
+		let formerType: ReturnType<typeof classifySqliteColumn>;
+		try {
+			formerType = classifySqliteColumn(former);
+		} catch (error) {
+			if (!(error instanceof TypeError)) throw error;
+			return column;
+		}
+		return isDeepStrictEqual(formerType, classifySqliteColumn(actual))
+			? former
+			: column;
+	});
+	return columns.some((column, i) => column !== table.columns[i])
+		? { ...table, columns }
+		: table;
+}
+
 /** Compare a validated authored model with migration-specific retained addresses. */
 export function compareSqliteCatalogue(
 	desired: ModelIR,
@@ -112,7 +149,10 @@ export function compareSqliteCatalogue(
 	const authored = new Map(
 		[...desired.tables.values()].map((table) => [
 			sqliteName(table.name),
-			bindSqliteEnumColumns(table, desired.enums),
+			bindSqliteEnumColumns(
+				retainingFormerRefTypes(table, live.get(sqliteName(table.name))),
+				desired.enums,
+			),
 		]),
 	);
 	const addresses = new Map(

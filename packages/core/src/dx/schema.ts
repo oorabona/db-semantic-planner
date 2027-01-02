@@ -56,7 +56,6 @@ import type { WritableReadType } from './db-type-read-type.js';
 import { isWhereIntent } from './object-filter.js';
 import type {
 	DecimalStorageReadType,
-	Held,
 	InferRefInputFromSchema,
 	InferRefOptionsReadType,
 	InferRefReadTypeFromSchema,
@@ -64,6 +63,7 @@ import type {
 	JsReadOr,
 	NullInputOf,
 	NullOf,
+	RefDbTypeOf,
 	RefTypeFromSchema,
 	StorageReadType,
 } from './schema-tables-types.js';
@@ -716,7 +716,7 @@ type InferColumnInput<C extends ColumnDef> =
 	| NullInputOf<C>;
 
 type InferRefColumnInput<S extends SchemaDefinition, R extends RefDefinition> =
-	| ([Held<R['options'], 'dbType'>] extends [undefined]
+	| ([RefDbTypeOf<R['options']>] extends [undefined]
 			? InferRefInputFromSchema<S, R>
 			: RefInputOfChoice<S, R['target'], R['options']>)
 	| NullInputOf<R['options']>;
@@ -731,10 +731,10 @@ type RefInputOfChoice<
 	Options,
 > = Options extends RefOptions
 	?
-			| (undefined extends Held<Options, 'dbType'>
+			| (undefined extends RefDbTypeOf<Options>
 					? InferRefInputFromSchema<S, RefDefinition<Target, Options>>
 					: never)
-			| ([Held<Options, 'dbType'>] extends [undefined]
+			| ([RefDbTypeOf<Options>] extends [undefined]
 					? never
 					: RefTypeFromSchema<S, Target, Options> extends infer Type
 						? Type extends SchemaColumnType
@@ -1640,46 +1640,36 @@ function deriveInverseRelation(
 // ============================================================================
 
 /**
- * Returns the ColumnType for a specific named column in a target table definition.
- * Used by buildRefColumn to derive the source column type. For a ref without an
- * explicit type, follow the referenced column to infer its type. Returns `undefined` when unresolved.
+ * Resolve the type and storage of a named target, following column-level refs.
  */
-function getReferencedColumnType(
+function getReferencedColumnTypes(
 	targetDef: TableDef,
 	referencedCol: string,
-	definition?: SchemaDefinition,
-	visited?: Set<string>,
-): ColumnType | undefined {
+	definition: SchemaDefinition,
+	visited: Set<string> = new Set(),
+):
+	| { type?: ColumnType | undefined; dbType?: RefOptions['dbType'] }
+	| undefined {
 	const colDef = targetDef[referencedCol];
 	if (!colDef) return undefined;
-	if (isRef(colDef)) {
-		if (colDef.options.type !== undefined) return colDef.options.type;
-		// R6-5 (chained ref): follow the chain to resolve the final concrete type.
-		// Guard against cycles and runaway chains with a visited-key accumulator.
-		if (!definition) return undefined;
-		const chainedTableName = colDef.target;
-		const chainedTargetDef = definition[chainedTableName];
-		if (!chainedTargetDef) return undefined;
-		// The chained ref's referenced column: options.references[0] ?? 'id'
-		const chainedRefCols = colDef.options.references;
-		const firstChainedRefCol =
-			chainedRefCols && chainedRefCols.length === 1
-				? chainedRefCols[0]
-				: undefined;
-		const chainedRefCol: string = firstChainedRefCol ?? 'id';
-		// Visited key uniquely identifies the (tableDef, column) pair in the chain.
-		const visitedKey = `${chainedTableName}.${chainedRefCol}`;
-		const seen = visited ?? new Set<string>();
-		if (seen.has(visitedKey)) return undefined; // cycle detected
-		seen.add(visitedKey);
-		return getReferencedColumnType(
-			chainedTargetDef,
-			chainedRefCol,
-			definition,
-			seen,
-		);
-	}
-	return normalizeColumnDef(colDef).type;
+	if (!isRef(colDef)) return normalizeColumnDef(colDef);
+	const { type, dbType: declared, references } = colDef.options;
+	const dbType =
+		typeof declared === 'string' ? declared.trim() || undefined : declared;
+	if (type !== undefined) return { type, dbType };
+	const chainedTable = definition[colDef.target];
+	const chainedColumn =
+		(references?.length === 1 ? references[0] : undefined) ?? 'id';
+	const key = JSON.stringify([colDef.target, chainedColumn]);
+	if (!chainedTable || visited.has(key)) return { dbType };
+	visited.add(key);
+	const target = getReferencedColumnTypes(
+		chainedTable,
+		chainedColumn,
+		definition,
+		visited,
+	);
+	return { type: target?.type, dbType: dbType ?? target?.dbType };
 }
 
 /**
@@ -1710,25 +1700,32 @@ function buildRefColumn(
 	}
 	// The foreign key references `id` when `references` is absent, so the type comes from it too.
 	const targetCol = columnDef.options.references?.[0] ?? 'id';
-	const type =
-		columnDef.options.type ??
-		(targetDef && getReferencedColumnType(targetDef, targetCol, definition)) ??
-		'uuid';
+	const target =
+		columnDef.options.type === undefined && targetDef
+			? getReferencedColumnTypes(targetDef, targetCol, definition)
+			: undefined;
+	const type = columnDef.options.type ?? target?.type ?? 'uuid';
+	const declared = columnDef.options.dbType;
+	const dbType =
+		typeof declared === 'string' ? declared.trim() || undefined : declared;
 	const col: Mutable<ColumnIR> = {
 		name: columnName,
 		type,
 		nullable: columnDef.options.nullable ?? false,
 	};
+	applyDbType(col, dbType ?? target?.dbType);
+	if (dbType === undefined && col.originalDbType !== undefined)
+		col.dbTypeInherited = true;
 	if (columnDef.options.js !== undefined) {
 		validateColumnJsReadType(
 			columnName,
 			type,
 			columnDef.options.js,
-			dbTypeText(columnDef.options.dbType),
+			col.originalDbType,
+			col.dbTypeInherited,
 		);
 		col.js = columnDef.options.js;
 	}
-	applyDbType(col, columnDef.options.dbType);
 	if (columnDef.options.unique) col.unique = true;
 	if (columnDef.options.autoIncrement) col.autoIncrement = true;
 	if (columnDef.options.default !== undefined)
@@ -2269,6 +2266,7 @@ function validateColumnJsReadType(
 	columnType: ColumnType,
 	js: unknown,
 	dbType?: string,
+	dbTypeInherited?: true,
 ): asserts js is ColumnJsReadType {
 	if (js !== 'bigint' && js !== 'number' && js !== 'string') {
 		throw new SchemaValidationError(
@@ -2297,6 +2295,9 @@ function validateColumnJsReadType(
 		.replace(/"([a-z][a-z0-9_]*)"/g, (quoted, name: string) =>
 			quotedNativeNames.has(name) ? name : quoted,
 		);
+	const former = dbTypeInherited
+		? `. Set type: '${columnType}' on the ref() to use its former storage.`
+		: '';
 	if (
 		columnType === 'decimal' &&
 		storageName !== undefined &&
@@ -2305,7 +2306,7 @@ function validateColumnJsReadType(
 		)
 	) {
 		throw new SchemaValidationError(
-			`column '${columnName}': \`js\` read type is unavailable for floating storage`,
+			`column '${columnName}': \`js\` read type is unavailable for floating storage${former}`,
 			undefined,
 			columnName,
 		);
@@ -2327,7 +2328,7 @@ function validateColumnJsReadType(
 			(columnType === 'bigint' && !exactBigint && !exactDecimal)
 		)
 			throw new SchemaValidationError(
-				`column '${columnName}': \`js\` read type requires scalar exact storage`,
+				`column '${columnName}': \`js\` read type requires scalar exact storage${former}`,
 				undefined,
 				columnName,
 			);
