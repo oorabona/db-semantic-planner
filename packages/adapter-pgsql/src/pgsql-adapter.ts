@@ -6,6 +6,7 @@ import {
 	includeStrategyOf,
 	planInScope,
 	readCsvHeader,
+	refuseDialectCapabilities,
 	requireServerBoolean,
 	resolveFromlessExpression,
 	selectDeclaredIncludeStrategy,
@@ -4910,10 +4911,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		)
 			return;
 		const dialectCapabilities = captureDialectCapabilities();
-		const compileCapabilities = capturePgCompileCapabilities(
-			ownData(this, '_capabilities')?.value,
-		);
-		if (!dialectCapabilities || !compileCapabilities) return;
+		if (!dialectCapabilities) return;
 		let model: ModelIR | undefined;
 		if (source.value !== undefined) {
 			if (source.value === null || typeof source.value !== 'object') return;
@@ -4925,12 +4923,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				schemaName: schemaName.value,
 				dbCasing: dbCasing.value,
 				_dbCasing: dbCasing.value,
-				_capabilities: compileCapabilities,
 				defaultPk: defaultPk.value,
 				deriveFk: deriveFk.value,
 				model,
 				dialectCapabilities,
-				compileCapabilities,
 				scope(
 					this: CapturedCompiler,
 					options: Pick<CompileOptions, 'schemaName'>,
@@ -5078,9 +5074,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			supportsTransactions: supportsManagedTransactions,
 			supportsTransactionOptions: supportsManagedTransactions,
 			supportsPinnedConnections: supportsManagedTransactions,
-			supportsBatchDuplicateMatchCheck: true,
-			supportsInsertMatchInput: true,
-			supportsSetOperationTail: true,
 		};
 	}
 
@@ -5203,7 +5196,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				pendingNames,
 			);
 		const resolveIncludeStrategy = includeStrategyOf(this);
-		const dialectCapabilitiesOverride = options?.dialectCapabilities;
+		refuseDialectCapabilities(
+			options,
+			'compile',
+			'The adapter decides what it can compile.',
+		);
 		return {
 			...(options?.defaultFilters && {
 				defaultFilters: options.defaultFilters,
@@ -5214,11 +5211,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			model,
 			physicalModel,
 			declaredNames,
-			dialectCapabilities:
-				dialectCapabilitiesOverride ?? this.dialectCapabilities,
-			...(dialectCapabilitiesOverride !== undefined && {
-				dialectCapabilitiesOverride,
-			}),
+			dialectCapabilities: this.dialectCapabilities,
 			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
 			defaultPk: this.defaultPk,
 			deriveFk: this.deriveFk,
@@ -5441,8 +5434,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 										...(issued.filters && {
 											defaultFilters: issued.filters,
 										}),
-										dialectCapabilities:
-											options?.dialectCapabilities ?? this.dialectCapabilities,
+										dialectCapabilities: this.dialectCapabilities,
 									},
 									{
 										classifySource,
@@ -6299,7 +6291,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 *   [RETURNING ...]
 	 *
 	 * With `duplicateMatchCheck: true` on the intent the statement carries the
-	 * duplicate match check (`capabilities.supportsBatchDuplicateMatchCheck`).
+	 * duplicate match check, and the compiled query says so in `answers`.
 	 */
 	compileBatchUpdate(
 		intent: BatchUpdateIntent,
@@ -6577,8 +6569,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									...(issued.filters && {
 										defaultFilters: issued.filters,
 									}),
-									dialectCapabilities:
-										options?.dialectCapabilities ?? this.dialectCapabilities,
+									dialectCapabilities: this.dialectCapabilities,
 								},
 								{
 									classifySource,
@@ -6589,7 +6580,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			return compiled;
 		};
 		const envelope = compileSetOperationEnvelopeImpl(intent, compileFn);
-		return guardCompiledQuery(finalizeEnvelope<T>(envelope), 'set operation');
+		return guardCompiledQuery(
+			finalizeEnvelope<T>(envelope, 'read', ['setOperationTail']),
+			'set operation',
+		);
 	}
 
 	/**
@@ -11662,11 +11656,6 @@ const pgCompilerPrototype: object = Object.freeze(
 	),
 );
 const pgDialectCapabilityNames = Object.keys(POSTGRESQL_CAPABILITIES);
-const pgCompileCapabilityNames = [
-	'supportsBatchDuplicateMatchCheck',
-	'supportsInsertMatchInput',
-	'supportsSetOperationTail',
-] as const;
 
 function ownData(object: object, key: string): { value: unknown } | undefined {
 	const descriptor = Object.getOwnPropertyDescriptor(object, key);
@@ -11708,25 +11697,6 @@ function captureDialectCapabilities(): DialectCapabilities | undefined {
 	if (changed)
 		lastDialectCapture = Object.freeze(changed) as typeof lastDialectCapture;
 	return lastDialectCapture;
-}
-
-function capturePgCompileCapabilities(
-	source: unknown,
-): CapturedCompiler['compileCapabilities'] | undefined {
-	if (
-		!source ||
-		typeof source !== 'object' ||
-		isProxy(source) ||
-		Object.getPrototypeOf(source) !== Object.prototype
-	)
-		return;
-	const captured = Object.create(null);
-	for (const name of pgCompileCapabilityNames) {
-		const field = ownData(source, name);
-		if (typeof field?.value !== 'boolean') return;
-		captured[name] = field.value;
-	}
-	return Object.freeze(captured);
 }
 
 /**

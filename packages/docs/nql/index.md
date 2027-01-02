@@ -1060,9 +1060,8 @@ Simple CASE is normalized to searched CASE during compilation.
 
 *Schema: iam* — The `audit_log.details` column is JSONB.
 
-**Portability:** Adapter-specific PostgreSQL JSON operator surface. Requires
-`DialectCapabilities.supportsJsonOperators`; unsupported adapters throw before
-SQL emission. PostgreSQL supports this surface, while MySQL 8+ and SQLite 3.38+
+**Portability:** Adapter-specific PostgreSQL JSON operator surface. An adapter
+that cannot write an operator throws when it compiles the query. PostgreSQL supports this surface, while MySQL 8+ and SQLite 3.38+
 need adapter-specific JSON function/operator translations for equivalent
 behavior.
 
@@ -1605,9 +1604,8 @@ staff | select name, allReports.name
 
 PostgreSQL range types (`daterange`, `tstzrange`, `int4range`) are supported natively. NQL uses readable operator names instead of PostgreSQL's symbolic operators.
 
-**Portability:** PostgreSQL-only native range surface. Requires
-`DialectCapabilities.supportsRangeTypes`; unsupported adapters throw before SQL
-emission. MySQL 8+ and SQLite 3.38+ do not provide equivalent native range
+**Portability:** PostgreSQL-only native range surface. Other adapters throw when
+they compile the query. MySQL 8+ and SQLite 3.38+ do not provide equivalent native range
 operators.
 
 ### Overlaps
@@ -2346,10 +2344,8 @@ users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1
 
 Row-level locks are used in transaction contexts to prevent concurrent modifications. The classic use case is the **job queue pattern**: claim a pending row atomically.
 
-Native row locks require
-`DialectCapabilities.supportsRowLevelLocks`; `skip locked` and `nowait` also
-require `DialectCapabilities.supportsLockWaitPolicies`. Unsupported adapters
-throw before SQL emission. PostgreSQL supports the full surface; MySQL 8+ has
+An adapter that cannot take a lock, or that does not know `skip locked` or
+`nowait`, throws when it compiles the query. PostgreSQL supports the full surface; MySQL 8+ has
 partial locking-read support. SQLite uses its [writer transaction](#sqlite-compatibility)
 to admit `FOR UPDATE` reads.
 

@@ -126,7 +126,6 @@ function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 		adapter.captureCompiler = () => ({
 			...adapter,
 			compile,
-			compileCapabilities: adapter.capabilities,
 			scope: ({ schemaName }) => schemaName ?? '',
 			compileTemplate: template,
 			bind,
@@ -435,11 +434,7 @@ describe('fluent compile cache', () => {
 	});
 
 	it('refuses a capture with accessor-backed compiler data without calling the getter', () => {
-		for (const property of [
-			'dbCasing',
-			'dialectCapabilities',
-			'compileCapabilities',
-		]) {
+		for (const property of ['dbCasing', 'dialectCapabilities']) {
 			const { adapter } = createSpyAdapter([], true);
 			const getter = vi.fn(() => {
 				throw new Error('compiler field getter');
@@ -900,8 +895,12 @@ describe('fluent compile cache', () => {
 			await point(orm, 2).all();
 			await nested;
 			expect(log.mock.calls).toEqual([
-				[expect.stringContaining('outside a transaction')],
-				[expect.stringContaining('outside a transaction')],
+				[
+					'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
+				],
+				[
+					'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
+				],
 			]);
 			expect(point(orm, 3).dump().meta.compileCache).toEqual({
 				state: 'stored',
@@ -1595,7 +1594,7 @@ describe('Lock methods coverage', () => {
 		await orm.select('users').forUpdate().all();
 
 		expect(consoleWarnSpy).toHaveBeenCalledWith(
-			expect.stringContaining('outside a transaction'),
+			'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
 		);
 
 		consoleWarnSpy.mockRestore();

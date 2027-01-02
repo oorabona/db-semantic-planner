@@ -307,14 +307,6 @@ export class SetOperationBuilderImpl<TResult = unknown>
 	private with(
 		fields: Partial<Pick<SetOperationIntent, 'orderBy' | 'limit' | 'offset'>>,
 	): SetOperationBuilder<TResult> {
-		if (
-			this.adapter !== undefined &&
-			this.adapter.capabilities.supportsSetOperationTail !== true
-		)
-			throw new InvalidOperationError(
-				Object.keys(fields)[0] ?? 'orderBy',
-				'ordering, limiting or offsetting a set operation is not supported by this adapter; it does not declare supportsSetOperationTail',
-			);
 		return new SetOperationBuilderImpl<TResult>(
 			{ ...this.intent, ...fields },
 			this.model,
@@ -346,9 +338,24 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		);
 	}
 
+	/** Compile, and refuse a statement that leaves out a tail it was asked for. */
+	private compile<T>(
+		adapter: Adapter,
+		intent: SetOperationIntent,
+	): CompiledQuery<T> {
+		const compiled = adapter.compileSetOperation<T>(intent, this.model);
+		const tail = setOperationTail(intent);
+		if (tail && !compiled.answers?.includes('setOperationTail'))
+			throw new InvalidOperationError(
+				tail,
+				'ordering, limiting or offsetting a set operation is not supported by this adapter; its compiled statement does not say that it does it',
+			);
+		return compiled;
+	}
+
 	dump(): Dump {
 		const adapter = this.requireAdapter();
-		const compiled = adapter.compileSetOperation(this.intent, this.model);
+		const compiled = this.compile(adapter, this.intent);
 		// Each builder leaf retains its plan; the set envelope has no combined PlanReport.
 		// compiledAt is always included so observability hooks that read
 		// dump.meta?.compiledAt receive a consistent shape regardless of query type.
@@ -389,7 +396,6 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		const store = this.hooks?.hookStore;
 		const limitFirst =
 			resultType === 'first' &&
-			adapter.capabilities.supportsSetOperationTail === true &&
 			!(store && hasAfterQueryHooks(store) && hasHooks(store));
 		const intent = limitFirst
 			? { ...this.intent, limit: Math.min(this.intent.limit ?? 1, 1) }
@@ -401,7 +407,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 			resultType,
 			schemaName: this.schemaName,
 			explain,
-			compile: () => adapter.compileSetOperation<TResult>(intent, this.model),
+			compile: () => this.compile<TResult>(adapter, intent),
 			execute: (compiled) =>
 				executeCompiledQuery(
 					adapter,
@@ -426,6 +432,17 @@ export class SetOperationBuilderImpl<TResult = unknown>
 // ============================================================================
 // Factory helper
 // ============================================================================
+
+/** The first tail that a set operation or one of its set operands asks for. */
+function setOperationTail(
+	intent: SetOperationIntent | QueryIntent,
+): 'orderBy' | 'limit' | 'offset' | undefined {
+	if (!('kind' in intent) || intent.kind !== 'setOperation') return undefined;
+	if (intent.orderBy?.length) return 'orderBy';
+	if (intent.limit !== undefined) return 'limit';
+	if (intent.offset !== undefined) return 'offset';
+	return setOperationTail(intent.left) ?? setOperationTail(intent.right);
+}
 
 /**
  * Build a SetOperationIntent from two query intent sources.

@@ -188,7 +188,10 @@ function encodeRows(
 	options: CompileOptions | undefined,
 ) {
 	if (intent.matchInput)
-		return deferredWrite('Matching returned rows to input');
+		throw new InvalidOperationError(
+			intent.type,
+			'SQLite does not match returned rows to their inputs. Return the key and match the rows in your application.',
+		);
 	const { columns, heterogeneous, rowKeys } = inspectMutationRows(
 		intent.values,
 		{

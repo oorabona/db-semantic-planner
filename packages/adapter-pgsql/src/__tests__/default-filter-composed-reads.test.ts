@@ -1216,7 +1216,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 				.dump();
 			expect(warn.mock.calls).toEqual([
 				[
-					'[dbsp] Row-level lock (FOR UPDATE/SHARE) used outside a transaction. Locks are only effective within a transaction.',
+					'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
 				],
 			]);
 		} finally {

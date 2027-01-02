@@ -407,9 +407,6 @@ function compileJoinIntents(
 				relationTargetProjections: deps.relationTargetProjections,
 			}),
 			...(deps.model !== undefined && { model: deps.model }),
-			...(deps.dialectCapabilities !== undefined && {
-				dialectCapabilities: deps.dialectCapabilities,
-			}),
 			...(compilerDialect && { compilerDialect }),
 			maxRecursiveDepth: MAX_DEPTH_LIMIT,
 		};
@@ -1125,9 +1122,6 @@ export function compileSelectEnvelope<T = unknown>(
 		...(compilerScope !== undefined && { scope: compilerScope }),
 		...(deps.relationTargetProjections !== undefined && {
 			relationTargetProjections: deps.relationTargetProjections,
-		}),
-		...(deps.dialectCapabilities !== undefined && {
-			dialectCapabilities: deps.dialectCapabilities,
 		}),
 		...(resolvedModelForCompiler != null && {
 			model: resolvedModelForCompiler,

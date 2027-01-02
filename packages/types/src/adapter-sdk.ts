@@ -9,7 +9,11 @@
  * `streamRaw()`.
  */
 
-import type { CompiledColumnMetadata, CompiledQuery } from './adapter.js';
+import type {
+	CompiledAnswer,
+	CompiledColumnMetadata,
+	CompiledQuery,
+} from './adapter.js';
 import type { PlanReport } from './planner.js';
 
 const COMPILED_QUERY_ASSERTION_MESSAGE =
@@ -106,6 +110,8 @@ export function compiledQueryFromProjection<T>(fields: {
 	 * Hydration without this shape throws MissingIncludePayloadShapeError.
 	 */
 	hydrationPlan?: PlanReport;
+	/** The demands of the intent that this statement meets. */
+	answers?: readonly CompiledAnswer[];
 }): CompiledQuery<T> {
 	const query = Object.freeze({
 		sql: fields.sql,
@@ -120,6 +126,9 @@ export function compiledQueryFromProjection<T>(fields: {
 		...(fields.hydrationPlan !== undefined
 			? { hydrationPlan: fields.hydrationPlan }
 			: {}),
+		...(fields.answers !== undefined && {
+			answers: Object.freeze([...fields.answers]),
+		}),
 	});
 	compiledQueryRegistry.add(query);
 	recordParameterSources(query as CompiledQuery<T>, fields);
@@ -135,6 +144,8 @@ export function projectionlessCompiledQuery<T>(
 		sql: string;
 		parameters: readonly unknown[];
 		parameterSources?: readonly unknown[];
+		/** The demands of the intent that this statement meets. */
+		answers?: readonly CompiledAnswer[];
 	},
 	reason: string,
 ): CompiledQuery<T> {
@@ -144,6 +155,9 @@ export function projectionlessCompiledQuery<T>(
 	const query = Object.freeze({
 		sql: fields.sql,
 		parameters: Object.freeze([...fields.parameters]),
+		...(fields.answers !== undefined && {
+			answers: Object.freeze([...fields.answers]),
+		}),
 	});
 	compiledQueryRegistry.add(query);
 	recordParameterSources(query as CompiledQuery<T>, fields);
@@ -176,6 +190,9 @@ export function rebuildCompiledQuery<T>(
 		...(prior.hydrationPlan !== undefined
 			? { hydrationPlan: prior.hydrationPlan }
 			: {}),
+		// An answer is about the SQL: other SQL does not inherit it.
+		...(prior.answers !== undefined &&
+			prior.sql === patch.sql && { answers: prior.answers }),
 	});
 	compiledQueryRegistry.add(query);
 	const rebuilt = query as CompiledQuery<T>;

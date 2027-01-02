@@ -56,7 +56,7 @@ import {
 	wMin,
 	wSum,
 } from '@dbsp/core';
-import type { QueryIntent } from '@dbsp/types';
+import type { QueryIntent, SetOperationIntent } from '@dbsp/types';
 import { issueValue, NQL_QUERY_NAMES } from '@dbsp/types/internal';
 import { getLoadablePath } from 'sqlite-vec';
 import { expect, test, vi } from 'vitest';
@@ -7243,7 +7243,7 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 		const orm = createOrm({ schema: definition, adapter });
 		const insert = orm.insert('employees').values({ id: 1 });
 		expect(() => insert.returning(['id'], { matchInput: true }).dump()).toThrow(
-			'Invalid insert: returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput',
+			'Invalid insert: SQLite does not match returned rows to their inputs. Return the key and match the rows in your application.',
 		);
 		const aliased = adapter.compileInsert(
 			{
@@ -7534,7 +7534,75 @@ test('uses source types and the issuer default filter when inserting a batch', a
 			.update('employees')
 			.batchSet('id', [{ id: 1, label: 'A' }], { duplicateMatchCheck: true })
 			.dump(),
-	).toThrow('batchSet duplicateMatchCheck is not supported by this adapter');
+	).toThrow(
+		'Invalid batchSet: SQLite does not run duplicateMatchCheck. Use batchSet with distinct scalar match keys.',
+	);
+});
+
+test('refuses the removed option dialectCapabilities at every compile entry', (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const adapter = createSqliteAdapter(database);
+	const db = schema({
+		employees: { id: { type: 'integer', primaryKey: true } },
+	});
+	const { model } = db;
+	const read = {
+		type: 'select',
+		from: 'employees',
+		select: { type: 'fields', fields: ['id'] },
+	} as const;
+	const where = eq('id', 1);
+	const ids = createOrm({ schema: db, adapter })
+		.select('employees')
+		.columns(['id']);
+	const both = (ids.union(ids) as unknown as { intent: SetOperationIntent })
+		.intent;
+	type Options = { model: typeof model };
+	const entries: Record<string, (options: Options) => { sql: string }> = {
+		compile: (options) => adapter.compile(plan(read, model), options),
+		'compile of an NQL bundle': (options) =>
+			adapter.compile({ query: read }, options),
+		compileInsert: (options) =>
+			adapter.compileInsert(
+				{ type: 'insert', table: 'employees', values: [{ id: 1 }] },
+				options,
+			),
+		compileUpdate: (options) =>
+			adapter.compileUpdate(
+				{ type: 'update', table: 'employees', set: { id: 2 }, where },
+				options,
+			),
+		compileDelete: (options) =>
+			adapter.compileDelete(
+				{ type: 'delete', table: 'employees', where },
+				options,
+			),
+		compileCteQuery: (options) =>
+			adapter.compileCteQuery(
+				{
+					kind: 'cteQuery',
+					ctes: [{ kind: 'simpleCte', name: 'picked', query: read }],
+					query: { type: 'select', from: 'picked' },
+				},
+				options,
+			),
+		compileSetOperation: (options) =>
+			adapter.compileSetOperation(both, model, options),
+	};
+	for (const [name, call] of Object.entries(entries)) {
+		expect(call({ model }).sql, name).not.toBe('');
+		for (const options of [
+			{ model, dialectCapabilities: adapter.dialectCapabilities },
+			Object.assign(Object.create({ dialectCapabilities: {} }), { model }),
+		])
+			expect(() => call(options), name).toThrow(
+				new InvalidOperationError(
+					'compile',
+					'the option dialectCapabilities no longer exists. The adapter decides what it can compile.',
+				),
+			);
+	}
 });
 
 test('applies target conversions to proposals and refuses a generated key supplied as NULL', async (test) => {

@@ -75,7 +75,7 @@ import {
 	type SqliteReadProjection,
 	sqliteWildcardGuard,
 } from './read.js';
-import { refuseSqliteSchema } from './refusals.js';
+import { checkSqliteCompileOptions, refuseSqliteSchema } from './refusals.js';
 import { generateTableIndex } from './schema/ddl.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { requireMain } from './schema/sql.js';
@@ -127,7 +127,6 @@ const capabilities: AdapterCapabilities = {
 	supportsStreaming: true,
 	supportsTransactions: true,
 	supportsTransactionOptions: true,
-	supportsSetOperationTail: true,
 };
 
 const available = { status: 'available' } as const;
@@ -312,6 +311,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		plan: PlanReport | CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		checkSqliteCompileOptions(options);
 		if (!('rootTable' in plan)) {
 			const model = requireSqliteModel(options);
 			const bundle = prepareSqliteNqlBundle(plan, model);
@@ -481,6 +481,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		checkSqliteCompileOptions(options);
 		const { query, projection } = compileSqliteSetOperation<T>(
 			intent,
 			model,

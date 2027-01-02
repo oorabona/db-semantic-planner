@@ -52,6 +52,7 @@ import {
 	guardTypedArrayValue,
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
+import { NO_JSON_OPERATORS } from './compiler-dialect.js';
 import { recordTemplateParameter } from './compiler-template.js';
 import {
 	arrayAssignmentBaseType,
@@ -68,10 +69,6 @@ import {
 	createDeclaredNameResolver,
 	getCachedPgPhysicalModel,
 } from './declared-name-resolver.js';
-import {
-	assertDialectCapability,
-	supportsDialectCapability,
-} from './dialect-capabilities.js';
 import { assertSafeOperator } from './handlers/expression/custom.js';
 import {
 	exactNumberNode,
@@ -1351,11 +1348,7 @@ function compileResolvedConditionUnchecked(
 		if (jsonDialect) {
 			const lowered = jsonDialect(operator, left, right, state.parameters);
 			if (lowered) return lowered;
-			assertDialectCapability(
-				ctx.dialectCapabilities,
-				'supportsJsonOperators',
-				'JSON operators are',
-			);
+			throw new Error(NO_JSON_OPERATORS);
 		}
 		return compileJsonOperator(left, right, operator);
 	};
@@ -1364,12 +1357,6 @@ function compileResolvedConditionUnchecked(
 		path: readonly ResolvedParameter[],
 		text: boolean,
 	): Node => {
-		if (!jsonDialect)
-			assertDialectCapability(
-				ctx.dialectCapabilities,
-				'supportsJsonOperators',
-				'JSON operators are',
-			);
 		return path.reduce(
 			(node, key, index) =>
 				jsonOperator(
@@ -1481,11 +1468,8 @@ function compileResolvedConditionUnchecked(
 				Array.isArray(tree.values.value)
 			)
 				return dialectMembership(tree.left, tree.values.value, false);
-			assertDialectCapability(
-				ctx.dialectCapabilities,
-				'supportsArrayType',
-				'ANY array operator is',
-			);
+			if (ctx.compilerDialect?.compileMembership)
+				throw new Error('ANY array operator is not supported by this adapter');
 			const writeSourceType =
 				tree.left.kind === 'aggregate'
 					? undefined
@@ -1512,7 +1496,6 @@ function compileResolvedConditionUnchecked(
 					values,
 					false,
 					arrayType,
-					true,
 				);
 			const node = compileAny(left(tree.left), values, state, type);
 			return writeSourceType === 'deferred'
@@ -1553,7 +1536,6 @@ function compileResolvedConditionUnchecked(
 				jsonDocuments(values, jsonOf(tree.left, true)),
 				tree.negated,
 				leftType(tree.left, ctx, state),
-				supportsDialectCapability(ctx.dialectCapabilities, 'supportsArrayType'),
 				type,
 			);
 		}
@@ -1632,11 +1614,8 @@ function compileResolvedConditionUnchecked(
 					);
 				if (lowered) return lowered;
 			}
-			assertDialectCapability(
-				ctx.dialectCapabilities,
-				'supportsRangeTypes',
-				'Range operators are',
-			);
+			if (listPredicate)
+				throw new Error('Range operators are not supported by this adapter');
 			if (rangeValue.kind === 'rangeConstructor') {
 				const name = rangeConstructorName(
 					tree.left,
@@ -1681,12 +1660,8 @@ function compileResolvedConditionUnchecked(
 		case 'jsonExists': {
 			const operator =
 				tree.kind === 'jsonExists' ? '?' : tree.reversed ? '<@' : '@>';
-			if (!jsonDialect || (operator !== '@>' && operator !== '?'))
-				assertDialectCapability(
-					ctx.dialectCapabilities,
-					'supportsJsonOperators',
-					'JSON operators are',
-				);
+			if (jsonDialect && operator !== '@>' && operator !== '?')
+				throw new Error(NO_JSON_OPERATORS);
 			return jsonOperator(
 				col(tree.left),
 				parameter(

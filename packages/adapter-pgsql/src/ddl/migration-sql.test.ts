@@ -5916,9 +5916,6 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 			return {
 				name: 'test',
 				supportsRecursiveCTE: false,
-				supportsArrayType: false,
-				supportsRangeTypes: false,
-				supportsJsonOperators: false,
 				supportsLateralJoin: false,
 				supportsJsonAgg: false,
 				...overrides,

@@ -1,12 +1,5 @@
-import {
-	any,
-	inArray,
-	POSTGRESQL_CAPABILITIES,
-	plan as planQuery,
-	schema,
-} from '@dbsp/core';
-import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
-import type { DialectCapabilities, QueryIntent } from '@dbsp/types';
+import { any, inArray, plan as planQuery, schema } from '@dbsp/core';
+import type { QueryIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { compileSelect } from '../adapter-compiler-select.js';
 import { defaultFkDerivation } from '../assert-field.js';
@@ -29,18 +22,8 @@ const db = schema({
 } as const);
 const adapter = createPgCompileOnlyAdapter({ model: db.model });
 
-function caps(overrides: Partial<DialectCapabilities>): DialectCapabilities {
-	return { ...POSTGRESQL_CAPABILITIES, ...overrides };
-}
-
-function compileResult(
-	intent: QueryIntent,
-	dialectCapabilities?: DialectCapabilities,
-) {
-	const { sql, parameters } = adapter.compile(
-		planQuery(intent, db.model),
-		dialectCapabilities === undefined ? undefined : { dialectCapabilities },
-	);
+function compileResult(intent: QueryIntent) {
+	const { sql, parameters } = adapter.compile(planQuery(intent, db.model));
 	return { sql, params: parameters };
 }
 
@@ -78,67 +61,14 @@ const inListIntent: QueryIntent = {
 	where: inArray('id', [1, 2, 3]),
 };
 
-const notInListIntent: QueryIntent = {
-	type: 'select',
-	from: 'users',
-	where: { kind: 'in', field: 'id', values: [1, 2, 3], not: true },
-};
-
-const selectJsonIntent: QueryIntent = {
-	type: 'select',
-	from: 'audit_log',
-	select: {
-		type: 'expressions',
-		columns: [
-			{
-				kind: 'jsonExtract',
-				field: 'details',
-				path: ['k'],
-				mode: 'text',
-				as: 'k',
-			},
-		],
-	},
-};
-
-const lockIntent: QueryIntent = {
-	type: 'select',
-	from: 'jobs',
-	lock: { strength: 'forUpdate', waitPolicy: 'block' },
-};
-
 const lockWaitIntent: QueryIntent = {
 	type: 'select',
 	from: 'jobs',
 	lock: { strength: 'forUpdate', waitPolicy: 'skipLocked' },
 };
 
-describe('NQL text surface dialect capability gates', () => {
-	it('declares row-level lock capability flags per built-in dialect', () => {
-		const builtIns = [
-			['postgresql', POSTGRESQL_CAPABILITIES, true],
-			['sqlite', SQLITE_CAPABILITIES, false],
-		] as const;
-
-		for (const [name, dialectCapabilities, expected] of builtIns) {
-			expect(
-				dialectCapabilities.supportsRowLevelLocks,
-				`${name} row locks`,
-			).toBe(expected);
-			expect(
-				dialectCapabilities.supportsLockWaitPolicies,
-				`${name} lock wait policies`,
-			).toBe(expected);
-		}
-	});
-
-	it('throws before emitting JSON operators when unsupported', () => {
-		expect(() =>
-			compileResult(jsonIntent, caps({ supportsJsonOperators: false })),
-		).toThrow(new Error('JSON operators are not supported by this adapter'));
-	});
-
-	it('keeps the native JSON gate when a compiler dialect declines containment or extraction', () => {
+describe('NQL text surface of the PostgreSQL compiler', () => {
+	it('refuses the containment or extraction that a compiler dialect declines', () => {
 		const declaredNames = createDeclaredNameResolver(
 			createPgPhysicalModel({
 				mode: 'logical',
@@ -147,23 +77,22 @@ describe('NQL text surface dialect capability gates', () => {
 				dbCasing: 'preserve',
 			}),
 		);
-		const compile = (intent: QueryIntent, supportsJsonOperators: boolean) =>
+		const compile = (intent: QueryIntent, declines: boolean) =>
 			compileSelect(planQuery(intent, db.model), undefined, {
 				model: db.model,
 				declaredNames,
 				schemaName: undefined,
 				defaultPk: 'id',
 				deriveFk: defaultFkDerivation,
-				dialectCapabilities: caps({ supportsJsonOperators }),
 				compilerDialect: {
 					...POSTGRES_COMPILER_DIALECT,
-					compileJsonOperator: () => undefined,
+					...(declines && { compileJsonOperator: () => undefined }),
 				},
 			});
-		expect(() => compile(jsonIntent, false)).toThrow(
+		expect(() => compile(jsonIntent, true)).toThrow(
 			'JSON operators are not supported by this adapter',
 		);
-		const result = compile(jsonIntent, true);
+		const result = compile(jsonIntent, false);
 		expect(result.sql).toBe(
 			'SELECT audit_log.* FROM audit_log WHERE audit_log.details @> $1',
 		);
@@ -178,17 +107,17 @@ describe('NQL text surface dialect capability gates', () => {
 				jsonPath: ['net', 'ip'],
 			},
 		};
-		expect(() => compile(path, false)).toThrow(
+		expect(() => compile(path, true)).toThrow(
 			'JSON operators are not supported by this adapter',
 		);
-		const extraction = compile(path, true);
+		const extraction = compile(path, false);
 		expect(extraction.sql).toBe(
 			'SELECT audit_log.* FROM audit_log WHERE (audit_log.details -> $1) ->> $2 LIKE $3',
 		);
 		expect(extraction.parameters).toStrictEqual(['net', 'ip', '10.%']);
 	});
 
-	it('matches like along a JSON path, and throws before emitting it when unsupported (#2000)', () => {
+	it('matches like along a JSON path (#2000)', () => {
 		const likeIntent: QueryIntent = {
 			type: 'select',
 			from: 'audit_log',
@@ -199,78 +128,13 @@ describe('NQL text surface dialect capability gates', () => {
 				jsonPath: ['net', 'ip'],
 			},
 		};
-		expect(compileResult(likeIntent, caps({}))).toEqual({
+		expect(compileResult(likeIntent)).toEqual({
 			sql: 'SELECT audit_log.* FROM audit_log WHERE (audit_log.details -> $1) ->> $2 LIKE $3',
 			params: ['net', 'ip', '10.%'],
 		});
-		expect(() =>
-			compileResult(likeIntent, caps({ supportsJsonOperators: false })),
-		).toThrow(new Error('JSON operators are not supported by this adapter'));
 	});
 
-	it('throws before emitting SELECT JSON extraction operators when unsupported', () => {
-		expect(() =>
-			compileResult(selectJsonIntent, caps({ supportsJsonOperators: false })),
-		).toThrow(new Error('JSON operators are not supported by this adapter'));
-	});
-
-	it('throws before emitting range operators when unsupported', () => {
-		expect(() =>
-			compileResult(rangeIntent, caps({ supportsRangeTypes: false })),
-		).toThrow(new Error('Range operators are not supported by this adapter'));
-	});
-
-	it('throws before emitting ANY array operators when arrays are unsupported', () => {
-		expect(() =>
-			compileResult(anyIntent, caps({ supportsArrayType: false })),
-		).toThrow(new Error('ANY array operator is not supported by this adapter'));
-	});
-
-	it('falls back to portable parameterized IN lists when arrays are unsupported', () => {
-		expect(
-			compileResult(inListIntent, caps({ supportsArrayType: false })),
-		).toEqual({
-			sql: 'SELECT users.* FROM users WHERE users.id IN ($1, $2, $3)',
-			params: [1, 2, 3],
-		});
-	});
-
-	it('falls back to portable parameterized NOT IN lists when arrays are unsupported', () => {
-		expect(
-			compileResult(notInListIntent, caps({ supportsArrayType: false })),
-		).toEqual({
-			sql: 'SELECT users.* FROM users WHERE users.id NOT IN ($1, $2, $3)',
-			params: [1, 2, 3],
-		});
-	});
-
-	it('throws before emitting row-level locks when unsupported', () => {
-		expect(() =>
-			compileResult(lockIntent, caps({ supportsRowLevelLocks: false })),
-		).toThrow(new Error('Row-level locks are not supported by this adapter'));
-	});
-
-	it('throws for non-Postgres lock queries because they declare no row locks', () => {
-		expect(() => compileResult(lockIntent, SQLITE_CAPABILITIES)).toThrow(
-			new Error('Row-level locks are not supported by this adapter'),
-		);
-	});
-
-	it('throws before emitting lock wait policies when unsupported', () => {
-		expect(() =>
-			compileResult(
-				lockWaitIntent,
-				caps({
-					supportsRowLevelLocks: true,
-					supportsLockWaitPolicies: false,
-				}),
-			),
-		).toThrow(
-			new Error('Lock wait policies are not supported by this adapter'),
-		);
-	});
-
-	it('keeps undefined capabilities backward-compatible', () => {
+	it('writes JSON, range, array and lock forms', () => {
 		expect(compileResult(jsonIntent)).toEqual({
 			sql: 'SELECT audit_log.* FROM audit_log WHERE audit_log.details @> $1',
 			params: [{ ip: '10.0.0.1' }],
@@ -291,41 +155,5 @@ describe('NQL text surface dialect capability gates', () => {
 			sql: 'SELECT jobs.* FROM jobs FOR UPDATE SKIP LOCKED',
 			params: [],
 		});
-	});
-
-	it('keeps PostgreSQL capabilities non-breaking', () => {
-		for (const intent of [
-			jsonIntent,
-			rangeIntent,
-			anyIntent,
-			inListIntent,
-			lockWaitIntent,
-		]) {
-			expect(compileResult(intent, POSTGRESQL_CAPABILITIES)).toEqual(
-				compileResult(intent),
-			);
-		}
-	});
-
-	it('threads adapter compile options into handler capability gates', () => {
-		const plan = planQuery(
-			{
-				type: 'select',
-				from: 'audit_log',
-				where: {
-					kind: 'jsonContains',
-					field: 'details',
-					reversed: false,
-					value: { ip: '10.0.0.1' },
-				},
-			},
-			db.model,
-		);
-
-		expect(() =>
-			adapter.compile(plan, {
-				dialectCapabilities: caps({ supportsJsonOperators: false }),
-			}),
-		).toThrow(new Error('JSON operators are not supported by this adapter'));
 	});
 });

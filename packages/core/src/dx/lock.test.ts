@@ -201,9 +201,30 @@ describe('E15 — Lock methods', () => {
 		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		makeBuilder(false).forUpdate().plan();
 		expect(warnSpy).toHaveBeenCalledWith(
-			expect.stringContaining('outside a transaction'),
+			'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
 		);
 		warnSpy.mockRestore();
+	});
+
+	it('does not warn when the adapter is already in a transaction', () => {
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			for (const [inTransaction, warnings] of [
+				[true, 0],
+				[false, 1],
+			] as const) {
+				createOrm({
+					schema: testSchema,
+					adapter: { ...createMockAdapter(), inTransaction },
+				})
+					.select('jobs')
+					.forUpdate()
+					.plan();
+				expect(warnSpy).toHaveBeenCalledTimes(warnings);
+			}
+		} finally {
+			warnSpy.mockRestore();
+		}
 	});
 
 	it('routes an outside-transaction lock warning through the runtime logger', () => {
@@ -213,7 +234,7 @@ describe('E15 — Lock methods', () => {
 		try {
 			makeBuilder(false).forUpdate().plan();
 			expect(logger.warn).toHaveBeenCalledWith(
-				expect.stringContaining('outside a transaction'),
+				'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
 			);
 			expect(consoleWarn).not.toHaveBeenCalled();
 		} finally {

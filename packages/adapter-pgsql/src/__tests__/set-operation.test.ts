@@ -1206,10 +1206,6 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		);
 	});
 
-	it('declares supportsSetOperationTail on the PostgreSQL adapter (AC-18)', () => {
-		expect(adapter.capabilities.supportsSetOperationTail).toBe(true);
-	});
-
 	it('refuses a key the first query does not write (RF-1)', () => {
 		const star = () => orm.select('marks');
 		const joined = (cols?: unknown[]) => {

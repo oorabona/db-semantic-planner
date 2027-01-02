@@ -1533,6 +1533,7 @@ export function expressionColumn(
 export function finalizeEnvelope<T = unknown>(
 	env: ProjectionEnvelope,
 	mode: 'read' | 'write' = 'read',
+	answers?: CompiledQuery['answers'],
 ): CompiledQuery<T> {
 	const columnMetadata = new Map<string, CompiledColumnMetadata>();
 	const outputKeyMap = new Map<string, string>();
@@ -1590,6 +1591,7 @@ export function finalizeEnvelope<T = unknown>(
 		...(env.hydrationPlan !== undefined
 			? { hydrationPlan: env.hydrationPlan }
 			: {}),
+		...(answers !== undefined && { answers }),
 	};
 	const compiled: CompiledQueryWithHydrationPlan<T> =
 		compiledQueryFromProjection(fields);

@@ -112,14 +112,10 @@ export function compileInValues(
 	values: unknown[],
 	negated: boolean,
 	columnType: string | undefined,
-	supportsArrays: boolean,
 	type?: ComparisonParameterType,
 ): Node {
 	if (!values.length) return booleanConstNode(negated);
-	if (
-		!supportsArrays ||
-		(columnType !== undefined && isKnownNativeArrayType(columnType))
-	)
+	if (columnType !== undefined && isKnownNativeArrayType(columnType))
 		return createLiteralInListExpr(column, state, values, negated, columnType);
 	const index = ++state.paramIndex;
 	state.parameters.push(values);

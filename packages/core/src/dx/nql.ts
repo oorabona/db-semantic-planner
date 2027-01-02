@@ -1927,9 +1927,6 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 	}
 
 	private compile(): CompiledNqlIntent {
-		const refusal = this.adapter?.capabilities?.nqlRefusal;
-		if (refusal)
-			throw new NotYetSupportedError('NQL', refusal.position, refusal.issue);
 		if (this._compiled) {
 			return this._compiled;
 		}

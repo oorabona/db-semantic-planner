@@ -26,6 +26,7 @@ import {
 	exprRef,
 	fn,
 	gt,
+	InvalidOperationError,
 	literal,
 	outerRef,
 	ref,
@@ -2524,14 +2525,7 @@ describe('synthetic binding includes', () => {
 			},
 		} as PlanReport;
 
-		expect(() =>
-			adapter.compile(plan, {
-				dialectCapabilities: {
-					...adapter.dialectCapabilities,
-					supportsJsonAgg: false,
-				},
-			}),
-		).toThrow(
+		expect(() => adapter.compile(plan)).toThrow(
 			'Adapter compilation requires a report planned by this loaded copy of dbsp (plan(), the ORM or NQL); plan the query with this loaded copy',
 		);
 	});
@@ -2686,6 +2680,54 @@ describe('compile without a model', () => {
 		],
 	])('refuses %s without a model', (_name, call) => {
 		expect(() => call(noModel)).toThrow(refusal);
+	});
+
+	it('refuses the removed option dialectCapabilities at every entry', () => {
+		const removed = Object.create({ dialectCapabilities: {} });
+		const read = { type: 'select', from: 'users' } as const;
+		for (const [name, call] of [
+			...validEntries,
+			['compile of an NQL bundle', (a, o) => a.compile({ query: read }, o)],
+			[
+				'compileInsertSelect',
+				(a, o) =>
+					a.compileInsertSelect(
+						{ type: 'insert_select', table: 'imports', query: read } as never,
+						o,
+					),
+			],
+			[
+				'compileSetOperation',
+				(a, o) =>
+					a.compileSetOperation(
+						{
+							kind: 'setOperation',
+							op: 'union',
+							all: false,
+							left: read,
+							right: read,
+						},
+						model,
+						o,
+					),
+			],
+		] as Entry[])
+			for (const options of [
+				{ model, dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				Object.assign(removed, { model }),
+			])
+				expect(() => call(withModel, options), name).toThrow(
+					new InvalidOperationError(
+						'compile',
+						'the option dialectCapabilities no longer exists. The adapter decides what it can compile.',
+					),
+				);
+		expect(
+			withModel.compile(nativePlan(read, model), {
+				model,
+				dialectCapabilities: undefined,
+			} as never).sql,
+		).toBe('SELECT users.* FROM users');
 	});
 
 	it('compiles every entry with the model from the compile options', () => {

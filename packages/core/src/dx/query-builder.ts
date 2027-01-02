@@ -793,16 +793,16 @@ export class QueryBuilderImpl<TResult = unknown>
 			if (counters) counters.plans++;
 		}
 
-		// E15: Warn when lock is used outside a transaction context
+		// E15: Warn when no transaction of the caller keeps the lock.
 		if (
 			warnOnLock &&
 			intent.lock &&
 			!this.ctx.inTransaction &&
-			this.ctx.dialectCapabilities?.supportsRowLevelLocks !== false
+			// A borrowed client can be in the transaction of its owner.
+			this.ctx.adapter?.inTransaction !== true
 		) {
 			emitWarning(
-				'[dbsp] Row-level lock (FOR UPDATE/SHARE) used outside a transaction. ' +
-					'Locks are only effective within a transaction.',
+				'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
 			);
 		}
 

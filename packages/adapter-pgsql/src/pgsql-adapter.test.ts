@@ -2259,7 +2259,7 @@ describe('owned compiled reads', () => {
 		}
 	});
 
-	it('keeps using the original compiler and array capability once captured', async () => {
+	it('keeps using the original compiler once captured', async () => {
 		const { orm, pool, adapter } = captureReadFixture();
 		const read = (id: number) =>
 			orm
@@ -2268,12 +2268,10 @@ describe('owned compiled reads', () => {
 				.where(any('id', [id]));
 		await read(1).all();
 		await read(2).all();
-		const previous = POSTGRESQL_CAPABILITIES.supportsArrayType;
 		const replacement = vi.spyOn(adapter, 'compile').mockImplementation(() => {
 			throw new Error('live compiler');
 		});
 		try {
-			Object.assign(POSTGRESQL_CAPABILITIES, { supportsArrayType: false });
 			const assertHit = hitCounters();
 			await read(3).all();
 			assertHit();
@@ -2288,33 +2286,7 @@ describe('owned compiled reads', () => {
 				params: [[4]],
 			});
 			expect(replacement).not.toHaveBeenCalled();
-			const fresh = createOrm({
-				schema: cacheSchema,
-				adapter: new PgAdapter(pool, { model: cacheSchema.model }),
-			});
-			const liveAdapter = new PgAdapter(pool, { model: cacheSchema.model });
-			vi.spyOn(liveAdapter, 'compile');
-			const live = createOrm({ schema: cacheSchema, adapter: liveAdapter });
-			for (const root of [fresh, live]) {
-				await expect(
-					root
-						.select('files')
-						.columns(['id'])
-						.where(any('id', [4]))
-						.all(),
-				).rejects.toThrow(
-					'ANY array operator is not supported by this adapter',
-				);
-				await root.select('files').columns(['id']).where(eq('id', 7)).all();
-				expect(pool.query).toHaveBeenLastCalledWith(
-					positionalSubmission(
-						'SELECT files.id FROM files WHERE files.id = $1',
-						[7],
-					),
-				);
-			}
 		} finally {
-			Object.assign(POSTGRESQL_CAPABILITIES, { supportsArrayType: previous });
 			replacement.mockRestore();
 		}
 	});
@@ -2433,48 +2405,6 @@ describe('owned compiled reads', () => {
 					compileCache ? { state: 'bypassed', reason: 'model' } : undefined,
 				);
 			}
-		}
-	});
-
-	it('keeps the capabilities used by set tails and matched inserts once captured', () => {
-		const { orm, adapter } = captureReadFixture();
-		const model = schema({
-			items: {
-				id: { type: 'integer', primaryKey: true, autoIncrement: true },
-				label: 'text',
-			},
-		});
-		const writes = createOrm({ schema: model, adapter });
-		const capabilities = adapter.capabilities;
-		const insert = () =>
-			writes
-				.insert('items')
-				.values([{ label: 'eight' }])
-				.returning(['id'], { matchInput: true })
-				.dump();
-		const before = insert();
-		expect(before.params).toEqual([['eight'], '"items"', 'id']);
-		try {
-			// Assign an own property so other roots keep their normal PostgreSQL capabilities.
-			Object.defineProperty(adapter, 'capabilities', {
-				configurable: true,
-				value: {
-					...capabilities,
-					supportsSetOperationTail: false,
-					supportsInsertMatchInput: false,
-				},
-			});
-			const read = () => orm.select('files').columns(['id']);
-			expect(read().unionAll(read()).limit(1).dump()).toMatchObject({
-				sql: 'SELECT files.id FROM files UNION ALL SELECT files.id FROM files LIMIT 1',
-				params: [],
-			});
-			expect(insert()).toMatchObject({
-				sql: before.sql,
-				params: [['eight'], '"items"', 'id'],
-			});
-		} finally {
-			Reflect.deleteProperty(adapter, 'capabilities');
 		}
 	});
 
@@ -2851,9 +2781,6 @@ describe('PgAdapter', () => {
 				supportsTransactions: true,
 				supportsTransactionOptions: true,
 				supportsPinnedConnections: true,
-				supportsBatchDuplicateMatchCheck: true,
-				supportsInsertMatchInput: true,
-				supportsSetOperationTail: true,
 			});
 		});
 

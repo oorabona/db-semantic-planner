@@ -347,15 +347,33 @@ export function compileMutationIntent(
 	intent: MutationIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
+	const compiled = compileMutationByType(adapter, intent, options);
 	if (
 		(intent.type === 'insert' || intent.type === 'upsert') &&
 		intent.matchInput === true &&
-		adapter.capabilities.supportsInsertMatchInput !== true
+		!compiled.answers?.includes('matchInput')
 	)
 		throw new InvalidOperationError(
 			intent.type,
-			'returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput',
+			'returning({ matchInput }) is not supported by this adapter; its compiled statement does not say that it does it',
 		);
+	if (
+		intent.type === 'batchUpdate' &&
+		intent.duplicateMatchCheck === true &&
+		!compiled.answers?.includes('duplicateMatchCheck')
+	)
+		throw new InvalidOperationError(
+			'update',
+			'batchSet duplicateMatchCheck is not supported by this adapter; its compiled statement does not say that it does it',
+		);
+	return compiled;
+}
+
+function compileMutationByType(
+	adapter: Adapter,
+	intent: MutationIntent,
+	options: CompileOptions | undefined,
+): CompiledQuery {
 	switch (intent.type) {
 		case 'insert':
 			return adapter.compileInsert(intent, options);
@@ -364,14 +382,6 @@ export function compileMutationIntent(
 		case 'update':
 			return adapter.compileUpdate(intent, options);
 		case 'batchUpdate':
-			if (
-				intent.duplicateMatchCheck === true &&
-				adapter.capabilities.supportsBatchDuplicateMatchCheck !== true
-			)
-				throw new InvalidOperationError(
-					'update',
-					'batchSet duplicateMatchCheck is not supported by this adapter; it does not declare supportsBatchDuplicateMatchCheck',
-				);
 			return adapter.compileBatchUpdate(intent, options);
 		case 'delete':
 			return adapter.compileDelete(intent, options);

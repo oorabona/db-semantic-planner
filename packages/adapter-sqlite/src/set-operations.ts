@@ -480,6 +480,7 @@ export function compileSqliteSetOperation<T>(
 	const { columnMetadata, outputKeyMap } = first.query;
 	return {
 		query: compiledQueryFromProjection<T>({
+			answers: ['setOperationTail'],
 			sql: deparseSqlite(withLeadingCtes(ast, named?.ctes ?? [])),
 			parameters,
 			columnMetadata: columnMetadata ?? new Map(),

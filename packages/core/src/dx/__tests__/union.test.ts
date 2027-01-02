@@ -10,7 +10,8 @@
  */
 
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { describe, expect, it } from 'vitest';
+import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
+import { describe, expect, it, vi } from 'vitest';
 import { ExecutionError, InvalidOperationError } from '../errors.js';
 import { createOrm } from '../orm.js';
 import { QueryBuilderImpl } from '../query-builder.js';
@@ -325,36 +326,53 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		throw new Error('expected a refusal');
 	};
 
-	it('refuses the three methods when the adapter lacks supportsSetOperationTail (AC-18)', () => {
+	it('refuses a tail that the compiled statement does not answer, before it runs', async () => {
 		const reason =
-			'ordering, limiting or offsetting a set operation is not supported by this adapter; it does not declare supportsSetOperationTail';
-		const base = createMockAdapter();
-		for (const adapter of [
-			base,
-			{
-				...base,
-				capabilities: { ...base.capabilities, supportsSetOperationTail: false },
+			'ordering, limiting or offsetting a set operation is not supported by this adapter; its compiled statement does not say that it does it';
+		const execute = vi.fn(async () => []);
+		const explain = vi.fn(async () => '');
+		const silent = () =>
+			projectionlessCompiledQuery<never>(
+				{ sql: 'SELECT 1', parameters: [] },
+				'set operation tail test',
+			);
+		const compileSetOperation = vi.fn(silent);
+		const o = createOrm({
+			schema: testSchema,
+			adapter: {
+				...createMockAdapter(),
+				compileSetOperation,
+				execute,
+				explain,
 			},
-		]) {
-			const o = createOrm({ schema: testSchema, adapter });
-			const s = () =>
-				o
-					.select('employees')
-					.columns(['id'])
-					.unionAll(o.select('employees').columns(['id']));
-			expect(refusal(() => s().orderBy('id'))).toEqual({
-				operation: 'orderBy',
-				reason,
-			});
-			expect(refusal(() => s().limit(1))).toEqual({
-				operation: 'limit',
-				reason,
-			});
-			expect(refusal(() => s().offset(1))).toEqual({
-				operation: 'offset',
-				reason,
-			});
+		});
+		const arm = () => o.select('employees').columns(['id']);
+		const s = () => arm().unionAll(arm());
+		for (const [operation, tailed] of [
+			['orderBy', s().orderBy('id')],
+			['limit', s().limit(1)],
+			['offset', s().offset(1)],
+			// The tail of an operand changes the rows as much as its own.
+			['limit', s().limit(1).unionAll(arm())],
+		] as const) {
+			expect(refusal(() => tailed.dump())).toEqual({ operation, reason });
+			for (const run of [
+				() => tailed.all(),
+				() => tailed.first(),
+				() => tailed.explain(),
+			])
+				await expect(run()).rejects.toMatchObject({
+					name: 'InvalidOperationError',
+					reason,
+				});
 		}
+		// first() asks for one row, and never cuts the rows in memory.
+		await expect(s().first()).rejects.toMatchObject({ operation: 'limit' });
+		expect(compileSetOperation).toHaveBeenCalled();
+		expect(execute).not.toHaveBeenCalled();
+		expect(explain).not.toHaveBeenCalled();
+		await s().all();
+		expect(execute).toHaveBeenCalledOnce();
 	});
 
 	it('refuses invalid builder input (RF-3)', () => {

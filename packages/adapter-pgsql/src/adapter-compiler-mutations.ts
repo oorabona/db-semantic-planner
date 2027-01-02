@@ -2100,6 +2100,7 @@ export function compileBatchUpdate(
 			},
 		}),
 		'write',
+		['duplicateMatchCheck'],
 	);
 	if (!intent.returning || intent.returning.length === 0)
 		checkedBatchUpdatesWithoutReturning.add(compiled);
@@ -3278,6 +3279,7 @@ function compileMatchInput(
 			ast,
 		}),
 		'write',
+		['matchInput'],
 	);
 	recordMatchInputResult(compiled, {
 		ordinal,

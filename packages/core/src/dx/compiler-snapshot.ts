@@ -69,13 +69,11 @@ export function captureAdapter(
 		if (!compiler || isProxy(compiler)) return;
 		const casing = memberDescriptor(compiler, 'dbCasing');
 		const dialect = memberDescriptor(compiler, 'dialectCapabilities');
-		const features = memberDescriptor(compiler, 'compileCapabilities');
 		if (
 			typeof casing?.value !== 'string' ||
 			(dialect &&
 				(!('value' in dialect) ||
-					(dialect.value !== undefined && !isCapabilityData(dialect.value)))) ||
-			!isCapabilityData(features?.value)
+					(dialect.value !== undefined && !isCapabilityData(dialect.value))))
 		)
 			return;
 		for (const name of requiredMethods) {
@@ -119,23 +117,9 @@ export function withCapturedCompiler<DB>(
 			? { ...options, schemaName }
 			: options;
 	};
-	const capabilities = new Proxy(
-		compiler.compileCapabilities as Adapter['capabilities'],
-		{
-			get(captured, key) {
-				return Object.hasOwn(captured, key) ||
-					key === 'supportsBatchDuplicateMatchCheck' ||
-					key === 'supportsSetOperationTail' ||
-					key === 'supportsInsertMatchInput'
-					? Reflect.get(captured, key)
-					: Reflect.get(adapter.capabilities, key);
-			},
-		},
-	);
 	const overrides: Partial<Adapter<DB>> = {
 		dbCasing: compiler.dbCasing,
 		dialectCapabilities: compiler.dialectCapabilities,
-		capabilities,
 		compile: (plan, options) => compiler.compile(plan, scope(options)),
 		compileInsert: (intent, options) =>
 			compiler.compileInsert(intent, scope(options)),

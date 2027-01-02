@@ -16,6 +16,7 @@ export type {
 	AdapterTypedStreamOptions,
 	AlterColumnOptions,
 	BaseAdapter,
+	CompiledAnswer,
 	CompiledNqlQuery,
 	CompiledQuery,
 	CompileOptions,
