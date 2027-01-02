@@ -14,6 +14,7 @@ import {
 	createOrm,
 	denseRank,
 	distinct,
+	type ExpressionRef,
 	eq,
 	exists,
 	existsSubquery,
@@ -35,6 +36,7 @@ import {
 	ModelIRImpl,
 	max,
 	min,
+	NotYetSupportedError,
 	not,
 	nqlRaw,
 	op,
@@ -42,6 +44,9 @@ import {
 	outerRef,
 	param,
 	plan,
+	rangeContainedBy,
+	rangeContains,
+	rangeOverlaps,
 	rank,
 	ref,
 	rowNumber,
@@ -1034,6 +1039,362 @@ test('refuses invalid FTS5 inputs and legacy search expressions before preparing
 		documents.columns(['*', fts5Score(options).as('BODY')]).all(),
 	).rejects.toThrow('Use a distinct output alias');
 });
+
+const operationTables = {
+	users: { id: { type: 'integer', primaryKey: true } },
+	posts: {
+		id: { type: 'integer', primaryKey: true },
+		body: { type: 'text', nullable: true },
+		span: { type: 'text', nullable: true },
+		hit: { type: 'integer', nullable: true },
+		authorId: ref('users', { as: 'author', inverse: 'posts' }),
+	},
+} as const;
+const operationDb = schema(operationTables);
+const operationOrm = (database: DatabaseSync) =>
+	createOrm({
+		schema: operationDb,
+		adapter: createSqliteAdapter(database),
+	});
+const is = (expression: ExpressionRef) => expression.eq(1);
+
+// The refusal of a range is that of any expression SQLite does not compute there.
+test.each<
+	[
+		string,
+		(
+			orm: ReturnType<typeof operationOrm>,
+			expression: ExpressionRef,
+		) => { dump(): unknown },
+		new (...args: never[]) => Error,
+		string,
+	]
+>([
+	[
+		'where',
+		(orm, x) => orm.select('posts').columns(['id']).where(is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'where, under not() and or()',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id'])
+				.where(or(eq('id', 1), not(is(x)))),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'select list',
+		(orm, x) => orm.select('posts').columns(['id', x.as('m')]),
+		NotYetSupportedError,
+		'Computed projection in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'order by',
+		(orm, x) => orm.select('posts').columns(['id']).orderBy(x),
+		NotYetSupportedError,
+		'Expression ordering in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'CASE condition',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id', caseWhen(is(x), literal(1)).else(literal(0)).as('m')]),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'CASE result',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id', caseWhen(eq('id', 1), x).else(literal(null)).as('m')]),
+		InvalidOperationError,
+		'Invalid SQLite computed read: Read the input columns and compute this expression in your application. Apply any resulting filters or sorting before pagination.',
+	],
+	[
+		'FILTER of an aggregate',
+		(orm, x) =>
+			orm.select('posts').columns([fn('count', star()).filter(is(x)).as('m')]),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'HAVING',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id'])
+				.groupBy(['id', 'span'])
+				.count('*', 'n')
+				.having(is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'argument of a function',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id', fn('coalesce', x, literal(0)).as('m')]),
+		InvalidOperationError,
+		'Invalid SQLite computed read: Read the input columns and compute this expression in your application. Apply any resulting filters or sorting before pagination.',
+	],
+	[
+		'ON of a join',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id'])
+				.join('users', {
+					as: 'u',
+					on: and(eq('posts.authorId', exprRef('u.id')), is(x)),
+				}),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'exists() over a relation',
+		(orm, x) =>
+			orm
+				.select('users')
+				.columns(['id'])
+				.where(exists('posts', { where: is(x) })),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'inSubquery()',
+		(orm, x) =>
+			orm
+				.select('users')
+				.columns(['id'])
+				.where(
+					inSubquery(
+						'id',
+						orm.select('posts').columns(['authorId']).where(is(x)),
+					),
+				),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'scalar subquery',
+		(orm, x) =>
+			orm
+				.select('users')
+				.columns([
+					'id',
+					orm.select('posts').columns(['id']).where(is(x)).limit(1).asExpr('m'),
+				]),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'CTE',
+		(orm, x) =>
+			orm
+				.withCte('c')
+				.as(orm.select('posts').columns(['id']).where(is(x)))
+				.query(orm.select('c' as never)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'set operation',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id'])
+				.unionAll(orm.select('posts').columns(['id']).where(is(x))),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'where of an update',
+		(orm, x) => orm.update('posts').set({ body: 'a' }).where(is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'value of an update',
+		(orm, x) => orm.update('posts').set({ hit: x }).where(eq('id', 1)),
+		InvalidOperationError,
+		'Invalid SQLite computed read: Read the input columns and compute this expression in your application. Apply any resulting filters or sorting before pagination.',
+	],
+	[
+		'where of a delete',
+		(orm, x) => orm.delete('posts').where(is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'value of an upsert',
+		(orm, x) =>
+			orm
+				.upsert('posts')
+				.values({ id: 1 })
+				.onConflict(['id'])
+				.doUpdate({ hit: x }),
+		InvalidOperationError,
+		"Invalid SQLite assignment: Supply a value or use fn('now') for a timestamp column.",
+	],
+	[
+		'condition of an upsert',
+		(orm, x) =>
+			orm
+				.upsert('posts')
+				.values({ id: 1 })
+				.onConflict(['id'])
+				.doUpdate({ body: 'b' }, is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+])(
+	'refuses a text search, a score and a range in %s',
+	(_position, build, rangeRefusal, rangeMessage) => {
+		using database = openSqliteDatabase();
+		const orm = operationOrm(database);
+		const refusal = (expression: ExpressionRef): unknown => {
+			try {
+				build(orm, expression).dump();
+			} catch (error) {
+				return error;
+			}
+			return undefined;
+		};
+		const search = refusal(
+			fullTextSearch({
+				query: 'trail',
+				tableAlias: 'posts',
+				fields: [{ name: 'body', boost: 1 }],
+			}),
+		);
+		expect(search).toBeInstanceOf(InvalidOperationError);
+		expect(search).toHaveProperty(
+			'message',
+			'Invalid fullTextSearch(): Use fts5Match() with a SQLite FTS5 table.',
+		);
+		const score = refusal(textScore());
+		expect(score).toBeInstanceOf(InvalidOperationError);
+		expect(score).toHaveProperty(
+			'message',
+			'Invalid textScore(): Use fts5Score() with a SQLite FTS5 table.',
+		);
+		const range = refusal(rangeOverlaps('span', ['a', 'b']));
+		expect(range).toBeInstanceOf(rangeRefusal);
+		expect(range).toHaveProperty('message', rangeMessage);
+	},
+);
+
+test('refuses the PostgreSQL spelling of a search like any other unknown expression', () => {
+	using database = openSqliteDatabase();
+	const orm = operationOrm(database);
+	for (const condition of [
+		op('@@@', exprRef('posts.*'), param('trail')),
+		fn('paradedb.score', exprRef('id')).gt(0),
+	]) {
+		let refusal: unknown;
+		try {
+			orm.select('posts').where(condition).dump();
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(NotYetSupportedError);
+		expect(refusal).toHaveProperty(
+			'message',
+			'expression condition in a SQLite read is not supported yet (#2341).',
+		);
+	}
+});
+
+test.each([
+	[
+		'a text search',
+		fullTextSearch({
+			query: 'trail',
+			tableAlias: 'posts',
+			fields: [{ name: 'body', boost: 1 }],
+		}),
+		InvalidOperationError,
+		'Invalid fullTextSearch(): Use fts5Match() with a SQLite FTS5 table.',
+	],
+	[
+		'a score',
+		textScore().gt(0),
+		InvalidOperationError,
+		'Invalid textScore(): Use fts5Score() with a SQLite FTS5 table.',
+	],
+	[
+		'@@@',
+		op('@@@', exprRef('posts.*'), param('trail')),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'paradedb.score',
+		fn('paradedb.score', exprRef('id')).gt(0),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+])(
+	'refuses %s in a default filter before preparing SQLite',
+	async (_name, condition, refusal, message) => {
+		using database = openSqliteDatabase();
+		const prepare = vi.spyOn(database, 'prepare');
+		const orm = createOrm({
+			schema: schema(operationTables, undefined, {
+				defaultFilters: { posts: and(condition) },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		prepare.mockClear();
+		const error = await orm
+			.select('posts')
+			.all()
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(refusal);
+		expect(error).toHaveProperty('message', message);
+		expect(prepare).not.toHaveBeenCalled();
+	},
+);
+
+test.each([
+	['rangeOverlaps', rangeOverlaps],
+	['rangeContains', rangeContains],
+	['rangeContainedBy', rangeContainedBy],
+] as const)(
+	'reads a bound list and refuses a tuple on a list column with %s',
+	async (_name, helper) => {
+		using database = openSqliteDatabase();
+		database.exec(
+			`CREATE TABLE notes (id INTEGER PRIMARY KEY, tags TEXT); INSERT INTO notes VALUES (1, '["a","b"]'), (2, '["c"]')`,
+		);
+		const orm = createOrm({
+			schema: schema({
+				notes: {
+					id: { type: 'integer', primaryKey: true },
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const notes = orm.select('notes').columns(['id']);
+		expect(
+			await notes.where(and(helper('tags', param(['a', 'b'])))).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(() => notes.where(helper('tags', ['a', 'b'])).dump()).toThrow(
+			new InvalidOperationError(
+				'SQLite list predicate',
+				'Use a related table for predicates on stored lists.',
+			),
+		);
+	},
+);
 
 test('rejects a physical wildcard column that would shadow an FTS5 score alias', async (test) => {
 	const database = fts5Fixture(test);
@@ -3341,12 +3702,7 @@ test('validates equality types and both written BETWEEN bounds before preparing'
 		'labels',
 		'unscaled',
 		'floating',
-		'address',
 		'payload',
-		'day',
-		'clock',
-		'civil',
-		'instant',
 	] as const) {
 		const arm = read.columns([field]);
 		await expect(arm.union(arm).all()).rejects.toThrow(
@@ -4006,6 +4362,404 @@ test('calculates in the declared types and stops on a result outside them', asyn
 		).rejects.toThrow(message);
 });
 
+test('reports from calculated aggregates and copies a table without a named read', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const line = {
+		id: { type: 'integer', primaryKey: true },
+		team: 'text',
+		price: 'decimal',
+		units: 'integer',
+	} as const;
+	const definition = schema({
+		lines: line,
+		copies: line,
+		// The name that a copy would give its source.
+		__dbsp_source: line,
+	});
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	await orm
+		.insert('lines')
+		.values([
+			{ id: 1, team: 'A', price: '10.50', units: 2 },
+			{ id: 2, team: 'A', price: '0.10', units: 3 },
+			{ id: 3, team: 'B', price: '9', units: 9 },
+		])
+		.execute();
+	const product = op('*', exprRef('price'), exprRef('units'));
+	const report = orm
+		.select('lines')
+		.columns([
+			'team',
+			fn('sum', product).as('total'),
+			op('/', sum('units'), count()).as('mean'),
+		])
+		.groupBy(['team'])
+		.having(fn('sum', product).gt(param('9.5')))
+		.orderBy('total');
+	const productSql = `"dbsp_decimal_arithmetic"("lines"."price", '*', CAST("lines"."units" AS text))`;
+	const total = `"dbsp_decimal_sum"(${productSql})`;
+	const nonnegative = `"substr"(${total}, 1, 1) <> '-'`;
+	const digits = `"printf"('%06d', "instr"("ltrim"(${total}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${total}, '-'), '.', ''), '0')`;
+	expect(report.dump()).toMatchObject({
+		sql: `SELECT "lines"."team", ${total} AS "total", "dbsp_integer_arithmetic"("sum"("lines"."units"), '/', "count"(*), 64) AS "mean" FROM "main"."lines" GROUP BY "lines"."team" HAVING "dbsp_decimal_compare"(${total}, $1) > 0 ORDER BY ${nonnegative} ASC NULLS LAST, "iif"(NOT (${nonnegative}), ${digits}, NULL) DESC NULLS FIRST, "iif"(${nonnegative}, ${digits}, NULL) ASC NULLS LAST`,
+		params: ['9.5'],
+	});
+	// As text, 21.30 is smaller than 9.5.
+	expect(await report.all()).toStrictEqual([
+		{ team: 'A', total: '21.30', mean: 2n },
+		{ team: 'B', total: '81', mean: 9n },
+	]);
+	expect(
+		await orm
+			.select('lines')
+			.columns(['id'])
+			.where(gt('price', exprRef('units')))
+			.all(),
+	).toStrictEqual([{ id: 1 }]);
+	const copy = orm.nql`insert into copies from lines where units > ${2} limit 5 | select id, price`;
+	expect(copy.dump()).toMatchObject({
+		sql: 'INSERT INTO "main"."copies" ("id", "team", "price", "units") WITH "__dbsp_source_" AS (SELECT "lines"."id", "lines"."team", "lines"."price", "lines"."units" FROM "main"."lines" WHERE "lines"."units" > $1 LIMIT 5) SELECT "__dbsp_source_"."id", "__dbsp_source_"."team", "__dbsp_source_"."price", "__dbsp_source_"."units" FROM "__dbsp_source_" RETURNING "copies"."id" AS "id", "copies"."price" AS "price"',
+		params: [2n],
+	});
+	expect(await copy.all()).toStrictEqual([
+		{ id: 2, price: '0.10' },
+		{ id: 3, price: '9' },
+	]);
+	await orm
+		.insert('__dbsp_source')
+		.values({ id: 7, team: 'C', price: '7', units: 7 })
+		.execute();
+	expect(
+		await orm.nql`insert into copies from __dbsp_source | select id, team`.all(),
+	).toStrictEqual([{ id: 7, team: 'C' }]);
+});
+
+test('compares stored dates and UUIDs as keys only when a default cannot spell them differently', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const id = { type: 'integer', primaryKey: true } as const;
+	const instant = { type: 'timestamp', dbType: 'timestamptz' } as const;
+	const visit = {
+		id,
+		instant: {
+			...instant,
+			default: { sql: "'2024-01-31 ' || '23:30:00-02:00'" },
+		},
+		day: { type: 'date', default: { sql: "date('2024-01-31')" } },
+		seen: {
+			...instant,
+			nullable: true,
+			default: { sql: "'2024-01-31 ' || '23:30:00-02:00'" },
+		},
+	} as const;
+	const definition = schema({
+		visits: visit,
+		copies: {
+			id,
+			instant,
+			day: 'date',
+			seen: { ...instant, nullable: true },
+		},
+		stamps: {
+			id,
+			day: { type: 'date', default: { sql: "'2024-01-31'" } },
+			clock: { type: 'time', default: { sql: "'09:30'" } },
+			civil: {
+				type: 'timestamp',
+				dbType: 'timestamp',
+				default: { sql: "'2024-01-31 09:30'" },
+			},
+			instant: {
+				...instant,
+				default: { sql: "'2024-01-31 23:30:00-02:00'" },
+			},
+			token: {
+				type: 'uuid',
+				default: { sql: "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'" },
+			},
+		},
+	});
+	const ddl = generateDDL(definition.model);
+	expect(
+		ddl.find((sql) => sql.includes('"stamps"'))?.match(/^ .* DEFAULT .*$/gm),
+	).toStrictEqual([
+		`  "day" date_text NOT NULL DEFAULT ('2024-01-31'),`,
+		`  "clock" time_text NOT NULL DEFAULT '09:30:00.000000',`,
+		`  "civil" timestamp_text NOT NULL DEFAULT '2024-01-31T09:30:00.000000',`,
+		`  "instant" timestamptz_text NOT NULL DEFAULT '2024-02-01T01:30:00.000000Z',`,
+		`  "token" uuid_text NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',`,
+	]);
+	// An older file holds the default as the schema writes it.
+	for (const statement of ddl)
+		database.exec(
+			statement.replace(
+				"'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'",
+				"'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'",
+			),
+		);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const visits = orm.select('visits');
+	await orm.insert('visits').values({ id: 1, seen: null }).execute();
+	await orm.insert('stamps').values({ id: 1 }).execute();
+	await expect(
+		orm
+			.select('stamps')
+			.columns([count().as('n')])
+			.groupBy(['token'])
+			.all(),
+	).rejects.toThrow('Invalid SQLite uuid storage for "token".');
+	await orm
+		.insert('visits')
+		.values({
+			id: 2,
+			instant: new Date('2024-02-01T01:30:00Z'),
+			day: new Date('2024-01-31'),
+			seen: null,
+		})
+		.execute();
+	const key = (column: string, type: string, table = 'visits') =>
+		`"dbsp_stored_value"("${table}"."${column}", '${column}', '${type}')`;
+	const instantKey = key('instant', 'timestamptz');
+	const counted = [count().as('n')] as const;
+	const first = visits.columns(['instant']).where(eq('id', 1));
+	const second = visits.columns(['instant']).where(eq('id', 2));
+	// Each of these would answer for two values where the column holds one.
+	for (const [read, sql] of [
+		[
+			visits.columns(counted).groupBy(['instant']),
+			`SELECT "count"(*) AS "n" FROM "main"."visits" GROUP BY ${instantKey}`,
+		],
+		[
+			visits.columns([count(distinct('instant')).as('n')]),
+			`SELECT "count"(DISTINCT ${instantKey}) AS "n" FROM "main"."visits"`,
+		],
+		[
+			orm
+				.withCte('read')
+				.as(
+					visits.columns([
+						fn('coalesce', exprRef('instant'), exprRef('instant')).as('value'),
+					]),
+				)
+				.query((db) => db.select('read').columns(counted).groupBy(['value'])),
+			`WITH "read" AS (SELECT COALESCE(${instantKey}, ${instantKey}) AS "value" FROM "main"."visits") SELECT "count"(*) AS "n" FROM "read" GROUP BY "read"."value"`,
+		],
+		[
+			orm
+				.withCte('read')
+				.as(visits.columns(['instant']))
+				.query((db) => db.select('read').columns(counted).groupBy(['instant'])),
+			`WITH "read" AS (SELECT "visits"."instant" FROM "main"."visits") SELECT "count"(*) AS "n" FROM "read" GROUP BY ${key('instant', 'timestamptz', 'read')}`,
+		],
+		[
+			second.except(first),
+			`SELECT ${instantKey} AS "instant" FROM "main"."visits" WHERE "visits"."id" = $1 EXCEPT SELECT ${instantKey} AS "instant" FROM "main"."visits" WHERE "visits"."id" = $2`,
+		],
+		[
+			visits.columns(['instant']).distinct().limit(1),
+			`SELECT DISTINCT ${instantKey} AS "instant" FROM "main"."visits" LIMIT 1`,
+		],
+		[
+			visits.columns(['id']).distinctOn('instant').orderBy('instant'),
+			`SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY ${instantKey} ORDER BY "visits"."instant" ASC NULLS LAST) AS "__dbsp_rank", "visits"."instant" AS "__dbsp_order_0", "visits"."id" FROM "main"."visits") AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST`,
+		],
+		[
+			visits.columns([
+				rowNumber().partitionBy('instant').orderBy('id').as('n'),
+			]),
+			`SELECT "row_number"() OVER (PARTITION BY ${instantKey} ORDER BY "visits"."id" ASC NULLS LAST) AS "n" FROM "main"."visits"`,
+		],
+		[
+			orm
+				.recursive('walk', {
+					base: first,
+					step: orm
+						.select('visits')
+						.join('walk', { on: gt('visits.id', 1) })
+						.columns([exprRef('visits.instant').as('instant')]),
+					unionAll: false,
+				})
+				.columns(counted),
+			`WITH RECURSIVE "walk" AS (SELECT ${instantKey} AS "instant" FROM "main"."visits" WHERE "visits"."id" = $1 UNION SELECT ${instantKey} AS "instant" FROM "main"."visits" JOIN "walk" AS "walk" ON "visits"."id" > $2) SELECT "count"(*) AS "n" FROM "walk"`,
+		],
+	] as const) {
+		expect(read.dump().sql).toBe(sql);
+		await expect(read.all(), sql).rejects.toThrow(
+			'Invalid SQLite timestamptz storage for "instant".',
+		);
+	}
+	for (const read of [
+		second.intersectAll(first),
+		second.exceptAll(first),
+		first.intersectAll(second),
+		first.exceptAll(second),
+		visits
+			.join('stamps', { on: eq('stamps.id', 1) })
+			.columns(['id'])
+			.distinctOn('visits.instant')
+			.orderBy(exprRef('visits.instant')),
+	])
+		await expect(read.all()).rejects.toThrow(
+			'Invalid SQLite timestamptz storage for "instant".',
+		);
+	expect(await visits.columns(counted).groupBy(['seen']).all()).toStrictEqual([
+		{ n: 2n },
+	]);
+	// A computed default that stores the canonical text gives its groups.
+	expect(
+		await visits
+			.columns(['day', ...counted])
+			.groupBy(['day'])
+			.all(),
+	).toStrictEqual([{ day: new Date('2024-01-31'), n: 2n }]);
+	// A copy stores what a typed write stores.
+	await orm.nql`insert into copies from visits | select id`.all();
+	expect(database.prepare('SELECT DISTINCT instant FROM copies').all()).toEqual(
+		[{ instant: '2024-02-01T01:30:00.000000Z' }],
+	);
+	await orm.delete('copies').where(gt('id', 0)).execute();
+	database.exec("UPDATE visits SET seen = 'never' WHERE id = 2");
+	await expect(
+		orm.nql`insert into copies from visits | select id`.all(),
+	).rejects.toThrow('seen: expected a valid timestamptz assignment');
+	expect(await orm.select('copies').all()).toStrictEqual([]);
+	for (const [type, sql, dbType] of [
+		['date', "'2024-02-30'"],
+		['date', '20240131'],
+		['time', "'25:00'"],
+		['uuid', "'a0eebc99'"],
+		['timestamp', "'2024-02-30 10:00'", 'timestamp'],
+		['timestamp', "'2024-02-30 10:00Z'", 'timestamptz'],
+	] as const)
+		expect(
+			() =>
+				generateDDL(
+					schema({
+						bad: {
+							id,
+							value: { type, default: { sql }, ...(dbType && { dbType }) },
+						},
+					}).model,
+				),
+			sql,
+		).toThrow('SQLite table "bad", column "value"');
+});
+
+test('copies an enum only to the same enum and finds a conflict key by its own name', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const task = (state: string) =>
+		({
+			id: { type: 'integer', primaryKey: true },
+			code: { type: 'text', unique: true },
+			state: { type: 'text', dbType: { enum: state } },
+		}) as const;
+	const definition = schema(
+		{
+			tasks: { ...task('workflow'), rank: { type: 'integer', unique: true } },
+			copies: { ...task('workflow'), rank: 'integer' },
+			archive: { ...task('history'), rank: 'integer' },
+		},
+		{
+			tasks: {
+				checkConstraints: [{ name: 'tasks_code_key', expression: 'id > 0' }],
+				uniqueConstraints: [
+					{ name: 'tasks_rank_key', columns: ['code', 'rank'] },
+				],
+			},
+		},
+		undefined,
+		{ enums: { workflow: ['open', 'done'], history: ['done', 'lost'] } },
+	);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	await orm
+		.insert('tasks')
+		.values({ id: 1, code: 'a', state: 'done', rank: 1 })
+		.execute();
+	expect(
+		await orm.nql`insert into copies from tasks | select id, state`.all(),
+	).toStrictEqual([{ id: 1, state: 'done' }]);
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		orm.nql`insert into archive from tasks | select id, state`.all(),
+	).rejects.toThrow('Column "state" expects the enum "history".');
+	const upsert = (name: string) =>
+		orm
+			.upsert('tasks')
+			.values({ id: 2, code: 'a', state: 'open', rank: 2 })
+			.onConflictConstraint(name)
+			.doUpdate({ state: 'open' });
+	// PostgreSQL gives the key of the code another name.
+	expect(() => upsert('tasks_code_key').dump()).toThrow(
+		'Table "tasks" declares no primary key or unique constraint named "tasks_code_key".',
+	);
+	expect(prepare).not.toHaveBeenCalled();
+	const code = { name: 'tasks_code_key', columns: ['rank'] };
+	const declared = definition.model.tables.get('tasks')!;
+	const target = (change: Partial<typeof declared>, name: string) =>
+		createOrm({
+			model: new ModelIRImpl(
+				new Map([
+					...definition.model.tables,
+					['tasks', { ...declared, checkConstraints: [], ...change }],
+				]),
+				new Map(),
+				new Map(definition.model.enums),
+			),
+			adapter: createSqliteAdapter(database),
+		})
+			.upsert('tasks')
+			.values({ id: 2, code: 'a', rank: 2 })
+			.onConflictConstraint(name)
+			.doNothing()
+			.dump().sql;
+	const conflict = (columns: string) =>
+		`INSERT INTO "main"."tasks" ("id", "code", "rank") VALUES ($1, $2, $3) ON CONFLICT (${columns}) DO NOTHING`;
+	expect(target({}, 'tasks_code_key')).toBe(conflict('"code"'));
+	for (const change of [
+		{ indexes: [code] },
+		{
+			foreignKeys: [
+				{ ...code, references: { table: 'copies', columns: ['id'] } },
+			],
+		},
+	])
+		expect(() => target(change, 'tasks_code_key')).toThrow(
+			'declares no primary key or unique constraint named "tasks_code_key"',
+		);
+	// The model already holds a name for the key of the column.
+	expect(
+		target(
+			{
+				columns: declared.columns.map((column) =>
+					column.name === 'code'
+						? { ...column, uniqueConstraintName: 'code_uq' }
+						: column,
+				),
+			},
+			'code_uq',
+		),
+	).toBe(conflict('"code"'));
+	// The declared name comes before the one that the rank would have.
+	expect(upsert('tasks_rank_key').dump().sql).toBe(
+		'INSERT INTO "main"."tasks" ("id", "code", "state", "rank") VALUES ($1, $2, $3, $4) ON CONFLICT ("code", "rank") DO UPDATE SET "state" = $5',
+	);
+});
+
 test.each(['bound Boolean key', 'CTE document'] as const)(
 	'refuses a scalar JSONB extraction from a %s before preparing SQL',
 	async (input) => {
@@ -4395,9 +5149,17 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 				orm
 					.withCte('input')
 					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.withIndex('position')
+					.withIndex('ID')
 					.query((db) => db.select('input')),
-				'withIndex() on a typed named source',
+				'Index column "ID" collides with another output of "input".',
+			],
+			[
+				orm
+					.withCte('input')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.withIndex('true')
+					.query((db) => db.select('input')),
+				'Boolean keyword "true" as a named output',
 			],
 			[
 				orm
@@ -5109,13 +5871,19 @@ test('refuses recursive includes with unsupported keys or a sibling JOIN before 
 			id: { type: 'uuid', primaryKey: true },
 			parentId: ref('tags', { nullable: true, roles }),
 		},
+		codes: {
+			id: { type: 'string', dbType: 'bytea', primaryKey: true },
+			parentId: ref('codes', { nullable: true, roles }),
+		},
 	});
 	database.exec(`CREATE TABLE employees (id INTEGER PRIMARY KEY, "parentId" INTEGER, "teamId" INTEGER);
 		CREATE TABLE teams (id INTEGER PRIMARY KEY);
 		CREATE TABLE tags (id TEXT PRIMARY KEY, "parentId" TEXT);
 		INSERT INTO teams VALUES (1);
 		INSERT INTO employees VALUES (1,NULL,1),(2,1,1);
-		INSERT INTO tags VALUES ('00000000-0000-0000-0000-000000000001',NULL);`);
+		INSERT INTO tags VALUES ('00000000-0000-0000-0000-00000000000f',NULL),
+			('00000000-0000-0000-0000-00000000000b','00000000-0000-0000-0000-00000000000f'),
+			('00000000-0000-0000-0000-00000000000a','00000000-0000-0000-0000-00000000000f');`);
 	const orm = createOrm({
 		schema: definition,
 		adapter: createSqliteAdapter(database),
@@ -5138,13 +5906,32 @@ test('refuses recursive includes with unsupported keys or a sibling JOIN before 
 	expect(await root.include('children', recursive).all()).toStrictEqual([
 		{ id: 1, children: [{ id: 2, depth: 1 }] },
 	]);
+	const tag = (end: string) => `00000000-0000-0000-0000-00000000000${end}`;
+	expect(
+		await orm
+			.select('tags')
+			.columns(['id'])
+			.where(isNull('parentId'))
+			.include('children', recursive)
+			.all(),
+	).toStrictEqual([
+		{
+			id: tag('f'),
+			children: [
+				{ id: tag('a'), depth: 1 },
+				{ id: tag('b'), depth: 1 },
+			],
+		},
+	]);
 	const prepare = vi.spyOn(database, 'prepare');
 	await expect(
 		root.include('children', recursive).include('team', join).all(),
 	).rejects.toThrow('Read the JOIN include in a separate typed SELECT.');
 	await expect(
-		orm.select('tags').include('children', recursive).all(),
-	).rejects.toThrow('Use matching signed integer keys or binary text keys.');
+		orm.select('codes').include('children', recursive).all(),
+	).rejects.toThrow(
+		'Use matching signed integer keys, UUID keys or binary text keys.',
+	);
 	expect(prepare).not.toHaveBeenCalled();
 });
 
@@ -5244,8 +6031,41 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 					] as const,
 			),
 			[
-				read.columns([fn('avg', 'units').as('n')]),
-				'Computed projection in a SQLite read is not supported yet',
+				read.columns([
+					fn('sum', op('*', sum('units'), literal(2))).as('value'),
+				]),
+				'Give an aggregate a calculation without an aggregate.',
+			],
+			[
+				read.columns([
+					fn(
+						'sum',
+						op('*', fn('sum', op('*', exprRef('units'), 2)), literal(2)),
+					).as('value'),
+				]),
+				'Give an aggregate a calculation without an aggregate.',
+			],
+			[
+				read.columns([fn('sum', op('*', exprRef('rate'), 2)).as('value')]),
+				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
+			],
+			[
+				read.columns([
+					fn('sum', op('*', exprRef('units'), 2))
+						.filter(op('*', exprRef('units'), 2).gt(4))
+						.as('value'),
+				]),
+				'Computed predicate in this filter',
+			],
+			[
+				read.columns([fn('avg', op('*', exprRef('rate'), 2)).as('value')]),
+				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
+			],
+			[
+				read
+					.columns(['team', op('/', sum('units'), exprRef('id')).as('value')])
+					.groupBy(['team']),
+				'Include "id" in groupBy() or select it through an aggregate.',
 			],
 			[grouped.having(count().gt(literal(1.5))), /integer/i],
 			[grouped.having(literal(1.5).lt(count())), /integer/i],
@@ -5313,7 +6133,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			[grouped.forUpdate(), 'FOR UPDATE/SHARE is incompatible with GROUP BY'],
 		] as const;
 		for (const [query, message] of cases) {
-			expect(() => query.dump()).toThrow(message);
+			expect(() => query.dump(), String(message)).toThrow(message);
 			await expect(query.all()).rejects.toThrow(message);
 		}
 		expect(prepare).not.toHaveBeenCalled();
@@ -5761,6 +6581,7 @@ test('refuses unsupported NQL program shapes and used read filters before openin
 		const tables = {
 			employees: { id: 'integer' },
 			records: { id: 'integer' },
+			badges: { id: 'integer', label: 'text' },
 		} as const;
 		const orm = createOrm({
 			schema: schema(tables),
@@ -5786,8 +6607,8 @@ test('refuses unsupported NQL program shapes and used read filters before openin
 		const programs = [
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select id | bind written
-				insert into records from employees | select id`,
-				'NQL write from a declared table',
+				insert into records from badges | select id`,
+				'"badges" and "records" do not both have "label". Use a binding with an explicit projection.',
 			],
 			[
 				orm.nql`employees | select * | bind everything
@@ -7569,15 +8390,19 @@ test('checks named upsert proposals using every component of the conflict key', 
 	const fieldsToWrite = ['team', 'code', 'label'] as const;
 	const named = () =>
 		orm.withCte('picked').as(orm.select('incoming').columns(fieldsToWrite));
-	const query = () =>
-		named().query((db) =>
-			db
+	const query = (constraint?: string) =>
+		named().query((db) => {
+			const upsert = db
 				.upsert('archive')
-				.from('picked', { columns: fieldsToWrite })
-				.onConflict(['team', 'code'])
+				.from('picked', { columns: fieldsToWrite });
+			return (
+				constraint
+					? upsert.onConflictConstraint(constraint)
+					: upsert.onConflict(['team', 'code'])
+			)
 				.doUpdate()
-				.returning(fieldsToWrite),
-		);
+				.returning(fieldsToWrite);
+		});
 	const expected = [
 		{ team: 'A', code: 1, label: 'a1' },
 		{ team: 'A', code: 2, label: 'a2' },
@@ -7591,9 +8416,10 @@ test('checks named upsert proposals using every component of the conflict key', 
 		),
 	).toStrictEqual(expected);
 	database.exec("INSERT INTO incoming VALUES ('B', 1, 'later')");
-	await expect(query().execute()).rejects.toThrow(
-		'SQLite upsert source repeats a conflict key (team, code)',
-	);
+	for (const constraint of [undefined, 'archive_key'])
+		await expect(query(constraint).execute()).rejects.toThrow(
+			'SQLite upsert source repeats a conflict key (team, code)',
+		);
 	expect(await orm.select('archive').orderBy('label').all()).toStrictEqual(
 		expected,
 	);

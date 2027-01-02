@@ -8420,7 +8420,7 @@ test.each([
 	],
 	[
 		'Calculate with numbers',
-		'[{"id":1,"total":"31.50","share":"3.5000000000000000"},{"id":2,"total":"0.00","share":null}]\n{"total":"31.50"}\n',
+		'[{"id":1,"total":"31.50","share":"3.5000000000000000"},{"id":2,"total":"0.00","share":null}]\n{"total":"31.50","quotient":1,"mean":1.5}\n',
 	],
 ])('runs the README example of "%s"', (heading, expected) => {
 	const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');

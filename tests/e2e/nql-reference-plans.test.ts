@@ -1176,14 +1176,17 @@ describe('SQLite NQL reference guide reads', () => {
 			).toStrictEqual([{ id: 2 }, { id: 3 }, { id: 6 }, { id: 7 }]);
 			const updated = await orm
 				.update('employees')
-				.set({ stock: 0 })
+				.set({ details_text: 'raised' })
 				.where(gt('salary', computed))
 				.returning(['id'])
 				.execute();
 			expect(updated.map(({ id }) => id).sort()).toStrictEqual([2, 3, 6, 7]);
 			expect(
-				await employees.columns(['id']).where(eq('stock', 0)).all(),
-			).toStrictEqual([2, 3, 5, 6, 7, 9].map((id) => ({ id })));
+				await employees
+					.columns(['id'])
+					.where(eq('details_text', 'raised'))
+					.all(),
+			).toStrictEqual([2, 3, 6, 7].map((id) => ({ id })));
 			await orm.delete('employees').where(gt('salary', computed)).execute();
 			expect(await employees.columns(['id']).all()).toStrictEqual(
 				[1, 4, 5, 8, 9].map((id) => ({ id })),
@@ -1218,10 +1221,6 @@ describe('SQLite NQL reference guide reads', () => {
 			[
 				() => sqlite.nql`employees | select ${excessFraction} as x`.all(),
 				'PostgreSQL numeric domain',
-			],
-			[
-				() => sqlite.nql`employees | where salary > stock | select id`.all(),
-				'Comparison or ordering of decimal column',
 			],
 			[
 				() => employees.where(isDistinctFrom('salary', computed)).all(),

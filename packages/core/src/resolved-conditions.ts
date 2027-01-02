@@ -33,9 +33,11 @@ import {
 	isSubqueryRef,
 	issuedValueMark,
 	listRelationNames,
+	mapOperation,
 	NQL_EXPRESSION_IDENTITY,
 	namedRow,
 	OUTER_REF_BRAND,
+	operationExpressions,
 	PARAM_EXPRESSION_IDENTITY,
 	PARAM_INTENT_IDENTITY,
 	resolveDeclaredRelationPath,
@@ -421,6 +423,10 @@ function assertNoFromlessStar(
 			if (expr.filter) assertNoFromlessStarInCondition(expr.filter);
 			for (const order of expr.orderBy ?? [])
 				assertNoFromlessStar(order.expression, false);
+			return;
+		case 'operation':
+			for (const operand of operationExpressions(expr))
+				assertNoFromlessStar(operand, false);
 			return;
 		case 'operator':
 			for (const operand of expr.operands) assertNoFromlessStar(operand, false);
@@ -1913,6 +1919,21 @@ export function resolveConditionContext(
 					name: input.name,
 					args: inFrame(callFrame(), () => input.args.map((v) => arg(v, true))),
 				};
+			case 'operation':
+				return inFrame(callFrame(), () =>
+					mapOperation(
+						input,
+						(row): ResolvedExpression => {
+							assertNoOperandReadType(row);
+							const name = row.column;
+							return {
+								kind: 'wholeRow',
+								range: operand(name.endsWith('.*') ? name : `${name}.*`).range,
+							};
+						},
+						expr,
+					),
+				);
 			case 'customFn':
 				return {
 					kind: 'call',
@@ -2594,6 +2615,13 @@ export function assertScanDefaultFilter(
 					node.distinct !== undefined
 				)
 					refuse('forbidden aggregate call');
+				return;
+			case 'operation':
+				mapOperation(
+					node,
+					(row) => expression(row),
+					(operand) => expression(operand, node.name !== 'textSearch'),
+				);
 				return;
 			case 'operator':
 				node.operands.forEach((operand) => {

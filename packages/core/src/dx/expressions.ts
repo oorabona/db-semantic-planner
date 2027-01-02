@@ -53,6 +53,7 @@ import type {
 	ExpressionIntent,
 	LiteralExpressionIntent,
 	NamedArgExpressionIntent,
+	OperationExpressionIntent,
 	ParamExpressionIntent,
 	PredicateOperator,
 	RefExpressionIntent,
@@ -525,12 +526,20 @@ export function unsafeAsPredicate<L extends ExpressionRef>(
 	return new ExpressionPredicate(expr.intent);
 }
 
+/** An operation that answers true or false, for use as a predicate. */
+export function operationPredicate(
+	intent: OperationExpressionIntent,
+): PredicateExpressionRef {
+	return new ExpressionPredicate(intent);
+}
+
 function isStandaloneWhereExpressionIntent(
 	intent: ExpressionIntent,
 ): intent is StandaloneWhereExpressionIntent {
 	switch (intent.kind) {
 		case 'customOp':
 		case 'customFn':
+		case 'operation':
 		case 'ref':
 		case 'param':
 		case 'cast':
@@ -598,15 +607,20 @@ export function fn<const A extends readonly (ExprInput | DistinctField)[]>(
 	return new ExpressionRef(customFnIntent('fn', name, args));
 }
 
+/** Refuse a name that is not one identifier or a dotted path of them. */
+export function assertFunctionName(name: string): void {
+	if (!name || !FUNCTION_NAME_PATTERN.test(name)) {
+		throw new Error(`Invalid function name: ${name}`);
+	}
+}
+
 /** Build a customFn intent; `helper` names the public helper in refusals. */
 function customFnIntent(
 	helper: string,
 	name: string,
 	args: readonly unknown[],
 ): CustomFnExpressionIntent {
-	if (!name || !FUNCTION_NAME_PATTERN.test(name)) {
-		throw new Error(`Invalid function name: ${name}`);
-	}
+	assertFunctionName(name);
 	// A DistinctField argument (e.g. fn('count', distinct('id'))) marks the call
 	// DISTINCT and is otherwise compiled like any other arg — via its underlying
 	// ref (coerceReference(field)). This routes through the SAME customFn path
