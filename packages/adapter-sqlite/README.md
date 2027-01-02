@@ -152,7 +152,7 @@ A single multi-row insert shares its worker round trip across all rows.
 
 An ordinary read can project Boolean, text, integer and exact decimal
 literals, extract a key from a declared root JSONB column, and compare a
-stored decimal with a checked int32 computation.
+stored decimal with a calculation.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';
@@ -181,8 +181,7 @@ try {
 ```
 
 Declared fixed-precision and unscaled decimals both support the existing
-scalar comparison rules in directly projected CASE conditions. The mixed decimal
-and int32 comparisons apply to ordinary read filters. See the
+scalar comparison rules in CASE conditions. See the
 [NQL compatibility table](../docs/nql/index.md#sqlite-compatibility) for
 the admitted JSONB, decimal and range forms.
 
@@ -1088,8 +1087,11 @@ inequality, ordering and inclusive `BETWEEN` compare the numeric values.
 Fixed-scale equality can use a declared index. Decimal range predicates and
 numeric sort keys use expressions over the stored text. Without another
 indexable filter, a full decimal range count or numeric sort scans the input.
-Ordering by a selected decimal window or scalar result materializes the
+Ordering by a selected decimal window, scalar or calculated result materializes the
 selected rows so SQLite computes each result once before sorting and pagination.
+This holds when the sort names the projected result by its alias, in the read that
+calculates. A calculation written again in `orderBy()`, or a later read that sorts
+the decimals of a named read, can be calculated again for the sort.
 Use `inArray()` with a fixed-scale decimal column. For a nullable decimal
 use `isNull()` or `isNotNull()`.
 
@@ -1280,41 +1282,36 @@ try {
 
 ## Compute labels and integer values
 
-Use `caseWhen()` in a projection, filter or sort. Its results can be int32,
-text or Boolean, with NULL allowed in each family. CASE uses the first
-matching WHEN. For a DISTINCT read with a computed sort, sort the selected
+Use `caseWhen()` in a projection, filter or sort. CASE uses the first
+matching WHEN. Use `coalesce()` or `fn('coalesce', …)` for the first non-NULL
+input, and `fn('nullif', a, b)` for NULL when two inputs compare equal. Their
+values can be numbers, text, Booleans, UUIDs, dates, times or timestamps of one
+type, with NULL allowed. Integers, decimals and double precision values can be
+mixed. As in PostgreSQL, the result of CASE and COALESCE has the widest of their
+types. NULLIF compares in the widest type and returns its first input: two
+integers of different widths leave it its own type, and any other mix gives the
+widest type. Lists, JSON documents, bytes and enums are refused.
+
+A bound value takes its type from the other values, so give each expression at
+least one column or SQL literal. Pass a JavaScript number next to double precision
+values, and a boolean next to Booleans. A quoted literal, such as
+`literal('2024-01-31')`, also takes the type of the other values when they are
+text, integers, decimals, UUIDs, dates, times or timestamps. Next to double precision values
+or Booleans it is refused: write `literal(1.5)` or `literal(true)`. An integer
+literal keeps its own width. Use CASE to read a comparison as a Boolean output. A single `->>`
+extraction from a declared root JSONB column can supply a text input.
+For a DISTINCT read with a computed sort, sort the selected
 rows in your application before applying pagination. For DISTINCT ON, sort
 the candidate rows first, keep the first row in each group, then paginate.
-Give an int32 or Boolean CASE at least one typed branch, such as a column
-or SQL literal, to establish its result type on both databases.
-
-Use `coalesce()` or `fn('coalesce', …)` for the first non-NULL input, and
-`fn('nullif', a, b)` for NULL when two inputs compare equal. Use text,
-int32 or Boolean inputs of one family. A single COALESCE input returns
-that value. Numeric and Boolean bound arguments need a column or literal
-of their type. A single `->>` extraction from a declared root JSONB column
-can supply a text input.
 `fn('lower', text)` and `fn('upper', text)` fold ASCII letters on SQLite.
 PostgreSQL's `C` collation gives the same folding, and other collations may differ.
 
-Use `op('+', ...)`, `op('-', ...)` and `op('*', ...)` with int32 operands, and
-`fn('mod', value, divisor)` with a nonzero int32 literal divisor.
-Use an int32 column or literal when adding, subtracting or multiplying bound values.
-Each integer comparison needs at least one typed operand. A numeric parameter
-takes the width of the integer operand it is compared with, including an
-integer aggregate in `HAVING`. An integer literal keeps its own width.
 Use computed predicates in the outer query or in a membership or presence
 subquery over a declared table. Compute from columns of the inner table
 and use ordinary column comparisons to correlate with the outer query.
-Ordinary UPDATE and DELETE accept those computed filters over the supported
-integer, text and Boolean families.
+Ordinary UPDATE and DELETE accept those computed filters.
 `cast(count(), 'int')` returns a JavaScript number for each explicit or
-implicit group. Each int32 arithmetic result, including an intermediate,
-raises `integer out of range` outside the signed 32-bit range. NULL passes
-through the check. A failed operation leaves the statement's writes unapplied.
-Checked arithmetic cannot seek a handcrafted index on its expression, so
-rewrite `units + 1 = $1` as `units = $1` with an adjusted binding only when
-every evaluated addition and the adjusted bound are guaranteed to fit int32.
+implicit group.
 
 ```js
 import { caseWhen, createOrm, eq, exprRef, fn, literal, op, schema } from '@dbsp/core';
@@ -1339,6 +1336,58 @@ try {
   console.log(JSON.stringify(rows)); // [{"id":1,"label":"client","span":6}]
 } finally {
   database.close();
+}
+```
+
+## Calculate with numbers
+
+Give `+`, `-`, `*`, `/` and `%` two numbers, as in `op('/', a, b)`.
+`fn('mod', value, divisor)` is the same as `%`.
+
+| Operands | Result |
+| --- | --- |
+| Integers | The wider integer type. `/` drops the fraction, and `%` takes the sign of the dividend |
+| A decimal with an integer or a decimal | Exact decimal. A quotient has the number of digits PostgreSQL gives it |
+| A double precision number with any number | Double precision. `%` is refused |
+
+A result outside its type raises `smallint out of range`, `integer out of range`,
+`bigint out of range` or `value out of range`, also in an intermediate step. A
+zero divisor raises `division by zero`. Divide by `fn('nullif', divisor, literal(0))`
+to get NULL instead. NULL passes through every operation. A failed operation
+leaves the statement's writes unapplied. A calculation can give a negative zero, as
+in PostgreSQL. A stored double precision value has no negative zero on SQLite, so an
+UPDATE stores `0`, which is equal to it.
+
+Aggregate one declared column. To aggregate a calculation, name it in a
+`withCte()` read first.
+Checked arithmetic cannot seek a handcrafted index on its expression, so
+rewrite `units + 1 = $1` as `units = $1` with an adjusted binding only when
+every evaluated addition and the adjusted bound are guaranteed to fit int32.
+
+```js
+import { createOrm, exprRef, fn, literal, op, schema, sum } from '@dbsp/core';
+import { createSqliteAdapter, migrateSqlite } from '@dbsp/adapter-sqlite';
+
+const definition = schema({ sales: {
+  id: { type: 'integer', primaryKey: true }, price: 'decimal', units: 'integer',
+} });
+const adapter = createSqliteAdapter(':memory:');
+try {
+  await migrateSqlite(adapter, { schema: definition });
+  const orm = createOrm({ schema: definition, adapter });
+  await orm.insert('sales').values([
+    { id: 1, price: '10.50', units: 3 }, { id: 2, price: '4.00', units: 0 },
+  ]).execute();
+  const total = op('*', exprRef('price'), exprRef('units'));
+  const share = op('/', exprRef('price'), fn('nullif', exprRef('units'), literal(0)));
+  const lines = orm.select('sales').columns(['id', total.as('total'), share.as('share')]).orderBy('id');
+  console.log(JSON.stringify(await lines.all()));
+  // [{"id":1,"total":"31.50","share":"3.5000000000000000"},{"id":2,"total":"0.00","share":null}]
+  const [sums] = await orm.withCte('lines').as(lines)
+    .query((db) => db.select('lines').columns([sum('total').as('total')])).all();
+  console.log(JSON.stringify(sums)); // {"total":"31.50"}
+} finally {
+  await adapter.close();
 }
 ```
 
@@ -1704,14 +1753,13 @@ statements in a transaction. PostgreSQL uses the transaction start time.
 
 ### Compute update values
 
-An ordinary UPDATE can add, subtract and multiply exact decimals and signed
-32-bit integers. Each assignment reads the row before the update. A declared
-decimal destination applies its precision and scale after the expression is
-evaluated. Each integer operation checks its own bounds. Text assignments can
-use `lower`, `upper` and compatible `coalesce`. An exact decimal operation can
-take a declared `smallint` column directly or an int32 result from `coalesce`.
-Fluent updates also support compatible `nullif` and `mod` with a nonzero int32
-literal divisor, including their int32 results in a decimal operation.
+An ordinary UPDATE accepts [CASE, COALESCE and NULLIF](#compute-labels-and-integer-values)
+and [calculations](#calculate-with-numbers) for a number, text, UUID, date, time
+or timestamp column. Each assignment reads the row before the
+update. A declared decimal destination applies its precision and scale after the
+expression is evaluated. Each integer operation checks its own bounds. An integer
+column takes an integer expression, a decimal column takes an integer or decimal
+expression, and a double precision column takes any number.
 Use `ref('column')` to copy a declared column into a compatible destination.
 
 ```js
@@ -2028,11 +2076,11 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.distinct()` | `SELECT DISTINCT employees."departmentId"` | `SELECT DISTINCT "employees"."departmentId"` for comparable declared outputs | Available by type |
 | `.distinctOn()` | `DISTINCT ON (team)` with order selecting the representative | `row_number() OVER (PARTITION BY … ORDER BY …)` followed by a filter on the private rank | Available for admitted grouping and sort columns |
 | Joined, windowed or grouped `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the complete candidate input before paging | Available in ordinary SELECTs with declared keys and supported operands. When a name denotes both a source column and a different output, qualify the key and use `orderBy(exprRef('table.column'))` to select the source column. PostgreSQL may require a qualified name when SQLite accepts the shorter form. |
-| `caseWhen()` text, int32 and Boolean | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available by type |
-| Wider CASE families | CASE with PostgreSQL common-type resolution | Require matching SQLite storage and decoding and a compatible common SQL type | Refused |
-| `op('+')`, `op('-')`, `op('*')`, `fn('mod')`, `cast(count(), 'int')` | Integer operators, `mod(units, 2)`, `CAST(count(*) AS int)` | INTEGER operations with a range check at each int32 arithmetic step, `%` and `CAST("count"(*) AS int)` | Available for int32 |
-| Division and further arithmetic | Native arithmetic, including width and integer division behavior | Division requires its own zero and overflow rules | Refused |
-| `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | Native forms with a common text, int32 or Boolean result type. A single COALESCE argument is its value | Available by type |
+| `caseWhen()` over numbers, text, Booleans, UUIDs, dates, times and timestamps | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available by type |
+| CASE over lists, JSON documents, bytes and enums | CASE with PostgreSQL common-type resolution | Project the column and choose in the application | Refused |
+| `op('+')`, `op('-')`, `op('*')`, `op('/')`, `op('%')`, `fn('mod')` | Numeric operators of the common type of the operands | The same result type, with exact decimals and a check of the range and of a zero divisor at each step | Available for integer, decimal and double precision operands. `%` and `fn('mod')` are refused for double precision, as in PostgreSQL |
+| `cast(count(), 'int')` | `CAST(count(*) AS int)` | `CAST("count"(*) AS int)` | Available |
+| `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | COALESCE gives the common type of its values, and a single argument is its value. NULLIF gives NULL when its two values are equal, and otherwise the first one, which keeps its type next to an integer of another width and becomes a double precision number next to one. Two decimals are compared by value with an adapter function | Available by type |
 | `fn('lower', …)`, `fn('upper', …)` | `lower(text)`, `upper(text)` under selected collation | Native ASCII case folding, with the same folding as PostgreSQL under the `C` collation | Available for text |
 | Arbitrary `fn`, `op`, `unary`, `namedArg` | PostgreSQL built-ins, registered calls and named arguments | Admitted scalar subset. Additional SQLite calls need a known signature and value contract; PostgreSQL-only names have no automatic equivalent | Partial |
 | `.selectExpression()` | FROM-less `SELECT expression` | FROM-less named projection using the existing adapter decoder | Refused |
@@ -2043,7 +2091,6 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.groupBy()`, `.having()`, aggregate read options | `GROUP BY`, `HAVING`, aggregate output projection | Same clauses with typed restrictions, including computed integer predicates and width-aware parameter admission | Available by type |
 | Exact decimal comparison and sorting | `numeric` comparisons and ordering | Exact ordering over canonical text. Fixed-scale equality can search an index | Available for declared read operands |
 | Exact decimal SUM, AVG, MIN and MAX | `sum(numeric)`, `avg(numeric)`, `min(numeric)`, `max(numeric)` | Exact adapter aggregates over canonical text | Available for declared columns |
-| Decimal arithmetic in a scalar expression | PostgreSQL numeric operators | Project the values and calculate in the application | Refused |
 | `.join()`, relation-column references, self-join aliases | `LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id` | Corresponding `LEFT JOIN "main"."departments" AS "department" ON …` using declared origins | INNER/LEFT portable shapes available |
 | Relations `exists`, `some`, `none`, `every` | Correlated `EXISTS` / `NOT EXISTS` | Same witness and SQL NULL rules for the admitted direct relations | Direct forms available |
 | `existsSubquery`, `inSubquery`, `outerRef` | `EXISTS (SELECT …)` / `IN (SELECT …)` | Same forms over declared ranges with scope and typed parameter checks | Available by body |
@@ -2096,7 +2143,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | `DO NOTHING` can yield no row and raw RETURNING order is arbitrary. Prove input identity or run bounded writes inside one transaction | Refused |
 | `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |
 | `insert(table).from(...)` | INSERT from a typed SELECT, with projection and assignment checks | `INSERT … SELECT` with typed JSON rows or named SELECT outputs | Available for admitted sources |
-| `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE with exact decimal, checked int32 and text assignments, typed filters and unrestricted-write protection | Available for admitted assignments and filters |
+| `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE with calculated, text and temporal assignments, typed filters and unrestricted-write protection | Available for admitted assignments and filters |
 | `.batchSet()` | `UPDATE … FROM` and optional duplicate-match checks | One JSON source in `UPDATE … FROM`, with distinct portable match keys | Available for ordinary `batchSet()` |
 | `.delete()` and related-row guards | DELETE with checked filters and relation predicates | Native DELETE with the admitted WHERE/EXISTS compiler and write guards | Available for admitted filters |
 | `.upsert().values(...)`, DO NOTHING/DO UPDATE, update-side filter | `ON CONFLICT (…) DO NOTHING` or `DO UPDATE … WHERE …` | Native `ON CONFLICT` on a declared primary or complete unique key with the admitted assignments and predicates | Available by input shape |
