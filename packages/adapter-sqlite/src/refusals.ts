@@ -81,12 +81,12 @@ export function checkSqliteExpressions(
 				'SQLite vector distance',
 				'Project or order by the distance in a standalone typed read.',
 			);
-		if (operator === '@@@')
+		if (kind === 'operation' && name === 'textSearch')
 			throw new InvalidOperationError(
 				'fullTextSearch()',
 				'Use fts5Match() with a SQLite FTS5 table.',
 			);
-		if ((kind === 'customFn' || kind === 'call') && name === 'paradedb.score')
+		if (kind === 'operation' && name === 'textScore')
 			throw new InvalidOperationError(
 				'textScore()',
 				'Use fts5Score() with a SQLite FTS5 table.',

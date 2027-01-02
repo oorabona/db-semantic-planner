@@ -3,7 +3,7 @@ import { EXPRESSION_BRAND } from '@dbsp/types';
  * Tests for range operator helpers (packages/core/src/dx/range.ts).
  *
  * Covers:
- * - Tuple API → ExpressionRef with op('&&' | '@>' | '<@', ref(col), fn(rangeType, ...))
+ * - Tuple API → ExpressionRef with op('&&' | '@>' | '<@', ref(col), a range operation)
  * - Object API → WhereRangeIntent (backward-compat planner path)
  * - Default rangeType ('daterange')
  * - Custom rangeType (int4range, tsrange, etc.)
@@ -41,15 +41,11 @@ describe('rangeOverlaps', () => {
 			expect(left.column).toBe('period');
 
 			const right = intent.right as Record<string, unknown>;
-			expect(right.kind).toBe('customFn');
-			expect(right.name).toBe('daterange');
-			expect(Array.isArray(right.args)).toBe(true);
-			const args = right.args as Array<Record<string, unknown>>;
-			expect(args).toHaveLength(2);
-			expect(args[0]?.kind).toBe('param');
-			expect(args[0]?.value).toBe('2024-01-01');
-			expect(args[1]?.kind).toBe('param');
-			expect(args[1]?.value).toBe('2024-01-31');
+			expect(right.kind).toBe('operation');
+			expect(right.name).toBe('range');
+			expect(right.rangeType).toBe('daterange');
+			expect(right.lower).toEqual({ kind: 'param', value: '2024-01-01' });
+			expect(right.upper).toEqual({ kind: 'param', value: '2024-01-31' });
 		});
 
 		it('respects custom int4range rangeType', () => {
@@ -59,8 +55,9 @@ describe('rangeOverlaps', () => {
 				unknown
 			>;
 			const right = intent.right as Record<string, unknown>;
-			expect(right.kind).toBe('customFn');
-			expect(right.name).toBe('int4range');
+			expect(right.kind).toBe('operation');
+			expect(right.name).toBe('range');
+			expect(right.rangeType).toBe('int4range');
 		});
 
 		it('respects tsrange rangeType', () => {
@@ -74,7 +71,7 @@ describe('rangeOverlaps', () => {
 				unknown
 			>;
 			const right = intent.right as Record<string, unknown>;
-			expect(right.name).toBe('tsrange');
+			expect(right.rangeType).toBe('tsrange');
 		});
 
 		it('ExpressionRef is a proper ExpressionRef instance', () => {
@@ -133,7 +130,7 @@ describe('rangeContains', () => {
 			expect(left.column).toBe('dateRange');
 
 			const right = intent.right as Record<string, unknown>;
-			expect(right.name).toBe('daterange');
+			expect(right.rangeType).toBe('daterange');
 		});
 
 		it('respects custom numrange rangeType', () => {
@@ -143,7 +140,7 @@ describe('rangeContains', () => {
 				unknown
 			>;
 			const right = intent.right as Record<string, unknown>;
-			expect(right.name).toBe('numrange');
+			expect(right.rangeType).toBe('numrange');
 		});
 	});
 
@@ -192,7 +189,7 @@ describe('rangeContainedBy', () => {
 			expect(left.column).toBe('dateRange');
 
 			const right = intent.right as Record<string, unknown>;
-			expect(right.name).toBe('daterange');
+			expect(right.rangeType).toBe('daterange');
 		});
 
 		it('respects custom int8range rangeType', () => {
@@ -202,7 +199,7 @@ describe('rangeContainedBy', () => {
 				unknown
 			>;
 			const right = intent.right as Record<string, unknown>;
-			expect(right.name).toBe('int8range');
+			expect(right.rangeType).toBe('int8range');
 		});
 
 		it('binds both tuple elements as params', () => {
@@ -212,9 +209,8 @@ describe('rangeContainedBy', () => {
 				unknown
 			>;
 			const right = intent.right as Record<string, unknown>;
-			const args = right.args as Array<Record<string, unknown>>;
-			expect(args[0]?.value).toBe('2024-03-01');
-			expect(args[1]?.value).toBe('2024-03-31');
+			expect(right.lower).toEqual({ kind: 'param', value: '2024-03-01' });
+			expect(right.upper).toEqual({ kind: 'param', value: '2024-03-31' });
 		});
 	});
 
@@ -256,7 +252,7 @@ describe('RangeType coverage', () => {
 				unknown
 			>;
 			const right = intent.right as Record<string, unknown>;
-			expect(right.name).toBe(rt);
+			expect(right.rangeType).toBe(rt);
 		});
 	}
 });

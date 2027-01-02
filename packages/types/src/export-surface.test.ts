@@ -114,6 +114,11 @@ const rootNames = [
 	'CsvOptions',
 	'CsvSource',
 	'TableTransferAdapter',
+	// The operations an adapter writes or refuses (#1692).
+	'OperationExpressionIntent',
+	'RangeExpressionIntent',
+	'TextScoreExpressionIntent',
+	'TextSearchExpressionIntent',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -126,6 +131,8 @@ const joinIncludeExports = [
 	'belongsToManyTraversalRefusal',
 	'dropsJoinIncludeData',
 ];
+// The operands of an operation, for its walkers and its compilers (#1692).
+const operationExports = ['mapOperation', 'operationExpressions'];
 // The one rule for the UNIQUE objects of a model that order rows (#2172).
 const uniqueOrderExports = ['isUniqueOrder'];
 // The one lookup of a relation name, and its refusal (#1688).
@@ -232,6 +239,8 @@ const internalNames = [
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
 	...uniqueOrderExports,
+	...operationExports,
+	'Operation',
 	...relationNameExports,
 	...resolvedIncludeExports,
 	...predicateScopeExports,
@@ -258,6 +267,7 @@ const internalRuntime = [
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
 	...uniqueOrderExports,
+	...operationExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
 	...predicateScopeExports,

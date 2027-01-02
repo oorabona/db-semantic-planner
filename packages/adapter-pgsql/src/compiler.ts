@@ -2100,6 +2100,7 @@ export class PlanCompiler {
 
 				case 'customOp':
 				case 'customFn':
+				case 'operation':
 				case 'ref':
 				case 'cast':
 				case 'unary':
