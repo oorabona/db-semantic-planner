@@ -325,7 +325,14 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 				connection.execute(scope, statement);
 			const readPlan = () =>
 				execute(() =>
-					port.call('migrationPlan', modelData, ddl, admitted, rebuilding),
+					port.call(
+						'migrationPlan',
+						modelData,
+						ddl,
+						admitted,
+						rebuilding,
+						steps.length > 0,
+					),
 				);
 			try {
 				const plan = await readPlan();
@@ -366,15 +373,30 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 								planDigest: planDigest(ddl, plan, [...before, ...after]),
 							};
 				}
+				const rounded = [...ordinary, ...removals].flatMap(({ losses = [] }) =>
+					losses
+						.filter(({ type }) => type === 'values')
+						.map(
+							({ table, name }) =>
+								`${quoteIdentifier(table)}.${quoteIdentifier(name)}`,
+						),
+				);
 				if (
-					removals.length &&
+					(removals.length || rounded.length) &&
 					admitted.acceptedPlanDigest !==
 						planDigest(ddl, plan, [...before, ...after])
-				)
+				) {
+					const effects = [
+						...(removals.length ? ['removes data'] : []),
+						...(rounded.length
+							? [`rounds the decimals of ${rounded.join(', ')}`]
+							: []),
+					];
 					throw new SqliteMigrateRefusalError(
 						'destructive-plan-not-accepted',
-						'This SQLite migration removes data. Run in check mode and pass its current planDigest as acceptedPlanDigest.',
+						`This SQLite migration ${effects.join(' and ')}. Run in check mode and pass its current planDigest as acceptedPlanDigest.`,
 					);
+				}
 				let writeAdmitted = false;
 				const beforeWrite = async () => {
 					if (writeAdmitted) return;

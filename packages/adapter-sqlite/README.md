@@ -132,8 +132,8 @@ Apply calculates the plan against the current file under the write lock. It can
 create a missing file and leaves unmanaged tables in place. Apply exits with
 status 0 on success or 1 on failure. Migration uses `main` and the names as
 written in the schema. `--format json` reports the outcome and exit code.
-Use `migrateSqlite` in application code for approved destructive changes or
-migration callbacks.
+Apply refuses a plan that removes data or rounds decimals. Use `migrateSqlite` in
+application code to accept such a plan, or to run migration callbacks.
 
 Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
 file stays alongside the package. Node applications can use ESM `import`
@@ -314,7 +314,9 @@ A partial-index predicate runs in SQLite as written, so compare a UUID, date
 or decimal with the text DBSP stores.
 
 When a decimal declaration changes, a rebuild encodes retained values for the
-destination precision and scale. The migration rolls back if a value falls
+destination precision and scale. A smaller scale rounds them, so `migrateSqlite`
+then reports a loss of type `values` and asks for the `planDigest` of its check
+before it applies. The migration rolls back if a value falls
 outside the new range, a unique key would contain duplicates, or a retained
 value does not fit another changed column type.
 
@@ -402,8 +404,10 @@ column. Keep CHECK enforcement enabled when writing through native SQLite.
 `migrateSqlite()` can insert one new label after an existing one, including an
 append. It rebuilds all managed tables that use the changed enum together.
 Deploy the expanded model to every typed reader and writer before writing the
-first row with the new label. The migration refuses label removal, rename,
-reordering and an addition before the first label.
+first row with the new label. It can also remove one label: if a row still has
+it, the CHECK of the replacement table refuses that row, and the migration
+changes nothing. It refuses a rename, reordering, an addition before the first
+label, and two changes of one enum in one migration.
 
 On a SQLite table whose schema and migrations you manage in native SQL, a
 matching expression index can serve enum ordering. Copy the CASE expression
@@ -525,8 +529,14 @@ Check and apply list undeclared tables left in place in `unmanagedTables`.
 Proposed table removals appear in the check plan. To remove an undeclared
 table, pass its exact physical name in `allowDropTables`. For a retired column on
 a declared table, pass its exact `table` and `column` in `allowDropColumns`.
-For operations that remove rows or column values, review the reported losses,
-then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
+For operations that remove rows or column values, or round decimals, review the
+reported losses, then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
+The digest accepts operations, which apply to the rows present when they run,
+also those written after the check: a removed table takes its rows, a removed
+column takes its values, and a smaller decimal scale rounds.
+When a foreign key or a CHECK goes and its columns stay, the plan names it but
+does not always show its whole definition, such as the `ON DELETE` action or the
+expression. Read the definition in the file before you accept the plan.
 Use the same adapter build for check and apply, and check again after
 rebuilding or upgrading. Apply refuses if the plan with data losses has changed.
 On an existing table, adding or removing a column named `rowid`, `oid`, or
@@ -540,8 +550,13 @@ original. It preserves compatible indexes, triggers, and views. A named
 `SqliteMigrateRefusalError` identifies a dependency whose behavior cannot
 be verified. For conversions that change stored values, the rebuild handles
 adding a decimal scale as described above. Stage other value conversions in a
-separate application migration. If the same table needs an early replacement
-and another replacement to retire a column, use two migrations.
+separate application migration. A change of the kept columns and the removal of
+a column that needs a replacement share one replacement when the program has no
+application steps. With steps, they need one each, before and after the steps:
+use two migrations.
+A table can go in the same migration as the columns that refer to it. To remove
+a key column that a remaining table refers to, remove the reference in a first
+migration.
 
 A step needs an `id`, a `digest`, and a `phase` of `before-generated-ddl`
 or `after-generated-ddl`. The `after-generated-ddl` phase runs before the
@@ -573,6 +588,69 @@ application steps, including their nested transactions, refuse native SQL.
 The caller owns the database and closes it when finished. A check or migration
 ends the effect of `defer_foreign_keys` at commit or rollback, as any SQLite
 transaction does.
+
+### Go back to the previous schema
+
+To undo a migration, migrate to the former schema. Name what the migration had
+added in `allowDropTables` and `allowDropColumns`, and review the losses:
+
+```js
+import { ref, schema } from '@dbsp/core';
+import { migrateSqlite, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+const id = { type: 'integer', primaryKey: true };
+const former = { schema: schema({ employees: { id, name: 'text' } }) };
+const next = {
+  schema: schema({
+    teams: { id },
+    employees: { id, name: 'text', team_id: ref('teams', { nullable: true }) },
+  }),
+};
+try {
+  await migrateSqlite(database, former);
+  database.exec("INSERT INTO employees VALUES (1, 'Ada')");
+  await migrateSqlite(database, next);
+  database.exec("INSERT INTO teams VALUES (7); INSERT INTO employees VALUES (2, 'Grace', 7)");
+
+  const added = {
+    allowDropTables: ['teams'],
+    allowDropColumns: [{ table: 'employees', column: 'team_id' }],
+  };
+  const plan = await migrateSqlite(database, former, { ...added, mode: 'check' });
+  if (plan.kind !== 'would-apply') throw new Error('Nothing to undo.');
+  const { applied } = await migrateSqlite(database, former, {
+    ...added,
+    acceptedPlanDigest: plan.planDigest,
+  });
+  console.log(JSON.stringify({
+    applied,
+    rows: database.prepare('SELECT * FROM employees ORDER BY id').all(),
+  }));
+  // {"applied":["drop_index:employees.idx_employees_team_id","rebuild_table:employees","drop_table:teams"],
+  //  "rows":[{"id":1,"name":"Ada"},{"id":2,"name":"Grace"}]}
+} finally {
+  database.close();
+}
+```
+
+The migration back gives the former schema, not values that are gone:
+
+- A table that the first migration removed comes back empty. A removed column
+  comes back with its default in every row, or NULL. The check lists the step
+  that adds it, but no loss. If it is NOT NULL without a default, a table with rows refuses it.
+- A decimal that was rounded keeps its rounded value.
+- Triggers, views, and indexes or constraints that the schema does not declare
+  do not come back with a removed table or column.
+
+To be able to restore them, copy the file before a migration that removes or rounds
+something, with `database.exec("VACUUM INTO 'before.db'")`. The target must not
+exist, and the statement runs outside a transaction.
+
+If rows written since then break the former schema, such as a NULL in a column
+that was NOT NULL or a duplicate of a unique value, the migration is refused
+and the file is unchanged. Correct the rows, then run it again. A `once` step that already ran does not
+run again when you apply the same migration again: give it a new ID.
 
 ## Assignment values
 
@@ -2328,7 +2406,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `schema()`, `generateDDL()` | Portable and PostgreSQL-specific CREATE TABLE definitions | SQLite affinity, CHECK constraints and logical type declarations. DDL currently generates ordinary tables | Available for portable shapes |
 | Column casing, naming and validation | PostgreSQL physical-name resolver, identifier limits and quoting | Quoted identifiers over declared names, with SQLite catalogue case handling | Available with SQLite naming rules |
 | Types, column defaults and `now()` | Native declared types, default expressions and transaction time | SQLite type/codec declarations, verified defaults and statement clock for translated `now()` | Available for admitted shapes |
-| Enums, enum label order and evolution | Native ENUM declaration, PostgreSQL label order and updates | Declared scalar enums use TEXT and a named CHECK. Typed reads use declaration order. Migrations can add a label after an existing one. | Available for scalar enum columns |
+| Enums, enum label order and evolution | Native ENUM declaration, PostgreSQL label order and updates | Declared scalar enums use TEXT and a named CHECK. Typed reads use declaration order. Migrations can add a label after an existing one, or remove one that no row has. | Available for scalar enum columns |
 | Generated identity, rowid and sequence defaults | PostgreSQL identity options, independent sequences and `nextval()` | SQLite `INTEGER PRIMARY KEY` and AUTOINCREMENT. Managed rebuild carries sequence high-water. A general sequence needs a separate allocation policy | Rowid counterpart available |
 | UNIQUE, CHECK, FK and lookup indexes | Named constraints, FK actions and generated lookup indexes | SQLite constraints and existing shared FK lookup logic. Fixed-scale text is required for decimal keys | Available for admitted constraints |
 | Index keys, predicates, expressions, collations, operator classes | PostgreSQL key/partial/expression indexes and operator classes | Managed portable indexes and proof of observed identity. Additional expressions/predicates need a SQLite contract; PostgreSQL operator classes are database-specific | Partial |
@@ -2339,7 +2417,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `compareSchemata()` and drift summary | Shared comparison with PostgreSQL type, default and name rules | Shared comparison with SQLite rules and separate physical observations | Available |
 | Expression/canonicalization proof helpers | PostgreSQL server-derived canonical expression proof | Bounded SQLite catalogue and affinity checks. Dialect-specific evidence for remaining expression shapes | Partial |
 | Migration plan, destructive approval and migration SQL | `migratePg` and PostgreSQL generation/check paths | `migrateSqlite` performs an ordered check/apply plan with destructive approval and native or rebuild steps | Available for admitted transitions |
-| `generateDownSQL()` or reversal | Generated PostgreSQL reversal with data constraints | SQLite rolls back the active attempt atomically. Reversing a committed operation needs an explicit inverse plan or backup | No down-SQL facade |
+| `generateDownSQL()` or reversal | Generated PostgreSQL reversal with data constraints | `migrateSqlite()` with the former schema, its losses and its check. See [Go back to the previous schema](#go-back-to-the-previous-schema) | No down-SQL function |
 | `migratePg` / `migrateSqlite` startup, check and apply | PostgreSQL managed transition and catalogue proof | SQLite rechecks under the writer and applies changes and application steps in one transaction | Available for SQLite lifecycle |
 | Application once/assert step APIs | Transaction-owned operations and PostgreSQL lifecycle receipts | SQLite application steps and an atomic same-transaction outcome | Available for admitted steps |
 | Native SQL in application steps | `migratePg` application steps can use `tx.query()` | `migrateSqlite` permits typed builders and refuses native SQL in checks and application steps | PostgreSQL only |

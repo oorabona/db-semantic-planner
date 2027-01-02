@@ -80,7 +80,7 @@ type MigrateFailure = {
 type SqliteMigrateResult = MigrateSuccess | MigrateFailure;
 
 const migrationProgramHint =
-	'For changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.';
+	'For changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.';
 
 const migrationProgramRefusals = new Set([
 	'unsupported-change',
