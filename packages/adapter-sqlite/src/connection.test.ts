@@ -1865,6 +1865,9 @@ test.each(['direct', 'worker'] as const)(
 					constructor: NotYetSupportedError,
 					issue: 2341,
 					construct: 'DISTINCT on document "doc" of include "keeper"',
+					message: expect.stringContaining(
+						'Select the relation key (keeper_json) under another name beside the include',
+					),
 				},
 			],
 			[
@@ -9428,14 +9431,14 @@ end" (note TEXT);
 				'Table "small" is left out of the schema, with the foreign keys that refer to it: "size": SQLite enum CHECKs disagree on the ordered label list',
 				'View "names" is left out of the schema.',
 				`"authors": CHECK (rate <> '0.00') has no name, so the schema does not declare it.`,
-				'"authors": SQLite does not check the values of "id", "rate". A read stops on a value that is not of the declared type.',
-				'"books": SQLite does not check the values of "copy", "author_id". A read stops on a value that is not of the declared type.',
-				'"firm": SQLite does not check the values of "code". A read stops on a value that is not of the declared type.',
-				'"lines": SQLite does not check the values of "orderId". A read stops on a value that is not of the declared type.',
+				'"authors": the file has no storage CHECK of this adapter for "id", "rate". A read stops on a value that is not of the declared type.',
+				'"books": the file has no storage CHECK of this adapter for "copy", "author_id". A read stops on a value that is not of the declared type.',
+				'"firm": the file has no storage CHECK of this adapter for "code". A read stops on a value that is not of the declared type.',
+				'"lines": the file has no storage CHECK of this adapter for "orderId". A read stops on a value that is not of the declared type.',
 				'"loose": the primary key accepts NULL in "code". The table that this schema creates declares NOT NULL.',
-				'"loose": SQLite does not check the values of "code", "body". A read stops on a value that is not of the declared type.',
+				'"loose": the file has no storage CHECK of this adapter for "code", "body". A read stops on a value that is not of the declared type.',
 				'"native": CHECK (n >= 0) has the name "dbsp_n_type", which the DDL gives to its own CHECK, so the schema does not declare it.',
-				'"native": SQLite does not check the values of "id", "n". A read stops on a value that is not of the declared type.',
+				'"native": the file has no storage CHECK of this adapter for "id", "n". A read stops on a value that is not of the declared type.',
 			],
 		});
 		const orm = createOrm({ schema: read, adapter });
@@ -9514,7 +9517,7 @@ end" (note TEXT);
 			},
 		]);
 		const unchecked = (table: string, ...columns: string[]) =>
-			`"${table}": SQLite does not check the values of ${columns.map((name) => `"${name}"`).join(', ')}. A read stops on a value that is not of the declared type.`;
+			`"${table}": the file has no storage CHECK of this adapter for ${columns.map((name) => `"${name}"`).join(', ')}. A read stops on a value that is not of the declared type.`;
 		for (const [options, names, warnings] of [
 			[{ tables: ['audit?*'] }, ['audit.2026', 'audit_2026'], undefined],
 			[{ tables: ['audit.*'] }, ['audit.2026'], undefined],
@@ -9571,12 +9574,16 @@ test('says what a schema read from a file cannot create again', async () => {
 		CREATE TABLE parents (id TEXT NOT NULL PRIMARY KEY);
 		CREATE TABLE children (note TEXT, parentId INT REFERENCES parents);
 		CREATE TABLE prices (amount decimal_text NOT NULL PRIMARY KEY);
+		CREATE TABLE bids (amount decimal_text REFERENCES prices);
+		CREATE TABLE stock (id TEXT NOT NULL PRIMARY KEY, code decimal_text UNIQUE);
+		CREATE TABLE lots (stockId TEXT REFERENCES stock, at vector_blob(2) DEFAULT (zeroblob(8)));
+		CREATE TABLE tags (stockId TEXT REFERENCES stock);
 		CREATE TABLE moods (mood TEXT DEFAULT (lower('A')), CONSTRAINT "dbsp_enum:mood:mood" CHECK ("mood" IN ('a', 'b')));
 		CREATE TABLE points (id TEXT NOT NULL PRIMARY KEY, at vector_blob(2) DEFAULT (zeroblob(8)));
 		CREATE TABLE marks (pointId TEXT REFERENCES points);
 		CREATE TABLE folded (kind TEXT COLLATE NOCASE, CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('a', 'b')));
 		CREATE TABLE sized (kind VARCHAR(40), CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('a', 'b')));
-		CREATE TABLE clock (made timestamp_text DEFAULT CURRENT_TIMESTAMP, said TEXT DEFAULT CURRENT_TIMESTAMP);
+		CREATE TABLE clock (made timestamp_text DEFAULT CURRENT_TIMESTAMP, sent timestamptz_text DEFAULT ((CURRENT_TIMESTAMP)), said TEXT DEFAULT CURRENT_TIMESTAMP);
 		CREATE TABLE firm (ratio REAL, body BLOB, note TEXT) STRICT;
 		CREATE TABLE named (n INT, CONSTRAINT DBSP_N_TYPE CHECK (n >= 0));
 		CREATE TABLE down (id INTEGER PRIMARY KEY DESC);
@@ -9589,7 +9596,7 @@ test('says what a schema read from a file cannot create again', async () => {
 	const adapter = createSqliteAdapter(database);
 	const read = await getSchemaFromDb(adapter);
 	const unchecked = (columns: string) =>
-		`SQLite does not check the values of ${columns}. A read stops on a value that is not of the declared type.`;
+		`the file has no storage CHECK of this adapter for ${columns}. A read stops on a value that is not of the declared type.`;
 	expect(read.warnings).toEqual([
 		'"bare": This table is WITHOUT ROWID.',
 		'"down"."sqlite_autoindex_down_1": Only ascending BINARY column index keys are supported',
@@ -9597,31 +9604,44 @@ test('says what a schema read from a file cannot create again', async () => {
 		'"folded"."kind": may have a collation the SQLite adapter does not read',
 		'"places": This table is WITHOUT ROWID.',
 		`"bare": ${unchecked('"id"')}`,
+		`"bids": ${unchecked('"amount"')}`,
 		`"children": ${unchecked('"parentId"')}`,
 		'"clock"."made": the file fills this column with CURRENT_TIMESTAMP, which is not the stored form of this adapter. The table that this schema creates writes the time in that form.',
-		`"clock": ${unchecked('"made"')}`,
+		'"clock"."sent": the file fills this column with CURRENT_TIMESTAMP, which is not the stored form of this adapter. The table that this schema creates writes the time in that form.',
+		`"clock": ${unchecked('"made", "sent"')}`,
 		`"down": ${unchecked('"id"')}`,
 		`"firm": ${unchecked('"ratio"')}`,
+		`"lots": ${unchecked('"at"')}`,
 		'"named": CHECK (n >= 0) has the name "DBSP_N_TYPE", which the DDL gives to its own CHECK, so the schema does not declare it.',
 		`"named": ${unchecked('"n"')}`,
 		`"points": ${unchecked('"at"')}`,
 		`"prices": ${unchecked('"amount"')}`,
 		`"sized": ${unchecked('"kind"')}`,
+		`"stock": ${unchecked('"code"')}`,
+		'"bids": this schema cannot create the table. SQLite table "bids", "amount": A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
 		'"children": this schema cannot create the table. SQLite table "children", "parentId": foreign-key columns need compatible SQLite storage encodings',
 		'"folded": this schema cannot create the table. SQLite table "folded", CHECK "dbsp_enum:size:kind": The CHECK matches a generated SQLite enum constraint',
+		'"lots": this schema cannot create the table. SQLite table "lots", column "at": Use a fixed vector default, or NULL for a nullable vector column.',
 		'"moods": this schema cannot create the table. SQLite table "moods", column "mood": Use a label of the enum as its default',
 		'"points": this schema cannot create the table. SQLite table "points", column "at": Use a fixed vector default, or NULL for a nullable vector column.',
 		'"prices": this schema cannot create the table. SQLite table "prices", "amount": A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
 		'"sized": this schema cannot create the table. SQLite table "sized", CHECK "dbsp_enum:size:kind": The CHECK matches a generated SQLite enum constraint',
+		'"stock": this schema cannot create the table. SQLite table "stock", "code": A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
 	]);
-	// Every fact stays in the schema, and only a rowid key is generated.
+	// The relations, keys and defaults of these tables stay in the schema.
 	expect([...read.model.relations.keys()].sort()).toEqual([
+		'bids.amount',
 		'children.parent',
 		'desks.zone',
+		'lots.stock',
 		'marks.point',
 		'parents.parent_children',
 		'places.desks',
 		'points.point_marks',
+		'prices.amount_bids',
+		'stock.stock_lots',
+		'stock.stock_tags',
+		'tags.stock',
 	]);
 	const key = { type: 'integer', dbType: 'integer', primaryKey: true };
 	expect(read.definition).toMatchObject({
@@ -9644,11 +9664,52 @@ test('says what a schema read from a file cannot create again', async () => {
 			zone: { zone: 'a', code: '2' },
 		},
 	]);
-	// The other tables are created.
+	// The schema creates the other tables, and the clock writes a time that can be read.
 	const rest = await getSchemaFromDb(adapter, {
-		exclude: ['children', 'prices', 'moods', 'points', 'folded', 'sized'],
+		exclude: [
+			'children',
+			'prices',
+			'bids',
+			'stock',
+			'lots',
+			'moods',
+			'points',
+			'folded',
+			'sized',
+		],
 	});
-	expect(generateDDL(rest.model)).toHaveLength(9);
+	const second = openSqliteDatabase();
+	onTestFinished(() => second.close());
+	for (const statement of generateDDL(rest.model)) second.exec(statement);
+	expect(
+		second
+			.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY 1")
+			.all()
+			.map(({ name }) => name),
+	).toEqual([
+		'bare',
+		'clock',
+		'desks',
+		'down',
+		'firm',
+		'marks',
+		'named',
+		'parents',
+		'places',
+		'tags',
+	]);
+	second.exec('INSERT INTO clock DEFAULT VALUES');
+	const [times] = await createOrm({
+		schema: rest,
+		adapter: createSqliteAdapter(second),
+	})
+		.select('clock')
+		.columns(['made', 'sent'])
+		.all();
+	expect(times).toStrictEqual({
+		made: expect.any(Date),
+		sent: expect.any(Date),
+	});
 });
 
 test.each([

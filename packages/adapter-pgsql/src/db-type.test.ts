@@ -25,6 +25,30 @@ function validationResult(type: string): ValidationResult {
 }
 
 describe('db-type utilities', () => {
+	it.each([
+		['char varying(8)', 'varchar'],
+		['national character varying(8)[]', 'varchar[]'],
+		['dec(10,2)', 'numeric'],
+		['nchar(4)', 'pg_catalog.bpchar'],
+		['bigserial', 'pg_catalog.int8'],
+		['dec', 'dec'],
+	])(
+		'accepts %s, and casts a compared value to %s so that it is not shortened',
+		(type, cast) => {
+			expect(validateDbType(type)).toBe(type);
+			expect(dbTypeCastTarget(type)).toBe(cast);
+		},
+	);
+
+	it.each(['char varying(1,2)', 'dec(x)', 'nchar varying()', 'char varyings'])(
+		'refuses %s',
+		(type) => {
+			expect(() => validateDbType(type)).toThrow(
+				`Unsafe database type name: "${type}"`,
+			);
+		},
+	);
+
 	it('quotes only RAW catalog identifiers that are case-sensitive', () => {
 		// quoteTypeIdentifier is the ONLY place quoting is added — it renders a bare
 		// catalog typname SQL-safe. A safe lowercase name stays bare; a case-sensitive
@@ -403,7 +427,7 @@ describe('db-type utilities', () => {
 			{ type: 'bit varying', castTarget: 'bit varying' },
 			{ type: 'numeric(10,2)', castTarget: 'numeric' },
 			{ type: 'character varying(120)', castTarget: 'varchar' },
-			{ type: 'character(5)', castTarget: 'text' },
+			{ type: 'character(5)', castTarget: 'pg_catalog.bpchar' },
 			{ type: 'vector(768)', castTarget: 'vector(768)' },
 			{ type: 'interval(3)', castTarget: 'interval' },
 			{ type: 'interval year to month', castTarget: 'interval year to month' },
@@ -472,7 +496,7 @@ describe('db-type utilities', () => {
 			{
 				type: 'character(5)',
 				validation: { ok: true, value: 'character(5)' },
-				castTarget: 'text',
+				castTarget: 'pg_catalog.bpchar',
 			},
 			{
 				type: 'vector(768)',
@@ -630,6 +654,24 @@ describe('db-type utilities', () => {
 		['"text"', 'text', false],
 		['"nchar"', 'nchar', false],
 		['"dec"', 'dec', false],
+		['dec(24,2)', 'numeric(24,2)', true],
+		['dec', 'numeric', true],
+		['char varying(8)', 'varchar(8)', true],
+		['nchar varying(8)', 'varchar(8)', true],
+		['national character varying(8)', 'varchar(8)', true],
+		['national char varying', 'varchar', true],
+		['CHAR  VARYING (8)', 'varchar(8)', true],
+		['char varying(8)', 'varchar(9)', false],
+		['char varying(8)', 'char(8)', false],
+		['numeric(5)', 'numeric(5,0)', true],
+		['decimal(5)[]', 'numeric(5, 0)[]', true],
+		['pg_catalog.numeric(5)', 'numeric(5,0)', true],
+		['numeric(5)', 'numeric(5,2)', false],
+		['numeric(5)', 'numeric', false],
+		['pg_catalog.dec', 'numeric', false],
+		['pg_catalog.dec', 'dec', false],
+		['app.dec', 'dec', false],
+		['pg_catalog.regconfig', 'regconfig', true],
 		['"decimal"', 'decimal', false],
 		['"int"', 'int', false],
 		['"real"', 'real', false],
@@ -640,6 +682,40 @@ describe('db-type utilities', () => {
 		['"bit"', 'bit', false],
 		['"interval"', 'interval', false],
 		['"timestamp"', 'timestamp', false],
+		['"a.b".c', 'a."b.c"', false],
+		['"a.b".c', '"a.b"."c"', true],
+		['pg_catalog.int4', 'integer', true],
+		['"pg_catalog"."int4"', 'integer', true],
+		['pg_catalog.integer', 'integer', false],
+		['"PG_CATALOG".int4', 'integer', false],
+		['pg_catalog.mood', 'mood', false],
+		['pg_catalog.char', '"char"', true],
+		['pg_catalog.char', 'char', false],
+		['pg_catalog.bit', 'bit', false],
+		['pg_catalog.bit', '"bit"', true],
+		['pg_catalog.bit(8)', 'bit(8)', true],
+		['"bit"', 'bit(1)', false],
+		['bit', 'bit(1)', true],
+		['char', 'bpchar', false],
+		['char', 'character(1)', true],
+		['float(1)', 'real', true],
+		['float(24)', 'real', true],
+		['float(25)', 'double precision', true],
+		['float(53)', 'double precision', true],
+		['float(54)', 'double precision', false],
+		['float(0)', 'real', false],
+		['float(54)', 'float(54)', true],
+		['float(2.5)', 'real', false],
+		['dec(05)', 'numeric(5,0)', true],
+		['numeric(5,-0)', 'numeric(5,0)', true],
+		['char varying(08)[]', 'varchar(8)[]', true],
+		['numeric(50)', 'numeric(5)', false],
+		['numeric(5,-2)', 'numeric(5,2)', false],
+		['app.code(05)', 'app.code(5)', false],
+		['float(1e1)', 'real', false],
+		['pg_catalog.interval(4)', 'interval(4)', false],
+		['pg_catalog."interval"(4)', 'interval(4)', false],
+		['pg_catalog.interval', 'interval', true],
 	])(
 		'compares %s with %s as PostgreSQL reads the names',
 		(left, right, equal) => {

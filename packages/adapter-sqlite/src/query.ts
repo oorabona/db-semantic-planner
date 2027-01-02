@@ -1540,7 +1540,7 @@ function checkDistinctIncludes(
 		if (!keys?.every((key) => rootColumns.has(key)))
 			deferredRead(
 				`DISTINCT on document "${document.name}" of include "${rows.publicKey}"`,
-				`Select the relation key${keys?.length ? ` (${keys.join(', ')})` : ''} beside the include, or leave the document out of it.`,
+				`Select the relation key${keys?.length ? ` (${keys.join(', ')})` : ''}${keys?.includes(output.output) ? ' under another name' : ''} beside the include, or leave the document out of it.`,
 			);
 	}
 }

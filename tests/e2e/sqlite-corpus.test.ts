@@ -12746,21 +12746,6 @@ it('returns related records beside a named source, DISTINCT and a set operation 
 			],
 		],
 		[
-			'DISTINCT ON and an order by the output id beside a joined table with an id',
-			(orm) =>
-				orm
-					.select('books')
-					.columns(['id'])
-					.distinctOn('id')
-					.orderBy('id', 'desc')
-					.limit(2)
-					.include('author', { join: 'left', select: fields('name') }),
-			[
-				{ id: 14, author: { name: 'Ada' } },
-				{ id: 13, author: { name: 'Ada' } },
-			],
-		],
-		[
 			'EXCEPT ALL counts each related row',
 			(orm) =>
 				orm.nql`authors | select name, books.title | flat
@@ -12818,6 +12803,21 @@ it('returns related records beside a named source, DISTINCT and a set operation 
 				rows.map((row) => inspect(row, { sorted: true, depth: 5 })).sort(),
 			);
 		}
+	// The output id is the key and the order, beside a joined table with an id.
+	for (const orm of [postgres, sqlite])
+		expect(
+			await orm
+				.select('books')
+				.columns(['id'])
+				.distinctOn('id')
+				.orderBy('id', 'desc')
+				.limit(2)
+				.include('author', { join: 'left', select: fields('name') })
+				.all(),
+		).toStrictEqual([
+			{ id: 14, author: { name: 'Ada' } },
+			{ id: 13, author: { name: 'Ada' } },
+		]);
 });
 
 it('adds doubles in the order of the rows and gives decimal extrema in a window on both databases', async () => {
