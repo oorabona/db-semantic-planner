@@ -323,15 +323,16 @@ export function rowSecurityChanges(
 		changes.push({
 			kind: enabled ? 'enable_rls' : 'disable_rls',
 			table,
-			destructive: false,
+			destructive: !enabled,
 			details: `${enabled ? 'Enable' : 'Disable'} RLS on table "${table}"`,
 		});
 
-	const create = (policy: PgPolicy) =>
+	// The creation of a changed policy goes with its removal: PostgreSQL refuses it while the old one is there.
+	const create = (policy: PgPolicy, replaces = false) =>
 		changes.push({
 			kind: 'create_policy',
 			table,
-			destructive: false,
+			destructive: replaces,
 			details: `Create policy "${policy.name}" on "${table}"`,
 			meta: { policy },
 		});
@@ -339,7 +340,7 @@ export function rowSecurityChanges(
 		changes.push({
 			kind: 'drop_policy',
 			table,
-			destructive: false,
+			destructive: true,
 			details: `Drop policy "${policy.name}" on "${table}"${reason}`,
 			meta: { policy },
 		});
@@ -375,7 +376,7 @@ export function rowSecurityChanges(
 			JSON.stringify(left.roles) !== JSON.stringify(right.roles)
 		) {
 			drop(livePolicy, ' (changed)');
-			create(policy);
+			create(policy, true);
 		}
 	}
 	// A policy that the schema does not declare.

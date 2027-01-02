@@ -3456,31 +3456,39 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 		const adapter = createSqliteAdapter(database);
 		const prepare = vi.spyOn(database, 'prepare');
 		const orm = createOrm({
-			schema: schema({
-				employees: {
-					id: 'integer',
-					team: 'text',
-					units: 'integer',
-					detail: 'jsonb',
-					bytes: { type: 'string', dbType: 'bytea' },
-					active: 'boolean',
-					wide: 'bigint',
-					tags: { type: 'string', dbType: 'text[]' },
-					pay: 'decimal',
-					hired: 'date',
-					joinedAt: { type: 'date', dbType: 'timestamp' },
-					departmentId: ref('departments', { as: 'department' }),
+			schema: schema(
+				{
+					employees: {
+						id: 'integer',
+						phase: { type: 'text', dbType: { enum: 'status' } },
+						team: 'text',
+						units: 'integer',
+						detail: 'jsonb',
+						bytes: { type: 'string', dbType: 'bytea' },
+						active: 'boolean',
+						wide: 'bigint',
+						tags: { type: 'string', dbType: 'text[]' },
+						pay: 'decimal',
+						rate: { type: 'number', dbType: 'double precision' },
+						hired: 'date',
+						joinedAt: { type: 'date', dbType: 'timestamp' },
+						departmentId: ref('departments', { as: 'department' }),
+					},
+					departments: { id: 'integer', units: 'integer' },
 				},
-				departments: { id: 'integer', units: 'integer' },
-			}),
+				undefined,
+				undefined,
+				{ enums: { status: ['queued', 'done'] } },
+			),
 			adapter,
 		});
 		const read = orm.select('employees');
 		const span = op('+', exprRef('units'), 1);
-		const invalidCase = caseWhen(gt('pay', 2), 1).else(0);
-		const invalidLabel = caseWhen(gt('pay', 2), literal('large')).else(
-			literal('small'),
-		);
+		const invalidCase = caseWhen(isDistinctFrom('pay', 2), 1).else(0);
+		const invalidLabel = caseWhen(
+			isDistinctFrom('pay', 2),
+			literal('large'),
+		).else(literal('small'));
 		const innermost = existsSubquery(subquery('employees').where(span.gt(2)));
 		const depthTwo = existsSubquery(subquery('employees').where(innermost));
 		const depthThree = existsSubquery(subquery('employees').where(depthTwo));
@@ -3497,27 +3505,38 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 						.else(literal(0))
 						.as('value'),
 				]),
-				'Use one result type',
+				'Use a valid signed 32-bit integer value in this expression.',
 			],
 			[
-				read.columns([caseWhen(eq('id', 0), null).as('value')]),
-				'Give at least one CASE branch a non-NULL int32, text or Boolean result.',
+				read.columns([
+					caseWhen(eq('id', 0), exprRef('phase'))
+						.else(literal('queued'))
+						.as('value'),
+				]),
+				'Use a declared number, text, Boolean, UUID, date or time column in this expression.',
+			],
+			[
+				orm
+					.update('employees')
+					.set({ units: op('/', exprRef('pay'), literal(2)) })
+					.where(eq('id', 1)),
+				'Use an expression that gives a integer value.',
 			],
 			[
 				read.columns([
 					caseWhen(eq('id', 0), param(2)).else(param(10)).as('value'),
 				]),
-				'Give a numeric CASE one branch with an int32 column or literal.',
+				'Use a column or a SQL literal in CASE to type its numeric values.',
 			],
 			[
 				read.columns([op('+', param(1), param(2)).as('value')]),
-				'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
+				'Use a numeric column or literal when calculating with bound values.',
 			],
 			[
 				read.where(
 					op('=', op('>', param(10), param(2)), op('>', exprRef('units'), 0)),
 				),
-				'Use a typed integer expression or literal in a numeric comparison.',
+				'Use a column or a SQL literal in a comparison to type its numeric values.',
 			],
 			[
 				read.where(invalidCase.eq(1)),
@@ -3555,7 +3574,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				read.columns([
 					caseWhen(eq('id', 0), literal(false)).else(literal(1)).as('value'),
 				]),
-				'Use one result type',
+				'Use values of one type in CASE.',
 			],
 			[
 				read.columns([
@@ -3596,10 +3615,6 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[grouped.having(span.gt(2)), 'Include "units" in groupBy()'],
 			[
-				grouped.having(op('+', count(), 1).gt(2)),
-				'Use int32 operands with addition, subtraction or multiplication.',
-			],
-			[
 				read
 					.columns(['team', caseWhen(gt('units', 2), literal(1)).as('value')])
 					.groupBy(['team']),
@@ -3611,23 +3626,53 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				]),
 				'Use a declared-column predicate here',
 			],
-			[read.where(span.eq('2')), 'Compare integer values with integers'],
+			[read.where(span.eq('two')), /signed 32-bit integer/],
 			[read.where(span.eq(1.5)), /signed 32-bit integer/],
 			[
 				read.where(op('>=', exprRef('units'), param(1.5)).eq(null)),
 				/signed 32-bit integer/,
 			],
 			[
-				read.where(op('>=', exprRef('units'), literal(1.5))),
-				/signed 32-bit integer/,
+				read.columns([fn('mod', exprRef('units')).as('value')]),
+				'Use mod(value, divisor) with two numbers.',
 			],
 			[
-				read.columns([fn('mod', exprRef('units'), 0).as('value')]),
-				'nonzero signed 32-bit integer literal divisor',
+				read.columns([op('%', exprRef('rate'), 2).as('value')]),
+				'Use integer or decimal operands to get a remainder.',
 			],
 			[
-				read.columns([fn('mod', exprRef('units'), param(2)).as('value')]),
-				'nonzero signed 32-bit integer literal divisor',
+				read.columns([fn('mod', exprRef('rate'), 2).as('value')]),
+				'Use integer or decimal operands to get a remainder.',
+			],
+			[
+				read.columns([
+					fn('coalesce', exprRef('rate'), literal('1.5')).as('value'),
+				]),
+				'Use a valid double precision value in this expression.',
+			],
+			[
+				read.columns([op('/', exprRef('hired'), 2).as('value')]),
+				'Use numeric operands in a calculation.',
+			],
+			[
+				read.where(isDistinctFrom('pay', op('*', exprRef('pay'), 2))),
+				'Compare decimals with =, <>, <, <=, > or >=.',
+			],
+			[
+				read.columns([
+					caseWhen(gt('units', 1), exprRef('hired'))
+						.else(param('2024-02-30'))
+						.as('value'),
+				]),
+				'Use a valid date value in this expression.',
+			],
+			[
+				read.columns([
+					caseWhen(gt('units', 1), exprRef('hired'))
+						.else(exprRef('joinedAt'))
+						.as('value'),
+				]),
+				'Use values of one type in CASE.',
 			],
 			[
 				read.columns(['id', cast(count(), 'int').as('n')]),
@@ -3665,11 +3710,11 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				read.columns([
 					fn('coalesce', exprRef('units'), literal('all')).as('value'),
 				]),
-				'Use one type',
+				'Use a valid signed 32-bit integer value in this expression.',
 			],
 			[
 				read.columns([fn('coalesce', param(1), param(2)).as('value')]),
-				'to type its numeric arguments.',
+				'to type its numeric values.',
 			],
 			[
 				read.columns([fn('nullif', exprRef('team')).as('value')]),
@@ -3681,26 +3726,26 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				]),
 				'Give nullif() exactly two arguments.',
 			],
-			...(['hired', 'wide', 'pay', 'detail', 'tags'] as const).map(
+			...(['detail', 'tags', 'bytes'] as const).map(
 				(field) =>
 					[
 						read.columns([
 							fn('coalesce', exprRef(field), literal(null)).as('value'),
 						]),
-						'Use a declared int32, text or Boolean column in this expression.',
+						'Use a declared number, text, Boolean, UUID, date or time column in this expression.',
 					] as const,
 			),
 			[
 				read.columns([
 					fn('coalesce', exprRef('active'), literal(1)).as('value'),
 				]),
-				'Use one type',
+				'Use values of one type in coalesce().',
 			],
 			[
 				read.columns([
 					fn('nullif', exprRef('active'), literal('true')).as('value'),
 				]),
-				'Use one type',
+				'Use a valid boolean value in this expression.',
 			],
 			[
 				read.columns([max('joinedAt').as('latest')]),
@@ -3708,15 +3753,11 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([op('*', param(1), param(2)).as('value')]),
-				'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
-			],
-			[
-				read.columns([op('*', exprRef('wide'), literal(2)).as('value')]),
-				'Use a declared int32, text or Boolean column in this expression.',
+				'Use a numeric column or literal when calculating with bound values.',
 			],
 			[
 				read.columns([fn('nullif', param(true), param(false)).as('value')]),
-				'to type its Boolean arguments.',
+				'to type its Boolean values.',
 			],
 			[
 				read.columns([fn('upper', exprRef('units')).as('value')]),
@@ -3784,17 +3825,185 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				read.columns([
 					caseWhen(eq('id', 0), param(true)).else(param(false)).as('value'),
 				]),
-				'Give a Boolean CASE one branch with a Boolean column or SQL literal.',
+				'Use a column or a SQL literal in CASE to type its Boolean values.',
 			],
 		] as const;
 		for (const [query, message] of cases) {
 			expect(() => query.dump(), String(message)).toThrow(message);
-			await expect(query.all(), String(message)).rejects.toThrow(message);
+			await expect(
+				'set' in query ? query.execute() : query.all(),
+				String(message),
+			).rejects.toThrow(message);
 		}
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {
 		database.close();
 	}
+});
+
+test('calculates in the declared types and stops on a result outside them', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const definition = schema({
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			grade: { type: 'integer', dbType: 'smallint' },
+			wide: 'bigint',
+			pay: 'decimal',
+			rate: { type: 'number', dbType: 'double precision' },
+			hired: { type: 'date', nullable: true },
+		},
+	});
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	await orm
+		.insert('employees')
+		.values([
+			{ id: 1, grade: 7, wide: 9n, pay: '1.50', rate: 0.1, hired: null },
+			{
+				id: 2,
+				grade: -7,
+				wide: 9223372036854775807n,
+				pay: '10.00',
+				rate: 1e300,
+				hired: '2024-01-31',
+			},
+		])
+		.execute();
+	const read = orm.select('employees').orderBy('id');
+	const source = '"employees"';
+	for (const [expression, sql, values] of [
+		[
+			op('/', exprRef('grade'), exprRef('id')),
+			`"dbsp_integer_arithmetic"(${source}."grade", '/', ${source}."id", 32)`,
+			[7, -3],
+		],
+		[
+			op('/', exprRef('pay'), literal(0.3)),
+			`"dbsp_decimal_arithmetic"(${source}."pay", '/', '0.3')`,
+			['5.0000000000000000', '33.3333333333333333'],
+		],
+		[
+			fn('nullif', exprRef('pay'), literal(1.5)),
+			`"dbsp_decimal_nullif"(${source}."pay", '1.5')`,
+			[null, '10.00'],
+		],
+		[
+			op('*', exprRef('rate'), literal(3)),
+			`"dbsp_float_arithmetic"(${source}."rate", '*', 3)`,
+			[0.30000000000000004, 3e300],
+		],
+		[
+			fn('coalesce', exprRef('hired'), literal('2020-02-29')),
+			`COALESCE(${source}."hired", '2020-02-29')`,
+			[new Date('2020-02-29'), new Date('2024-01-31')],
+		],
+	] as const) {
+		const query = read.columns([expression.as('value')]);
+		expect(query.dump().sql).toBe(
+			`SELECT ${sql} AS "value" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`,
+		);
+		expect(await query.all(), sql).toStrictEqual(
+			values.map((value) => ({ value })),
+		);
+	}
+	// Each total is calculated once, then sorted by its digits.
+	const sorted = orm
+		.select('employees')
+		.columns(['id', op('*', exprRef('pay'), exprRef('id')).as('total')])
+		.orderBy('total', 'desc');
+	const value = '"__dbsp_order_values"."__dbsp_order_value_1"';
+	const nonnegative = `"substr"(${value}, 1, 1) <> '-'`;
+	const digits = `"printf"('%06d', "instr"("ltrim"(${value}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${value}, '-'), '.', ''), '0')`;
+	expect(sorted.dump().sql).toBe(
+		`WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "employees"."id" AS "__dbsp_order_value_0", "dbsp_decimal_arithmetic"("employees"."pay", '*', CAST("employees"."id" AS text)) AS "__dbsp_order_value_1" FROM "main"."employees") SELECT "__dbsp_order_values"."__dbsp_order_value_0" AS "id", ${value} AS "total" FROM "__dbsp_order_values" ORDER BY ${nonnegative} DESC NULLS FIRST, "iif"(NOT (${nonnegative}), ${digits}, NULL) ASC NULLS LAST, "iif"(${nonnegative}, ${digits}, NULL) DESC NULLS FIRST`,
+	);
+	expect(await sorted.all()).toStrictEqual([
+		{ id: 2, total: '20.00' },
+		{ id: 1, total: '1.50' },
+	]);
+	// A total that is not selected is kept once per row too, in a private column.
+	const direct = orm
+		.select('employees')
+		.columns(['id'])
+		.orderBy(op('*', exprRef('pay'), exprRef('id')), 'desc');
+	expect(direct.dump().sql).toBe(
+		`WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "dbsp_decimal_arithmetic"("employees"."pay", '*', CAST("employees"."id" AS text)) AS "__dbsp_order_value_1", "employees"."id" AS "__dbsp_order_value_0" FROM "main"."employees") SELECT "__dbsp_order_values"."__dbsp_order_value_0" AS "id" FROM "__dbsp_order_values" ORDER BY ${nonnegative} DESC NULLS FIRST, "iif"(NOT (${nonnegative}), ${digits}, NULL) ASC NULLS LAST, "iif"(${nonnegative}, ${digits}, NULL) DESC NULLS FIRST`,
+	);
+	expect(await direct.all()).toStrictEqual([{ id: 2 }, { id: 1 }]);
+	expect(
+		await orm
+			.select('employees')
+			.orderBy(op('*', exprRef('pay'), exprRef('id')), 'desc')
+			.limit(1)
+			.all(),
+	).toStrictEqual([
+		{
+			id: 2,
+			grade: -7,
+			wide: 9223372036854775807n,
+			pay: '10.00',
+			rate: 1e300,
+			hired: new Date('2024-01-31'),
+		},
+	]);
+	// SQLite stores a zero without its sign.
+	expect(
+		await orm
+			.update('employees')
+			.set({ rate: op('*', exprRef('rate'), literal(-0.5)) })
+			.where(eq('id', 1))
+			.returning(['rate'])
+			.execute(),
+	).toStrictEqual([{ rate: -0.05 }]);
+	expect(
+		await orm
+			.update('employees')
+			.set({ rate: op('*', exprRef('rate'), literal(0)) })
+			.where(eq('id', 1))
+			.returning(['rate'])
+			.execute(),
+	).toStrictEqual([{ rate: 0 }]);
+	// Text order would keep only the pay of 1.50.
+	expect(
+		await read
+			.columns(['id'])
+			.where(op('*', exprRef('pay'), literal(1)).gt(param('9.5')))
+			.all(),
+	).toStrictEqual([{ id: 2 }]);
+	expect(
+		await read
+			.columns(['id'])
+			.where(op('>=', exprRef('id'), literal(1.5)))
+			.all(),
+	).toStrictEqual([{ id: 2 }]);
+	expect(
+		await orm
+			.select('employees')
+			.columns(['grade', count().as('n')])
+			.groupBy(['grade'])
+			.having(op('+', count(), 1).gt(1))
+			.orderBy('grade')
+			.all(),
+	).toStrictEqual([
+		{ grade: -7, n: 1n },
+		{ grade: 7, n: 1n },
+	]);
+	for (const [expression, message] of [
+		[fn('mod', exprRef('grade'), 0), 'division by zero'],
+		[op('/', exprRef('pay'), literal(0)), 'division by zero'],
+		[op('/', exprRef('rate'), literal(0)), 'division by zero'],
+		[op('+', exprRef('wide'), literal(1)), 'bigint out of range'],
+		[op('*', exprRef('rate'), exprRef('rate')), 'value out of range: overflow'],
+	] as const)
+		await expect(
+			read.columns([expression.as('value')]).all(),
+			message,
+		).rejects.toThrow(message);
 });
 
 test.each(['bound Boolean key', 'CTE document'] as const)(
@@ -6680,9 +6889,11 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 			.update('invoices')
 			.set({ label: 'Changed' })
 			.where(computed);
-		expect(() => update.dump()).toThrow('Use one type, int32, text or Boolean');
+		expect(() => update.dump()).toThrow(
+			'Use values of one type in coalesce().',
+		);
 		await expect(update.execute()).rejects.toThrow(
-			'Use one type, int32, text or Boolean',
+			'Use values of one type in coalesce().',
 		);
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await orm.select('invoices').all()).toStrictEqual([
@@ -7821,10 +8032,10 @@ test('validates correlated and computed filters on a batch write source', async 
 	);
 	const write = orm.insert('employees').from(batch);
 	expect(() => orm.from(batch).where(incompatible).dump()).toThrow(
-		'Use one type, int32, text or Boolean',
+		'Use a valid signed 32-bit integer value in this expression.',
 	);
 	expect(() => write.where(incompatible).dump()).toThrow(
-		'Use one type, int32, text or Boolean',
+		'Use a valid signed 32-bit integer value in this expression.',
 	);
 	expect(await orm.select('employees').all()).toStrictEqual([]);
 	const eligible = subquery('candidates')
