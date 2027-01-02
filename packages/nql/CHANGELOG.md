@@ -1,5 +1,39 @@
 # Changelog
 
+## [7.0.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v6.1.1...nql-v7.0.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core,types,adapter-pgsql:** a hook that reads these intents sees the kind `operation`, with the name `textSearch`, `textScore` or `range`, and `ExpressionIntent` has one more member. An adapter compiles the three operations or refuses them. The upgrade guide gives their data.
+* **nql,core,adapter-pgsql,types:** a bind, a with, withCte() and recursive() refuse the name of a table, declared or as stored in the database. Give the query another name. To keep some rows of a related table, write the condition in the relation. A schema that declares a table only to give types to a query of that name must drop the table or rename the query.
+* **nql:** `name like abc`, `name like "abc"`, `data ? email` and `json_extract(data, email)` are refused. Write the text in single
+* **nql:** after a bind, ascendant and descendant are refused on a table with several hierarchies. Write the name of the role in their place.
+* Node.js 22 is no longer supported. Run Node.js 24 or later.
+
+### Features
+
+* **core,types,adapter-pgsql:** Let the adapter write a text search and a range ([#2387](https://github.com/oorabona/db-semantic-planner/issues/2387)) ([ff747e7](https://github.com/oorabona/db-semantic-planner/commit/ff747e7edd78ebf6407ca0edbb8acab0d71b5564)), closes [#1692](https://github.com/oorabona/db-semantic-planner/issues/1692)
+* **nql,core,adapter-pgsql,types:** Refuse a query that has the name of a table ([#2371](https://github.com/oorabona/db-semantic-planner/issues/2371)) ([dedd355](https://github.com/oorabona/db-semantic-planner/commit/dedd35505b0ec26a6cd4ec858ef9641a41e8be40)), closes [#2012](https://github.com/oorabona/db-semantic-planner/issues/2012) [#2068](https://github.com/oorabona/db-semantic-planner/issues/2068) [#2201](https://github.com/oorabona/db-semantic-planner/issues/2201) [#2301](https://github.com/oorabona/db-semantic-planner/issues/2301) [#2316](https://github.com/oorabona/db-semantic-planner/issues/2316) [#1013](https://github.com/oorabona/db-semantic-planner/issues/1013) [#1469](https://github.com/oorabona/db-semantic-planner/issues/1469) [#1439](https://github.com/oorabona/db-semantic-planner/issues/1439) [#1209](https://github.com/oorabona/db-semantic-planner/issues/1209) [#1350](https://github.com/oorabona/db-semantic-planner/issues/1350) [#1618](https://github.com/oorabona/db-semantic-planner/issues/1618) [#1871](https://github.com/oorabona/db-semantic-planner/issues/1871) [#1860](https://github.com/oorabona/db-semantic-planner/issues/1860) [#2175](https://github.com/oorabona/db-semantic-planner/issues/2175) [#2179](https://github.com/oorabona/db-semantic-planner/issues/2179) [#2208](https://github.com/oorabona/db-semantic-planner/issues/2208)
+
+
+### Bug Fixes
+
+* **nql:** Refuse a generic word that may mean several hierarchies ([#2124](https://github.com/oorabona/db-semantic-planner/issues/2124)) ([ab88a65](https://github.com/oorabona/db-semantic-planner/commit/ab88a6547033e2c5688f983019b1a5fe995a7f1b)), closes [#2037](https://github.com/oorabona/db-semantic-planner/issues/2037)
+* **nql:** Refuse a word without quotes where a text goes ([#2375](https://github.com/oorabona/db-semantic-planner/issues/2375)) ([bb3a9cf](https://github.com/oorabona/db-semantic-planner/commit/bb3a9cf7aabb51bd53283b86bcf4cdd8fe3bddd3)), closes [#1844](https://github.com/oorabona/db-semantic-planner/issues/1844)
+
+
+### Build System
+
+* Require Node.js 24 or later ([#2350](https://github.com/oorabona/db-semantic-planner/issues/2350)) ([a7811e0](https://github.com/oorabona/db-semantic-planner/commit/a7811e0b01f2f7a3d5bacb0e165debd2b4ae3f6f)), closes [#2230](https://github.com/oorabona/db-semantic-planner/issues/2230)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 12.0.0
+
 ## [6.1.1](https://github.com/oorabona/db-semantic-planner/compare/nql-v6.1.0...nql-v6.1.1) (2027-01-01)
 
 

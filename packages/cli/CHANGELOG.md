@@ -1,5 +1,53 @@
 # Changelog
 
+## [10.0.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v9.2.1...cli-v10.0.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **adapter-pgsql,cli:** `generateDDL()` refuses the option `dialectCapabilities`. Remove it.
+* **core,types,adapter-pgsql,adapter-sqlite:** an adapter needs the method `resolveIncludeStrategy()`. `createOrm()` accepts an adapter without it, and then plans only joins where the application chose no strategy.
+* **adapter-pgsql,cli:** `includeDestructive: false` no longer renders DROP POLICY, DISABLE ROW LEVEL SECURITY or the CREATE POLICY of a changed policy, and `hasDestructive` is true for these changes. `dbsp apply` refuses a table with `replace: true` whose row-level security is on in the database, unless the schema declares `enabled: false` for it.
+* **adapter-pgsql,core,types,cli:** a model that still has rlsEnabled or policies is refused, and so are these names in the options of schema(): write them in an entry of withRowSecurity(). @dbsp/types loses PolicyIR, TableIR.rlsEnabled, TableIR.policies, the DDL feature rowLevelSecurity and the capability supportsDDLRowLevelSecurity. The name of a policy is the one of the database, as written: dbCasing does not change it. SQLite refuses any declaration of row-level security. The upgrading guide has the whole list.
+* **cli:** an empty cell is NULL and "" is an empty text; the format of a file is not guessed; an unknown column is refused; .load takes the declared tables only; without .use both commands use the schema public; a dump has the declared columns under their declared names. A DbConnection given to processDotCommand needs runTransfer(). The upgrading guide has the whole list.
+* **nql,core,adapter-pgsql,types:** a bind, a with, withCte() and recursive() refuse the name of a table, declared or as stored in the database. Give the query another name. To keep some rows of a related table, write the condition in the relation. A schema that declares a table only to give types to a query of that name must drop the table or rename the query.
+* **adapter-pgsql:** after a bind in NQL, the lists of a to-many relation or of a hierarchy hold the values of a direct select: a bigint, the exact text of a decimal, a Date, a Buffer or NaN where they had JSON numbers and strings. JSON.stringify() refuses a bigint. A list of a bigint column declared
+* **core,types,adapter-pgsql:** createPgPhysicalModel() accepts these schemas; the refusal comes from generateDDL() and from the comparison. PgPhysicalModel has a new required field, computedNameCollisions. SchemaTranslationAnswers loses primaryKeyName and uniqueConstraintName. dbsp introspect and getSchemaFromDb() return the constraints that they left out. onConflictConstraint('pk_<table>') is refused when no constraint is declared under that exact name and another constraint of the table has it after dbCasing. PG_CREATION_DIGEST_FORMAT is no longer the format of a
+* Node.js 22 is no longer supported. Run Node.js 24 or later.
+
+### Features
+
+* **adapter-pgsql,cli:** Write the DDL without the flags of a dialect ([#2409](https://github.com/oorabona/db-semantic-planner/issues/2409)) ([be7e1dc](https://github.com/oorabona/db-semantic-planner/commit/be7e1dc14098418ecc9f49c18cb1cd0cbab2c5e3))
+* **adapter-pgsql,core,types,cli:** Declare row-level security in the PostgreSQL adapter ([#2379](https://github.com/oorabona/db-semantic-planner/issues/2379)) ([bf75374](https://github.com/oorabona/db-semantic-planner/commit/bf753744e59c8d2eed7f8887afb2dab22822ab3f)), closes [#2122](https://github.com/oorabona/db-semantic-planner/issues/2122)
+* **adapter-sqlite:** Include related records in more reads and read a schema from a file ([#2398](https://github.com/oorabona/db-semantic-planner/issues/2398)) ([34307ef](https://github.com/oorabona/db-semantic-planner/commit/34307ef1c5360fe6407469e0040bd510669dd3d3))
+* **adapter-sqlite:** Remove a table and its references in one migration, and ask before rounding decimals ([#2401](https://github.com/oorabona/db-semantic-planner/issues/2401)) ([ea7305f](https://github.com/oorabona/db-semantic-planner/commit/ea7305f4dd55dba89eacd02200875a0ce04cc11f))
+* **cli:** Dump and load the tables of a SQLite file ([#2381](https://github.com/oorabona/db-semantic-planner/issues/2381)) ([38ea8e6](https://github.com/oorabona/db-semantic-planner/commit/38ea8e680296a0aee7876a67e79db9cb4456223b))
+* **cli:** Give the same rows back after .dump and .load ([#2377](https://github.com/oorabona/db-semantic-planner/issues/2377)) ([e6094e7](https://github.com/oorabona/db-semantic-planner/commit/e6094e7637a27a16ce8d3b15096568ec83019603)), closes [#2047](https://github.com/oorabona/db-semantic-planner/issues/2047) [#2048](https://github.com/oorabona/db-semantic-planner/issues/2048) [#2049](https://github.com/oorabona/db-semantic-planner/issues/2049)
+* **core,types,adapter-pgsql,adapter-sqlite:** Let the adapter choose how to read an include ([#2399](https://github.com/oorabona/db-semantic-planner/issues/2399)) ([3aa0f25](https://github.com/oorabona/db-semantic-planner/commit/3aa0f25b63e07c4f18046aa7d6bfee4b6f377018))
+* **nql,core,adapter-pgsql,types:** Refuse a query that has the name of a table ([#2371](https://github.com/oorabona/db-semantic-planner/issues/2371)) ([dedd355](https://github.com/oorabona/db-semantic-planner/commit/dedd35505b0ec26a6cd4ec858ef9641a41e8be40)), closes [#2012](https://github.com/oorabona/db-semantic-planner/issues/2012) [#2068](https://github.com/oorabona/db-semantic-planner/issues/2068) [#2201](https://github.com/oorabona/db-semantic-planner/issues/2201) [#2301](https://github.com/oorabona/db-semantic-planner/issues/2301) [#2316](https://github.com/oorabona/db-semantic-planner/issues/2316) [#1013](https://github.com/oorabona/db-semantic-planner/issues/1013) [#1469](https://github.com/oorabona/db-semantic-planner/issues/1469) [#1439](https://github.com/oorabona/db-semantic-planner/issues/1439) [#1209](https://github.com/oorabona/db-semantic-planner/issues/1209) [#1350](https://github.com/oorabona/db-semantic-planner/issues/1350) [#1618](https://github.com/oorabona/db-semantic-planner/issues/1618) [#1871](https://github.com/oorabona/db-semantic-planner/issues/1871) [#1860](https://github.com/oorabona/db-semantic-planner/issues/1860) [#2175](https://github.com/oorabona/db-semantic-planner/issues/2175) [#2179](https://github.com/oorabona/db-semantic-planner/issues/2179) [#2208](https://github.com/oorabona/db-semantic-planner/issues/2208)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,cli:** Keep row-level security on when removals are left out ([#2386](https://github.com/oorabona/db-semantic-planner/issues/2386)) ([4e6aafe](https://github.com/oorabona/db-semantic-planner/commit/4e6aafeabb14a95042566e45bc861cd463110377)), closes [#2122](https://github.com/oorabona/db-semantic-planner/issues/2122)
+* **adapter-pgsql:** Read the lists that follow a bind as their column ([#2145](https://github.com/oorabona/db-semantic-planner/issues/2145)) ([75d63f2](https://github.com/oorabona/db-semantic-planner/commit/75d63f21efd488925e54b62a1e7794cd12ef3e90)), closes [#2113](https://github.com/oorabona/db-semantic-planner/issues/2113)
+* **core,types,adapter-pgsql:** Count computed names only on creation ([#2067](https://github.com/oorabona/db-semantic-planner/issues/2067)) ([0644653](https://github.com/oorabona/db-semantic-planner/commit/06446532b81b98ff09ca0016637845eefe9a92a8)), closes [#1881](https://github.com/oorabona/db-semantic-planner/issues/1881)
+
+
+### Build System
+
+* Require Node.js 24 or later ([#2350](https://github.com/oorabona/db-semantic-planner/issues/2350)) ([a7811e0](https://github.com/oorabona/db-semantic-planner/commit/a7811e0b01f2f7a3d5bacb0e165debd2b4ae3f6f)), closes [#2230](https://github.com/oorabona/db-semantic-planner/issues/2230)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 15.0.0
+    * @dbsp/core bumped to 13.0.0
+    * @dbsp/nql bumped to 7.0.0
+    * @dbsp/types bumped to 12.0.0
+
 ## [9.2.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v9.2.0...cli-v9.2.1) (2027-01-01)
 
 

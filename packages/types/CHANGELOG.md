@@ -1,5 +1,45 @@
 # Changelog
 
+## [12.0.0](https://github.com/oorabona/db-semantic-planner/compare/types-v11.2.1...types-v12.0.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core,types,adapter-pgsql,adapter-sqlite:** an adapter needs the method `resolveIncludeStrategy()`. `createOrm()` accepts an adapter without it, and then plans only joins where the application chose no strategy.
+* **core,types,adapter-pgsql,adapter-sqlite:** an adapter declares `answers` on its compiled statements. Gone are `supportsArrayType`, `supportsRangeTypes`, `supportsJsonOperators`, `supportsRowLevelLocks`, `supportsLockWaitPolicies`, `supportsSetOperationTail`, `supportsInsertMatchInput`, `supportsBatchDuplicateMatchCheck` and `nqlRefusal`. The compile methods refuse the option `dialectCapabilities`. The upgrade guide says what an author of an adapter writes.
+* **core,types,adapter-pgsql:** a hook that reads these intents sees the kind `operation`, with the name `textSearch`, `textScore` or `range`, and `ExpressionIntent` has one more member. An adapter compiles the three operations or refuses them. The upgrade guide gives their data.
+* **types,core,adapter-pgsql:** `AdapterCapabilities` loses `supportsReturning`, `supportsSchemas`, `supportsWindowFunctions`, `supportsArrayType` and `supportsRecursiveCTE`. `DialectCapabilities` loses `supportsReturning`, `supportsSchemas`, `supportsWindowFunctions`, `supportsJsonType`, `supportsTransactionTimeout`, `recursivePathStyle`, `stringConcatStyle`, `identifierQuote`, `parameterStyle`, `limitStyle` and `booleanStyle`. An application that reads one of them from an adapter gets `undefined`. `@dbsp/types` no longer exports `FeatureTranslator`, `TranslationContext`, `DDLFeatureElementMap` and `DDLFeatureVersionRange`. `@dbsp/core/internal` no longer exports `MYSQL_CAPABILITIES`, `DUCKDB_CAPABILITIES` and `MSSQL_CAPABILITIES`. The upgrade guide lists what to delete.
+* **adapter-pgsql,core,types,cli:** a model that still has rlsEnabled or policies is refused, and so are these names in the options of schema(): write them in an entry of withRowSecurity(). @dbsp/types loses PolicyIR, TableIR.rlsEnabled, TableIR.policies, the DDL feature rowLevelSecurity and the capability supportsDDLRowLevelSecurity. The name of a policy is the one of the database, as written: dbCasing does not change it. SQLite refuses any declaration of row-level security. The upgrading guide has the whole list.
+* **nql,core,adapter-pgsql,types:** a bind, a with, withCte() and recursive() refuse the name of a table, declared or as stored in the database. Give the query another name. To keep some rows of a related table, write the condition in the relation. A schema that declares a table only to give types to a query of that name must drop the table or rename the query.
+* **adapter-pgsql:** after a bind in NQL, the lists of a to-many relation or of a hierarchy hold the values of a direct select: a bigint, the exact text of a decimal, a Date, a Buffer or NaN where they had JSON numbers and strings. JSON.stringify() refuses a bigint. A list of a bigint column declared
+* **core,types,adapter-pgsql:** createPgPhysicalModel() accepts these schemas; the refusal comes from generateDDL() and from the comparison. PgPhysicalModel has a new required field, computedNameCollisions. SchemaTranslationAnswers loses primaryKeyName and uniqueConstraintName. dbsp introspect and getSchemaFromDb() return the constraints that they left out. onConflictConstraint('pk_<table>') is refused when no constraint is declared under that exact name and another constraint of the table has it after dbCasing. PG_CREATION_DIGEST_FORMAT is no longer the format of a
+* **core:** an include of a to-many relation with nested output refuses the lateral strategy. Remove the default or change the hint, and read the relation as an array.
+* **core,types,adapter-pgsql:** schema() refuses exportCsv and importCsv as the declared name of a relation, as it does for storageSize. Give the relation another name.
+* Node.js 22 is no longer supported. Run Node.js 24 or later.
+
+### Features
+
+* **adapter-pgsql,core,types,cli:** Declare row-level security in the PostgreSQL adapter ([#2379](https://github.com/oorabona/db-semantic-planner/issues/2379)) ([bf75374](https://github.com/oorabona/db-semantic-planner/commit/bf753744e59c8d2eed7f8887afb2dab22822ab3f)), closes [#2122](https://github.com/oorabona/db-semantic-planner/issues/2122)
+* **core,types,adapter-pgsql,adapter-sqlite:** Let a compiled statement say what it does ([#2396](https://github.com/oorabona/db-semantic-planner/issues/2396)) ([816d683](https://github.com/oorabona/db-semantic-planner/commit/816d68386021d5d3858302a5ce47d5223ec9e9b5))
+* **core,types,adapter-pgsql,adapter-sqlite:** Let the adapter choose how to read an include ([#2399](https://github.com/oorabona/db-semantic-planner/issues/2399)) ([3aa0f25](https://github.com/oorabona/db-semantic-planner/commit/3aa0f25b63e07c4f18046aa7d6bfee4b6f377018))
+* **core,types,adapter-pgsql:** Export and import a table as CSV ([#2366](https://github.com/oorabona/db-semantic-planner/issues/2366)) ([291671e](https://github.com/oorabona/db-semantic-planner/commit/291671ea61ef593ed51069ea39e647d7b776453e))
+* **core,types,adapter-pgsql:** Let the adapter write a text search and a range ([#2387](https://github.com/oorabona/db-semantic-planner/issues/2387)) ([ff747e7](https://github.com/oorabona/db-semantic-planner/commit/ff747e7edd78ebf6407ca0edbb8acab0d71b5564)), closes [#1692](https://github.com/oorabona/db-semantic-planner/issues/1692)
+* **nql,core,adapter-pgsql,types:** Refuse a query that has the name of a table ([#2371](https://github.com/oorabona/db-semantic-planner/issues/2371)) ([dedd355](https://github.com/oorabona/db-semantic-planner/commit/dedd35505b0ec26a6cd4ec858ef9641a41e8be40)), closes [#2012](https://github.com/oorabona/db-semantic-planner/issues/2012) [#2068](https://github.com/oorabona/db-semantic-planner/issues/2068) [#2201](https://github.com/oorabona/db-semantic-planner/issues/2201) [#2301](https://github.com/oorabona/db-semantic-planner/issues/2301) [#2316](https://github.com/oorabona/db-semantic-planner/issues/2316) [#1013](https://github.com/oorabona/db-semantic-planner/issues/1013) [#1469](https://github.com/oorabona/db-semantic-planner/issues/1469) [#1439](https://github.com/oorabona/db-semantic-planner/issues/1439) [#1209](https://github.com/oorabona/db-semantic-planner/issues/1209) [#1350](https://github.com/oorabona/db-semantic-planner/issues/1350) [#1618](https://github.com/oorabona/db-semantic-planner/issues/1618) [#1871](https://github.com/oorabona/db-semantic-planner/issues/1871) [#1860](https://github.com/oorabona/db-semantic-planner/issues/1860) [#2175](https://github.com/oorabona/db-semantic-planner/issues/2175) [#2179](https://github.com/oorabona/db-semantic-planner/issues/2179) [#2208](https://github.com/oorabona/db-semantic-planner/issues/2208)
+* **types,core,adapter-pgsql:** Remove the adapter declarations that nothing reads ([#2383](https://github.com/oorabona/db-semantic-planner/issues/2383)) ([b0202b6](https://github.com/oorabona/db-semantic-planner/commit/b0202b67a1bea7cedd8da92578a0e311f85c1da3))
+
+
+### Bug Fixes
+
+* **adapter-pgsql,core,types:** List the policies of a read schema in boundTo ([#2376](https://github.com/oorabona/db-semantic-planner/issues/2376)) ([60ab8d3](https://github.com/oorabona/db-semantic-planner/commit/60ab8d358959855335525bfaff27c32a658a19ef))
+* **adapter-pgsql:** Read the lists that follow a bind as their column ([#2145](https://github.com/oorabona/db-semantic-planner/issues/2145)) ([75d63f2](https://github.com/oorabona/db-semantic-planner/commit/75d63f21efd488925e54b62a1e7794cd12ef3e90)), closes [#2113](https://github.com/oorabona/db-semantic-planner/issues/2113)
+* **core,types,adapter-pgsql:** Count computed names only on creation ([#2067](https://github.com/oorabona/db-semantic-planner/issues/2067)) ([0644653](https://github.com/oorabona/db-semantic-planner/commit/06446532b81b98ff09ca0016637845eefe9a92a8)), closes [#1881](https://github.com/oorabona/db-semantic-planner/issues/1881)
+* **core:** Refuse lateral on a to-many include with nested output ([#2109](https://github.com/oorabona/db-semantic-planner/issues/2109)) ([73ad4d8](https://github.com/oorabona/db-semantic-planner/commit/73ad4d82082e0b05420ca1a8142e219291eaaa81)), closes [#1987](https://github.com/oorabona/db-semantic-planner/issues/1987)
+
+
+### Build System
+
+* Require Node.js 24 or later ([#2350](https://github.com/oorabona/db-semantic-planner/issues/2350)) ([a7811e0](https://github.com/oorabona/db-semantic-planner/commit/a7811e0b01f2f7a3d5bacb0e165debd2b4ae3f6f)), closes [#2230](https://github.com/oorabona/db-semantic-planner/issues/2230)
+
 ## [11.2.1](https://github.com/oorabona/db-semantic-planner/compare/types-v11.2.0...types-v11.2.1) (2027-01-01)
 
 
