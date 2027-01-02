@@ -3331,12 +3331,7 @@ test('validates equality types and both written BETWEEN bounds before preparing'
 		'labels',
 		'unscaled',
 		'floating',
-		'address',
 		'payload',
-		'day',
-		'clock',
-		'civil',
-		'instant',
 	] as const) {
 		const arm = read.columns([field]);
 		await expect(arm.union(arm).all()).rejects.toThrow(

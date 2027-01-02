@@ -79,8 +79,15 @@ export function sqliteDecimalAggregateName(node: SqlNode): string | undefined {
 	);
 }
 
+/** Whether equal values have one stored spelling, so that SQLite groups them as PostgreSQL does. */
 export function hasSqliteGroupingEquality(type: SqliteColumnType): boolean {
 	return (
+		// Each instant is stored in UTC with six fractional digits.
+		type.kind === 'date' ||
+		type.kind === 'time' ||
+		type.kind === 'timestamp' ||
+		type.kind === 'timestamptz' ||
+		type.kind === 'uuid' ||
 		type.kind === 'integer' ||
 		type.kind === 'boolean' ||
 		type.kind === 'text' ||

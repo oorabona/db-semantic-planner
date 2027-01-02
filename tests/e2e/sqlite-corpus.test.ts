@@ -48,6 +48,7 @@ import {
 	neq,
 	none,
 	not,
+	nqlRaw,
 	op,
 	or,
 	outerRef,
@@ -15346,6 +15347,155 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 				],
 			},
 		]);
+	}
+});
+
+it('groups by dates, times, timestamps and UUIDs on both databases', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	await client.query("SET TIME ZONE 'UTC'");
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const definition = schema({
+		visits: {
+			id: { type: 'integer', primaryKey: true },
+			day: { type: 'date', nullable: true },
+			clock: { type: 'time', nullable: true },
+			civil: { type: 'timestamp', dbType: 'timestamp', nullable: true },
+			instant: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
+			token: { type: 'uuid', nullable: true },
+		},
+	});
+	for (const statement of generatePgDDL(
+		createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'pg_temp',
+			model: definition.model,
+		}),
+	))
+		await client.query(statement);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const first = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+	const second = 'f0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+	const none = {
+		day: null,
+		clock: null,
+		civil: null,
+		instant: null,
+		token: null,
+	};
+	// Rows 1 and 2 write the same values in two spellings. Row 3 differs by little.
+	const rows = [
+		{
+			id: 1,
+			day: '2024-01-31',
+			clock: '09:30',
+			civil: '2024-01-31T09:30:00',
+			instant: '2024-01-31T23:30:00-02:00',
+			token: first,
+		},
+		{
+			id: 2,
+			day: new Date('2024-01-31T00:00:00Z'),
+			clock: '09:30:00.000000',
+			civil: '2024-01-31T09:30:00.000000',
+			instant: '2024-02-01T01:30:00.000Z',
+			token: first.toUpperCase(),
+		},
+		{
+			id: 3,
+			day: '2024-02-01',
+			clock: '09:30:00.000001',
+			civil: '2024-01-31T09:30:00.001',
+			instant: '2024-02-01T01:30:00.001Z',
+			token: second,
+		},
+		{ id: 4, ...none },
+		{ id: 5, ...none },
+	];
+	for (const orm of [postgres, sqlite])
+		await orm.insert('visits').values(rows).execute();
+	for (const [field, same, next] of [
+		['day', new Date('2024-01-31'), new Date('2024-02-01')],
+		['clock', '09:30:00', '09:30:00.000001'],
+		[
+			'civil',
+			new Date('2024-01-31T09:30:00Z'),
+			new Date('2024-01-31T09:30:00.001Z'),
+		],
+		[
+			'instant',
+			new Date('2024-02-01T01:30:00Z'),
+			new Date('2024-02-01T01:30:00.001Z'),
+		],
+		['token', first, second],
+	] as const) {
+		const column = `"visits"."${field}"`;
+		const grouped = sqlite
+			.select('visits')
+			.columns([field, count().as('n')])
+			.groupBy([field])
+			.orderBy(field, 'desc');
+		expect(grouped.dump()).toMatchObject({
+			sql: `SELECT ${column}, "count"(*) AS "n" FROM "main"."visits" GROUP BY ${column} ORDER BY ${column} DESC NULLS FIRST`,
+			params: [],
+		});
+		for (const orm of [postgres, sqlite]) {
+			const visits = orm.select('visits');
+			const groups = visits.columns([field, count().as('n')]).groupBy([field]);
+			expect(await groups.orderBy(field, 'desc').all(), field).toStrictEqual([
+				{ [field]: null, n: 2n },
+				{ [field]: next, n: 1n },
+				{ [field]: same, n: 2n },
+			]);
+			// The bound is written as row 1 writes it.
+			expect(
+				await groups.having(gt(field, rows[0]?.[field] ?? null)).all(),
+				field,
+			).toStrictEqual([{ [field]: next, n: 1n }]);
+			expect(
+				await groups
+					.having(and(eq(field, rows[1]?.[field] ?? null), count().gt(1)))
+					.all(),
+				field,
+			).toStrictEqual([{ [field]: same, n: 2n }]);
+			expect(
+				await orm.nql`visits | group by ${nqlRaw(field)} | select ${nqlRaw(field)}, count(*) as n | order by ${nqlRaw(field)}`.all(),
+				field,
+			).toStrictEqual([
+				{ [field]: same, n: 2n },
+				{ [field]: next, n: 1n },
+				{ [field]: null, n: 2n },
+			]);
+			expect(
+				await visits.columns([count(distinct(field)).as('n')]).all(),
+				field,
+			).toStrictEqual([{ n: 2n }]);
+			const keys = visits.columns([field]);
+			expect(
+				await keys
+					.union(keys.where(eq('id', 3)))
+					.orderBy(field)
+					.all(),
+				field,
+			).toStrictEqual([
+				{ [field]: same },
+				{ [field]: next },
+				{ [field]: null },
+			]);
+		}
 	}
 });
 

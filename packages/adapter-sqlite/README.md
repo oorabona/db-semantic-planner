@@ -1164,8 +1164,9 @@ Use `groupBy()` with named columns and `count`, `sum`, `avg`, `min` or
 `max`. You can group or aggregate columns from a flat join. A projected
 column outside an aggregate must appear in `groupBy()`. List the grouped
 outputs in `.columns(...)`. Grouping and aggregate
-`DISTINCT` accept integers, booleans, binary text and canonical fixed-scale
-decimals.
+`DISTINCT` accept integers, booleans, binary text, enums, UUIDs, dates, times,
+timestamps and canonical fixed-scale decimals. Two timestamps with a time zone are
+one group when they are the same instant. NULL is one group.
 
 `sum` and `avg` accept integers and decimals. `min` and `max` also accept
 binary text and SQL `date`. Date extrema decode to JavaScript `Date` using
@@ -1554,7 +1555,8 @@ An arm can use `distinct()` for its own rows.
 distinct rows present only on the left. `intersectAll()` keeps the smaller
 of the two counts for a row. `exceptAll()` subtracts its right count from
 its left count. SQL NULLs match each other during row comparison. Comparing
-rows uses integers, booleans, binary text and canonical fixed-scale decimals.
+rows uses integers, booleans, binary text, enums, UUIDs, dates, times, timestamps
+and canonical fixed-scale decimals.
 Use `unionAll()` to combine other supported projected types, including JSON.
 `intersectAll()` and `exceptAll()` need three additional internal positions
 within the SQLite build's result-column limit. Nesting these operations also
