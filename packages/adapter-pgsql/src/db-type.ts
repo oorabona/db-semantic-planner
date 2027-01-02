@@ -1017,7 +1017,7 @@ export function isBuiltInType(live: string, declared: string): boolean {
 }
 
 /**
- * True when a declared type and the live type of a column differ. The live
+ * True when the declaration requires a type change on the live column. The live
  * column gives its schema from the catalog, so a declaration that names the
  * target schema is the same address as one that leaves it out.
  */
@@ -1025,6 +1025,7 @@ export function columnDbTypesDiffer(
 	declared: ColumnIR & { readonly originalDbType: string },
 	live: ColumnIR & { readonly originalDbType: string },
 ): boolean {
+	if (matchesFormerRefType(declared, live)) return false;
 	const declaredSchema = columnDbTypeSchemaIdentity(declared);
 	const liveSchema = columnDbTypeSchemaIdentity(live);
 	if (declaredSchema !== undefined && liveSchema !== undefined) {
@@ -1051,6 +1052,39 @@ export function columnDbTypesDiffer(
 		stripDbTypeSchema(declared.originalDbType),
 		stripDbTypeSchema(live.originalDbType),
 	);
+}
+
+/** The original, logical-only spelling of an implicit ref remains valid. */
+export function matchesFormerRefType(
+	declared: ColumnIR,
+	live: ColumnIR,
+): boolean {
+	if (!declared.dbTypeInherited) return false;
+	const {
+		originalDbType: _dbType,
+		originalDbTypeSchema: _schema,
+		originalDbTypeSchemaScope: _scope,
+		...former
+	} = declared;
+	if (declared.autoIncrement && live.autoIncrement) {
+		const formerWidth = pgBuiltInTypeFamily(renderColumnDbType(former));
+		const liveWidth = pgBuiltInTypeFamily(renderColumnDbType(live));
+		if (formerWidth !== undefined && liveWidth !== undefined)
+			return formerWidth === liveWidth;
+	}
+	return (
+		columnTypesEquivalent(former.type, live.type) ||
+		emitsLiveBuiltInType(former, live)
+	);
+}
+
+export function columnTypesEquivalent(
+	left: ColumnIR['type'],
+	right: ColumnIR['type'],
+): boolean {
+	const equivalent = (type: ColumnIR['type']) =>
+		type === 'datetime' ? 'timestamp' : type;
+	return equivalent(left) === equivalent(right);
 }
 
 /**

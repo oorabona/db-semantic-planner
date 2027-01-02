@@ -218,10 +218,12 @@ export interface ColumnIR {
 	 * - 'timestamptz' when type is 'datetime'
 	 * - 'status[]' for an enum array whose schema is in `originalDbTypeSchema`
 	 *
-	 * This is optional and only populated by introspection.
-	 * Manually defined schemas may not have this field.
+	 * When absent, the adapter derives the database type from `type`.
 	 */
 	readonly originalDbType?: string;
+
+	/** The dbType comes from a ref() target rather than its own declaration. */
+	readonly dbTypeInherited?: true;
 
 	/** Non-enumerable SQL compilation metadata for a column's named composite. */
 	readonly originalDbTypeKind?: 'composite';

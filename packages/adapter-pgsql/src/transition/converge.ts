@@ -1093,6 +1093,7 @@ function startupSafeAddColumn(change: SchemaChange): boolean {
 				'nullable',
 				'js',
 				'originalDbType',
+				'dbTypeInherited',
 				'default',
 				// An enum that the schema declares, by its name.
 				...(isDeclaredEnumType(record) ? ['originalDbTypeSchemaScope'] : []),
@@ -1113,6 +1114,7 @@ function startupSafeAddColumn(change: SchemaChange): boolean {
 		typeof record.nullable !== 'boolean' ||
 		(record.js !== undefined &&
 			(typeof record.js !== 'string' || record.js.length === 0)) ||
+		(record.dbTypeInherited !== undefined && record.dbTypeInherited !== true) ||
 		(record.originalDbType !== undefined &&
 			(typeof record.originalDbType !== 'string' ||
 				record.originalDbType.length === 0))

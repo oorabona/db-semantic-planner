@@ -147,7 +147,7 @@ These spellings name the same type: the aliases of PostgreSQL (`int8` and `bigin
 
 `serial`, `smallserial`, `bigserial` and their numbered names are words of PostgreSQL's `CREATE TABLE`, not types. In a PostgreSQL schema, `dbType: 'bigserial'` says the same as `dbType: 'int8'` with `autoIncrement: true`: an integer column that is never `NULL` and takes its values from a sequence of its own. So a creation, a comparison and a migration refuse it with `nullable: true`, and a comparison reports a column of the database that has no such sequence.
 
-The column keeps the type that `type` gives when dbsp does not know the `dbType`: an enum, a domain, a type of an extension, a type in another schema, an array with two pairs of brackets. For those, choose the `type` that matches the value you read. A column without a `dbType` is typed by its `type` alone, even when the column in PostgreSQL has another type. A `ref()` takes the `type` of the key, not its `dbType`: give it [its own](#ref-options).
+The column keeps the type that `type` gives when dbsp does not know the `dbType`: an enum, a domain, a type of an extension, a type in another schema, an array with two pairs of brackets. For those, choose the `type` that matches the value you read. A regular column without a `dbType` is typed by its `type` alone, even when the column in PostgreSQL has another type. See [foreign key types](#ref-options) for `ref()` columns.
 
 To write JSON values, declare the column with `type: 'json'` or `type: 'jsonb'`. With `type: 'string'` or `type: 'text'` and `dbType: 'jsonb'`, the value read is typed as JSON, and what you write is the JSON text.
 
@@ -486,7 +486,7 @@ parentId: ref('categories', {
 }),
 ```
 
-A `ref()` references the column `id`, or the one that `references` names, which must be a primary key or unique. It takes the type of that column. When that column is itself a `ref()`, it takes the type that column gets in the same way. Set `type` when the two columns have different types, and on one of the columns when `ref()` columns reference each other in a circle: without it they are `uuid`. TypeScript follows at most twelve `ref()` columns in a row; set `type` in a longer chain.
+A `ref()` references the column `id`, or the one that `references` names, which must be a primary key or unique. With neither `type` nor `dbType` set, it inherits both from the target, through any chain of `ref()` columns. An inherited PostgreSQL `serial` supplies its integer type. Options such as `default`, `autoIncrement` and `js` belong to the referencing column. Set `type` to choose a different type, or set `dbType` to choose different storage. Set `type` on one of the columns in a cycle to resolve the type. TypeScript follows up to twelve references.
 
 A foreign key to a boolean, date, time or JSON column is read with the type of that column, unless its own options set `type` or `js`. To write one that references a JSON column, pass the JSON text, for example `JSON.stringify(value)`. Here `shifts.day` is a `Date` and `shifts.endsAt` a `string`:
 
@@ -521,7 +521,7 @@ If a date or timestamp column can hold `infinity`, check the value before you ca
 | `deferred` | Defer the check by default (`DEFERRABLE INITIALLY DEFERRED`) |
 | `notValid` | Do not check the existing rows when the foreign key is added (`NOT VALID`) |
 | `notEnforced` | Never check the foreign key (`NOT ENFORCED`, PostgreSQL 18 and later) |
-| `dbType` | The PostgreSQL type of the column, when it is not the one that the type of the key gives, such as `'varchar(10)'`, or [an enum of the schema](#enums-and-sequences-of-the-schema). It decides [the type of the value](#the-type-that-a-dbtype-gives) as on another column. In `foreignKeys`, declare it on the columns |
+| `dbType` | Override the storage type, for example with `'varchar(10)'` or [an enum of the schema](#enums-and-sequences-of-the-schema). It decides [the type of the value](#the-type-that-a-dbtype-gives) as on another column. In `foreignKeys`, declare it on the columns |
 | `default` | The default of the column: a value, `{ sql: '…' }` for an expression, or `{ sequence: '…' }` for the next value of a declared sequence. In `foreignKeys`, declare it on the columns |
 | `name` | The constraint's name in the database, exactly as written: `dbCasing` does not map it. A foreign key that has [another name in the database](/guide/schema-versioning#keys-and-foreign-keys) is reported, not renamed |
 | `schema` | The schema of a referenced table [outside the model](#a-table-in-another-schema); the table and `references` then take their database names |

@@ -10,8 +10,12 @@ import type {
 import { prepareSqliteMetadata } from '../metadata-statement.js';
 import { classifySqliteColumn } from '../values/column-type.js';
 import { bindSqliteEnum } from '../values/enum.js';
-import { compareSqliteCatalogue, type SqliteSchemaDiff } from './compare.js';
-import { addColumnDefinition, type schemaStatements } from './ddl.js';
+import {
+	compareSqliteCatalogue,
+	retainingFormerRefTypes,
+	type SqliteSchemaDiff,
+} from './compare.js';
+import { addColumnDefinition, schemaStatements } from './ddl.js';
 import {
 	hasUniqueKey,
 	introspect,
@@ -842,12 +846,19 @@ export function planNativeMigration(
 		const delayed = new Set(
 			retirement ? [] : tableColumns.map(({ column }) => sqliteName(column)),
 		);
+		const effective = retainingFormerRefTypes(declared, current);
+		const replacementSql =
+			effective === declared
+				? sql
+				: schemaStatements(model, effective).tables.get(key);
+		if (replacementSql === undefined)
+			unsupported(name, 'Cannot render the SQLite replacement table.');
 		const replacement = prepareTableRebuild(
 			database,
 			facts,
 			current,
-			declared,
-			sql,
+			effective,
+			replacementSql,
 			changes,
 			delayed,
 			objects,

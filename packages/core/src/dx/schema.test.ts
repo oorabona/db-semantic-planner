@@ -847,24 +847,41 @@ describe('bigint js schema validation', () => {
 		const readLinks = () => orm.select('links').all();
 		expectTypeOf<
 			Awaited<ReturnType<typeof readLinks>>[number]['key']
-		>().toEqualTypeOf<number | string>();
+		>().toEqualTypeOf<bigint | number | string>();
 		expectTypeOf<
 			ReturnType<IntervalValue['toPostgres']>
 		>().toEqualTypeOf<string>();
 		expectTypeOf<IntervalValue['days']>().toEqualTypeOf<number | undefined>();
 	});
 
-	it('types a ref() like its own column, not by the dbType of the key', () => {
+	it('includes the inherited storage read type and the former ref read type', () => {
 		const db = schema({
 			big: { id: { type: 'integer', dbType: 'int8', primaryKey: true } },
 			exact: { id: { type: 'integer', dbType: 'numeric', primaryKey: true } },
 			small: { id: { type: 'bigint', dbType: 'int4', primaryKey: true } },
-			links: { big: ref('big'), exact: ref('exact'), small: ref('small') },
+			links: {
+				big: ref('big', { unique: true }),
+				exact: ref('exact'),
+				small: ref('small'),
+			},
+			copies: {
+				big: ref('links', {
+					references: ['big'],
+					dbType: '  ',
+					nullable: true,
+				}),
+			},
+			overrides: { big: ref('big', { type: 'integer' }) },
 		} as const);
-		const { links } = db.tables;
-		expectTypeOf(links.big._type).toEqualTypeOf<number | string>();
+		const { copies, links, overrides } = db.tables;
+		expectTypeOf(links.big._type).toEqualTypeOf<bigint | number | string>();
 		expectTypeOf(links.exact._type).toEqualTypeOf<number | string>();
-		expectTypeOf(links.small._type).toEqualTypeOf<bigint>();
+		expectTypeOf(links.small._type).toEqualTypeOf<bigint | number>();
+		expectTypeOf(overrides.big._type).toEqualTypeOf<number>();
+		expectTypeOf(copies.big._type).toEqualTypeOf<
+			bigint | number | string | null
+		>();
+		eq(links.big, 5000000000n);
 		expect(
 			db.model
 				.getTable('links')
@@ -874,10 +891,61 @@ describe('bigint js schema validation', () => {
 					originalDbType,
 				]),
 		).toEqual([
-			['big', 'integer', undefined],
-			['exact', 'integer', undefined],
-			['small', 'bigint', undefined],
+			['big', 'integer', 'int8'],
+			['exact', 'integer', 'numeric'],
+			['small', 'bigint', 'int4'],
 		]);
+		expect(db.model.getTable('copies')?.columns).toStrictEqual([
+			{
+				name: 'big',
+				type: 'integer',
+				nullable: true,
+				originalDbType: 'int8',
+				dbTypeInherited: true,
+			},
+		]);
+	});
+
+	it('refuses a js mode that inherited floating storage cannot honor', () => {
+		const departments = {
+			id: { type: 'decimal', dbType: 'float8', primaryKey: true },
+		} as const;
+		expect(() =>
+			schema({
+				departments,
+				employees: { department_id: ref('departments', { js: 'string' }) },
+			}),
+		).toThrow(
+			"column 'department_id': `js` read type is unavailable for floating storage. Set type: 'decimal' on the ref() to use its former storage.",
+		);
+		const previous = schema({
+			departments,
+			employees: {
+				department_id: ref('departments', { type: 'decimal', js: 'string' }),
+			},
+		});
+		expectTypeOf(
+			previous.tables.employees.department_id._type,
+		).toEqualTypeOf<string>();
+		expect(previous.model.getTable('employees')?.columns).toEqual([
+			{ name: 'department_id', type: 'decimal', js: 'string', nullable: false },
+		]);
+	});
+
+	it('accepts JSON text for a logical string ref that inherits JSONB', () => {
+		const db = schema({
+			departments: {
+				id: { type: 'string', dbType: 'jsonb', primaryKey: true },
+			},
+			employees: { id: 'integer', department_id: ref('departments') },
+		});
+		const orm = createOrm({ schema: db, adapter: createMockAdapter() });
+		expectTypeOf(
+			db.tables.employees.department_id._type,
+		).toEqualTypeOf<JsonValue>();
+		orm.insert('employees').values({ id: 1, department_id: '[]' });
+		// @ts-expect-error A logical string column accepts JSON text rather than a raw array.
+		orm.insert('employees').values({ id: 2, department_id: [] });
 	});
 
 	it('compares a column with the bytes, dates and arrays that it reads', () => {

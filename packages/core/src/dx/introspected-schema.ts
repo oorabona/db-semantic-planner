@@ -519,7 +519,7 @@ function tableLevelForeignKeys(table: TableIR): TableIR['foreignKeys'] {
 }
 
 /**
- * A ref() without `type` takes the type of the column it references. A column
+ * A ref() without a type takes the type and storage of its target. A column
  * that is itself a ref() may lead back to this one, so it does not count.
  */
 function inheritsType(
@@ -527,10 +527,13 @@ function inheritsType(
 	target: TableIR | undefined,
 	referenced: string,
 ): boolean {
+	const key = target?.columns.find(({ name }) => name === referenced);
 	return (
 		target === undefined ||
-		(target.columns.find(({ name }) => name === referenced)?.type ===
-			column.type &&
+		(key?.type === column.type &&
+			key.originalDbType === column.originalDbType &&
+			key.originalDbTypeSchema === column.originalDbTypeSchema &&
+			key.originalDbTypeSchemaScope === column.originalDbTypeSchemaScope &&
 			!target.foreignKeys.some((fk) => fk.columns.includes(referenced)))
 	);
 }

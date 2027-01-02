@@ -1784,6 +1784,18 @@ expression as the refusal shows it (`abs(1)`, not `ABS(1)`).
 
 ## The next major release
 
+### A `ref()` inherits the storage type of its key
+
+A new `ref('departments')` column uses both the `type` and `dbType` of its key, including through a chain of references ([#2028](https://github.com/oorabona/db-semantic-planner/issues/2028)). For example, a key declared with `type: 'integer', dbType: 'int8'` now creates a `bigint` reference in PostgreSQL and a `BIGINT` reference in SQLite. Use `ref('departments', { type: 'integer' })` to create the former integer column on purpose, or give the reference its own `dbType`.
+
+A comparison accepts existing storage that matched the former declaration. The database still enforces the range of an existing narrower column. Widen it with an explicit database migration when it needs to accept larger keys. TypeScript reads include the types of both the inherited and former storage. The preceding example can read `bigint`, `number`, or `string`.
+
+| Former declaration | Upgrade |
+| --- | --- |
+| A decimal `ref()` with `js: 'string'` whose key declares `dbType: 'float8'` | A floating column cannot use that read mode. Set `type: 'decimal'` on the `ref()` to keep using exact storage. |
+
+Export the live schema again before using an older exported schema to create a copy. The new export declares a type override when a reference uses different storage from its key. This matters when an unenforced foreign key contains values outside the range of the key's type. If you only have the old file, set `type` or `dbType` on references that need to keep their former storage.
+
 ### A query with the name of a table is refused
 
 | Change | Before | Now | Find it |

@@ -7,6 +7,7 @@ import {
 	compareSchemata,
 	generateDDL,
 	introspect,
+	migrateSqlite,
 	openSqliteDatabase,
 	type SqliteSchemaDiff,
 } from '../index.js';
@@ -26,6 +27,157 @@ function changes(diff: SqliteSchemaDiff): string[] {
 		column === undefined ? `${kind} ${table}` : `${kind} ${table}.${column}`,
 	);
 }
+
+it('creates an inherited BIGINT ref and retains a former INT ref during a rebuild', async (test) => {
+	const definition = (legacy: boolean, nullable: boolean) =>
+		schema(
+			{
+				departments: {
+					id: { type: 'integer', dbType: 'int8', primaryKey: true },
+				},
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					department_id: ref('departments', {
+						...(legacy && { type: 'integer' as const }),
+						default: 7,
+					}),
+					note: { type: 'text', nullable },
+				},
+			},
+			{
+				employees: {
+					checkConstraints: [
+						{ name: 'positive_department', expression: 'department_id > 0' },
+					],
+				},
+			},
+		);
+	const authored = definition(false, false);
+	const fresh = open(test);
+	const ddl = generateDDL(authored.model);
+	expect(ddl).toEqual([
+		`CREATE TABLE "main"."departments" (
+  "id" BIGINT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer'))
+);`,
+		`CREATE TABLE "main"."employees" (
+  "id" INT NOT NULL,
+  "department_id" BIGINT NOT NULL DEFAULT 7,
+  "note" TEXT NOT NULL,
+  PRIMARY KEY ("id"),
+  FOREIGN KEY ("department_id") REFERENCES "departments" ("id"),
+  CONSTRAINT "positive_department" CHECK (department_id > 0),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
+  CONSTRAINT "dbsp_department_id_type" CHECK ("department_id" IS NULL OR (typeof("department_id") = 'integer'))
+);`,
+		'CREATE INDEX "main"."idx_employees_department_id" ON "employees" ("department_id");',
+	]);
+	for (const statement of ddl) fresh.exec(statement);
+	fresh.exec(
+		"INSERT INTO departments VALUES (5000000000); INSERT INTO employees VALUES (1, 5000000000, 'Ada')",
+	);
+	expect(fresh.prepare('SELECT * FROM employees ORDER BY id').all()).toEqual([
+		{ id: 1, department_id: 5000000000, note: 'Ada' },
+	]);
+	expect(compareSchemata(authored.model, introspect(fresh)).changes).toEqual(
+		[],
+	);
+	const existing = open(test);
+	provision(existing, definition(true, false).model);
+	existing.exec(
+		"INSERT INTO departments VALUES (7), (5000000000); INSERT INTO employees VALUES (1, 7, 'Ada')",
+	);
+	expect(compareSchemata(authored.model, introspect(existing)).changes).toEqual(
+		[],
+	);
+	const program = { schema: definition(false, true) };
+	const plan = await migrateSqlite(existing, program, { mode: 'check' });
+	expect(plan).toMatchObject({
+		kind: 'would-apply',
+		steps: [
+			{
+				kind: 'rebuild_table',
+				table: 'employees',
+				sql: `CREATE TABLE "main"."employees" (
+  "id" INT NOT NULL,
+  "department_id" INT NOT NULL DEFAULT 7,
+  "note" TEXT,
+  PRIMARY KEY ("id"),
+  FOREIGN KEY ("department_id") REFERENCES "departments" ("id"),
+  CONSTRAINT "positive_department" CHECK (department_id > 0),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
+  CONSTRAINT "dbsp_department_id_type" CHECK ("department_id" IS NULL OR (typeof("department_id") = 'integer' AND "department_id" BETWEEN -2147483648 AND 2147483647))
+);`,
+			},
+		],
+	});
+	await expect(migrateSqlite(existing, program)).resolves.toMatchObject({
+		kind: 'applied',
+		applied: ['rebuild_table:employees'],
+	});
+	expect(
+		existing
+			.prepare('SELECT name, type FROM pragma_table_info(?) ORDER BY cid')
+			.all('employees'),
+	).toEqual([
+		{ name: 'id', type: 'INT' },
+		{ name: 'department_id', type: 'INT' },
+		{ name: 'note', type: 'TEXT' },
+	]);
+	expect(existing.prepare('SELECT * FROM employees ORDER BY id').all()).toEqual(
+		[{ id: 1, department_id: 7, note: 'Ada' }],
+	);
+	expect(() =>
+		existing.exec('INSERT INTO employees VALUES (2, 5000000000, NULL)'),
+	).toThrow('CHECK constraint failed: dbsp_department_id_type');
+	await expect(migrateSqlite(existing, program)).resolves.toMatchObject({
+		kind: 'no-drift',
+	});
+});
+
+it('retains the enum storage of an inherited ref during a SQLite rebuild', async (test) => {
+	const database = open(test);
+	const definition = (nullable: boolean) =>
+		schema(
+			{
+				departments: {
+					id: { type: 'text', dbType: { enum: 'teams' }, primaryKey: true },
+				},
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					department_id: ref('departments'),
+					note: { type: 'text', nullable },
+				},
+			},
+			undefined,
+			undefined,
+			{ enums: { teams: ['sales', 'engineering'] } },
+		);
+	provision(database, definition(false).model);
+	database.exec(
+		"INSERT INTO departments VALUES ('sales'); INSERT INTO employees VALUES (1, 'sales', 'Ada')",
+	);
+	const program = { schema: definition(true) };
+	await expect(migrateSqlite(database, program)).resolves.toMatchObject({
+		kind: 'applied',
+		applied: ['rebuild_table:employees'],
+	});
+	expect(database.prepare('SELECT * FROM employees ORDER BY id').all()).toEqual(
+		[{ id: 1, department_id: 'sales', note: 'Ada' }],
+	);
+	expect(
+		introspect(database)
+			.sqlite.get('employees')
+			?.enumColumns?.get('department_id'),
+	).toEqual({
+		name: 'teams',
+		values: ['sales', 'engineering'],
+	});
+	await expect(migrateSqlite(database, program)).resolves.toMatchObject({
+		kind: 'no-drift',
+	});
+});
 
 interface Fixture {
 	name?: string;

@@ -33,9 +33,11 @@ import { assertNoCheckConstraintNameCollisions } from '../check-constraint-name.
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
 	columnDbTypesDiffer,
+	columnTypesEquivalent,
 	dbTypesEqual,
 	emitsLiveBuiltInType,
 	enumReferenceKind,
+	matchesFormerRefType,
 	pgBuiltInTypeFamily,
 	renderColumnDbType,
 	spellingAdvice,
@@ -2410,10 +2412,11 @@ function compareColumnDetails(
 			: [];
 	const typeChanged =
 		integerWidths[0] !== undefined && integerWidths[1] !== undefined
-			? integerWidths[0] !== integerWidths[1]
+			? integerWidths[0] !== integerWidths[1] &&
+				!matchesFormerRefType(schema, db)
 			: bothCarryOriginalDbType
 				? physicalTypesDiffer
-				: !areTypesEquivalent(schema.type, db.type) &&
+				: !columnTypesEquivalent(schema.type, db.type) &&
 					!emittedTypeMatchesLiveOriginalDbType;
 
 	if (typeChanged && bothCarryOriginalDbType) {
@@ -2554,31 +2557,6 @@ function compareColumnDetails(
 			meta: { column: schema, previousIdentity: db.identity },
 		});
 	}
-}
-
-// ============================================================================
-// Type Equivalence
-// ============================================================================
-
-/**
- * Type equivalence classes — groups of ColumnTypes that map to the same
- * PostgreSQL data type and should not trigger alter_column_type.
- *
- * - timestamp/datetime → both are TIMESTAMPTZ
- *
- * Note: number/integer are NOT equivalent because `number` can represent
- * NUMERIC(precision,scale) via originalDbType, which differs from INTEGER.
- */
-const TYPE_EQUIVALENCE: ReadonlyMap<string, string> = new Map([
-	['timestamp', 'timestamptz'],
-	['datetime', 'timestamptz'],
-]);
-
-function areTypesEquivalent(a: string, b: string): boolean {
-	if (a === b) return true;
-	const canonA = TYPE_EQUIVALENCE.get(a);
-	const canonB = TYPE_EQUIVALENCE.get(b);
-	return canonA !== undefined && canonA === canonB;
 }
 
 // ============================================================================
