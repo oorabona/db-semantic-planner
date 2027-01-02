@@ -13,19 +13,20 @@ import type {
 } from '@dbsp/types/internal';
 import { classifySqliteColumn } from '../values/column-type.js';
 import { enumDeclaration } from '../values/enum.js';
+import { generateDDL } from './ddl.js';
 import {
 	ENUM_DISAGREEMENT,
 	primaryColumns,
 	type SqliteIntrospectedModel,
 	type SqliteSchemaWarning,
 } from './introspect.js';
-import { sqliteName } from './sql.js';
+import { portableDefault, sqliteName } from './sql.js';
 import { columnStorage, guardName } from './storage.js';
 
 /** How a schema declares what the catalogue reader gives. */
 export const sqliteSchemaTranslation: SchemaTranslationAnswers = {
 	checkRefusal: () => undefined,
-	// SQLite does not keep the names of foreign keys.
+	// PRAGMA foreign_key_list does not give the names of foreign keys.
 	unnamedForeignKeyIdentity: ({ columns }) => JSON.stringify(columns),
 	columnType({ originalDbType, originalDbTypeSchemaScope }, enums) {
 		if (originalDbType === undefined) return {};
@@ -38,14 +39,14 @@ export const sqliteSchemaTranslation: SchemaTranslationAnswers = {
 
 const quoted = (name: string) => JSON.stringify(name);
 
-/** The PostgreSQL adapter reads these patterns in the same way. */
+/** The patterns of the PostgreSQL adapter. A name can also hold a line end. */
 function matches(pattern: string, name: string): boolean {
 	if (!pattern.includes('*')) return pattern === name;
 	const source = pattern
 		.replace(/[\\^$.+()[\]{}|]/g, '\\$&')
 		.replace(/\*/g, '.*')
 		.replace(/\?/g, '.');
-	return new RegExp(`^${source}$`).test(name);
+	return new RegExp(`^${source}$`, 's').test(name);
 }
 
 function tableFilter({ include, exclude }: IntrospectionOptions) {
@@ -85,6 +86,23 @@ function declaredChecks(
 	});
 }
 
+/** Whether the DDL writes another SQL text for this default: the clock in the stored form. */
+function isClockDefault(column: ColumnIR): boolean {
+	const value = column.default;
+	if (
+		column.originalDbTypeSchemaScope === 'target' ||
+		typeof value !== 'object' ||
+		value === null ||
+		!('sql' in value)
+	)
+		return false;
+	const { kind } = classifySqliteColumn(column);
+	return (
+		(kind === 'timestamp' || kind === 'timestamptz') &&
+		portableDefault(String(value.sql)) === 'current_timestamp'
+	);
+}
+
 /** The columns that should have a storage CHECK and have none in the file. */
 function uncheckedColumns(
 	{ name: table, columns }: TableIR,
@@ -96,8 +114,8 @@ function uncheckedColumns(
 	);
 	return columns.flatMap((column) => {
 		if (column.originalDbTypeSchemaScope === 'target') return [];
-		// A STRICT table checks the type, but not the range of an integer.
-		if (facts?.strict && classifySqliteColumn(column).kind !== 'integer')
+		// A STRICT table checks the type, and not the range of a number.
+		if (facts?.strict && classifySqliteColumn(column).kind === 'bytes')
 			return [];
 		const check = storageCheck(column);
 		return check === undefined || checks.has(check) ? [] : [column.name];
@@ -118,6 +136,33 @@ function tableEnums(names: Iterable<string>, source: SqliteIntrospectedModel) {
 		}
 	for (const name of conflicts) enums.delete(name);
 	return { enums, conflicts };
+}
+
+/** Why the DDL of this adapter cannot create a table that was read. */
+function creationRefusal(
+	table: TableIR,
+	tables: ReadonlyMap<string, TableIR>,
+	source: SqliteIntrospectedModel,
+): string | undefined {
+	const created = new Map<string, TableIR>();
+	// The tables that it refers to, with their keys only.
+	for (const { references } of table.foreignKeys) {
+		const parent = tables.get(references.table);
+		if (parent)
+			created.set(parent.name, {
+				...parent,
+				columns: parent.columns.map(({ default: _, ...column }) => column),
+				foreignKeys: [],
+				checkConstraints: [],
+			});
+	}
+	created.set(table.name, table);
+	const { enums } = tableEnums(created.keys(), source);
+	try {
+		generateDDL(new ModelIRImpl(created, new Map(), enums));
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
 }
 
 /** What the generic introspection of an adapter gives, from the SQLite catalogue. */
@@ -202,10 +247,22 @@ export function sqliteIntrospectionResult(
 			warn(
 				`${quoted(table.name)}: the primary key accepts NULL in ${nullable.map(quoted).join(', ')}. The table that this schema creates declares NOT NULL.`,
 			);
+		for (const column of table.columns)
+			if (isClockDefault(column))
+				warn(
+					`${quoted(table.name)}.${quoted(column.name)}: the file fills this column with CURRENT_TIMESTAMP, which is not the stored form of this adapter. The table that this schema creates writes the time in that form.`,
+				);
 		const unchecked = uncheckedColumns(table, source);
 		if (unchecked.length)
 			warn(
 				`${quoted(table.name)}: SQLite does not check the values of ${unchecked.map(quoted).join(', ')}. A read stops on a value that is not of the declared type.`,
+			);
+	}
+	for (const table of tables.values()) {
+		const refusal = creationRefusal(table, tables, source);
+		if (refusal !== undefined)
+			warn(
+				`${quoted(table.name)}: this schema cannot create the table. ${refusal}`,
 			);
 	}
 	const { enums } = tableEnums(tables.keys(), source);

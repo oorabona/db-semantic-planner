@@ -269,7 +269,8 @@ stored. Declare such a table with `schema()` if you know it.
 An `INTEGER PRIMARY KEY` is read as `autoIncrement: true`, because SQLite gives the key of a row that
 has none. A comparison of this schema with the file finds no difference in that key, and a migration keeps it
 as it is. A file that the schema creates has `AUTOINCREMENT`. One thing differs: without `AUTOINCREMENT`, SQLite
-can give the number of a deleted row again.
+can give the number of the last row again after that row is deleted. A migration does not change that, also when you
+wrote `autoIncrement: true` yourself.
 
 `warnings` has at most one line for each fact of a table. It names:
 
@@ -280,9 +281,14 @@ can give the number of a deleted row again.
   there, and a read stops on them;
 - a primary key that accepts NULL in the file, as SQLite allows outside `INTEGER PRIMARY KEY`. A table that the schema
   creates declares it NOT NULL;
-- what a schema does not declare, such as `STRICT`.
+- what a schema does not declare, such as `STRICT`;
+- a timestamp column that the file fills with `CURRENT_TIMESTAMP`. That text is not the stored form of this adapter, and a
+  read stops on it. A table that the schema creates writes the time in the stored form;
+- a table that the schema cannot create, with the reason, such as a foreign key between two types. Reads and writes
+  of its columns still work, and an include through such a foreign key is refused.
 
-Triggers are not named. The model that `adapter.introspect()` gives has the same tables without relations. `tables` and
+Triggers are not named. The names of foreign keys and of primary keys are not read. The model that
+`adapter.introspect()` gives has the same tables without relations. `tables` and
 `exclude` take the names and patterns that the [guide](../docs/guide/schema.md#reading-a-schema-from-postgresql)
 describes, and `schema` can only be `main`. The enums are those of the tables that you ask for. The table of migration
 receipts is never read.

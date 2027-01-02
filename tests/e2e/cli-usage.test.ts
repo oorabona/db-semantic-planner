@@ -3363,10 +3363,23 @@ CREATE INDEX "main"."Item index" ON "Catalog" ("label");
 		} finally {
 			vi.unstubAllEnvs();
 		}
-		const written = await readFile(join(directory, 'typed.ts'), 'utf8');
-		expect(written.match(/dbType: '[^']*'/g)).toStrictEqual([
-			"dbType: 'varchar(77)'",
-			"dbType: 'integer'",
+		const created = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'typed.ts',
+		]);
+		expect([created.status, created.stdout], created.stderr).toStrictEqual([
+			0,
+			`CREATE TABLE "main"."notes" (
+  "body" varchar(77),
+  "n" INT,
+  CONSTRAINT "dbsp_body_type" CHECK ("body" IS NULL OR (typeof("body") = 'text' AND instr("body", char(0)) = 0 AND length("body") <= 77)),
+  CONSTRAINT "dbsp_n_type" CHECK ("n" IS NULL OR (typeof("n") = 'integer' AND "n" BETWEEN -2147483648 AND 2147483647))
+);
+`,
 		]);
 	}, 120_000);
 

@@ -1662,6 +1662,11 @@ test.each(['direct', 'worker'] as const)(
 					raw: { type: 'json', dbType: 'json', nullable: true },
 				},
 				desks: { id, zone: 'integer', code: 'integer' },
+				owners: { id, doc: 'jsonb' },
+				pets: {
+					name: 'text',
+					keeper_json: ref('owners', { as: 'keeper', inverse: 'pets' }),
+				},
 				tags: { id },
 				employeeTags: { employeeId: ref('employees'), tagId: ref('tags') },
 			},
@@ -1848,6 +1853,18 @@ test.each(['direct', 'worker'] as const)(
 					constructor: NotYetSupportedError,
 					issue: 2341,
 					construct: 'DISTINCT on document "raw" of include "place"',
+					message: expect.stringContaining(
+						'Select the relation key (zone, code) beside the include',
+					),
+				},
+			],
+			[
+				// The output of the include has the name of the key that is not selected.
+				orm.select('pets').columns(['name']).distinct().include('keeper'),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2341,
+					construct: 'DISTINCT on document "doc" of include "keeper"',
 				},
 			],
 			[
@@ -1996,6 +2013,24 @@ test.each(['direct', 'worker'] as const)(
 				profileId: 9,
 				profile: { id: 9, note: 'example', details: null },
 			},
+		]);
+		await orm
+			.insert('places')
+			.values({ zone: 1, code: 2, raw: [3] })
+			.execute();
+		await orm.insert('desks').values({ id: 5, zone: 1, code: 2 }).execute();
+		const desks = orm
+			.select('desks')
+			.columns(['zone', 'code'])
+			.distinct()
+			.include('place');
+		expect(await desks.all()).toStrictEqual([
+			{ zone: 1, code: 2, place: { zone: 1, code: 2, raw: [3] } },
+		]);
+		const streamed = [];
+		for await (const row of desks.stream()) streamed.push(row);
+		expect(streamed).toStrictEqual([
+			{ zone: 1, code: 2, place_json: [{ zone: 1, code: 2, raw: [3] }] },
 		]);
 		if (prepare) expect(prepare).toHaveBeenCalled();
 		if (worker)
@@ -9288,6 +9323,8 @@ test.each(['direct', 'worker'] as const)(
 				CREATE TABLE orders (id BIGINT NOT NULL PRIMARY KEY, made DATETIME, mood TEXT,
 					CONSTRAINT "dbsp_enum:mood:mood" CHECK ("mood" IN ('bad', 'ok')));
 				CREATE TABLE lines (orderId BIGINT REFERENCES orders);
+				CREATE TABLE "line
+end" (note TEXT);
 				CREATE TABLE small (kind TEXT, CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('s', 'm')));
 				CREATE TABLE large (kind TEXT, CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('m', 's')));
 				CREATE TABLE native (id INTEGER PRIMARY KEY DEFAULT 8, n INT, body TEXT,
@@ -9305,7 +9342,19 @@ test.each(['direct', 'worker'] as const)(
 			`);
 		});
 		onTestFinished(() => dispose());
+		const before = Date.now();
 		const read = await getSchemaFromDb(adapter);
+		expect(read.introspectedAt?.getTime()).toBeGreaterThanOrEqual(before);
+		expect(read.introspectedAt?.getTime()).toBeLessThanOrEqual(Date.now());
+		const small = await getSchemaFromDb(adapter, { tables: ['small'] });
+		expect([small.definition, small.extras]).toEqual([
+			{
+				small: {
+					kind: { type: 'text', dbType: { enum: 'size' }, nullable: true },
+				},
+			},
+			{ enums: { size: ['s', 'm'] } },
+		]);
 		const id = { type: 'integer', dbType: 'integer' };
 		expect({
 			definition: read.definition,
@@ -9337,6 +9386,7 @@ test.each(['direct', 'worker'] as const)(
 						options: { dbType: 'integer', nullable: true, onDelete: 'CASCADE' },
 					},
 				},
+				'line\nend': { note: { type: 'text', dbType: 'text', nullable: true } },
 				lines: {
 					orderId: { type: 'bigint', dbType: 'bigint', nullable: true },
 				},
@@ -9421,6 +9471,7 @@ test.each(['direct', 'worker'] as const)(
 			copied.close();
 		}
 		const raw = await adapter.introspect?.({ include: ['books', 'authors'] });
+		expect([...(raw?.tables.keys() ?? [])]).toEqual(['authors', 'books']);
 		expect(raw?.getTable('books')?.foreignKeys).toEqual([
 			{
 				columns: ['author_id'],
@@ -9471,6 +9522,11 @@ test.each(['direct', 'worker'] as const)(
 			// Another table has the same enum with another order of labels.
 			[{ tables: ['small'] }, ['small'], undefined],
 			[
+				{ tables: ['line*'] },
+				['line\nend', 'lines'],
+				[unchecked('lines', 'orderId')],
+			],
+			[
 				{
 					schema: 'MAIN',
 					tables: ['books', 'names', 'audit*'],
@@ -9507,6 +9563,93 @@ test.each(['direct', 'worker'] as const)(
 		).rejects.toThrow('this SQLite adapter was created without a connection');
 	},
 );
+
+test('says what a schema read from a file cannot create again', async () => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	database.exec(`
+		CREATE TABLE parents (id TEXT NOT NULL PRIMARY KEY);
+		CREATE TABLE children (note TEXT, parentId INT REFERENCES parents);
+		CREATE TABLE prices (amount decimal_text NOT NULL PRIMARY KEY);
+		CREATE TABLE moods (mood TEXT DEFAULT (lower('A')), CONSTRAINT "dbsp_enum:mood:mood" CHECK ("mood" IN ('a', 'b')));
+		CREATE TABLE points (id TEXT NOT NULL PRIMARY KEY, at vector_blob(2) DEFAULT (zeroblob(8)));
+		CREATE TABLE marks (pointId TEXT REFERENCES points);
+		CREATE TABLE folded (kind TEXT COLLATE NOCASE, CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('a', 'b')));
+		CREATE TABLE sized (kind VARCHAR(40), CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('a', 'b')));
+		CREATE TABLE clock (made timestamp_text DEFAULT CURRENT_TIMESTAMP, said TEXT DEFAULT CURRENT_TIMESTAMP);
+		CREATE TABLE firm (ratio REAL, body BLOB, note TEXT) STRICT;
+		CREATE TABLE named (n INT, CONSTRAINT DBSP_N_TYPE CHECK (n >= 0));
+		CREATE TABLE down (id INTEGER PRIMARY KEY DESC);
+		CREATE TABLE bare (id INTEGER PRIMARY KEY, note TEXT) WITHOUT ROWID;
+		CREATE TABLE places (zone TEXT, code TEXT, PRIMARY KEY (zone, code)) WITHOUT ROWID;
+		CREATE TABLE desks (label TEXT, zone_id TEXT, code TEXT, FOREIGN KEY (zone_id, code) REFERENCES places);
+		INSERT INTO places VALUES ('a', '1'), ('a', '2');
+		INSERT INTO desks VALUES ('first', 'a', '2');
+	`);
+	const adapter = createSqliteAdapter(database);
+	const read = await getSchemaFromDb(adapter);
+	const unchecked = (columns: string) =>
+		`SQLite does not check the values of ${columns}. A read stops on a value that is not of the declared type.`;
+	expect(read.warnings).toEqual([
+		'"bare": This table is WITHOUT ROWID.',
+		'"down"."sqlite_autoindex_down_1": Only ascending BINARY column index keys are supported',
+		'"firm": This table is STRICT.',
+		'"folded"."kind": may have a collation the SQLite adapter does not read',
+		'"places": This table is WITHOUT ROWID.',
+		`"bare": ${unchecked('"id"')}`,
+		`"children": ${unchecked('"parentId"')}`,
+		'"clock"."made": the file fills this column with CURRENT_TIMESTAMP, which is not the stored form of this adapter. The table that this schema creates writes the time in that form.',
+		`"clock": ${unchecked('"made"')}`,
+		`"down": ${unchecked('"id"')}`,
+		`"firm": ${unchecked('"ratio"')}`,
+		'"named": CHECK (n >= 0) has the name "DBSP_N_TYPE", which the DDL gives to its own CHECK, so the schema does not declare it.',
+		`"named": ${unchecked('"n"')}`,
+		`"points": ${unchecked('"at"')}`,
+		`"prices": ${unchecked('"amount"')}`,
+		`"sized": ${unchecked('"kind"')}`,
+		'"children": this schema cannot create the table. SQLite table "children", "parentId": foreign-key columns need compatible SQLite storage encodings',
+		'"folded": this schema cannot create the table. SQLite table "folded", CHECK "dbsp_enum:size:kind": The CHECK matches a generated SQLite enum constraint',
+		'"moods": this schema cannot create the table. SQLite table "moods", column "mood": Use a label of the enum as its default',
+		'"points": this schema cannot create the table. SQLite table "points", column "at": Use a fixed vector default, or NULL for a nullable vector column.',
+		'"prices": this schema cannot create the table. SQLite table "prices", "amount": A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
+		'"sized": this schema cannot create the table. SQLite table "sized", CHECK "dbsp_enum:size:kind": The CHECK matches a generated SQLite enum constraint',
+	]);
+	// Every fact stays in the schema, and only a rowid key is generated.
+	expect([...read.model.relations.keys()].sort()).toEqual([
+		'children.parent',
+		'desks.zone',
+		'marks.point',
+		'parents.parent_children',
+		'places.desks',
+		'points.point_marks',
+	]);
+	const key = { type: 'integer', dbType: 'integer', primaryKey: true };
+	expect(read.definition).toMatchObject({
+		moods: { mood: { default: { sql: "lower('A')" } } },
+		down: { id: { type: 'integer', dbType: 'integer' } },
+		bare: { id: key },
+	});
+	expect(
+		read.model.getTable('down')?.columns[0]?.autoIncrement,
+	).toBeUndefined();
+	expect(
+		read.model.getTable('bare')?.columns[0]?.autoIncrement,
+	).toBeUndefined();
+	const orm = createOrm({ schema: read, adapter });
+	expect(await orm.select('desks').include('zone').all()).toStrictEqual([
+		{
+			label: 'first',
+			zone_id: 'a',
+			code: '2',
+			zone: { zone: 'a', code: '2' },
+		},
+	]);
+	// The other tables are created.
+	const rest = await getSchemaFromDb(adapter, {
+		exclude: ['children', 'prices', 'moods', 'points', 'folded', 'sized'],
+	});
+	expect(generateDDL(rest.model)).toHaveLength(9);
+});
 
 test.each([
 	[
