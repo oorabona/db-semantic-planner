@@ -986,7 +986,14 @@ describe('SQLite schema comparison', () => {
 				advisory: true,
 			},
 		]);
-		const diff = compareSchemata(generated, snapshot);
+		// SQLite fills this key by itself and ignores its default.
+		const native = compareSchemata(generated, snapshot);
+		expect([changes(native), native.refusals]).toStrictEqual([[], []]);
+		const plain = open(test);
+		plain.exec(
+			`CREATE TABLE items (id INT NOT NULL PRIMARY KEY, ${intGuard('id')})`,
+		);
+		const diff = compareSchemata(generated, introspect(plain));
 		expect(changes(diff)).toStrictEqual([
 			'alter_column_auto_increment items.id',
 		]);
@@ -1003,7 +1010,6 @@ describe('SQLite schema comparison', () => {
 				type: 'integer',
 				originalDbType: 'integer',
 				nullable: false,
-				default: { sql: '8' },
 			},
 			autoIncrement: true,
 			previousAutoIncrement: false,
@@ -2355,4 +2361,113 @@ describe('SQLite schema comparison', () => {
 			collision,
 		);
 	});
+});
+
+it('compares a CHECK that differs, and nothing of an enum or a comment', (test) => {
+	const model = (limit: number, comment?: string) => {
+		const { model } = schema(
+			{
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					status: { type: 'string', dbType: { enum: 'status' } },
+				},
+			},
+			{
+				employees: {
+					checkConstraints: [{ name: 'id_floor', expression: `id > ${limit}` }],
+				},
+			},
+			undefined,
+			{ enums: { status: ['active', 'left'] } },
+		);
+		if (comment) Object.assign(model.tables.get('employees')!, { comment });
+		return model;
+	};
+	const database = open(test);
+	provision(database, model(0));
+	expect(
+		changes(compareSchemata(model(0), introspect(database))),
+	).toStrictEqual([]);
+	expect(
+		changes(compareSchemata(model(1), introspect(database))),
+	).toStrictEqual([
+		'drop_check_constraint employees',
+		'add_check_constraint employees',
+	]);
+	expect(() =>
+		compareSchemata(model(0, 'People'), introspect(database)),
+	).toThrow('Keep table comments in the application schema documentation.');
+});
+
+it('compares the labels of an enum, and refuses what SQLite does not have', (test) => {
+	const model = (labels: string[], more: object = {}) => {
+		const { model } = schema(
+			{
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					status: { type: 'string', dbType: { enum: 'status' } },
+				},
+			},
+			undefined,
+			undefined,
+			{ enums: { status: labels } },
+		);
+		return Object.assign(model, more) as ModelIR;
+	};
+	const database = open(test);
+	const labels = ['active', 'left', 'retired'];
+	provision(database, model(labels));
+	const observed = introspect(database);
+	const compare = (desired: ModelIR) => compareSchemata(desired, observed);
+	const added = compare(model([...labels, 'late']));
+	const check = (values: string) => ({
+		check: {
+			name: 'dbsp_enum:status:status',
+			expression: `CHECK ("status" IN (${values}))`,
+		},
+	});
+	expect([
+		added.changes.map(({ kind, meta }) => [kind, meta]),
+		added.refusals,
+	]).toStrictEqual([
+		[
+			['drop_check_constraint', check("'active', 'left', 'retired'")],
+			['add_check_constraint', check("'active', 'left', 'retired', 'late'")],
+		],
+		[],
+	]);
+	for (const others of [['active'], ['left', 'active', 'retired']]) {
+		const refused = compare(model(others));
+		expect([changes(refused), refused.refusals]).toStrictEqual([
+			[],
+			[
+				{
+					table: 'employees',
+					object: 'status',
+					reason:
+						'SQLite can only add one enum label after an existing label, or remove one label',
+				},
+			],
+		]);
+	}
+	for (const [more, message] of [
+		[
+			{ extensions: [{ name: 'hstore', schema: 'public' }] },
+			'SQLite schema DDL does not support sequences or extensions',
+		],
+		[
+			{ sequences: new Map([['badge', { name: 'badge' }]]) },
+			'SQLite schema DDL does not support sequences or extensions',
+		],
+		[
+			{
+				enums: new Map([
+					['status', { name: 'status', values: labels }],
+					['unused', { name: 'unused', values: labels }],
+				]),
+			},
+			'SQLite enum "unused" needs a declared column.',
+		],
+	] as const)
+		expect(() => compare(model(labels, more))).toThrow(message);
 });

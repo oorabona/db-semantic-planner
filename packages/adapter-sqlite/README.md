@@ -229,6 +229,70 @@ declarations, raw default text and generated storage CHECKs remain in
 `sqlite` alongside the ordinary model. A table with an unread column is
 present in those facts even when it is absent from the model's `tables`.
 
+### Read the schema of an existing file
+
+`getSchemaFromDb()` of `@dbsp/core` builds a schema from the file when the program
+starts, as it does on PostgreSQL: tables, columns, keys, relations, enums, named CHECK
+constraints and indexes. Pass it to `createOrm()`. The names of the relations follow the
+[same rules](../docs/guide/schema.md#names-in-an-introspected-schema).
+
+```js
+import { createOrm, getSchemaFromDb } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+    CREATE TABLE employees (id INTEGER PRIMARY KEY, department_id INTEGER REFERENCES departments);
+    CREATE TABLE visits (id INTEGER PRIMARY KEY, made DATETIME);
+    INSERT INTO departments VALUES (1, 'Sales');
+    INSERT INTO employees VALUES (7, 1);
+  `);
+  const adapter = createSqliteAdapter(database);
+  const db = await getSchemaFromDb(adapter, { exclude: ['audit_*'] });
+  const orm = createOrm({ schema: db, adapter });
+  console.log(JSON.stringify(await orm.select('employees').include('department').all()));
+  console.log(db.warnings.filter((warning) => warning.includes('visits')).join());
+} finally {
+  database.close();
+}
+```
+
+The example prints the employee with its department, and the warning about `visits`. SQLite keeps
+the type that a table declares as text. The types that this adapter writes are read back, and so are
+`INTEGER`, `INT`, `SMALLINT`, `BIGINT`, `REAL`, `TEXT`, `VARCHAR` and `BLOB`. An `INTEGER`
+or `INT` column is read as a 32-bit integer. A table with another type, such as `DATETIME`, is left
+out with the foreign keys that refer to it, because the file does not say how its values are
+stored. Declare such a table with `schema()` if you know it.
+
+An `INTEGER PRIMARY KEY` that is the rowid of its table is read as `autoIncrement: true`, because SQLite gives the
+key of a row that has none. A comparison of this schema with the file finds no difference in that key, and a migration keeps it
+as it is. A file that the schema creates has `AUTOINCREMENT`. One thing differs: without `AUTOINCREMENT`, SQLite
+can give the number of the last row again after that row is deleted. A migration does not change that, also when you
+wrote `autoIncrement: true` yourself.
+
+`warnings` has at most one line for each fact of a table. It names:
+
+- what is left out: these tables, views, indexes on expressions or with another collation, and CHECK constraints
+  without a name or with the name that the DDL gives to its own CHECK;
+- the columns that should have a storage CHECK of this adapter and do not. A read stops on a value of another type,
+  such as an integer above 32 bits. A text column never has such a CHECK, so it is not named: SQLite can hold bytes
+  there, and a read stops on them;
+- a primary key that accepts NULL in the file, as SQLite allows outside `INTEGER PRIMARY KEY`. A table that the schema
+  creates declares it NOT NULL;
+- what a schema does not declare, such as `STRICT`;
+- a timestamp column that the file fills with `CURRENT_TIMESTAMP`. That text is not the stored form of this adapter, and a
+  read stops on it. A table that the schema creates writes the time in the stored form;
+- a table that the schema cannot create, with the reason, such as a foreign key between two types. The table can
+  still be read, and written where its keys allow it. An include through such a foreign key is refused.
+
+Triggers are not named. The names of foreign keys and of primary keys are not read. The model that
+`adapter.introspect()` gives has the same tables without relations. `tables` and
+`exclude` take the names and patterns that the [guide](../docs/guide/schema.md#reading-a-schema-from-postgresql)
+describes, and `schema` can only be `main`. The enums are those of the tables that you ask for. The table of migration
+receipts is never read.
+
 For primary keys, unique constraints, unique indexes and foreign keys, DBSP
 encodes bound assignments and verifies that defaults use the same encoding.
 When writing through native SQLite or retaining historical rows, preserve
@@ -1167,6 +1231,13 @@ try {
 }
 ```
 
+A read with `distinct()` compares the related rows of a JSON include too: two
+roots are one row when their lists are equal. Two spellings of one JSON document
+are different texts on SQLite. An include that holds a document therefore needs the
+relation key in `.columns([...])`, such as `id` for the employees of a department.
+With `distinctOn()`, the include belongs to the row that is kept. The last read of
+`withCte()` can include the relations of a table that it reads.
+
 An explicit to-one `join: 'left'` or `join: 'inner'` controls root visibility.
 An authored `where` on that JOIN filters the root result. A target default
 filter stays in the JOIN condition. A to-one `lateral` hint with equivalent
@@ -1571,7 +1642,10 @@ Use `withCte()` to name one or more ordinary, grouped or ranked reads and typed
 input sources. List the output columns in SELECT producers and ranked receivers.
 A receiver without `distinctOn()` can read all columns of a closed binding.
 An earlier binding can supply an INNER or LEFT
-JOIN in a producer or receiver. Qualify projected columns from joined ranges.
+JOIN in a producer or receiver. An unqualified name in `.columns([...])` is a
+column of the table in `.select()`. Qualify the columns of joined ranges. A
+receiver that reads a table can include its relations. A producer cannot: NQL
+accepts an include there with `| flat`.
 Use a separate statement for a locking read.
 Choose another output name for `true` or `false` in any casing. SQLite renames
 these labels when building a named relation. This applies to typed batch
@@ -1687,7 +1761,8 @@ try {
 Combine reads issued in the same ORM scope, including the same transaction
 or savepoint. Each arm selects named outputs with matching positional storage
 and numeric read options. The result takes its names from the first arm.
-An arm can use `distinct()` for its own rows.
+An arm can use `distinct()` for its own rows. In NQL, an arm can read a relation
+with `| flat`. An include that returns nested rows needs a separate read.
 
 `unionAll()` keeps every row. `union()` keeps one copy of each row.
 `intersect()` keeps distinct rows present on both sides. `except()` keeps
@@ -2253,14 +2328,15 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite's native materialization hints on a named SELECT or typed source | Available |
 | Authored `orm.recursive()` reads | `WITH RECURSIVE` with a caller-provided anchor and step | Native recursive UNION or UNION ALL with one direct recursive input, typed positional outputs and an optional int32 depth bound | Available for admitted arms and receivers |
-| Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads |
+| Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads and for the receiver of a named read |
 | Flat NQL include with a per-parent limit | LEFT JOIN LATERAL with ordered child selection | Ordered selection of related primary keys followed by LEFT JOIN | Available on direct declared paths with non-null primary keys |
 | To-one LATERAL hint with equivalent JOIN output | LEFT JOIN LATERAL with dotted fields | LEFT JOIN preserves the root and dotted fields. A zero limit produces a null child | Available for equivalent to-one requests |
 | Recursive `.include()` on a self-reference | Correlated recursive CTE with an array of visited keys | Correlated recursive CTE with exact integer, UUID or binary text keys and typed JSON rows | Available in top-level typed `.all()` and `.first()` reads |
 | Many-to-many or authored `where` inside a JSON include | Shape-specific relation contracts and diagnostics | Shared refusals | Not yet |
-| DISTINCT or DISTINCT ON with an include | PostgreSQL applies its own strategy and projection rules | `DISTINCT` with an include planned as JOIN uses the shared invalid-operation error. `DISTINCT ON` and `DISTINCT` with other include strategies report `DISTINCT with an include` | Not yet |
-| Include in a set-operation arm | PostgreSQL applies its own arm projection rules | `Include in a set-operation arm` | Not yet |
-| Include in a named read producer or receiver | PostgreSQL applies its own binding and projection rules | `Include in a named read` | Not yet |
+| `DISTINCT` with an include | The list of related rows is one `jsonb` value, which DISTINCT compares. A JOIN include is refused | The list is one JSON text, which DISTINCT compares. A JOIN include is refused with the same error | Available. A JSON document in the include needs the relation key among the outputs |
+| `DISTINCT ON` with an include | The JSON or JOIN include of the kept row | Rank the roots, then keep the include of the first one | Available |
+| Include in a set-operation arm | `\| flat` in NQL. Nested rows are refused | Same flat rows, with a per-parent limit too. Nested rows are refused | Available for flat includes |
+| Include in a named read | Any include in the receiver, and `\| flat` in a producer. Nested rows in a producer are refused | Same rule | Available for a receiver that reads a table, and for flat includes in a producer |
 | `rowNumber`, `rank`, `denseRank` | `row_number()`, `rank()`, `dense_rank()` over column partitions and sorts | Native bigint results, peer groups and PostgreSQL default NULL placement | Available in named read projections |
 | `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input. Floating SUM/AVG and decimal window extrema are refused |
 | `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |
@@ -2336,6 +2412,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Index keys, predicates, expressions, collations, operator classes | PostgreSQL key/partial/expression indexes and operator classes | Managed portable indexes and proof of observed identity. Additional expressions/predicates need a SQLite contract; PostgreSQL operator classes are database-specific | Partial |
 | Generated columns and expression defaults | Generated stored expressions and server defaults | SQLite STORED/VIRTUAL and dialect-specific defaults are candidates. Portable defaults and the observed catalogue subset are available | Partial |
 | Views, triggers and dependencies | PostgreSQL objects and dependency catalogue | SQLite rebuild preserves supported existing dependencies. Declared creation/evolution needs dedicated SQLite definitions and proof | Preservation available |
+| `getSchemaFromDb()` | Schema with relations, built from the catalogue, with `warnings` | Same function over the SQLite catalogue. A table with a type that the file does not explain is left out and named in `warnings` | Available |
 | `introspect()`, `IntrospectionOptions` | PostgreSQL catalogue queries with hierarchy and metadata | SQLite catalogue + PRAGMA snapshot with warnings and physical facts available even when a fact is unread | Available for declared SQLite contract |
 | `compareSchemata()` and drift summary | Shared comparison with PostgreSQL type, default and name rules | Shared comparison with SQLite rules and separate physical observations | Available |
 | Expression/canonicalization proof helpers | PostgreSQL server-derived canonical expression proof | Bounded SQLite catalogue and affinity checks. Dialect-specific evidence for remaining expression shapes | Partial |

@@ -82,6 +82,8 @@ export function renderDefault(
 			explicitSql && typeof value.sql === 'string'
 				? keyDefaultLiteral(value.sql)
 				: value;
+		if (label === undefined)
+			throw new TypeError('Use a label of the enum as its default');
 		const encoded = encodeSqliteValue(column, label);
 		if (encoded === null && nullable) return 'NULL';
 		if (encoded === null)
@@ -104,7 +106,7 @@ export function renderDefault(
 		const sql = explicitSql ? value.sql : value;
 		if (typeof sql !== 'string')
 			throw new Error('Expected a SQL expression for the default');
-		const normalized = portableDefault(sql);
+		const normalized = portableDefault(defaultExpression(sql));
 		if (normalized === 'now()' || normalized === 'current_timestamp') {
 			const { kind } = classifySqliteColumn(column);
 			if (kind === 'timestamptz') return `(${UTC_NOW})`;

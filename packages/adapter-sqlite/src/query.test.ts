@@ -5227,48 +5227,6 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 			],
 			[
 				orm
-					.withCte('input')
-					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.query((db) =>
-						db
-							.select('employees')
-							.join('input', { on: eq('employees.id', exprRef('input.id')) })
-							.columns(['id']),
-					),
-				'Ambiguous column reference "id"',
-			],
-			[
-				orm
-					.withCte('input')
-					.fromUnnest(
-						{ id: [99], employeeId: [1], label: ['X'] },
-						{ id: 'int4', employeeId: 'int4', label: 'text' },
-					)
-					.query((db) =>
-						db
-							.select('employees')
-							.join('input', {
-								on: eq('employees.id', exprRef('input.employeeId')),
-							})
-							.columns(['id', exprRef('input.label').as('sourceLabel')]),
-					),
-				'Ambiguous column reference "id"',
-			],
-			[
-				orm
-					.withCte('joined')
-					.as(
-						employees
-							.join('departments', {
-								on: eq('employees.departmentId', exprRef('departments.id')),
-							})
-							.columns(['id']),
-					)
-					.query((db) => db.select('joined')),
-				'Ambiguous column reference "id"',
-			],
-			[
-				orm
 					.withCte('counts')
 					.as(employees.columns([count().as('n'), count('label').as('N')]))
 					.query((db) => db.select('counts').columns(['n', 'N'])),
@@ -8690,7 +8648,56 @@ function removedOptions(): object[] {
 	];
 }
 
-test('refuses in its own words an include of an NQL program with a bind', async (test) => {
+test('reads the includes of an NQL program with a bind, also after its write', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const definition = schema({
+		users: { id: { type: 'integer', primaryKey: true } },
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('users', { as: 'author', inverse: 'posts' }),
+		},
+		categories: {
+			id: { type: 'integer', primaryKey: true },
+			parentId: ref('categories', {
+				nullable: true,
+				roles: { parent: 'parent', children: 'children' },
+			}),
+		},
+	});
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	database.exec(
+		'INSERT INTO users VALUES (1), (2); INSERT INTO posts VALUES (5, 1), (6, 1), (7, 2); INSERT INTO categories VALUES (3, NULL)',
+	);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	expect(
+		await orm.nql`posts | select id | bind picked
+posts | where id in (picked | select id) | select id, author.* | order by id`.all(),
+	).toStrictEqual([
+		{ id: 5, author: { id: 1 } },
+		{ id: 6, author: { id: 1 } },
+		{ id: 7, author: { id: 2 } },
+	]);
+	expect(
+		await orm.nql`insert into users set id = 9 | select id | bind made
+users | where id in (made | select id) | select id, posts.*`.all(),
+	).toStrictEqual([{ id: 9, posts: [] }]);
+	const tree = orm
+		.select('categories')
+		.include('children', { recursive: true, direction: 'descendants' });
+	expect(
+		await orm
+			.withCte('picked')
+			.as(orm.select('users').columns(['id']))
+			.query(tree)
+			.all(),
+	).toStrictEqual(await tree.all());
+});
+
+test('refuses in its own words a relation output of an NQL binding', (test) => {
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
 	const orm = createOrm({
@@ -8716,49 +8723,6 @@ test('refuses in its own words an include of an NQL program with a bind', async 
 		adapter: createSqliteAdapter(database),
 	});
 	const prepare = vi.spyOn(database, 'prepare');
-	for (const [root, columns] of [
-		['posts', 'author.*'],
-		['users', 'posts.*'],
-	]) {
-		const program = `${root} | select id | bind picked
-${root} | where id in (picked | select id) | select id, ${columns}`;
-		expect(() => orm.nql`${nqlRaw(program)}`.dump(), columns).toThrow(
-			'Include in a named read in a SQLite read is not supported yet (#2341). Read the relation in a separate typed SELECT.',
-		);
-		// A program that writes is checked before its first write.
-		await expect(
-			orm.nql`${nqlRaw(`insert into users set id = 9 | select id | bind picked
-${root} | where id in (picked | select id) | select id, ${columns}`)}`.all(),
-			columns,
-		).rejects.toThrow(
-			'Include in a named read in a SQLite read is not supported yet (#2341).',
-		);
-	}
-	const limited = 'users | select id, posts.id | limit posts 1 | flat';
-	expect(() =>
-		orm.nql`${nqlRaw(`users | select id | bind picked
-${limited.replace('users', 'users | where id in (picked | select id)')}`)}`.dump(),
-	).toThrow(
-		'Include in a named read in a SQLite read is not supported yet (#2341).',
-	);
-	expect(() =>
-		orm.nql`${nqlRaw(`${limited} | union all (users | select id, posts.id | flat)`)}`.dump(),
-	).toThrow(
-		'Flat include in a set-operation arm in a SQLite read is not supported yet (#2341). Read the relation in a separate typed SELECT.',
-	);
-	expect(() =>
-		orm
-			.withCte('picked')
-			.as(orm.select('users').columns(['id']))
-			.query(
-				orm
-					.select('categories')
-					.include('children', { recursive: true, direction: 'descendants' }),
-			)
-			.dump(),
-	).toThrow(
-		'Include in a named read in a SQLite read is not supported yet (#2341). Read the relation in a separate typed SELECT.',
-	);
 	expect(() =>
 		orm.nql`users | bind u
 u | select id, posts.*`.dump(),

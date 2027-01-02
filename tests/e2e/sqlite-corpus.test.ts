@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SQLInputValue } from 'node:sqlite';
+import { inspect } from 'node:util';
 import {
 	createPgAdapter,
 	createPgPhysicalModel,
@@ -29,6 +30,7 @@ import {
 	existsSubquery,
 	exprRef,
 	fn,
+	getSchemaFromDb,
 	gt,
 	gte,
 	inArray,
@@ -73,8 +75,10 @@ import {
 import type { Adapter, WhereIntent } from '@dbsp/types';
 import { afterAll, expect, it, onTestFinished, vi } from 'vitest';
 import {
+	compareSchemata,
 	createSqliteAdapter,
 	generateDDL,
+	introspect,
 	openSqliteDatabase,
 } from '../../packages/adapter-sqlite/src/index.js';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -12189,6 +12193,814 @@ it('limits a flat include with composite correlation and scalar decimal identity
 		]);
 		const { sql, params } = query.dump();
 		expect([sql, params]).toStrictEqual([expectedSql, []]);
+	}
+});
+
+it('returns related records beside a named source, DISTINCT and a set operation on both databases', async () => {
+	const definition = schema({
+		authors: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			profile: { type: 'jsonb', nullable: true },
+		},
+		books: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('authors', { as: 'author', inverse: 'books' }),
+			title: 'text',
+			price: { type: 'decimal', dbType: 'numeric(8,2)', nullable: true },
+			weight: { type: 'decimal', dbType: 'numeric', nullable: true },
+			seen: { type: 'timestamp', nullable: true },
+		},
+	});
+	const lite = openSqliteDatabase();
+	onTestFinished(() => lite.close());
+	for (const sql of generateDDL(definition.model)) lite.exec(sql);
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	await client.query(`
+		CREATE TEMP TABLE authors (id INTEGER PRIMARY KEY, name TEXT, profile JSONB);
+		CREATE TEMP TABLE books (id INTEGER PRIMARY KEY, "authorId" INTEGER REFERENCES authors, title TEXT,
+			price NUMERIC(8,2), weight NUMERIC, seen TIMESTAMPTZ);`);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(lite),
+	});
+	// Authors 1 and 3 have the same name and equal books. Author 4 has none.
+	for (const orm of [postgres, sqlite]) {
+		await orm
+			.insert('authors')
+			.values([
+				{ id: 1, name: 'Ada', profile: { rank: 1 } },
+				{ id: 2, name: 'Bea', profile: null },
+				{ id: 3, name: 'Ada', profile: { rank: 3 } },
+				{ id: 4, name: 'Ada', profile: null },
+			])
+			.execute();
+		await orm
+			.insert('books')
+			.values([
+				{
+					id: 10,
+					authorId: 1,
+					title: 'A',
+					price: '1.5',
+					weight: '1.5',
+					seen: param('2024-01-01T00:30:00+01:00'),
+				},
+				{
+					id: 11,
+					authorId: 1,
+					title: 'B',
+					price: '2',
+					weight: null,
+					seen: null,
+				},
+				{
+					id: 12,
+					authorId: 2,
+					title: 'C',
+					price: null,
+					weight: null,
+					seen: null,
+				},
+				{
+					id: 13,
+					authorId: 3,
+					title: 'A',
+					price: '1.50',
+					weight: '1.50',
+					seen: param('2023-12-31T23:30:00Z'),
+				},
+				{
+					id: 14,
+					authorId: 3,
+					title: 'B',
+					price: '2',
+					weight: null,
+					seen: null,
+				},
+			])
+			.execute();
+	}
+	type Orm = typeof sqlite;
+	const fields = (...names: string[]) =>
+		({ type: 'fields', fields: names }) as const;
+	const known = (orm: Orm) =>
+		orm
+			.withCte('known')
+			.as(orm.select('authors').columns(['id']).where(gt('id', 1)));
+	const cases: readonly {
+		form: string;
+		query: (orm: Orm) => {
+			dump(): { sql: string; params: readonly unknown[] };
+			all(): PromiseLike<readonly unknown[]>;
+		};
+		pg: readonly [string, readonly unknown[]];
+		lite: readonly [string, readonly unknown[]];
+		rows: readonly unknown[];
+		unordered?: true;
+	}[] = [
+		{
+			form: 'a to-many include beside the named source',
+			query: (orm) =>
+				known(orm).query((from) =>
+					from
+						.select('authors')
+						.columns(['id', exprRef('k.id').as('knownId')])
+						.include('books', {
+							select: fields('title', 'price'),
+							orderBy: [{ field: 'id', direction: 'desc' }],
+							limit: 1,
+						})
+						.join('known', { as: 'k', on: eq('authors.id', exprRef('k.id')) })
+						.orderBy('authors.id')
+						.limit(2),
+				),
+			pg: [
+				"WITH known AS (SELECT authors.id FROM pg_temp.authors WHERE authors.id > $1) SELECT authors.id, k.id AS \"knownId\", COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object('title', __t__.title, 'price', CAST(__t__.price AS text)) AS __row, __t__.id AS __key0 FROM pg_temp.books AS __t__ WHERE __t__.\"authorId\" = authors.id ORDER BY __t__.id DESC LIMIT 1) AS __lim), '[]'::json) AS books_json FROM pg_temp.authors JOIN known AS k ON authors.id = k.id ORDER BY authors.id ASC LIMIT 2",
+				[1],
+			],
+			lite: [
+				'WITH "known" AS (SELECT "authors"."id" FROM "main"."authors" WHERE "authors"."id" > $1) SELECT "authors"."id", "k"."id" AS "knownId", COALESCE((SELECT "json_group_array"("json"("__lim"."__row") ORDER BY "__lim"."__key0" DESC NULLS FIRST) FROM (SELECT "json_object"(\'title\', "__t__"."title", \'price\', "__t__"."price") AS "__row", "__t__"."id" AS "__key0" FROM "main"."books" AS "__t__" WHERE "__t__"."authorId" = "authors"."id" ORDER BY "__t__"."id" DESC NULLS FIRST LIMIT 1) AS "__lim"), \'[]\') AS "books_json" FROM "main"."authors" JOIN "known" AS "k" ON "authors"."id" = "k"."id" ORDER BY "authors"."id" ASC NULLS LAST LIMIT 2',
+				[1n],
+			],
+			rows: [
+				{ id: 2, knownId: 2, books: [{ title: 'C', price: null }] },
+				{ id: 3, knownId: 3, books: [{ title: 'B', price: '2.00' }] },
+			],
+		},
+		{
+			form: 'a to-one JOIN include with its own parameter',
+			query: (orm) =>
+				known(orm).query((from) =>
+					from
+						.select('books')
+						.columns(['id'])
+						.include('author', {
+							select: fields('name'),
+							join: 'left',
+							where: eq('name', 'Ada'),
+						})
+						.join('known', {
+							as: 'k',
+							on: eq('books.authorId', exprRef('k.id')),
+						})
+						.where(lt('books.id', 14))
+						.orderBy('books.id'),
+				),
+			pg: [
+				'WITH known AS (SELECT authors.id FROM pg_temp.authors WHERE authors.id > $1) SELECT books.id, author.name AS "author.name", author.id AS __dbsp_presence_author FROM pg_temp.books JOIN known AS k ON books."authorId" = k.id LEFT JOIN pg_temp.authors AS author ON books."authorId" = author.id WHERE books.id < $2 AND author.name = $3 ORDER BY books.id ASC',
+				[1, 14, 'Ada'],
+			],
+			lite: [
+				'WITH "known" AS (SELECT "authors"."id" FROM "main"."authors" WHERE "authors"."id" > $1) SELECT "books"."id", "author"."name" AS "author.name", "author"."id" AS "__dbsp_presence_author" FROM "main"."books" JOIN "known" AS "k" ON "books"."authorId" = "k"."id" LEFT JOIN "main"."authors" AS "author" ON "books"."authorId" = "author"."id" WHERE "books"."id" < $2 AND "author"."name" = $3 ORDER BY "books"."id" ASC NULLS LAST',
+				[1n, 14n, 'Ada'],
+			],
+			rows: [{ id: 13, author: { name: 'Ada' } }],
+		},
+		{
+			form: 'a flat include over a named source in NQL',
+			query: (orm) =>
+				orm.nql`with known as (authors | where id > ${1} | select id, books.title as title | flat)
+				authors | where id in (known | where title = ${'B'} | select id) | select id, books.title | flat | order by id, books.title`,
+			pg: [
+				'WITH known AS (SELECT authors.id, books.title AS title FROM pg_temp.authors LEFT JOIN pg_temp.books AS books ON authors.id = books."authorId" WHERE authors.id > $1) SELECT authors.id, books.title AS "books.title" FROM pg_temp.authors LEFT JOIN pg_temp.books AS books ON authors.id = books."authorId" WHERE authors.id = ANY (SELECT known_subq_1.id FROM known AS known_subq_1 WHERE known_subq_1.title = $2) ORDER BY authors.id ASC, books.title ASC',
+				[1, 'B'],
+			],
+			lite: [
+				'WITH "known" AS (SELECT "authors"."id", "books"."title" AS "title" FROM "main"."authors" LEFT JOIN "main"."books" AS "books" ON "authors"."id" = "books"."authorId" WHERE "authors"."id" > $1) SELECT "authors"."id", "books"."title" AS "books.title" FROM "main"."authors" LEFT JOIN "main"."books" AS "books" ON "authors"."id" = "books"."authorId" WHERE "authors"."id" IN (SELECT "known_subq_1"."id" FROM "known" AS "known_subq_1" WHERE "known_subq_1"."title" = $2) ORDER BY "authors"."id" ASC NULLS LAST, "books"."title" ASC NULLS LAST',
+				[1n, 'B'],
+			],
+			rows: [
+				{ id: 3, 'books.title': 'A' },
+				{ id: 3, 'books.title': 'B' },
+			],
+		},
+		{
+			form: 'DISTINCT over equal related rows',
+			query: (orm) =>
+				orm
+					.select('authors')
+					.columns(['name'])
+					.distinct()
+					.include('books', { select: fields('title', 'price', 'seen') })
+					.orderBy('name'),
+			pg: [
+				"SELECT DISTINCT authors.name, CAST(COALESCE((SELECT json_agg(jsonb_build_object('title', __t__.title, 'price', CAST(__t__.price AS text), 'seen', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.seen, NULL)) AS oid), __t__.seen) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.books AS __t__ WHERE __t__.\"authorId\" = authors.id), '[]'::json) AS pg_catalog.jsonb) AS books_json FROM pg_temp.authors ORDER BY authors.name ASC",
+				[],
+			],
+			lite: [
+				'SELECT DISTINCT "authors"."name", COALESCE((SELECT "json_group_array"("json_object"(\'title\', "__t__"."title", \'price\', "__t__"."price", \'seen\', "__t__"."seen") ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."books" AS "__t__" WHERE "__t__"."authorId" = "authors"."id"), \'[]\') AS "books_json" FROM "main"."authors" ORDER BY "authors"."name" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{
+					name: 'Ada',
+					books: [
+						{
+							title: 'A',
+							price: '1.50',
+							seen: new Date('2023-12-31T23:30:00.000Z'),
+						},
+						{ title: 'B', price: '2.00', seen: null },
+					],
+				},
+				{ name: 'Ada', books: [] },
+				{ name: 'Bea', books: [{ title: 'C', price: null, seen: null }] },
+			],
+			unordered: true,
+		},
+		{
+			form: 'DISTINCT over decimals of another spelling',
+			query: (orm) =>
+				orm
+					.select('authors')
+					.columns(['name'])
+					.distinct()
+					.include('books', { select: fields('weight') })
+					.orderBy('name'),
+			pg: [
+				"SELECT DISTINCT authors.name, CAST(COALESCE((SELECT json_agg(jsonb_build_object('weight', CAST(__t__.weight AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.books AS __t__ WHERE __t__.\"authorId\" = authors.id), '[]'::json) AS pg_catalog.jsonb) AS books_json FROM pg_temp.authors ORDER BY authors.name ASC",
+				[],
+			],
+			lite: [
+				'SELECT DISTINCT "authors"."name", COALESCE((SELECT "json_group_array"("json_object"(\'weight\', "__t__"."weight") ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."books" AS "__t__" WHERE "__t__"."authorId" = "authors"."id"), \'[]\') AS "books_json" FROM "main"."authors" ORDER BY "authors"."name" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{ name: 'Ada', books: [{ weight: '1.5' }, { weight: null }] },
+				{ name: 'Ada', books: [{ weight: '1.50' }, { weight: null }] },
+				{ name: 'Ada', books: [] },
+				{ name: 'Bea', books: [{ weight: null }] },
+			],
+			unordered: true,
+		},
+		{
+			form: 'DISTINCT over a document beside its key',
+			query: (orm) =>
+				orm
+					.select('books')
+					.columns(['authorId'])
+					.distinct()
+					.include('author', { select: fields('profile') })
+					.orderBy('authorId', 'desc')
+					.limit(2),
+			pg: [
+				'SELECT DISTINCT books."authorId", CAST(COALESCE((SELECT json_agg(jsonb_build_object(\'profile\', __t__.profile) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.authors AS __t__ WHERE __t__.id = books."authorId"), \'[]\'::json) AS pg_catalog.jsonb) AS author_json FROM pg_temp.books ORDER BY books."authorId" DESC LIMIT 2',
+				[],
+			],
+			lite: [
+				'SELECT DISTINCT "books"."authorId", COALESCE((SELECT "json_group_array"("json_object"(\'profile\', "__t__"."profile") ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."authors" AS "__t__" WHERE "__t__"."id" = "books"."authorId"), \'[]\') AS "author_json" FROM "main"."books" ORDER BY "books"."authorId" DESC NULLS FIRST LIMIT 2',
+				[],
+			],
+			rows: [
+				{ authorId: 3, author: { profile: { rank: 3 } } },
+				{ authorId: 2, author: { profile: null } },
+			],
+		},
+		{
+			form: 'DISTINCT ON with a JSON include',
+			query: (orm) =>
+				orm
+					.select('authors')
+					.columns(['id', 'name'])
+					.distinctOn('name')
+					.orderBy('name')
+					.orderBy('id', 'desc')
+					.include('books', { select: fields('title') }),
+			pg: [
+				"SELECT DISTINCT ON (name) authors.id, authors.name, COALESCE((SELECT json_agg(jsonb_build_object('title', __t__.title) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.books AS __t__ WHERE __t__.\"authorId\" = authors.id), '[]'::json) AS books_json FROM pg_temp.authors ORDER BY authors.name ASC, authors.id DESC",
+				[],
+			],
+			lite: [
+				'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "authors"."name" ORDER BY "authors"."name" ASC NULLS LAST, "authors"."id" DESC NULLS FIRST) AS "__dbsp_rank", "authors"."name" AS "__dbsp_order_0", "authors"."id" AS "__dbsp_order_1", "authors"."id", "authors"."name", COALESCE((SELECT "json_group_array"("json_object"(\'title\', "__t__"."title") ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."books" AS "__t__" WHERE "__t__"."authorId" = "authors"."id"), \'[]\') AS "books_json" FROM "main"."authors") AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST',
+				[],
+			],
+			rows: [
+				{ id: 4, name: 'Ada', books: [] },
+				{ id: 2, name: 'Bea', books: [{ title: 'C' }] },
+			],
+		},
+		{
+			form: 'DISTINCT ON with a JOIN include',
+			query: (orm) =>
+				orm
+					.select('books')
+					.columns(['id', 'authorId'])
+					.distinctOn('authorId')
+					.orderBy('authorId')
+					.orderBy('id', 'desc')
+					.include('author', { select: fields('name'), join: 'left' })
+					.limit(2)
+					.offset(1),
+			pg: [
+				'SELECT DISTINCT ON ("authorId") books.id, books."authorId", author.name AS "author.name", author.id AS __dbsp_presence_author FROM pg_temp.books LEFT JOIN pg_temp.authors AS author ON books."authorId" = author.id ORDER BY books."authorId" ASC, books.id DESC LIMIT 2 OFFSET 1',
+				[],
+			],
+			lite: [
+				'SELECT "__dbsp_ranked".* FROM (WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "books"."id" AS "__dbsp_order_value_0", "books"."authorId" AS "__dbsp_order_value_1", "author"."name" AS "__dbsp_order_value_2", "author"."id" AS "__dbsp_order_value_3" FROM "main"."books" LEFT JOIN "main"."authors" AS "author" ON "books"."authorId" = "author"."id") SELECT "row_number"() OVER (PARTITION BY "__dbsp_order_values"."__dbsp_order_value_1" ORDER BY "__dbsp_order_values"."__dbsp_order_value_1" ASC NULLS LAST, "__dbsp_order_values"."__dbsp_order_value_0" DESC NULLS FIRST) AS "__dbsp_rank", "__dbsp_order_values"."__dbsp_order_value_1" AS "__dbsp_order_0", "__dbsp_order_values"."__dbsp_order_value_0" AS "__dbsp_order_1", "__dbsp_order_values"."__dbsp_order_value_0" AS "id", "__dbsp_order_values"."__dbsp_order_value_1" AS "authorId", "__dbsp_order_values"."__dbsp_order_value_2" AS "author.name", "__dbsp_order_values"."__dbsp_order_value_3" AS "__dbsp_presence_author" FROM "__dbsp_order_values") AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST LIMIT 2 OFFSET 1',
+				[],
+			],
+			rows: [
+				{ id: 12, authorId: 2, author: { name: 'Bea' } },
+				{ id: 14, authorId: 3, author: { name: 'Ada' } },
+			],
+		},
+		{
+			form: 'a flat include in both arms of UNION ALL',
+			query: (orm) =>
+				orm.nql`authors | where id > ${2} | select id, books.title | flat
+				| union all (books | where id = ${10} | select id, author.name | flat)`,
+			pg: [
+				'SELECT authors.id, books.title AS "books.title" FROM pg_temp.authors LEFT JOIN pg_temp.books AS books ON authors.id = books."authorId" WHERE authors.id > $1 UNION ALL SELECT books.id, author.name AS "author.name" FROM pg_temp.books JOIN pg_temp.authors AS author ON books."authorId" = author.id WHERE books.id = $2',
+				[2, 10],
+			],
+			lite: [
+				'SELECT "authors"."id", "books"."title" AS "books.title" FROM "main"."authors" LEFT JOIN "main"."books" AS "books" ON "authors"."id" = "books"."authorId" WHERE "authors"."id" > $1 UNION ALL SELECT "books"."id", "author"."name" AS "author.name" FROM "main"."books" JOIN "main"."authors" AS "author" ON "books"."authorId" = "author"."id" WHERE "books"."id" = $2',
+				[2n, 10n],
+			],
+			rows: [
+				{ id: 3, 'books.title': 'A' },
+				{ id: 3, 'books.title': 'B' },
+				{ id: 4, 'books.title': null },
+				{ id: 10, 'books.title': 'Ada' },
+			],
+			unordered: true,
+		},
+		{
+			form: 'a flat include in both arms of UNION',
+			query: (orm) =>
+				orm.nql`authors | select name, books.price | flat
+				| union (authors | where id = 2 | select name, books.price | flat)`,
+			pg: [
+				'SELECT authors.name, books.price AS "books.price" FROM pg_temp.authors LEFT JOIN pg_temp.books AS books ON authors.id = books."authorId" UNION SELECT authors.name, books.price AS "books.price" FROM pg_temp.authors LEFT JOIN pg_temp.books AS books ON authors.id = books."authorId" WHERE authors.id = $1',
+				[2],
+			],
+			lite: [
+				'SELECT "authors"."name", "books"."price" AS "books.price" FROM "main"."authors" LEFT JOIN "main"."books" AS "books" ON "authors"."id" = "books"."authorId" UNION SELECT "authors"."name", "books"."price" AS "books.price" FROM "main"."authors" LEFT JOIN "main"."books" AS "books" ON "authors"."id" = "books"."authorId" WHERE "authors"."id" = $1',
+				[2n],
+			],
+			rows: [
+				{ name: 'Ada', 'books.price': null },
+				{ name: 'Ada', 'books.price': '1.50' },
+				{ name: 'Ada', 'books.price': '2.00' },
+				{ name: 'Bea', 'books.price': null },
+			],
+			unordered: true,
+		},
+		{
+			form: 'a flat include in both arms of EXCEPT',
+			query: (orm) =>
+				orm.nql`authors | select id, books.title | flat
+				| except (authors | where id < 3 | select id, books.title | flat)`,
+			pg: [
+				'SELECT authors.id, books.title AS "books.title" FROM pg_temp.authors LEFT JOIN pg_temp.books AS books ON authors.id = books."authorId" EXCEPT SELECT authors.id, books.title AS "books.title" FROM pg_temp.authors LEFT JOIN pg_temp.books AS books ON authors.id = books."authorId" WHERE authors.id < $1',
+				[3],
+			],
+			lite: [
+				'SELECT "authors"."id", "books"."title" AS "books.title" FROM "main"."authors" LEFT JOIN "main"."books" AS "books" ON "authors"."id" = "books"."authorId" EXCEPT SELECT "authors"."id", "books"."title" AS "books.title" FROM "main"."authors" LEFT JOIN "main"."books" AS "books" ON "authors"."id" = "books"."authorId" WHERE "authors"."id" < $1',
+				[3n],
+			],
+			rows: [
+				{ id: 3, 'books.title': 'A' },
+				{ id: 3, 'books.title': 'B' },
+				{ id: 4, 'books.title': null },
+			],
+			unordered: true,
+		},
+		{
+			form: 'a limited flat include in both arms',
+			query: (orm) =>
+				orm.nql`authors | select id, books.title | flat | limit books 1
+				| union all (authors | where id = 1 | select id, books.title | flat | limit books 1)`,
+			pg: [
+				'SELECT authors.id, books_lat_0.title AS "books.title" FROM pg_temp.authors LEFT JOIN LATERAL (SELECT books_inner_0.title FROM pg_temp.books AS books_inner_0 WHERE books_inner_0."authorId" = authors.id ORDER BY books_inner_0.id ASC NULLS LAST LIMIT 1) AS books_lat_0 ON true UNION ALL SELECT authors.id, books_lat_0.title AS "books.title" FROM pg_temp.authors LEFT JOIN LATERAL (SELECT books_inner_0.title FROM pg_temp.books AS books_inner_0 WHERE books_inner_0."authorId" = authors.id ORDER BY books_inner_0.id ASC NULLS LAST LIMIT 1) AS books_lat_0 ON true WHERE authors.id = $1',
+				[1],
+			],
+			lite: [
+				'SELECT "authors"."id", "books_lat_0"."title" AS "books.title" FROM "main"."authors" LEFT JOIN "main"."books" AS "books_lat_0" ON "books_lat_0"."id" IN (SELECT "books_inner_0"."id" FROM "main"."books" AS "books_inner_0" WHERE "books_inner_0"."authorId" = "authors"."id" ORDER BY "books_inner_0"."id" ASC NULLS LAST LIMIT 1) UNION ALL SELECT "authors"."id", "books_lat_0"."title" AS "books.title" FROM "main"."authors" LEFT JOIN "main"."books" AS "books_lat_0" ON "books_lat_0"."id" IN (SELECT "books_inner_0"."id" FROM "main"."books" AS "books_inner_0" WHERE "books_inner_0"."authorId" = "authors"."id" ORDER BY "books_inner_0"."id" ASC NULLS LAST LIMIT 1) WHERE "authors"."id" = $1',
+				[1n],
+			],
+			rows: [
+				{ id: 1, 'books.title': 'A' },
+				{ id: 2, 'books.title': 'C' },
+				{ id: 3, 'books.title': 'A' },
+				{ id: 4, 'books.title': null },
+				{ id: 1, 'books.title': 'A' },
+			],
+			unordered: true,
+		},
+	];
+	for (const { form, query, pg, lite: native, rows, unordered } of cases) {
+		const compared = (found: readonly unknown[]) =>
+			unordered
+				? [...found].sort((a, b) =>
+						inspect(a, { sorted: true }) < inspect(b, { sorted: true })
+							? -1
+							: 1,
+					)
+				: found;
+		for (const [orm, sql] of [
+			[postgres, pg],
+			[sqlite, native],
+		] as const) {
+			const read = query(orm);
+			const dump = read.dump();
+			expect([dump.sql, dump.params], form).toStrictEqual(sql);
+			expect(compared(await read.all()), form).toStrictEqual(compared(rows));
+		}
+	}
+	// The same rules at the other entry points. Rows without an order are sorted.
+	const title = { select: fields('title') } as const;
+	const positions: readonly [
+		string,
+		(orm: Orm) => { all(): PromiseLike<readonly unknown[]> },
+		readonly unknown[],
+	][] = [
+		[
+			'an include without a join to the named source',
+			(orm) =>
+				known(orm).query((from) =>
+					from
+						.select('authors')
+						.columns(['id'])
+						.include('books', title)
+						.where(inSubquery('id', subquery('known').select('id'))),
+				),
+			[
+				{ id: 2, books: [{ title: 'C' }] },
+				{ id: 3, books: [{ title: 'A' }, { title: 'B' }] },
+				{ id: 4, books: [] },
+			],
+		],
+		[
+			'a bare root column beside fromUnnest() with the same name',
+			(orm) =>
+				orm
+					.withCte('picked')
+					.fromUnnest(
+						{ id: [99], authorId: [2] },
+						{ id: 'int4', authorId: 'int4' },
+					)
+					.query((from) =>
+						from
+							.select('authors')
+							.columns(['id'])
+							.join('picked', {
+								on: eq('authors.id', exprRef('picked.authorId')),
+							})
+							.include('books', title),
+					),
+			[{ id: 2, books: [{ title: 'C' }] }],
+		],
+		[
+			'a bare root column in a joined producer',
+			(orm) =>
+				orm
+					.withCte('joined')
+					.as(
+						orm
+							.select('books')
+							.columns(['id'])
+							.join('authors', {
+								on: eq('books.authorId', exprRef('authors.id')),
+							})
+							.where(eq('authors.id', 3)),
+					)
+					.query((from) => from.select('joined')),
+			[{ id: 13 }, { id: 14 }],
+		],
+		[
+			'nested rows in the receiver of an NQL WITH',
+			(orm) =>
+				orm.nql`with known as (authors | where id = 3 | select id)
+					authors | where id in (known | select id) | select id, books.title`,
+			[{ id: 3, books: [{ title: 'A' }, { title: 'B' }] }],
+		],
+		[
+			'a limited flat include in both reads of an NQL WITH',
+			(orm) =>
+				orm.nql`with firsts as (authors | select id, books.title as title | flat | limit books 1)
+					authors | where id in (firsts | where title = ${'A'} | select id) | select id, books.title | flat | limit books 1`,
+			[
+				{ id: 1, 'books.title': 'A' },
+				{ id: 3, 'books.title': 'A' },
+			],
+		],
+		[
+			'the rows of a limited flat include in a producer',
+			(orm) =>
+				orm.nql`with firsts as (authors | select id, books.title as title | flat | limit books 1)
+					firsts | select id, title`,
+			[
+				{ id: 1, title: 'A' },
+				{ id: 2, title: 'C' },
+				{ id: 3, title: 'A' },
+				{ id: 4, title: null },
+			],
+		],
+		[
+			'INTERSECT keeps one copy of a related row',
+			(orm) =>
+				orm.nql`authors | select name, books.title | flat
+					| intersect (authors | where id in (1, 3) | select name, books.title | flat)`,
+			[
+				{ name: 'Ada', 'books.title': 'A' },
+				{ name: 'Ada', 'books.title': 'B' },
+			],
+		],
+		[
+			'INTERSECT ALL keeps the copies of a related row',
+			(orm) =>
+				orm.nql`authors | select name, books.title | flat
+					| intersect all (authors | where id in (1, 3) | select name, books.title | flat)`,
+			[
+				{ name: 'Ada', 'books.title': 'A' },
+				{ name: 'Ada', 'books.title': 'A' },
+				{ name: 'Ada', 'books.title': 'B' },
+				{ name: 'Ada', 'books.title': 'B' },
+			],
+		],
+		[
+			'a flat include in an arm that reads a binding',
+			(orm) =>
+				orm.nql`authors | where name = ${'Bea'} | select id | bind picked
+					authors | where id in (picked | select id) | select id, books.title | flat
+					| union all (authors | where id = ${4} | select id, books.title | flat)`,
+			[
+				{ id: 2, 'books.title': 'C' },
+				{ id: 4, 'books.title': null },
+			],
+		],
+		[
+			'EXCEPT ALL counts each related row',
+			(orm) =>
+				orm.nql`authors | select name, books.title | flat
+					| except all (authors | where id = 1 | select name, books.title | flat)`,
+			[
+				{ name: 'Ada', 'books.title': 'A' },
+				{ name: 'Ada', 'books.title': 'B' },
+				{ name: 'Ada', 'books.title': null },
+				{ name: 'Bea', 'books.title': 'C' },
+			],
+		],
+		[
+			'a set operation over a binding with flat rows',
+			(orm) =>
+				orm.nql`authors | where id < 3 | select id, books.title as title | flat | limit books 1 | bind heads
+					heads | select id, title | union all (heads | where id = 1 | select id, title)`,
+			[
+				{ id: 1, title: 'A' },
+				{ id: 1, title: 'A' },
+				{ id: 2, title: 'C' },
+			],
+		],
+		[
+			'DISTINCT with nested rows in NQL',
+			(orm) => orm.nql`authors | select distinct name, books.title`,
+			[
+				{ name: 'Ada', books: [] },
+				{ name: 'Ada', books: [{ title: 'A' }, { title: 'B' }] },
+				{ name: 'Bea', books: [{ title: 'C' }] },
+			],
+		],
+		[
+			'DISTINCT ON with a document and without its key',
+			(orm) =>
+				orm
+					.select('books')
+					.columns(['title'])
+					.distinctOn('title')
+					.orderBy('title')
+					.orderBy('id', 'desc')
+					.include('author', { select: fields('profile') }),
+			[
+				{ title: 'A', author: { profile: { rank: 3 } } },
+				{ title: 'B', author: { profile: { rank: 3 } } },
+				{ title: 'C', author: { profile: null } },
+			],
+		],
+	];
+	for (const [form, query, rows] of positions)
+		for (const orm of [postgres, sqlite]) {
+			const found = [...(await query(orm).all())].map((row) =>
+				inspect(row, { sorted: true, depth: 5 }),
+			);
+			expect(found.sort(), form).toStrictEqual(
+				rows.map((row) => inspect(row, { sorted: true, depth: 5 })).sort(),
+			);
+		}
+	// The output id is the key and the order, beside a joined table with an id.
+	for (const orm of [postgres, sqlite])
+		expect(
+			await orm
+				.select('books')
+				.columns(['id'])
+				.distinctOn('id')
+				.orderBy('id', 'desc')
+				.limit(2)
+				.include('author', { join: 'left', select: fields('name') })
+				.all(),
+		).toStrictEqual([
+			{ id: 14, author: { name: 'Ada' } },
+			{ id: 13, author: { name: 'Ada' } },
+		]);
+});
+
+it('reads a schema with its relations from PostgreSQL and from a SQLite file', async () => {
+	const definition = schema(
+		{
+			users: {
+				id: { type: 'integer', primaryKey: true },
+				name: { type: 'text', unique: true },
+				phase: { type: 'text', dbType: { enum: 'phase' } },
+				manager_id: ref('users', {
+					nullable: true,
+					roles: { parent: 'boss', children: 'team' },
+				}),
+			},
+			posts: {
+				id: { type: 'bigint', primaryKey: true },
+				author_id: ref('users', { as: 'author', inverse: 'authored' }),
+				editor_id: ref('users', {
+					as: 'editor',
+					inverse: 'edited',
+					nullable: true,
+				}),
+				price: { type: 'decimal', dbType: 'numeric(8,2)' },
+				posted: { type: 'timestamp', nullable: true },
+			},
+		},
+		{
+			posts: {
+				checkConstraints: [{ name: 'priced', expression: 'id <> 0' }],
+				uniqueConstraints: [
+					{ name: 'posts_pair', columns: ['author_id', 'posted'] },
+				],
+			},
+		},
+		undefined,
+		{ enums: { phase: ['new', 'kept'] } },
+	);
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-read-back-'));
+	onTestFinished(() => rmSync(directory, { recursive: true }));
+	const lite = openSqliteDatabase(join(directory, 'first.db'));
+	onTestFinished(() => lite.close());
+	for (const sql of generateDDL(definition.model)) lite.exec(sql);
+	const pool = await getTestPool();
+	await pool.query('CREATE SCHEMA read_back');
+	onTestFinished(async () => {
+		await pool.query('DROP SCHEMA read_back CASCADE');
+	});
+	for (const sql of generatePgDDL(
+		createPgPhysicalModel({
+			mode: 'logical',
+			model: definition.model,
+			schema: 'read_back',
+		}),
+	))
+		await pool.query(sql);
+	for (const adapter of [
+		createPgAdapter(pool, { schemaName: 'read_back' }),
+		createSqliteAdapter(lite),
+	]) {
+		const read = await getSchemaFromDb(adapter);
+		// Nothing of this schema is left out on either database.
+		expect(read.warnings).toBeUndefined();
+		expect(read.extras).toEqual({ enums: { phase: ['new', 'kept'] } });
+		expect(read.constraints).toMatchObject({
+			posts: {
+				checkConstraints: [{ name: 'priced' }],
+				uniqueConstraints: [{ columns: ['author_id', 'posted'] }],
+			},
+		});
+		expect([...read.model.relations.keys()].sort()).toEqual([
+			'posts.author',
+			'posts.editor',
+			'users.ancestors',
+			'users.author_posts',
+			'users.descendants',
+			'users.editor_posts',
+			'users.manager',
+			'users.managers',
+		]);
+		const orm = createOrm({ schema: read, adapter });
+		await orm
+			.insert('users')
+			.values([
+				{ id: 1, name: 'Ada', phase: 'kept', manager_id: null },
+				{ id: 2, name: 'Bea', phase: 'new', manager_id: 1 },
+			])
+			.execute();
+		await orm
+			.insert('posts')
+			.values({
+				id: 9007199254740993n,
+				author_id: 2,
+				editor_id: 1,
+				price: '1.5',
+				posted: param('2024-01-01T00:30:00+01:00'),
+			})
+			.execute();
+		// An enum sorts in its declared order.
+		const rows = await orm
+			.select('users')
+			.orderBy('phase')
+			.include('manager')
+			.include('author_posts')
+			.include('editor_posts', { select: { type: 'fields', fields: ['id'] } })
+			.all();
+		expect(rows).toStrictEqual([
+			{
+				id: 2,
+				name: 'Bea',
+				phase: 'new',
+				manager_id: 1,
+				manager: { id: 1, name: 'Ada', phase: 'kept', manager_id: null },
+				author_posts: [
+					{
+						id: 9007199254740993n,
+						author_id: 2,
+						editor_id: 1,
+						price: '1.50',
+						posted: new Date('2023-12-31T23:30:00.000Z'),
+					},
+				],
+				editor_posts: [],
+			},
+			{
+				id: 1,
+				name: 'Ada',
+				phase: 'kept',
+				manager_id: null,
+				manager: null,
+				author_posts: [],
+				editor_posts: [{ id: 9007199254740993n }],
+			},
+		]);
+		await expect(
+			orm
+				.insert('posts')
+				.values({ id: 0n, author_id: 1, price: '1' })
+				.execute(),
+		).rejects.toThrow('priced');
+		expect(
+			Object.fromEntries(
+				Object.entries(read.definition).map(([table, columns]) => [
+					table,
+					Object.keys(columns),
+				]),
+			),
+		).toEqual({
+			posts: ['id', 'author_id', 'editor_id', 'price', 'posted'],
+			users: ['id', 'name', 'phase', 'manager_id'],
+		});
+		const users = await getSchemaFromDb(adapter, { exclude: ['p*'] });
+		expect(users.tableNames).toEqual(['users']);
+		expect([...users.model.relations.keys()].sort()).toEqual([
+			'users.ancestors',
+			'users.descendants',
+			'users.manager',
+			'users.managers',
+		]);
+	}
+	// The schema creates a second file, which gives the same schema again.
+	const first = await getSchemaFromDb(createSqliteAdapter(lite));
+	const copy = openSqliteDatabase(join(directory, 'second.db'));
+	onTestFinished(() => copy.close());
+	const declared = schema(
+		first.definition,
+		first.constraints,
+		undefined,
+		first.extras,
+	);
+	for (const sql of generateDDL(declared.model)) copy.exec(sql);
+	const second = await getSchemaFromDb(createSqliteAdapter(copy));
+	// SQLite lists the indexes of a table in the reverse order of their creation.
+	const parts = ({ definition, constraints, extras }: typeof first) => ({
+		definition,
+		extras,
+		posts: {
+			...constraints?.posts,
+			indexes: [...(constraints?.posts?.indexes ?? [])].reverse(),
+		},
+	});
+	expect({ ...parts(second), posts: second.constraints?.posts }).toStrictEqual(
+		parts(first),
+	);
+	for (const file of [lite, copy]) {
+		const { changes, refusals } = compareSchemata(
+			declared.model,
+			introspect(file),
+		);
+		expect({ changes, refusals }).toEqual({ changes: [], refusals: [] });
 	}
 });
 

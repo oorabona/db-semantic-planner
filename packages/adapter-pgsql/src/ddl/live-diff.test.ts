@@ -1,4 +1,4 @@
-import { ModelIRImpl, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import { ModelIRImpl } from '@dbsp/core';
 import type { ColumnIR, EnumIR, ModelIR, TableIR } from '@dbsp/types';
 import type { Pool, PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
@@ -1604,38 +1604,5 @@ describe('comparePgDatabaseSchema', () => {
 		).rejects.toThrow(NonConvergentSchemaDiffError);
 		expect(client.queries).toContain('ROLLBACK');
 		expect(client.release).toHaveBeenCalledOnce();
-	});
-
-	it('skips scratch CHECK canonicalization and CHECK diffs when the dialect disables CHECK constraints', async () => {
-		const desired = makeModel([
-			makeTable({
-				name: 'users',
-				columns: [makeCol('id'), makeCol('age')],
-				checkConstraints: [
-					{ name: 'users_age_check', expression: 'CHECK ((age > 0))' },
-				],
-			}),
-		]);
-		const client = new FakeLiveDiffClient('CHECK ((age >= 0))', true);
-		const pool = new FakeLiveDiffPool(client);
-		const onWarning = vi.fn();
-
-		const diff = await comparePgDatabaseSchema(adapterForPool(pool), desired, {
-			dialectCapabilities: {
-				...POSTGRESQL_CAPABILITIES,
-				supportsDDLCheckConstraints: false,
-			},
-			requireExpressionCanonicalization: true,
-			onWarning,
-		});
-
-		expect(diff.changes).toEqual([]);
-		expect(onWarning).not.toHaveBeenCalled();
-		expect(
-			client.queries.some((query) => query.startsWith('CREATE TEMP TABLE')),
-		).toBe(false);
-		expect(
-			client.queries.some((query) => query.startsWith('ALTER TABLE')),
-		).toBe(false);
 	});
 });

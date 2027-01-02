@@ -5,11 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { emitWarning, ModelIRImpl } from '@dbsp/core';
 import {
 	assertDeclaredEnumMapIdentity,
+	refuseDialectCapabilities,
 	requireServerBoolean,
 } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
-	DialectCapabilities,
 	EnumIR,
 	IndexIR,
 	ModelIR,
@@ -26,7 +26,7 @@ import { columnDbTypesDiffer, emitsLiveBuiltInType } from './db-type.js';
 import { generateColumnDef } from './ddl/ddl-generator.js';
 import { generateEnumTypesPhase } from './ddl/phases/enum-types.js';
 import { generateSequencesPhase } from './ddl/phases/sequences.js';
-import { type PhaseContext, sup } from './ddl/phases/types.js';
+import type { PhaseContext } from './ddl/phases/types.js';
 import {
 	formatSqlDefault,
 	quoteCollation,
@@ -113,10 +113,8 @@ export interface CanonicalizeCheckConstraintsOptions {
 	) => void;
 	/** Throw instead of falling back to raw comparison when canonicalisation fails. */
 	readonly requireCanonicalization?: boolean;
-	/** Skip CHECK scratch work when the caller's dialect does not support CHECK DDL. */
+	/** Pass `false` to leave the CHECK constraints as they are written. */
 	readonly canonicalizeCheckConstraints?: boolean;
-	/** Capabilities used to generate the migration this scope is staging for. */
-	readonly dialectCapabilities?: DialectCapabilities;
 }
 
 export interface CanonicalizeExpressionSurfacesOptions
@@ -687,6 +685,11 @@ export async function canonicalizeCheckConstraints(
 	dbModel: ModelIR,
 	options?: CanonicalizeCheckConstraintsOptions,
 ): Promise<ModelIR> {
+	refuseDialectCapabilities(
+		options,
+		'canonicalizeCheckConstraints',
+		'Remove the option. Pass canonicalizeCheckConstraints: false to skip the work.',
+	);
 	if (options?.canonicalizeCheckConstraints === false) return desired;
 	return (
 		await canonicalizeCheckConstraintModels(
@@ -3116,14 +3119,6 @@ async function createMissingDesiredEnumTypes(
 	dbModel: ModelIR,
 	options: CanonicalizationOptions | undefined,
 ): Promise<unknown | undefined> {
-	if (
-		!sup(
-			options?.dialectCapabilities,
-			options?.dialectCapabilities?.supportsDDLEnumTypes,
-		)
-	) {
-		return undefined;
-	}
 	const missingEnums = missingDesiredEnums(desired, dbModel);
 	if (missingEnums.size === 0) return undefined;
 	const enumModel = new ModelIRImpl(new Map(), new Map(), missingEnums);
@@ -3131,7 +3126,7 @@ async function createMissingDesiredEnumTypes(
 		schema: enumModel,
 		tables: [],
 		schemaName: options?.schemaName,
-		caps: options?.dialectCapabilities,
+		caps: undefined,
 		fkAutoIndex: false,
 		includeDropStatements: false,
 	};
@@ -3184,7 +3179,7 @@ async function createMissingDesiredSequences(
 		schema: sequenceModel,
 		tables: [],
 		schemaName: options?.schemaName,
-		caps: options?.dialectCapabilities,
+		caps: undefined,
 		fkAutoIndex: false,
 		includeDropStatements: false,
 	};

@@ -2964,26 +2964,8 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 			schema: INDEX_SCHEMA,
 		});
 		const added = comparePhysicalSchemata(physical, withoutIndex);
-		const removed = comparePhysicalSchemata(withoutIndex, physical);
-		const previousIndex = createPgPhysicalModel({
-			mode: 'physical',
-			model: schema(tables, { accounts: { indexes: [index] } }).model,
-			schema: INDEX_SCHEMA,
-		});
-		const replaced = comparePhysicalSchemata(physical, previousIndex);
 		const capabilities = derivePgCapabilitiesForVersion('18');
-		const withoutInclude = {
-			dialectCapabilities: { ...capabilities, supportsDDLIndexInclude: false },
-		};
-		expect(() =>
-			generatePhysicalMigrationSQL(replaced, withoutInclude),
-		).toThrow(
-			expect.objectContaining({
-				name: IndexFeatureUnsupportedError.name,
-				unsupportedFeatures: ['INCLUDE'],
-			}),
-		);
-		expect(generatePhysicalDownSQL(added, withoutInclude)).toStrictEqual([
+		expect(generatePhysicalDownSQL(added)).toStrictEqual([
 			`DROP INDEX IF EXISTS ${quoteIdent(INDEX_SCHEMA)}."uq_accounts_email_covering";`,
 		]);
 
@@ -2991,22 +2973,17 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 			['supportsDDLIndexInclude', 'INCLUDE'],
 			['supportsDDLIndexNullsNotDistinct', 'NULLS NOT DISTINCT'],
 		] as const) {
-			const options = {
-				dialectCapabilities: { ...capabilities, [flag]: false },
-			};
-			for (const generate of [
-				() => generatePhysicalDDL(physical, options),
-				() => generatePhysicalMigrationSQL(added, options),
-				() => generatePhysicalDownSQL(removed, options),
-			]) {
-				expect(generate).toThrow(
-					expect.objectContaining({
-						name: IndexFeatureUnsupportedError.name,
-						unsupportedFeatures: [feature],
-						message: `index \`uq_accounts_email_covering\`: ${feature} is not enabled in the supplied dialect capabilities`,
-					}),
-				);
-			}
+			expect(() =>
+				generatePhysicalDDL(physical, {
+					dialectCapabilities: { ...capabilities, [flag]: false },
+				}),
+			).toThrow(
+				expect.objectContaining({
+					name: IndexFeatureUnsupportedError.name,
+					unsupportedFeatures: [feature],
+					message: `index \`uq_accounts_email_covering\`: ${feature} is not enabled in the supplied dialect capabilities`,
+				}),
+			);
 		}
 
 		const defaultDdl = generateDDL(desired.model, {

@@ -27,6 +27,7 @@ import {
 	existsSubquery,
 	exprRef,
 	fn,
+	getSchemaFromDb,
 	gt,
 	gte,
 	InvalidOperationError,
@@ -1649,12 +1650,38 @@ test.each(['direct', 'worker'] as const)(
 					id,
 					profileId: ref('profiles', { as: 'profile', inverse: 'employees' }),
 				},
-				profiles: { id, note: 'text' },
+				profiles: {
+					id,
+					note: 'text',
+					details: { type: 'jsonb', nullable: true },
+				},
 				audit: { id, profileId: 'integer' },
+				places: {
+					zone: { type: 'integer', primaryKey: true },
+					code: { type: 'integer', primaryKey: true },
+					raw: { type: 'json', dbType: 'json', nullable: true },
+				},
+				desks: { id, zone: 'integer', code: 'integer' },
+				owners: { id, doc: 'jsonb' },
+				pets: {
+					name: 'text',
+					keeper_json: ref('owners', { as: 'keeper', inverse: 'pets' }),
+				},
 				tags: { id },
 				employeeTags: { employeeId: ref('employees'), tagId: ref('tags') },
 			},
-			undefined,
+			{
+				desks: {
+					foreignKeys: [
+						ref('places', {
+							columns: ['zone', 'code'],
+							references: ['zone', 'code'],
+							as: 'place',
+							inverse: 'desks',
+						}),
+					],
+				},
+			},
 			{
 				relations: {
 					employees: {
@@ -1672,7 +1699,7 @@ test.each(['direct', 'worker'] as const)(
 			for (const statement of generateDDL(definition.model))
 				database.exec(statement);
 			database.exec(
-				"INSERT INTO profiles VALUES (9, 'example'); INSERT INTO employees VALUES (1, 9); INSERT INTO audit VALUES (1, 9)",
+				"INSERT INTO profiles VALUES (9, 'example', NULL); INSERT INTO employees VALUES (1, 9); INSERT INTO audit VALUES (1, 9)",
 			);
 		});
 		onTestFinished(() => fixture.dispose());
@@ -1798,19 +1825,73 @@ test.each(['direct', 'worker'] as const)(
 				},
 			],
 			[
-				root.distinctOn('id').include('profile'),
-				{
-					constructor: NotYetSupportedError,
-					issue: 2341,
-					construct: 'DISTINCT with an include',
-				},
-			],
-			[
 				root.distinct().include('profile'),
 				{
 					constructor: NotYetSupportedError,
 					issue: 2341,
-					construct: 'DISTINCT with an include',
+					construct: 'DISTINCT on document "details" of include "profile"',
+				},
+			],
+			[
+				// The column with the name of the key is one of the joined table.
+				orm
+					.select('employees')
+					.join('audit', { on: eq('employees.id', exprRef('audit.id')) })
+					.columns([exprRef('audit.profileId')])
+					.distinct()
+					.include('profile'),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2341,
+					construct: 'DISTINCT on document "details" of include "profile"',
+				},
+			],
+			[
+				// One of the two columns of the key.
+				orm.select('desks').columns(['zone']).distinct().include('place'),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2341,
+					construct: 'DISTINCT on document "raw" of include "place"',
+					message: expect.stringContaining(
+						'Select the relation key (zone, code) beside the include',
+					),
+				},
+			],
+			[
+				// The output of the include has the name of the key that is not selected.
+				orm.select('pets').columns(['name']).distinct().include('keeper'),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2341,
+					construct: 'DISTINCT on document "doc" of include "keeper"',
+					message: expect.stringContaining(
+						'Select the relation key (keeper_json) under another name beside the include',
+					),
+				},
+			],
+			[
+				root.distinct().include('profile', { join: 'left' }),
+				{
+					constructor: InvalidOperationError,
+					message: expect.stringContaining(
+						"cannot use 'join' with aggregation, groupBy or DISTINCT",
+					),
+				},
+			],
+			[
+				orm
+					.select('profiles')
+					.columns(['note'])
+					.distinct()
+					.include('employees', {
+						select: { type: 'fields', fields: ['id'] },
+						include: [{ relation: 'profile' }],
+					}),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2341,
+					construct: 'DISTINCT on document "details" of include "employees"',
 				},
 			],
 		] as const) {
@@ -1822,32 +1903,13 @@ test.each(['direct', 'worker'] as const)(
 			await expect(query.all()).rejects.toMatchObject({
 				name: 'InvalidOperationError',
 				message:
-					'Invalid SQLite read: Include in a set-operation arm is not supported. Read the relation in a separate typed SELECT.',
+					'Invalid SQLite read: Include in a set-operation arm is not supported. Use | flat in NQL, or read the relation in a separate typed SELECT.',
 			});
-		await expect(
-			orm.nql`employees | select id, profile.id | flat
-				| union all (employees | select id, profile.id | flat)`.all(),
-		).rejects.toMatchObject({
-			construct: 'Flat include in a set-operation arm',
-			issue: 2341,
-		});
 		await expect(
 			orm
 				.withCte('selected')
 				.as(typed)
 				.query((from) => from.select('selected').columns(['id']))
-				.all(),
-		).rejects.toMatchObject({
-			construct: 'Include in a named read',
-			issue: 2341,
-		});
-		await expect(
-			orm
-				.withCte('selected')
-				.as(root)
-				.query((from) =>
-					from.select('employees').columns(['id']).include('profile'),
-				)
 				.all(),
 		).rejects.toMatchObject({
 			construct: 'Include in a named read',
@@ -1906,7 +1968,7 @@ test.each(['direct', 'worker'] as const)(
 			),
 		});
 		expect(await control.all()).toStrictEqual([
-			{ id: 1, profile: { id: 9, note: 'example' } },
+			{ id: 1, profile: { id: 9, note: 'example', details: null } },
 		]);
 		const rows = [];
 		for await (const row of control.stream()) rows.push(row);
@@ -1915,8 +1977,63 @@ test.each(['direct', 'worker'] as const)(
 				id: 1,
 				'profile.id': 9,
 				'profile.note': 'example',
+				'profile.details': null,
 				__dbsp_presence_profile: 9,
 			},
+		]);
+		const note = { select: { type: 'fields', fields: ['note'] } } as const;
+		expect(await root.distinct().include('profile', note).all()).toStrictEqual([
+			{ id: 1, profile: { note: 'example' } },
+		]);
+		expect(
+			await orm
+				.withCte('selected')
+				.as(root)
+				.query((from) =>
+					from
+						.select('employees')
+						.columns(['id'])
+						.join('selected', {
+							on: eq('employees.id', exprRef('selected.id')),
+						})
+						.include('profile', note),
+				)
+				.all(),
+		).toStrictEqual([{ id: 1, profile: { note: 'example' } }]);
+		expect(
+			await orm.nql`employees | select id, profile.note | flat
+				| union all (employees | select id, profile.note | flat)`.all(),
+		).toStrictEqual([
+			{ id: 1, 'profile.note': 'example' },
+			{ id: 1, 'profile.note': 'example' },
+		]);
+		// All columns of the root hold the key of the relation.
+		expect(
+			await orm.select('employees').distinct().include('profile').all(),
+		).toStrictEqual([
+			{
+				id: 1,
+				profileId: 9,
+				profile: { id: 9, note: 'example', details: null },
+			},
+		]);
+		await orm
+			.insert('places')
+			.values({ zone: 1, code: 2, raw: [3] })
+			.execute();
+		await orm.insert('desks').values({ id: 5, zone: 1, code: 2 }).execute();
+		const desks = orm
+			.select('desks')
+			.columns(['zone', 'code'])
+			.distinct()
+			.include('place');
+		expect(await desks.all()).toStrictEqual([
+			{ zone: 1, code: 2, place: { zone: 1, code: 2, raw: [3] } },
+		]);
+		const streamed = [];
+		for await (const row of desks.stream()) streamed.push(row);
+		expect(streamed).toStrictEqual([
+			{ zone: 1, code: 2, place_json: [{ zone: 1, code: 2, raw: [3] }] },
 		]);
 		if (prepare) expect(prepare).toHaveBeenCalled();
 		if (worker)
@@ -9085,6 +9202,413 @@ describe('reports the unknown outcome', () => {
 	);
 });
 
+test.each(['direct', 'worker'] as const)(
+	'reads the schema of a file on a %s connection and says what it leaves out',
+	async (mode) => {
+		const { adapter, dispose } = await connectionFixture(mode, (database) => {
+			database.exec(`
+				CREATE TABLE authors (
+					id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, born date_text,
+					rate decimal_text(6,2) NOT NULL DEFAULT '1.50', mood TEXT NOT NULL DEFAULT 'ok',
+					CONSTRAINT "dbsp_born_type" CHECK ("born" IS NULL OR (typeof("born") = 'text')),
+					CONSTRAINT "dbsp_enum:mood:mood" CHECK ("mood" IN ('ok', 'bad')),
+					CONSTRAINT named CHECK (name <> ''), CHECK (rate <> '0.00')
+				);
+				CREATE TABLE books (
+					isbn TEXT NOT NULL, copy BIGINT NOT NULL, author_id INTEGER REFERENCES authors ON DELETE CASCADE,
+					PRIMARY KEY (isbn, copy)
+				);
+				CREATE INDEX books_author ON books (author_id);
+				CREATE INDEX authors_lower ON authors (lower(name));
+				CREATE TABLE orders (id BIGINT NOT NULL PRIMARY KEY, made DATETIME, mood TEXT,
+					CONSTRAINT "dbsp_enum:mood:mood" CHECK ("mood" IN ('bad', 'ok')));
+				CREATE TABLE lines (orderId BIGINT REFERENCES orders);
+				CREATE TABLE "line
+end" (note TEXT);
+				CREATE TABLE small (kind TEXT, CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('s', 'm')));
+				CREATE TABLE large (kind TEXT, CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('m', 's')));
+				CREATE TABLE native (id INTEGER PRIMARY KEY DEFAULT 8, n INT, body TEXT,
+					CONSTRAINT dbsp_n_type CHECK (n >= 0));
+				CREATE TABLE loose (code INT PRIMARY KEY, body BLOB);
+				CREATE TABLE firm (code INT PRIMARY KEY, body TEXT) STRICT;
+				CREATE TRIGGER logged AFTER INSERT ON native BEGIN SELECT 1; END;
+				INSERT INTO native (n) VALUES (2147483648);
+				CREATE TABLE "audit.2026" (note TEXT);
+				CREATE TABLE audit_2026 (note TEXT);
+				CREATE VIEW names AS SELECT name FROM authors;
+				CREATE TABLE "__dbsp_migration_steps" (id TEXT NOT NULL, digest TEXT NOT NULL, CONSTRAINT dbsp_sqlite_migrate_v1 PRIMARY KEY (id));
+				INSERT INTO authors (name, born) VALUES ('Ada', '1815-12-10'), ('Bea', NULL);
+				INSERT INTO books VALUES ('x', 9007199254740993, 1), ('y', 1, NULL);
+			`);
+		});
+		onTestFinished(() => dispose());
+		const before = Date.now();
+		const read = await getSchemaFromDb(adapter);
+		expect(read.introspectedAt?.getTime()).toBeGreaterThanOrEqual(before);
+		expect(read.introspectedAt?.getTime()).toBeLessThanOrEqual(Date.now());
+		const small = await getSchemaFromDb(adapter, { tables: ['small'] });
+		expect([small.definition, small.extras]).toEqual([
+			{
+				small: {
+					kind: { type: 'text', dbType: { enum: 'size' }, nullable: true },
+				},
+			},
+			{ enums: { size: ['s', 'm'] } },
+		]);
+		const id = { type: 'integer', dbType: 'integer' };
+		expect({
+			definition: read.definition,
+			constraints: read.constraints,
+			extras: read.extras,
+			warnings: read.warnings,
+		}).toEqual({
+			definition: {
+				authors: {
+					id: { ...id, primaryKey: true, autoIncrement: true },
+					name: { type: 'text', dbType: 'text', unique: true },
+					born: { type: 'date', dbType: 'date', nullable: true },
+					rate: {
+						type: 'decimal',
+						dbType: 'numeric(6,2)',
+						default: { sql: "'1.50'" },
+					},
+					mood: {
+						type: 'text',
+						dbType: { enum: 'mood' },
+						default: { sql: "'ok'" },
+					},
+				},
+				books: {
+					isbn: { type: 'text', dbType: 'text', primaryKey: true },
+					copy: { type: 'bigint', dbType: 'bigint', primaryKey: true },
+					author_id: {
+						target: 'authors',
+						options: { dbType: 'integer', nullable: true, onDelete: 'CASCADE' },
+					},
+				},
+				'line\nend': { note: { type: 'text', dbType: 'text', nullable: true } },
+				lines: {
+					orderId: { type: 'bigint', dbType: 'bigint', nullable: true },
+				},
+				native: {
+					id: { ...id, primaryKey: true, autoIncrement: true },
+					n: { ...id, nullable: true },
+					body: { type: 'text', dbType: 'text', nullable: true },
+				},
+				loose: {
+					code: { ...id, primaryKey: true, nullable: true },
+					body: { type: 'string', dbType: 'bytea', nullable: true },
+				},
+				firm: {
+					code: { ...id, primaryKey: true },
+					body: { type: 'text', dbType: 'text', nullable: true },
+				},
+				'audit.2026': {
+					note: { type: 'text', dbType: 'text', nullable: true },
+				},
+				audit_2026: { note: { type: 'text', dbType: 'text', nullable: true } },
+			},
+			constraints: {
+				authors: {
+					checkConstraints: [{ name: 'named', expression: "name <> ''" }],
+				},
+				books: {
+					indexes: [
+						{ name: 'books_author', columns: ['author_id'], unique: false },
+					],
+				},
+			},
+			extras: { enums: { mood: ['ok', 'bad'] } },
+			warnings: [
+				'"authors"."authors_lower": Only ascending BINARY column index keys are supported',
+				'"firm": This table is STRICT.',
+				'"native"."id": This INTEGER PRIMARY KEY uses native rowid generation.',
+				'Table "orders" is left out of the schema, with the foreign keys that refer to it: "made": Unsupported declared SQLite type "DATETIME"',
+				'Table "large" is left out of the schema, with the foreign keys that refer to it: "size": SQLite enum CHECKs disagree on the ordered label list',
+				'Table "small" is left out of the schema, with the foreign keys that refer to it: "size": SQLite enum CHECKs disagree on the ordered label list',
+				'View "names" is left out of the schema.',
+				`"authors": CHECK (rate <> '0.00') has no name, so the schema does not declare it.`,
+				'"authors": the file has no storage CHECK of this adapter for "id", "rate". A read stops on a value that is not of the declared type.',
+				'"books": the file has no storage CHECK of this adapter for "copy", "author_id". A read stops on a value that is not of the declared type.',
+				'"firm": the file has no storage CHECK of this adapter for "code". A read stops on a value that is not of the declared type.',
+				'"lines": the file has no storage CHECK of this adapter for "orderId". A read stops on a value that is not of the declared type.',
+				'"loose": the primary key accepts NULL in "code". The table that this schema creates declares NOT NULL.',
+				'"loose": the file has no storage CHECK of this adapter for "code", "body". A read stops on a value that is not of the declared type.',
+				'"native": CHECK (n >= 0) has the name "dbsp_n_type", which the DDL gives to its own CHECK, so the schema does not declare it.',
+				'"native": the file has no storage CHECK of this adapter for "id", "n". A read stops on a value that is not of the declared type.',
+			],
+		});
+		const orm = createOrm({ schema: read, adapter });
+		// The value of the file is outside 32 bits.
+		await expect(orm.select('native').all()).rejects.toThrow(
+			'Invalid SQLite integer storage for "native.n"',
+		);
+		await orm.insert('native').values({ n: 1, body: 'x' }).execute();
+		expect(await orm.select('native').where(eq('n', 1)).all()).toStrictEqual([
+			{ id: 2, n: 1, body: 'x' },
+		]);
+		// The schema creates a file where the same insert works.
+		const copied = openSqliteDatabase();
+		try {
+			for (const statement of generateDDL(read.model)) copied.exec(statement);
+			const copy = createOrm({
+				schema: read,
+				adapter: createSqliteAdapter(copied),
+			});
+			// A file of this adapter has all its CHECKs, and a text column needs none.
+			expect(
+				(
+					await getSchemaFromDb(createSqliteAdapter(copied), {
+						tables: ['native', 'books', 'authors'],
+					})
+				).warnings,
+			).toBeUndefined();
+			await copy.insert('native').values({ n: 1, body: 'x' }).execute();
+			expect(await copy.select('native').all()).toStrictEqual([
+				{ id: 1, n: 1, body: 'x' },
+			]);
+		} finally {
+			copied.close();
+		}
+		const raw = await adapter.introspect?.({ include: ['books', 'authors'] });
+		expect([...(raw?.tables.keys() ?? [])]).toEqual(['authors', 'books']);
+		expect(raw?.getTable('books')?.foreignKeys).toEqual([
+			{
+				columns: ['author_id'],
+				references: { table: 'authors', columns: ['id'] },
+				onDelete: 'CASCADE',
+				onUpdate: 'NO ACTION',
+			},
+		]);
+		expect([...(raw?.relations.keys() ?? [])]).toEqual([]);
+		await orm
+			.insert('authors')
+			.values({ name: 'Cid', born: null, rate: '2', mood: 'bad' })
+			.execute();
+		expect(
+			await orm.select('authors').orderBy('id').include('author_books').all(),
+		).toStrictEqual([
+			{
+				id: 1,
+				name: 'Ada',
+				born: new Date(1815, 11, 10),
+				rate: '1.50',
+				mood: 'ok',
+				author_books: [{ isbn: 'x', copy: 9007199254740993n, author_id: 1 }],
+			},
+			{
+				id: 2,
+				name: 'Bea',
+				born: null,
+				rate: '1.50',
+				mood: 'ok',
+				author_books: [],
+			},
+			{
+				id: 3,
+				name: 'Cid',
+				born: null,
+				rate: '2.00',
+				mood: 'bad',
+				author_books: [],
+			},
+		]);
+		const unchecked = (table: string, ...columns: string[]) =>
+			`"${table}": the file has no storage CHECK of this adapter for ${columns.map((name) => `"${name}"`).join(', ')}. A read stops on a value that is not of the declared type.`;
+		for (const [options, names, warnings] of [
+			[{ tables: ['audit?*'] }, ['audit.2026', 'audit_2026'], undefined],
+			[{ tables: ['audit.*'] }, ['audit.2026'], undefined],
+			[{ tables: ['audit?2026'] }, [], undefined],
+			// Another table has the same enum with another order of labels.
+			[{ tables: ['small'] }, ['small'], undefined],
+			[
+				{ tables: ['line*'] },
+				['line\nend', 'lines'],
+				[unchecked('lines', 'orderId')],
+			],
+			[
+				{
+					schema: 'MAIN',
+					tables: ['books', 'names', 'audit*'],
+					exclude: ['*.*'],
+				},
+				['audit_2026', 'books'],
+				[
+					'View "names" is left out of the schema.',
+					unchecked('books', 'copy', 'author_id'),
+				],
+			],
+		] as const) {
+			const part = await getSchemaFromDb(adapter, options);
+			expect([part.tableNames, part.warnings]).toEqual([names, warnings]);
+			expect([...part.model.relations.keys()]).toEqual([]);
+		}
+		// A transaction reads the tables that it has created itself.
+		await adapter.transaction(async (tx) => {
+			await tx.executeRaw?.(
+				'CREATE TABLE fresh (id TEXT NOT NULL PRIMARY KEY)',
+			);
+			expect(
+				(await getSchemaFromDb(tx, { tables: ['fresh'] })).definition,
+			).toEqual({
+				fresh: { id: { type: 'text', dbType: 'text', primaryKey: true } },
+			});
+		});
+		await expect(getSchemaFromDb(adapter, { schema: 'temp' })).rejects.toThrow(
+			'SQLite schema "temp" is unsupported. Use main',
+		);
+		const { createSqliteCompileOnlyAdapter } = await import('./index.js');
+		await expect(
+			getSchemaFromDb(createSqliteCompileOnlyAdapter()),
+		).rejects.toThrow('this SQLite adapter was created without a connection');
+	},
+);
+
+test('says what a schema read from a file cannot create again', async () => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	database.exec(`
+		CREATE TABLE parents (id TEXT NOT NULL PRIMARY KEY);
+		CREATE TABLE children (note TEXT, parentId INT REFERENCES parents);
+		CREATE TABLE prices (amount decimal_text NOT NULL PRIMARY KEY);
+		CREATE TABLE bids (amount decimal_text REFERENCES prices);
+		CREATE TABLE stock (id TEXT NOT NULL PRIMARY KEY, code decimal_text UNIQUE);
+		CREATE TABLE lots (stockId TEXT REFERENCES stock, at vector_blob(2) DEFAULT (zeroblob(8)));
+		CREATE TABLE tags (stockId TEXT REFERENCES stock);
+		CREATE TABLE moods (mood TEXT DEFAULT (lower('A')), CONSTRAINT "dbsp_enum:mood:mood" CHECK ("mood" IN ('a', 'b')));
+		CREATE TABLE points (id TEXT NOT NULL PRIMARY KEY, at vector_blob(2) DEFAULT (zeroblob(8)));
+		CREATE TABLE marks (pointId TEXT REFERENCES points);
+		CREATE TABLE folded (kind TEXT COLLATE NOCASE, CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('a', 'b')));
+		CREATE TABLE sized (kind VARCHAR(40), CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('a', 'b')));
+		CREATE TABLE clock (made timestamp_text DEFAULT CURRENT_TIMESTAMP, sent timestamptz_text DEFAULT ((CURRENT_TIMESTAMP)), said TEXT DEFAULT CURRENT_TIMESTAMP);
+		CREATE TABLE firm (ratio REAL, body BLOB, note TEXT) STRICT;
+		CREATE TABLE named (n INT, CONSTRAINT DBSP_N_TYPE CHECK (n >= 0));
+		CREATE TABLE down (id INTEGER PRIMARY KEY DESC);
+		CREATE TABLE bare (id INTEGER PRIMARY KEY, note TEXT) WITHOUT ROWID;
+		CREATE TABLE places (zone TEXT, code TEXT, PRIMARY KEY (zone, code)) WITHOUT ROWID;
+		CREATE TABLE desks (label TEXT, zone_id TEXT, code TEXT, FOREIGN KEY (zone_id, code) REFERENCES places);
+		INSERT INTO places VALUES ('a', '1'), ('a', '2');
+		INSERT INTO desks VALUES ('first', 'a', '2');
+	`);
+	const adapter = createSqliteAdapter(database);
+	const read = await getSchemaFromDb(adapter);
+	const unchecked = (columns: string) =>
+		`the file has no storage CHECK of this adapter for ${columns}. A read stops on a value that is not of the declared type.`;
+	expect(read.warnings).toEqual([
+		'"bare": This table is WITHOUT ROWID.',
+		'"down"."sqlite_autoindex_down_1": Only ascending BINARY column index keys are supported',
+		'"firm": This table is STRICT.',
+		'"folded"."kind": may have a collation the SQLite adapter does not read',
+		'"places": This table is WITHOUT ROWID.',
+		`"bare": ${unchecked('"id"')}`,
+		`"bids": ${unchecked('"amount"')}`,
+		`"children": ${unchecked('"parentId"')}`,
+		'"clock"."made": the file fills this column with CURRENT_TIMESTAMP, which is not the stored form of this adapter. The table that this schema creates writes the time in that form.',
+		'"clock"."sent": the file fills this column with CURRENT_TIMESTAMP, which is not the stored form of this adapter. The table that this schema creates writes the time in that form.',
+		`"clock": ${unchecked('"made", "sent"')}`,
+		`"down": ${unchecked('"id"')}`,
+		`"firm": ${unchecked('"ratio"')}`,
+		`"lots": ${unchecked('"at"')}`,
+		'"named": CHECK (n >= 0) has the name "DBSP_N_TYPE", which the DDL gives to its own CHECK, so the schema does not declare it.',
+		`"named": ${unchecked('"n"')}`,
+		`"points": ${unchecked('"at"')}`,
+		`"prices": ${unchecked('"amount"')}`,
+		`"sized": ${unchecked('"kind"')}`,
+		`"stock": ${unchecked('"code"')}`,
+		'"bids": this schema cannot create the table. SQLite table "bids", "amount": A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
+		'"children": this schema cannot create the table. SQLite table "children", "parentId": foreign-key columns need compatible SQLite storage encodings',
+		'"folded": this schema cannot create the table. SQLite table "folded", CHECK "dbsp_enum:size:kind": The CHECK matches a generated SQLite enum constraint',
+		'"lots": this schema cannot create the table. SQLite table "lots", column "at": Use a fixed vector default, or NULL for a nullable vector column.',
+		'"moods": this schema cannot create the table. SQLite table "moods", column "mood": Use a label of the enum as its default',
+		'"points": this schema cannot create the table. SQLite table "points", column "at": Use a fixed vector default, or NULL for a nullable vector column.',
+		'"prices": this schema cannot create the table. SQLite table "prices", "amount": A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
+		'"sized": this schema cannot create the table. SQLite table "sized", CHECK "dbsp_enum:size:kind": The CHECK matches a generated SQLite enum constraint',
+		'"stock": this schema cannot create the table. SQLite table "stock", "code": A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
+	]);
+	// The relations, keys and defaults of these tables stay in the schema.
+	expect([...read.model.relations.keys()].sort()).toEqual([
+		'bids.amount',
+		'children.parent',
+		'desks.zone',
+		'lots.stock',
+		'marks.point',
+		'parents.parent_children',
+		'places.desks',
+		'points.point_marks',
+		'prices.amount_bids',
+		'stock.stock_lots',
+		'stock.stock_tags',
+		'tags.stock',
+	]);
+	const key = { type: 'integer', dbType: 'integer', primaryKey: true };
+	expect(read.definition).toMatchObject({
+		moods: { mood: { default: { sql: "lower('A')" } } },
+		down: { id: { type: 'integer', dbType: 'integer' } },
+		bare: { id: key },
+	});
+	expect(
+		read.model.getTable('down')?.columns[0]?.autoIncrement,
+	).toBeUndefined();
+	expect(
+		read.model.getTable('bare')?.columns[0]?.autoIncrement,
+	).toBeUndefined();
+	const orm = createOrm({ schema: read, adapter });
+	expect(await orm.select('desks').include('zone').all()).toStrictEqual([
+		{
+			label: 'first',
+			zone_id: 'a',
+			code: '2',
+			zone: { zone: 'a', code: '2' },
+		},
+	]);
+	// The schema creates the other tables, and the clock writes a time that can be read.
+	const rest = await getSchemaFromDb(adapter, {
+		exclude: [
+			'children',
+			'prices',
+			'bids',
+			'stock',
+			'lots',
+			'moods',
+			'points',
+			'folded',
+			'sized',
+		],
+	});
+	const second = openSqliteDatabase();
+	onTestFinished(() => second.close());
+	for (const statement of generateDDL(rest.model)) second.exec(statement);
+	expect(
+		second
+			.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY 1")
+			.all()
+			.map(({ name }) => name),
+	).toEqual([
+		'bare',
+		'clock',
+		'desks',
+		'down',
+		'firm',
+		'marks',
+		'named',
+		'parents',
+		'places',
+		'tags',
+	]);
+	second.exec('INSERT INTO clock DEFAULT VALUES');
+	const [times] = await createOrm({
+		schema: rest,
+		adapter: createSqliteAdapter(second),
+	})
+		.select('clock')
+		.columns(['made', 'sent'])
+		.all();
+	expect(times).toStrictEqual({
+		made: expect.any(Date),
+		sent: expect.any(Date),
+	});
+});
+
 test.each([
 	[
 		'Transfer a table as CSV',
@@ -9093,6 +9617,10 @@ test.each([
 	[
 		'Calculate with numbers',
 		'[{"id":1,"total":"31.50","share":"3.5000000000000000"},{"id":2,"total":"0.00","share":null}]\n{"total":"31.50","quotient":1,"mean":1.5}\n',
+	],
+	[
+		'Read the schema of an existing file',
+		'[{"id":7,"department_id":1,"department":{"id":1,"name":"Sales"}}]\nTable "visits" is left out of the schema, with the foreign keys that refer to it: "made": Unsupported declared SQLite type "DATETIME"\n',
 	],
 ])('runs the README example of "%s"', (heading, expected) => {
 	const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');

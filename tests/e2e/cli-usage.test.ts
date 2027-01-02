@@ -2556,6 +2556,12 @@ CREATE INDEX "main"."idx_Employees_departmentID" ON "Employees" ("departmentID")
 import { appendFileSync } from 'node:fs';
 import * as sqlite from ${JSON.stringify(adapterUrl)};
 export const { compareSchemata, generateDDL, migrateSqlite, SqliteMigrateRefusalError } = sqlite;
+export function createSqliteCompileOnlyAdapter() {
+	const { schemaTranslation } = sqlite.createSqliteCompileOnlyAdapter();
+	return process.env.DBSP_TEST_SQLITE_TYPES
+		? { schemaTranslation: { ...schemaTranslation, columnType: ({ originalDbType }) => ({ dbType: originalDbType === 'text' ? 'varchar(77)' : originalDbType }) } }
+		: { schemaTranslation };
+}
 const note = (line) => appendFileSync('receipt.log', line + '\\n');
 export function openSqliteDatabase(uri) {
 	const database = sqlite.openSqliteDatabase(uri);
@@ -3383,16 +3389,51 @@ CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
 		).toStrictEqual([
 			0,
 			`CREATE TABLE "main"."Catalog" (
-  "id" INT NOT NULL,
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
   "label" TEXT NOT NULL,
   "payload" BLOB,
-  PRIMARY KEY ("id"),
   CONSTRAINT "nonempty" CHECK (label <> ''),
   CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
   CONSTRAINT "dbsp_payload_type" CHECK ("payload" IS NULL OR (typeof("payload") = 'blob'))
 );
 
 CREATE INDEX "main"."Item index" ON "Catalog" ("label");
+`,
+		]);
+	}, 120_000);
+
+	it('declares the types of a SQLite file as the installed adapter says', async () => {
+		const directory = await project(true);
+		sqliteFile(directory, 'typed.db', 'CREATE TABLE notes (body TEXT, n INT)');
+		vi.stubEnv('DBSP_TEST_SQLITE_TYPES', '1');
+		try {
+			const exported = execute(directory, [
+				'introspect',
+				'--db',
+				'sqlite:typed.db',
+				'--out',
+				'typed.ts',
+			]);
+			expect(exported.status, exported.stderr).toBe(0);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		const created = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'typed.ts',
+		]);
+		expect([created.status, created.stdout], created.stderr).toStrictEqual([
+			0,
+			`CREATE TABLE "main"."notes" (
+  "body" varchar(77),
+  "n" INT,
+  CONSTRAINT "dbsp_body_type" CHECK ("body" IS NULL OR (typeof("body") = 'text' AND instr("body", char(0)) = 0 AND length("body") <= 77)),
+  CONSTRAINT "dbsp_n_type" CHECK ("n" IS NULL OR (typeof("n") = 'integer' AND "n" BETWEEN -2147483648 AND 2147483647))
+);
 `,
 		]);
 	}, 120_000);
