@@ -606,7 +606,8 @@ export function decodeSqliteRows<T>(
 		// Core uses this extra position to set the navigation flag, then discards it.
 		return [...rows.slice(0, -1).map(decode), {} as T];
 	}
-	return rows.map(decode);
+	// An input that wrote no row has no cells.
+	return rows.map((row) => (row === null ? (null as T) : decode(row)));
 }
 
 export function sqliteRowDecoder<T>(

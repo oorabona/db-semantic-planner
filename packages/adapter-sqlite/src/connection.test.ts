@@ -5955,6 +5955,107 @@ test('rolls mixed inserts back on invalid results and respects native rollback p
 	}
 });
 
+test.each(['direct', 'worker'] as const)(
+	'gives one row for each input of a write on a %s connection',
+	async (mode) => {
+		const definition = schema({
+			members: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				code: { type: 'text', unique: true },
+				seen: { type: 'bigint', nullable: true },
+				fixed: { type: 'boolean', default: false },
+			},
+		});
+		const { adapter, database, dispose } = await connectionFixture(
+			mode,
+			(handle) => {
+				for (const statement of generateDDL(definition.model))
+					handle.exec(statement);
+				handle.exec(`CREATE TRIGGER blocked BEFORE INSERT ON members WHEN new.code = 'blocked'
+					BEGIN SELECT RAISE(IGNORE); END`);
+			},
+		);
+		onTestFinished(() => dispose());
+		const orm = createOrm({ schema: definition, adapter });
+		const matched = { matchInput: true } as const;
+		const stored = () =>
+			database
+				.prepare('SELECT id, code, CAST(seen AS TEXT), fixed FROM members ORDER BY id')
+				.all()
+				.map((row) => Object.values(row));
+		// The rows can set the key, and can set different columns.
+		const mixed = orm
+			.insert('members')
+			.values([
+				{ id: 9, code: 'a', fixed: true },
+				{ code: 'b', seen: 9007199254740993n },
+				{ id: 2, code: 'c' },
+			])
+			.returning(['id', 'seen'], matched);
+		expect(await mixed.execute()).toStrictEqual([
+			{ id: 9, seen: null },
+			{ id: 10, seen: 9007199254740993n },
+			{ id: 2, seen: null },
+		]);
+		// An update returns the row that it changed, and null when its condition is false.
+		const updated = orm
+			.upsert('members')
+			.values([
+				{ code: 'c', seen: 3n },
+				{ code: 'a', seen: 4n },
+				{ code: 'd', seen: 5n },
+			])
+			.onConflict(['code'])
+			.doUpdate({ seen: 7n }, eq('fixed', false))
+			.returning(['code', 'seen'], matched);
+		expect(await updated.execute()).toStrictEqual([
+			{ code: 'c', seen: 7n },
+			null,
+			{ code: 'd', seen: 5n },
+		]);
+		const before = stored();
+		const ignored = [{ code: 'e' }, { code: 'blocked' }];
+		await expect(
+			orm
+				.insert('members')
+				.values(ignored)
+				.returning(['id'], matched)
+				.execute(),
+		).rejects.toThrow(
+			'returning({ matchInput }): input row 2 has no inserted row. A trigger or a conflict rule of the table ignored it.',
+		);
+		expect(stored()).toStrictEqual(before);
+		// The writes of a transaction survive a write in it that fails.
+		await orm.transaction(async (tx) => {
+			await tx.insert('members').values({ code: 'kept' }).execute();
+			await expect(
+				tx
+					.insert('members')
+					.values(ignored)
+					.returning(['id'], matched)
+					.execute(),
+			).rejects.toThrow('input row 2 has no inserted row');
+			expect(
+				await tx
+					.upsert('members')
+					.values([{ code: 'kept' }, { code: 'last' }, { code: 'last' }])
+					.onConflict(['code'])
+					.doNothing()
+					.returning(['code'], matched)
+					.execute(),
+			).toStrictEqual([null, { code: 'last' }, null]);
+		});
+		expect(stored().map(([, code]) => code)).toStrictEqual([
+			'c',
+			'a',
+			'b',
+			'd',
+			'kept',
+			'last',
+		]);
+	},
+);
+
 test('executes a mixed insert with one worker exchange and preserves typed cells', async () => {
 	const definition = schema({
 		inventory: {

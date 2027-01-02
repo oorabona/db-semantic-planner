@@ -53,7 +53,7 @@ Plain multi-row `returning(columns)` on a single statement promises no order. Wi
 
 #### Match returned rows to inputs
 
-On PostgreSQL, use `returning(columns, { matchInput: true })` with `values()` to
+Use `returning(columns, { matchInput: true })` with `values()` to
 pair generated keys and other returned values with the rows you supplied.
 
 The array the first `afterMutation` hook receives, or `execute()` returns when no hook transforms it, has exactly as many entries as rows inserted from, in their order: the rows as written after the `beforeMutation` hooks.
@@ -122,6 +122,12 @@ The role needs INSERT on the target columns, including the key, SELECT on
 the key, projected and conflict-target columns, and USAGE or UPDATE on the
 sequence plus USAGE on its schema. In particular, reserving identity values
 requires explicit sequence privileges.
+
+**SQLite.** The adapter writes each input with its own `INSERT`, in the order of the inputs and as one unit. It therefore
+needs no generated key: the rows can set the key and can name different columns, and `doUpdate()` is accepted. An input whose
+update condition is false gives `null`. If two inputs conflict with each other, the first one is written. A plain insert fails,
+and writes nothing, when a trigger ignores one of its rows. The requirements below are those of PostgreSQL, except that both
+need a returning column list, and refuse `from()` and `affectedRows()`.
 
 The option requires an explicit, nonempty returning column list without
 `*`. Every row must name the same columns and omit the generated key. Use

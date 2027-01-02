@@ -8313,12 +8313,12 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 			.onConflict(['id'])
 			.doNothing();
 		for (const [operation, write] of [
-			['insert', insert.returning(['id'], { matchInput: true })],
-			['upsert', upsert.returning(['id'], { matchInput: true })],
+			['insert', insert.returning([], { matchInput: true })],
+			['upsert', upsert.returning([], { matchInput: true })],
 		] as const) {
 			const refusal = new InvalidOperationError(
 				operation,
-				'SQLite does not match returned rows to their inputs. Return the key and match the rows in your application.',
+				'returning({ matchInput }) needs explicit returning columns; name the columns to return',
 			);
 			expect(() => write.dump()).toThrow(refusal);
 			await expect(write.execute()).rejects.toThrow(refusal);

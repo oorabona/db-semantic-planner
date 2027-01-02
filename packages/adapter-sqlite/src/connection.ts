@@ -711,7 +711,7 @@ export class SqliteConnection {
 			);
 			return {
 				rows,
-				rowCount: rows.length,
+				rowCount: rows.filter((row) => row !== null).length,
 				...(options.captureEmptyResultColumns &&
 					rows.length === 0 && {
 						columns: sqliteResultColumnNames(

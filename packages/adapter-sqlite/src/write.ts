@@ -254,10 +254,10 @@ function encodeRows(
 	table: TableIR,
 	options: CompileOptions | undefined,
 ) {
-	if (intent.matchInput)
+	if (intent.matchInput && !intent.returning?.length)
 		throw new InvalidOperationError(
 			intent.type,
-			'SQLite does not match returned rows to their inputs. Return the key and match the rows in your application.',
+			'returning({ matchInput }) needs explicit returning columns; name the columns to return',
 		);
 	const { columns, heterogeneous, rowKeys } = inspectMutationRows(
 		intent.values,
@@ -577,6 +577,35 @@ type MixedInsertStep = {
 	readonly parameterCount: number;
 };
 
+/** One INSERT for each row, in the order of the rows. */
+function compileRowInserts(
+	rows: readonly WriteRow[],
+	matchInput: true | undefined,
+	compileRow: (row: WriteRow) => CompiledQuery,
+): { query: CompiledQuery; mixedInsert: readonly MixedInsertStep[] } {
+	const parameters: unknown[] = [];
+	let first: CompiledQuery | undefined;
+	const mixedInsert = rows.map((row) => {
+		const compiled = compileRow(row);
+		const ast = compiledStatementAst(compiled);
+		if (!ast) throw new Error('Missing SQLite INSERT statement.');
+		first ??= compiled;
+		const sql = deparseSqlite(shiftParameters(ast, parameters.length));
+		parameters.push(...compiled.parameters);
+		return { sql, parameterCount: compiled.parameters.length };
+	});
+	return {
+		query: compiledQueryFromProjection({
+			...(matchInput && { answers: ['matchInput'] }),
+			sql: mixedInsert.map(({ sql }) => sql).join(';\n'),
+			parameters,
+			columnMetadata: first?.columnMetadata ?? new Map(),
+			...(first?.outputKeyMap && { outputKeyMap: first.outputKeyMap }),
+		}),
+		mixedInsert,
+	};
+}
+
 function sqliteWriteDeps(
 	intent: WriteIntent,
 	options: CompileOptions | undefined,
@@ -688,34 +717,15 @@ export function compileSqliteWrite(
 		}
 		case 'insert': {
 			const { values, heterogeneous } = encodeRows(intent, table, options);
-			if (heterogeneous) {
-				const parameters: unknown[] = [];
-				let first: CompiledQuery | undefined;
-				const mixedInsert = values.map((value) => {
-					const compiled = compileInsert(
-						{ ...intent, values: [value] },
-						valuesOptions,
-						deps,
-					);
-					const ast = compiledStatementAst(compiled);
-					if (!ast) throw new Error('Missing SQLite INSERT statement.');
-					first ??= compiled;
-					const sql = deparseSqlite(shiftParameters(ast, parameters.length));
-					parameters.push(...compiled.parameters);
-					return { sql, parameterCount: compiled.parameters.length };
-				});
+			const { matchInput, ...insert } = intent;
+			if (heterogeneous || matchInput)
 				return {
-					query: compiledQueryFromProjection({
-						sql: mixedInsert.map(({ sql }) => sql).join(';\n'),
-						parameters,
-						columnMetadata: first?.columnMetadata ?? new Map(),
-						...(first?.outputKeyMap && { outputKeyMap: first.outputKeyMap }),
-					}),
+					...compileRowInserts(values, matchInput, (row) =>
+						compileInsert({ ...insert, values: [row] }, valuesOptions, deps),
+					),
 					projection,
-					mixedInsert,
 				};
-			}
-			query = compileInsert({ ...intent, values }, valuesOptions, deps);
+			query = compileInsert({ ...insert, values }, valuesOptions, deps);
 			break;
 		}
 		case 'update':
@@ -782,7 +792,19 @@ export function compileSqliteWrite(
 						set: encodeRow('upsert', table, set, assigned),
 					};
 			}
-			query = compileUpsert({ ...intent, values, action }, valuesOptions, deps);
+			const { matchInput, ...upsert } = intent;
+			if (matchInput)
+				return {
+					...compileRowInserts(values, matchInput, (row) =>
+						compileUpsert(
+							{ ...upsert, values: [row], action },
+							valuesOptions,
+							deps,
+						),
+					),
+					projection,
+				};
+			query = compileUpsert({ ...upsert, values, action }, valuesOptions, deps);
 			break;
 		}
 	}
