@@ -1396,8 +1396,6 @@ function buildCaps(): any {
 		supportsDDLCheckConstraints: true,
 		supportsStreaming: false,
 		supportsCursors: false,
-		supportsReturning: true,
-		supportsSchemas: true,
 		supportsUpsert: true,
 	};
 }

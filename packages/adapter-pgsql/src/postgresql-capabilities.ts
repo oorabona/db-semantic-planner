@@ -48,10 +48,7 @@ export function derivePgCapabilitiesForVersion(
 		);
 	}
 
-	const caps = {
-		...POSTGRESQL_CAPABILITIES,
-		supportsTransactionTimeout: supportsPgTransactionTimeout(actual),
-	};
+	const caps = { ...POSTGRESQL_CAPABILITIES };
 	POSTGRESQL_CAPABILITY_TARGET_VERSIONS.set(caps, trimmed);
 	return caps;
 }

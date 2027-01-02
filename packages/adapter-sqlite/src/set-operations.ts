@@ -26,7 +26,12 @@ import { hasSqliteGroupingEquality } from './aggregate-read.js';
 import { compoundOutput, matchingCompoundType } from './compound-output.js';
 import { orderSqliteDecimal } from './decimal-read.js';
 import { foldSqliteIdentifier } from './names.js';
-import { checkComparison, compileSqliteRead, deferredRead } from './query.js';
+import {
+	checkComparison,
+	compileSqliteRead,
+	deferredRead,
+	refusedRead,
+} from './query.js';
 import { isWellFormedText } from './values/json.js';
 
 type Arm<T> = ReturnType<typeof compileSqliteRead<T>>;
@@ -47,9 +52,8 @@ function outputContracts({ ast, projection }: Arm<unknown>) {
 			);
 		}
 		if (names.has(output.output)) {
-			return deferredRead(
-				`Set operation arm with duplicate output "${output.output}"`,
-				'Use a different alias for each output.',
+			return refusedRead(
+				`Set operation arm with duplicate output "${output.output}" is not supported. Use a different alias for each output.`,
 			);
 		}
 		names.add(output.output);
@@ -69,15 +73,13 @@ function distinctNames(outputs: Outputs): void {
 	const names = new Set<string>();
 	for (const { output } of outputs) {
 		if (!isWellFormedText(output.output))
-			deferredRead(
-				'Compound output with an invalid SQLite name',
-				'Use well-formed Unicode output names without NUL.',
+			refusedRead(
+				'Compound output with an invalid SQLite name is not supported. Use well-formed Unicode output names without NUL.',
 			);
 		const name = foldSqliteIdentifier(output.output);
 		if (names.has(name))
-			deferredRead(
-				`Compound output "${output.output}" collides after folding`,
-				'Choose distinctly spelled column aliases.',
+			refusedRead(
+				`Compound output "${output.output}" collides after folding. Choose distinctly spelled column aliases.`,
 			);
 		names.add(name);
 	}
@@ -384,9 +386,14 @@ export function compileSqliteSetOperation<T>(
 				'Remove the modifier or run that read separately.',
 			);
 		}
-		if (plan.execution?.includes.length)
+		const includes = plan.execution?.includes ?? [];
+		if (includes.some(({ outputMode }) => outputMode !== 'flat'))
+			refusedRead(
+				'Include in a set-operation arm is not supported. Read the relation in a separate typed SELECT.',
+			);
+		if (includes.length)
 			deferredRead(
-				'Include in a set-operation arm',
+				'Flat include in a set-operation arm',
 				'Read the relation in a separate typed SELECT.',
 			);
 		const arm = named

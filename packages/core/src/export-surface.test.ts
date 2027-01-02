@@ -48,6 +48,12 @@ const names = (rows: Row[]) => rows.map((row) => row.name);
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
 // The errors of the automatic relation choice, removed with it (#1688).
 const relationChoice = ['AmbiguousPlanError', 'AmbiguousRelationError'];
+// The profiles of databases without an adapter, which nothing read (#2236).
+const unusedProfiles = [
+	'DUCKDB_CAPABILITIES',
+	'MSSQL_CAPABILITIES',
+	'MYSQL_CAPABILITIES',
+];
 const excluded = new Set([
 	...names(moved),
 	...names(removed),
@@ -254,12 +260,12 @@ const internalNames = [
 	'observeIncludeDecisions',
 	...includeValidationExports,
 	...names(before.internal.declarations),
-	...names(moved),
+	...names(moved).filter((name) => !unusedProfiles.includes(name)),
 	...internalAdditions,
 	...internalTypeAdditions,
 ];
-const movedRuntime = before.root.runtime.filter((name) =>
-	names(moved).includes(name),
+const movedRuntime = before.root.runtime.filter(
+	(name) => names(moved).includes(name) && !unusedProfiles.includes(name),
 );
 const internalRuntime = [
 	'resolveReportIncludes',
