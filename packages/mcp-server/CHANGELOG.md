@@ -1,5 +1,24 @@
 # Changelog
 
+## [3.0.0](https://github.com/oorabona/db-semantic-planner/compare/mcp-server-v2.0.32...mcp-server-v3.0.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* Node.js 22 is no longer supported. Run Node.js 24 or later.
+
+### Build System
+
+* Require Node.js 24 or later ([#2350](https://github.com/oorabona/db-semantic-planner/issues/2350)) ([a7811e0](https://github.com/oorabona/db-semantic-planner/commit/a7811e0b01f2f7a3d5bacb0e165debd2b4ae3f6f)), closes [#2230](https://github.com/oorabona/db-semantic-planner/issues/2230)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 13.0.0
+    * @dbsp/types bumped to 12.0.0
+
 ## [2.0.32](https://github.com/oorabona/db-semantic-planner/compare/mcp-server-v2.0.31...mcp-server-v2.0.32) (2027-01-01)
 
 
