@@ -14,23 +14,25 @@ export const sqliteFloatAggregates = {
 } as const;
 
 interface FloatState {
-	readonly sum: number;
-	readonly count: number;
+	sum: number;
+	count: number;
 	/** Node gives an error of a step without its message, so the result throws it. */
-	readonly error?: Error;
+	error?: Error;
 }
 
 function addFloat(state: FloatState, value: SQLOutputValue): FloatState {
 	if (value === null || state.error) return state;
-	if (typeof value !== 'number')
-		return {
-			...state,
-			error: new TypeError('SQLite double aggregates require REAL storage.'),
-		};
-	const sum = state.sum + value;
-	return Number.isFinite(sum)
-		? { sum, count: state.count + 1 }
-		: { ...state, error: new RangeError('value out of range: overflow') };
+	if (typeof value !== 'number') {
+		state.error = new TypeError(
+			'SQLite double aggregates require REAL storage.',
+		);
+		return state;
+	}
+	state.sum += value;
+	state.count++;
+	if (!Number.isFinite(state.sum))
+		state.error = new RangeError('value out of range: overflow');
+	return state;
 }
 
 export function registerSqliteFloatAggregates(database: DatabaseSync): void {

@@ -721,7 +721,7 @@ export class SqliteConnection {
 				// Only a matched write has null for an input that wrote no row.
 				rowCount:
 					request.kind === 'mixed-insert' && request.matchInput
-						? rows.filter((row) => row !== null).length
+						? rows.reduce((count, row) => count + (row === null ? 0 : 1), 0)
 						: rows.length,
 				...(options.captureEmptyResultColumns &&
 					rows.length === 0 && {

@@ -1375,8 +1375,10 @@ return either stored spelling.
 the rows. Another order can give other last digits: 0.1, 1e16 and -1e16 give 0, and 1e16, -1e16 and 0.1 give 0.1.
 Without an order that says everything, the last digits can differ between the two databases, and between two runs on
 PostgreSQL. To fix them, give an order that ends with a key: `fn('sum', exprRef('level'), aggOrderBy('id'))`, or
-`.orderBy('id')` on `wSum()` and `wAvg()`. With `distinct()`, the values are added in ascending order, as on PostgreSQL.
-PostgreSQL stops on an average of numbers above about 1e154, because it also computes their squares. SQLite gives the average.
+`.orderBy('id')` on `wSum()` and `wAvg()`. With `distinct()` and no order, the values are added in ascending order,
+as on PostgreSQL. An order of a `distinct()` aggregate can only name its own argument.
+PostgreSQL stops on the average of some lists of very large numbers, because of a variance that it computes with it. SQLite
+gives the average.
 
 Use `having()` with a typed aggregate alias or a direct aggregate expression.
 Use safe JavaScript integers as numeric literals. Bind a bigint or integer
@@ -2381,7 +2383,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Insert SQL expressions | Expressions in VALUES with target coercion | `fn('now')` evaluates statement time for a timestamp assignment | Available for admitted expressions |
 | Multi-row insert | Multi-row VALUES or typed array batching | One native VALUES statement for rows with the same fields. Mixed fields use live defaults. With `RETURNING`, mixed inserts yield rows in input order | Available |
 | `.returning()` and typed conversions | Top-level `RETURNING` with target names, expressions and row images | Declared columns with typed decoding. SQLite returns the row image before AFTER triggers | Available for declared columns |
-| `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | One INSERT for each input, in order and as one unit. An upsert gives `null` for an input that wrote no row, and a plain insert fails and writes nothing. The rows can set the key, and `doUpdate()` is accepted | Available |
+| `.returning(columns, { matchInput: true })` | Input-aligned rows under validated identity rules | One INSERT for each input, in order and as one unit. An upsert gives `null` for an input that wrote no row, and a plain insert fails and writes nothing. The rows can set the key, and `doUpdate()` is accepted | Available |
 | `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |
 | `insert(table).from(...)` | INSERT from a typed SELECT, with projection and assignment checks | `INSERT … SELECT` with typed JSON rows or named SELECT outputs | Available for admitted sources |
 | `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE with calculated, text and temporal assignments, typed filters and unrestricted-write protection | Available for admitted assignments and filters |

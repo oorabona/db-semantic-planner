@@ -6021,7 +6021,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			],
 			[
 				grouped.having(gt('n', exprRef('team'))),
-				'Compare two integer values, two double precision numbers or two text values.',
+				'Compare two numbers, integer or double precision, or two text values.',
 			],
 			[
 				grouped.orderBy('id'),
@@ -6088,6 +6088,21 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				]),
 				'Give an order only to a sum or an average of double precision numbers',
 			],
+			[
+				read.columns([
+					fn('min', exprRef('rate'), aggOrderBy('id')).as('value'),
+				]),
+				'Give an order only to a sum or an average of double precision numbers',
+			],
+			...['sum', 'avg'].map(
+				(fold) =>
+					[
+						read.columns([
+							fn(fold, distinct('rate'), aggOrderBy('id')).as('value'),
+						]),
+						'Order the values of a distinct() aggregate by its own argument.',
+					] as const,
+			),
 			[
 				read.columns([
 					fn('sum', op('*', exprRef('units'), 2))
@@ -6169,6 +6184,29 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 	} finally {
 		database.close();
 	}
+});
+
+test('refuses a text that raw SQL stored among the doubles of a sum', async ({
+	onTestFinished,
+}) => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	database.exec(
+		"CREATE TABLE readings (id INTEGER, level REAL); INSERT INTO readings VALUES (1, 2), (2, 'x')",
+	);
+	const read = createOrm({
+		schema: schema({
+			readings: {
+				id: 'integer',
+				level: { type: 'number', dbType: 'double precision' },
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	}).select('readings');
+	for (const fold of [sum('level'), avg('level'), wSum('level').as('sum')])
+		await expect(read.columns([fold]).all()).rejects.toThrow(
+			'SQLite double aggregates require REAL storage.',
+		);
 });
 
 test('preserves narrow extrema and uses the type of an explicit integer literal', async () => {
@@ -8311,6 +8349,7 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 			['insert', insert.returning([], { matchInput: true })],
 			['upsert', upsert.returning([], { matchInput: true })],
 			['insert', insert.returning(['*'] as never, { matchInput: true })],
+			['upsert', upsert.returning(['*'] as never, { matchInput: true })],
 		] as const) {
 			const refusal = new InvalidOperationError(
 				operation,

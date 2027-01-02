@@ -13067,18 +13067,28 @@ it('adds doubles in the order of the rows and gives decimal extrema in a window 
 		]);
 	}
 	for (const orm of [postgres, sqlite]) {
-		await orm
-			.update('readings')
-			.set({ level: 1.7e308 })
+		const huge = orm
+			.select('readings')
 			.where(inArray('id', [4, 5]))
-			.execute();
-		for (const fold of ['sum', 'avg'])
-			await expect(
-				orm
-					.select('readings')
-					.columns([fn(fold, level, aggOrderBy('id')).as('value')])
-					.all(),
-			).rejects.toThrow('value out of range: overflow');
+			.columns([avg('level').as('mean')]);
+		for (const value of [1.7e308, -1.7e308, 1e155]) {
+			await orm
+				.update('readings')
+				.set({ level: value })
+				.where(inArray('id', [4, 5]))
+				.execute();
+			// The sum of the last two is a double, and their squares are not.
+			if (value === 1e155)
+				expect(await huge.all()).toStrictEqual([{ mean: 1e155 }]);
+			else
+				for (const fold of ['sum', 'avg'])
+					await expect(
+						orm
+							.select('readings')
+							.columns([fn(fold, level, aggOrderBy('id')).as('value')])
+							.all(),
+					).rejects.toThrow('value out of range: overflow');
+		}
 	}
 	// Without an order the values are added as the rows come, and not by SQLite's own functions.
 	const unordered = sqlite.select('readings');
@@ -13096,6 +13106,15 @@ it('adds doubles in the order of the rows and gives decimal extrema in a window 
 		'SELECT "dbsp_float_sum"("readings"."level") AS "total", "dbsp_float_avg"("readings"."level") AS "mean" FROM "main"."readings"',
 		'SELECT "dbsp_float_sum"("readings"."level") OVER () AS "total", "dbsp_float_avg"("readings"."level") OVER (PARTITION BY "readings"."stationId") AS "mean" FROM "main"."readings"',
 	]);
+	expect(
+		unordered
+			.columns(['stationId'])
+			.groupBy(['stationId'])
+			.having(count().lt(sum('level')))
+			.dump().sql,
+	).toBe(
+		'SELECT "readings"."stationId" FROM "main"."readings" GROUP BY "readings"."stationId" HAVING "dbsp_float_value"("count"(*)) < "dbsp_float_sum"("readings"."level")',
+	);
 	// These sums are exact in any order.
 	for (const orm of [postgres, sqlite]) {
 		for (const [id, value] of [0.5, 0.25, 8, 0.5, 0.75].entries())
@@ -13152,6 +13171,16 @@ it('adds doubles in the order of the rows and gives decimal extrema in a window 
 			await means.having(sum('level').gt(avg('level'))).all(),
 		).toStrictEqual(near);
 		expect(
+			await means.having(min('level').lt(max('level'))).all(),
+		).toStrictEqual(near);
+		// An integer is compared as a double.
+		expect(
+			await means.having(avg('level').lt(exprRef('stationId'))).all(),
+		).toStrictEqual(near);
+		expect(await means.having(count().lt(sum('level'))).all()).toStrictEqual([
+			{ stationId: 2, mean: 8 },
+		]);
+		expect(
 			await readings
 				.where(eq('id', 99))
 				.columns([sum('level').as('total'), avg('level').as('mean')])
@@ -13163,14 +13192,30 @@ it('adds doubles in the order of the rows and gives decimal extrema in a window 
 					'id',
 					wSum('level').partitionBy('stationId').as('total'),
 					wAvg('level').as('mean'),
+					// The rows that are equal in the order count together.
+					wSum('level').orderBy('stationId').as('up'),
+					wAvg('level').orderBy('stationId').as('upMean'),
 				])
 				.orderBy('id')
 				.limit(3)
 				.all(),
 		).toStrictEqual([
-			{ id: 1, total: 2, mean: 2 },
-			{ id: 2, total: 2, mean: 2 },
-			{ id: 3, total: 8, mean: 2 },
+			{ id: 1, total: 2, mean: 2, up: 2, upMean: 0.5 },
+			{ id: 2, total: 2, mean: 2, up: 2, upMean: 0.5 },
+			{ id: 3, total: 8, mean: 2, up: 10, upMean: 2 },
+		]);
+		const fixed = (id: number) =>
+			readings
+				.where(eq('id', id))
+				.columns([
+					wMin('fixed').as('low'),
+					wMax('fixed').as('high'),
+					wMax('fixed').as('n', { js: 'number' }),
+				])
+				.all();
+		expect([await fixed(2), await fixed(3)]).toStrictEqual([
+			[{ low: '9.50', high: '9.50', n: 9.5 }],
+			[{ low: null, high: null, n: null }],
 		]);
 		expect(
 			await orm.nql`readings | select id, level | bind named
@@ -13218,6 +13263,9 @@ named | select sum(level) as total, avg(level) as mean`.all(),
 					avg(distinct('level')).as('mean'),
 					count(distinct('level')).as('n'),
 					fn('sum', distinct('level'), aggOrderBy('level', 'desc')).as('down'),
+					fn('avg', distinct('level'), aggOrderBy('level', 'desc')).as('least'),
+					fn('min', distinct('level')).as('low'),
+					fn('max', distinct('level')).as('high'),
 				])
 				.all(),
 		).toStrictEqual([
@@ -13226,6 +13274,9 @@ named | select sum(level) as total, avg(level) as mean`.all(),
 				mean: 0.20000000000000004,
 				n: 3n,
 				down: 0.6,
+				least: 0.19999999999999998,
+				low: 0.1,
+				high: 0.3,
 			},
 		]);
 	}

@@ -9,7 +9,7 @@ import {
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
 import { compareSqliteDecimals } from './decimal-read.js';
-import { sqliteStoredValue } from './dialect.js';
+import { sqliteFloatValue, sqliteStoredValue } from './dialect.js';
 import { readOrderKeys } from './query.js';
 import type { SqliteReadOutput } from './read.js';
 import { hasUnprovenDefault } from './schema/defaults.js';
@@ -50,6 +50,28 @@ function referencedColumn(node: SqlNode | undefined, lookup: ColumnLookup) {
 	return name === undefined
 		? undefined
 		: lookup(name, outputName(fields?.at(-2))).column;
+}
+
+/** A name without a qualifier is a column of the root, which has no source table. */
+function isSameColumn(
+	left: SqlNode | undefined,
+	right: SqlNode | undefined,
+	lookup: ColumnLookup,
+): boolean {
+	const [one, other] = [left, right].map((node) => {
+		const fields = referenceFields(node);
+		const name = outputName(fields?.at(-1));
+		const qualifier = outputName(fields?.at(-2));
+		return name === undefined
+			? undefined
+			: { qualifier, ...lookup(name, qualifier) };
+	});
+	return (
+		one !== undefined &&
+		one.column.name === other?.column.name &&
+		one.sourceTable === other.sourceTable &&
+		(one.sourceTable === undefined || one.qualifier === other.qualifier)
+	);
 }
 
 export function qualifySqliteAggregateArgument(
@@ -207,6 +229,11 @@ export function sqliteAggregate(
 				'SQLite aggregate',
 				'Give an order only to a sum or an average of double precision numbers, by declared columns.',
 			);
+		if (call.agg_distinct && !isSameColumn(input, sort.node, lookup))
+			throw new InvalidOperationError(
+				'SQLite aggregate',
+				'Order the values of a distinct() aggregate by its own argument.',
+			);
 		return readOrderKeys(sort, key, true);
 	});
 	// PostgreSQL sorts distinct values before it adds them.
@@ -297,18 +324,29 @@ export function lowerSqliteAggregateCondition(
 			left?.result ?? referencedColumn(node.A_Expr.lexpr, lookup);
 		const rightColumn =
 			right?.result ?? referencedColumn(node.A_Expr.rexpr, lookup);
+		const { kind, name } = node.A_Expr;
+		let lexpr: SqlNode | undefined = left?.node ?? node.A_Expr.lexpr;
+		let rexpr = right?.node ?? node.A_Expr.rexpr;
 		if (leftColumn && rightColumn) {
-			const kind = classifySqliteColumn(leftColumn).kind;
+			const kinds = [leftColumn, rightColumn].map(
+				(column) => classifySqliteColumn(column).kind,
+			);
+			const numbers = new Set<string>(['integer', 'float']);
 			if (
-				(kind !== 'integer' && kind !== 'text' && kind !== 'float') ||
-				classifySqliteColumn(rightColumn).kind !== kind
+				!kinds.every((type) => numbers.has(type)) &&
+				!kinds.every((type) => type === 'text')
 			)
 				throw new InvalidOperationError(
 					'SQLite HAVING',
-					'Compare two integer values, two double precision numbers or two text values.',
+					'Compare two numbers, integer or double precision, or two text values.',
 				);
+			// PostgreSQL converts the integer to a double.
+			if (kinds.includes('float')) {
+				if (kinds[0] === 'integer') lexpr = funcCall(sqliteFloatValue, [lexpr]);
+				if (kinds[1] === 'integer' && rexpr)
+					rexpr = funcCall(sqliteFloatValue, [rexpr]);
+			}
 		}
-		const { kind, name, lexpr, rexpr } = node.A_Expr;
 		const operator = outputName(name?.[0]);
 		if (kind === 'AEXPR_OP' && operator && lexpr && rexpr) {
 			const sum = sqliteDecimalAggregates.sum;
@@ -319,18 +357,14 @@ export function lowerSqliteAggregateCondition(
 					(right &&
 						sqliteDecimalAggregateName(right.node) === sum &&
 						'ParamRef' in lexpr)) &&
-				compareSqliteDecimals(
-					operator,
-					left?.node ?? lexpr,
-					right?.node ?? rexpr,
-				);
+				compareSqliteDecimals(operator, lexpr, rexpr);
 			if (comparison) return comparison;
 		}
 		return {
 			A_Expr: {
 				...node.A_Expr,
-				...(left && { lexpr: left.node }),
-				...(right && { rexpr: right.node }),
+				lexpr,
+				...(rexpr && { rexpr }),
 			},
 		};
 	}

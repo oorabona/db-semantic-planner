@@ -1,4 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { quoteIdentifier } from './schema/sql.js';
 
 export function prepareSqliteStatement(
 	database: DatabaseSync,
@@ -37,8 +38,13 @@ export function prepareSqliteMetadata(
 
 /** Whether SQLite keeps nothing to undo the writes of a statement or a savepoint. */
 export function lacksSqliteJournal(database: DatabaseSync): boolean {
-	return (
-		prepareSqliteMetadata(database, 'PRAGMA main.journal_mode').get()
-			?.journal_mode === 'off'
-	);
+	// A trigger can write in an attached database too.
+	return prepareSqliteMetadata(database, 'PRAGMA database_list')
+		.all()
+		.some(({ name }) => {
+			const pragma = `PRAGMA ${quoteIdentifier(String(name))}.journal_mode`;
+			return (
+				prepareSqliteMetadata(database, pragma).get()?.journal_mode === 'off'
+			);
+		});
 }

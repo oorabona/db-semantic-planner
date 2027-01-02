@@ -77,7 +77,8 @@ same ones.
   refused before the first write. An input whose update condition is false gives `null`.
 - With an immediate foreign key between two inputs, put the parent first.
 - A failed write is undone, and the transaction around it stays usable, unless a trigger or a conflict rule of the table
-  ends that transaction. Under `journal_mode = off` SQLite cannot undo a write, so the option is refused.
+  ends that transaction. Under `journal_mode = off`, in any database of the connection, SQLite cannot undo a write, so the
+  option is refused.
 
 ##### PostgreSQL
 
