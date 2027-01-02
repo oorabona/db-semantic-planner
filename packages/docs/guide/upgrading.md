@@ -1935,6 +1935,9 @@ A comparison read the name of a built-in type as text in more cases than Postgre
 | `char` or `character` | `bpchar` without a length, which holds a text of any length | no difference | `alter_column_type`, and `migratePg()` refuses it; write `dbType: 'bpchar'` |
 | `bit` | `"bit"`, which has no length and holds any number of bits; PostgreSQL writes it so in its own dumps | no difference, and `dbsp introspect` wrote `bit`, so a copy of the table held one bit | `alter_column_type`; write `dbType: '"bit"'`, as `dbsp introspect` now does |
 
-`dbTypesEqual()` of `@dbsp/adapter-pgsql` answers in the same way. These spellings are still reported as another type:
-`dec`, `numeric(5)` for `numeric(5,0)`, `_int4` for `int4[]`, and a name in double quotes such as `"int4"`. Write the
-second form, or the name without quotes.
+`numeric(5)` is also `numeric(5,0)`, `dec` is `numeric`, and `char varying`, `nchar varying` and
+`national character varying`, which were refused as unsafe names, are `varchar`.
+
+`dbTypesEqual()` of `@dbsp/adapter-pgsql` answers in the same way. An array by its catalog name, such as `_int4` or `_text`,
+and a built-in name in double quotes, such as `"int4"`, `"text"` or `"varchar"(20)`, are still reported as another type, and
+`migratePg()` still refuses them. The message gives the spelling to write: `For the built-in type, write integer[]`.

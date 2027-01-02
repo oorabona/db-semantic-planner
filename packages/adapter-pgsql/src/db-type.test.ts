@@ -25,6 +25,29 @@ function validationResult(type: string): ValidationResult {
 }
 
 describe('db-type utilities', () => {
+	it.each([
+		['char varying(8)', 'varchar'],
+		['national character varying(8)[]', 'varchar[]'],
+		['dec(10,2)', 'numeric'],
+		['nchar(4)', 'text'],
+		['dec', 'dec'],
+	])(
+		'accepts %s, and casts a compared value to %s so that it is not shortened',
+		(type, cast) => {
+			expect(validateDbType(type)).toBe(type);
+			expect(dbTypeCastTarget(type)).toBe(cast);
+		},
+	);
+
+	it.each(['char varying(1,2)', 'dec(x)', 'nchar varying()', 'char varyings'])(
+		'refuses %s',
+		(type) => {
+			expect(() => validateDbType(type)).toThrow(
+				`Unsafe database type name: "${type}"`,
+			);
+		},
+	);
+
 	it('quotes only RAW catalog identifiers that are case-sensitive', () => {
 		// quoteTypeIdentifier is the ONLY place quoting is added — it renders a bare
 		// catalog typname SQL-safe. A safe lowercase name stays bare; a case-sensitive
@@ -630,6 +653,24 @@ describe('db-type utilities', () => {
 		['"text"', 'text', false],
 		['"nchar"', 'nchar', false],
 		['"dec"', 'dec', false],
+		['dec(24,2)', 'numeric(24,2)', true],
+		['dec', 'numeric', true],
+		['char varying(8)', 'varchar(8)', true],
+		['nchar varying(8)', 'varchar(8)', true],
+		['national character varying(8)', 'varchar(8)', true],
+		['national char varying', 'varchar', true],
+		['CHAR  VARYING (8)', 'varchar(8)', true],
+		['char varying(8)', 'varchar(9)', false],
+		['char varying(8)', 'char(8)', false],
+		['numeric(5)', 'numeric(5,0)', true],
+		['decimal(5)[]', 'numeric(5, 0)[]', true],
+		['pg_catalog.numeric(5)', 'numeric(5,0)', true],
+		['numeric(5)', 'numeric(5,2)', false],
+		['numeric(5)', 'numeric', false],
+		['pg_catalog.dec', 'numeric', false],
+		['pg_catalog.dec', 'dec', false],
+		['app.dec', 'dec', false],
+		['pg_catalog.regconfig', 'regconfig', true],
 		['"decimal"', 'decimal', false],
 		['"int"', 'int', false],
 		['"real"', 'real', false],

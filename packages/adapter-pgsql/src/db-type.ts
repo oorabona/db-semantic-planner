@@ -11,6 +11,14 @@ export type SplitDbType = {
 const TEMPORAL_TZ_SUFFIX = /(?<!\s)\s+with(?:out)?\s+time\s+zone$/i;
 const SAFE_LOWERCASE_IDENTIFIER_RE = /^[a-z_][a-z0-9_]*$/;
 
+/** The other names that PostgreSQL's grammar gives to `varchar`. */
+const VARCHAR_SPELLINGS = [
+	'char varying',
+	'nchar varying',
+	'national char varying',
+	'national character varying',
+] as const;
+
 const MULTIWORD_BASE_TYPES = new Set([
 	'timestamp with time zone',
 	'timestamp without time zone',
@@ -19,9 +27,11 @@ const MULTIWORD_BASE_TYPES = new Set([
 	'double precision',
 	'character varying',
 	'bit varying',
+	...VARCHAR_SPELLINGS,
 ]);
 
 const TYPE_ALIASES = new Map<string, string>([
+	...VARCHAR_SPELLINGS.map((name) => [name, 'varchar'] as const),
 	['character varying', 'varchar'],
 	['character', 'char'],
 	['bpchar', 'char'],
@@ -39,6 +49,7 @@ const TYPE_ALIASES = new Map<string, string>([
 	['float4', 'real'],
 	['bool', 'boolean'],
 	['decimal', 'numeric'],
+	['dec', 'numeric'],
 	['serial', 'integer'],
 	['serial4', 'integer'],
 	['bigserial', 'bigint'],
@@ -92,6 +103,7 @@ const BUILTIN_BASE_TYPES = new Set([
 	'name',
 	'oid',
 	'regclass',
+	'regconfig',
 	'regtype',
 	'regrole',
 	'regnamespace',
@@ -141,7 +153,8 @@ const MODIFIER_OPERATOR_RE = /[=<>+*/%|&!@#^~]/;
 // — (n). Rejects malformed inputs like varchar('x') / bit(8,-1) / varchar(1 2) at
 // the adapter boundary. interval field specs (interval day to second) are matched
 // via INTERVAL_BASE_RE, not this set.
-const SINGLE_INT_MODIFIER_BUILTINS = new Set([
+const SINGLE_INT_MODIFIER_BUILTINS = new Set<string>([
+	...VARCHAR_SPELLINGS,
 	'varchar',
 	'character varying',
 	'char',
@@ -165,7 +178,7 @@ const SINGLE_INT_MODIFIER_BUILTINS = new Set([
 ]);
 // Built-in types whose modifier is precision with an optional scale — (p) or
 // (p,s). The scale may be negative on PostgreSQL 15+ (numeric(10,-2)).
-const PRECISION_SCALE_BUILTINS = new Set(['numeric', 'decimal']);
+const PRECISION_SCALE_BUILTINS = new Set(['numeric', 'decimal', 'dec']);
 
 export function splitDbType(input: string): SplitDbType {
 	const trimmed = input.trim();
@@ -268,10 +281,7 @@ function canonicalTypeName(typeName: string): string {
 	if (qualified !== null)
 		return `${withoutQuotes(qualified.schema)}.${withoutQuotes(qualified.name)}`;
 	const name = withoutQuotes(base);
-	return isPgBuiltInTypeName(name) ||
-		isPgKeywordType(name) ||
-		name === 'nchar' ||
-		name === 'dec'
+	return isPgBuiltInTypeName(name) || isPgKeywordType(name) || name === 'nchar'
 		? base
 		: name;
 }
@@ -481,7 +491,12 @@ function fixedWidthCastTarget(
 	type: SplitDbType,
 ): string | undefined {
 	const suffix = type.isArray ? '[]' : '';
-	if (base === 'char' || base === 'character' || base === 'bpchar')
+	if (
+		base === 'char' ||
+		base === 'character' ||
+		base === 'bpchar' ||
+		NCHAR_SPELLINGS.has(base)
+	)
 		return `text${suffix}`;
 	if (base === 'bit' && type.modifier !== undefined)
 		return `bit varying${suffix}`;
@@ -507,7 +522,7 @@ export function dbTypeCastTarget(originalDbType: string): string {
 	const hasModifier = split.modifier !== undefined;
 	const arraySuffix = split.isArray ? '[]' : '';
 
-	if (base === 'varchar' || base === 'character varying') {
+	if (base === 'varchar' || TYPE_ALIASES.get(base) === 'varchar') {
 		return hasModifier ? `varchar${arraySuffix}` : originalDbType;
 	}
 
@@ -518,7 +533,7 @@ export function dbTypeCastTarget(originalDbType: string): string {
 		return hasModifier ? `bit varying${arraySuffix}` : originalDbType;
 	}
 
-	if (base === 'numeric' || base === 'decimal') {
+	if (base === 'numeric' || TYPE_ALIASES.get(base) === 'numeric') {
 		return hasModifier ? `numeric${arraySuffix}` : originalDbType;
 	}
 
@@ -568,7 +583,9 @@ export function dbTypeCastTarget(originalDbType: string): string {
 }
 
 /** SQL keyword type names that are not pg_catalog type names. */
-const KEYWORD_TYPE_NAMES = new Set([
+const KEYWORD_TYPE_NAMES = new Set<string>([
+	...VARCHAR_SPELLINGS,
+	'dec',
 	'integer',
 	'int',
 	'smallint',
@@ -662,6 +679,11 @@ export function canonicalDbTypeParts(
 } {
 	const split = splitDbType(type);
 	const modifier = split.modifier?.replace(/\s*,\s*/g, ',').trim();
+	// A numeric precision without a scale has the scale 0.
+	const modifierOf = (base: string): string | undefined =>
+		base === 'numeric' && modifier !== undefined && !modifier.includes(',')
+			? `${modifier},0`
+			: modifier;
 	const qualified = splitQualifiedIdentifier(split.base);
 	if (qualified !== null) {
 		const schema = normalizeIdentifierForComparison(qualified.schema);
@@ -672,7 +694,7 @@ export function canonicalDbTypeParts(
 				: KEYWORD_TYPE_NAMES.has(name)
 					? `pg_catalog.${name}`
 					: (TYPE_ALIASES.get(name) ?? name);
-		return { base, modifier, isArray: split.isArray };
+		return { base, modifier: modifierOf(base), isArray: split.isArray };
 	}
 	const base = normalizeBase(split.base);
 	if (base.includes('"')) return { base, modifier, isArray: split.isArray };
@@ -699,7 +721,7 @@ export function canonicalDbTypeParts(
 			charKeyword === 'bit');
 	return {
 		base: folded,
-		modifier: implicitWidth ? '1' : modifier,
+		modifier: implicitWidth ? '1' : modifierOf(folded),
 		isArray: split.isArray,
 	};
 }
@@ -1014,6 +1036,36 @@ export function columnDbTypesDiffer(
 		stripDbTypeSchema(declared.originalDbType),
 		stripDbTypeSchema(live.originalDbType),
 	);
+}
+
+/**
+ * What to write for a built-in type declared by its array name (`_int4`) or in
+ * double quotes (`"int4"`), which a comparison keeps apart from the type.
+ */
+function plainBuiltInSpelling(type: string): string | undefined {
+	const split = splitDbType(type);
+	const qualified = splitQualifiedIdentifier(split.base);
+	if (
+		qualified !== null &&
+		normalizeIdentifierForComparison(qualified.schema) !== 'pg_catalog'
+	)
+		return undefined;
+	const name = normalizeIdentifierForComparison(qualified?.name ?? split.base);
+	const isArrayName = name.startsWith('_');
+	if (!isArrayName && !split.base.includes('"')) return undefined;
+	const element = isArrayName ? name.slice(1) : name;
+	// Without their quotes, `char` and `bit` are other types.
+	if (element === 'char' || element === 'bit' || !isPgBuiltInTypeName(element))
+		return undefined;
+	const plain =
+		element === 'bpchar' ? element : (TYPE_ALIASES.get(element) ?? element);
+	return `${plain}${isArrayName ? '[]' : canonicalTypeSuffix(split)}`;
+}
+
+/** The advice that ends a message about a declared type, or nothing. */
+export function spellingAdvice(type: string | undefined): string {
+	const plain = type === undefined ? undefined : plainBuiltInSpelling(type);
+	return plain === undefined ? '' : `. For the built-in type, write ${plain}`;
 }
 
 /**

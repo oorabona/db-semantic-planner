@@ -3723,9 +3723,9 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 		const spellings = [
 			'smallint', 'int2', 'integer', 'int', 'int4', 'INT4', 'pg_catalog.int4', 'pg_catalog."int4"', 'bigint', 'int8', 'pg_catalog.int8',
 			'serial', 'serial4', 'SERIAL', '"serial"', 'smallserial', 'serial2', 'bigserial', 'serial8',
-			'numeric', 'decimal', 'numeric(10,2)', 'numeric(10, 2)', 'decimal(10,2)', 'pg_catalog.numeric(10,2)', 'numeric(5,0)',
+			'numeric', 'decimal', 'numeric(10,2)', 'numeric(10, 2)', 'decimal(10,2)', 'pg_catalog.numeric(10,2)', 'numeric(5,0)', 'numeric(5)', 'dec', 'dec(5,2)',
 			'real', 'float4', 'float(10)', 'float', 'float8', 'float(53)', 'double precision',
-			'varchar', 'character varying', 'varchar(20)', 'character varying(20)', 'pg_catalog.varchar(20)',
+			'varchar', 'character varying', 'varchar(20)', 'character varying(20)', 'pg_catalog.varchar(20)', 'char varying', 'char varying(20)', 'nchar varying(20)', 'national character varying(20)',
 			'char', 'character', 'nchar', 'char(1)', 'char(4)', 'character(4)', 'nchar(4)', 'bpchar', 'bpchar(4)', 'pg_catalog.bpchar', '"char"', 'pg_catalog."char"', 'pg_catalog.char',
 			'text', 'pg_catalog.text', 'boolean', 'bool', 'pg_catalog.bool', 'uuid', 'UUID', 'pg_catalog.uuid', 'oid', 'json', 'jsonb', 'pg_catalog.jsonb', 'bytea',
 			'date', 'time', 'time without time zone', 'timetz', 'time with time zone', 'timestamp', 'timestamp without time zone', 'timestamptz', 'timestamp with time zone', 'pg_catalog.timestamptz', 'timestamptz(3)', 'timestamp(3) with time zone',
@@ -3740,8 +3740,6 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 			'"varchar"(20)',
 			'_int4',
 			'_text',
-			'dec',
-			'numeric(5)',
 			'pg_catalog._int4',
 		];
 		const createTypes = `CREATE TYPE mood AS ENUM ('a', 'b'); CREATE DOMAIN code AS varchar(20); CREATE DOMAIN int4 AS text`;
@@ -3923,6 +3921,30 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 				).rows,
 			).toEqual([{ made: null }]);
 		});
+
+		it.each([
+			['_int4', 'integer[]'],
+			['"varchar"(20)', 'varchar(20)'],
+		])(
+			'says what to write in place of %s: %s (#1888)',
+			async (dbType, plain) => {
+				const physical = declaring('items', { n: { type: 'text', dbType } });
+				const advice = `For the built-in type, write ${plain}`;
+				expect(await migrated(physical)).toBe(
+					`generated table items structural postcondition differs at columns[1].type: value mismatch (values redacted). ${advice}`,
+				);
+				const plainly = declaring('items', {
+					n: { type: 'text', dbType: plain },
+				});
+				expect(await migrated(plainly)).toBe('applied');
+				expect(await migrated(plainly, 'check')).toBe('no-drift');
+				expect(await migrated(physical, 'check')).toMatch(
+					new RegExp(
+						`^converge refuses change alter_column_type; items: Change type of "n" from .*\\. ${advice.replace(/[[\]()]/g, '\\$&')}$`,
+					),
+				);
+			},
+		);
 
 		it('refuses to adopt a bpchar column of any length declared as char, which holds one character (#1888)', async () => {
 			await run(

@@ -7451,6 +7451,9 @@ describe('declared column types, through the physical model', () => {
 		['bit', 'bit(1)'],
 		['pg_catalog.bit', '"bit"'],
 		['pg_catalog.pg_enum', 'pg_enum'],
+		['numeric(5)', 'numeric(5,0)'],
+		['dec(5,2)', 'numeric(5,2)'],
+		['char varying(8)', 'character varying(8)'],
 		['float(10)', 'float4'],
 		['float(53)', 'float8'],
 	])(
@@ -7485,6 +7488,27 @@ describe('declared column types, through the physical model', () => {
 				).changes.map(({ kind, details }) => `${kind}: ${details}`),
 			).toEqual([
 				`alter_column_type: Change type of "n" from ${originalDbType} to ${dbType}`,
+			]);
+		},
+	);
+
+	it.each([
+		['_int4', 'integer[]', 'integer[]'],
+		['pg_catalog._int4', 'integer[]', 'integer[]'],
+		['_text', 'text[]', 'text[]'],
+		['"int4"', 'int4', 'integer'],
+		['"text"', 'text', 'text'],
+		['"varchar"(20)', 'character varying(20)', 'varchar(20)'],
+	])(
+		'reports the declared %s against the live %s, and says to write %s',
+		(dbType, originalDbType, plain) => {
+			expect(
+				comparePhysicalSchemata(
+					declared({ dbType }),
+					live({ originalDbType }),
+				).changes.map(({ kind, details }) => `${kind}: ${details}`),
+			).toEqual([
+				`alter_column_type: Change type of "n" from ${originalDbType} to ${dbType}. For the built-in type, write ${plain}`,
 			]);
 		},
 	);

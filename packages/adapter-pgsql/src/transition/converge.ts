@@ -24,7 +24,7 @@ import type {
 	TransitionRunMetadata,
 } from '@dbsp/types';
 import type { Pool, PoolClient } from 'pg';
-import { isDeclaredEnumType } from '../db-type.js';
+import { isDeclaredEnumType, spellingAdvice } from '../db-type.js';
 import { hasDeclaredFkIndexAdmission } from '../ddl/fk-index-coverage.js';
 import {
 	createPgGeneratedManagedStep,
@@ -1068,11 +1068,13 @@ async function compareConvergeMaskedSchema(input: {
 	}
 }
 
-/** Its details say what to write in the declaration, or to create. */
-function lacksDeclaredSequence(change: SchemaChange): boolean {
+/** Whether its details say what to write in the declaration, or to create. */
+function saysWhatToWrite(change: SchemaChange): boolean {
 	return (
-		change.kind === 'alter_column_auto_increment' &&
-		change.meta?.transition === 'enable'
+		(change.kind === 'alter_column_auto_increment' &&
+			change.meta?.transition === 'enable') ||
+		(change.kind === 'alter_column_type' &&
+			spellingAdvice(change.meta?.toType as string | undefined) !== '')
 	);
 }
 
@@ -3198,7 +3200,7 @@ export async function convergePgPhysical(
 							.filter(
 								(change) =>
 									change.kind === 'policy_roles_undeclared' ||
-									lacksDeclaredSequence(change),
+									saysWhatToWrite(change),
 							)
 							.map(({ details }) => details),
 					].join('; '),
@@ -3385,7 +3387,7 @@ export async function convergePgPhysical(
 							}`,
 						]),
 				...others
-					.filter(lacksDeclaredSequence)
+					.filter(saysWhatToWrite)
 					.map(({ table, details }) => `${table}: ${details}`),
 			];
 			throw refusal('unsupported-change', rejected, details.join('; '));

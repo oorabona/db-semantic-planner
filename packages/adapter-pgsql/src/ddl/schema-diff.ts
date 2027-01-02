@@ -39,6 +39,7 @@ import {
 	enumReferenceKind,
 	pgBuiltInTypeFamily,
 	renderColumnDbType,
+	spellingAdvice,
 } from '../db-type.js';
 import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
 import {
@@ -2137,7 +2138,7 @@ function compareColumnDetails(
 			destructive: true,
 			// Render with the schema so a schema-only change reads e.g.
 			// `"tenant_1".status` to `"public".status`, not `status` to `status`.
-			details: `Change type of "${schema.name}" from ${renderColumnDbType(db)} to ${renderColumnDbType(schema)}`,
+			details: `Change type of "${schema.name}" from ${renderColumnDbType(db)} to ${renderColumnDbType(schema)}${spellingAdvice(schema.originalDbType)}`,
 			meta: {
 				fromType: db.originalDbType,
 				toType: schema.originalDbType,
