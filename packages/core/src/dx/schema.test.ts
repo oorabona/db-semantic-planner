@@ -1040,7 +1040,18 @@ describe('bigint js schema validation', () => {
 				).toThrow(/unavailable for floating storage/);
 			}
 		}
-		for (const dbType of ['numeric(12,4)[]', 'p11_probe_numeric_domain']) {
+		for (const dbType of ['dec', 'DEC', 'dec(12,4)'])
+			expect(() =>
+				schema({
+					amounts: { amount: { type: 'decimal', dbType, js: 'number' } },
+				}),
+			).not.toThrow();
+		for (const dbType of [
+			'numeric(12,4)[]',
+			'dec(12,4)[]',
+			'pg_catalog.dec',
+			'p11_probe_numeric_domain',
+		]) {
 			expect(() =>
 				schema({
 					amounts: { amount: { type: 'decimal', dbType, js: 'number' } },

@@ -2457,6 +2457,30 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'timestamp with time zone',
 		],
 		['integer[]', [1, 2, 3], 'integer[]'],
+		// A length or a scale would shorten the value before it is compared.
+		['char varying(2)', 'long', 'varchar'],
+		['nchar varying(2)', 'long', 'varchar'],
+		['national char varying(2)', 'long', 'varchar'],
+		['national character varying(2)', 'long', 'varchar'],
+		['dec(5,1)', '1.25', 'numeric'],
+		// As text, the spaces that fill the column would count.
+		['nchar(4)', 'ab  ', 'pg_catalog.bpchar'],
+		['char(4)', 'ab  ', 'pg_catalog.bpchar'],
+		['character(4)', 'ab  ', 'pg_catalog.bpchar'],
+		['bpchar(4)[]', ['ab  '], 'pg_catalog.bpchar[]'],
+		['char varying(2)[]', ['long'], 'varchar[]'],
+		['nchar varying(2)[]', ['long'], 'varchar[]'],
+		['national char varying(2)[]', ['long'], 'varchar[]'],
+		['national character varying(2)[]', ['long'], 'varchar[]'],
+		['dec(5,1)[]', ['1.25'], 'numeric[]'],
+		['nchar(4)[]', ['ab  '], 'pg_catalog.bpchar[]'],
+		// A cast knows no serial type.
+		['serial', 7, 'pg_catalog.int4'],
+		['serial2', 7, 'pg_catalog.int2'],
+		['serial4', 7, 'pg_catalog.int4'],
+		['serial8', 7, 'pg_catalog.int8'],
+		['smallserial', 7, 'pg_catalog.int2'],
+		['bigserial', 7, 'pg_catalog.int8'],
 	])(
 		'accepts legitimate runtime binding cast type "%s"',
 		(typeName, value, castType) => {

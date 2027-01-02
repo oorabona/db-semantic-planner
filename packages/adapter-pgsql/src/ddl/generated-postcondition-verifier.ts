@@ -2,7 +2,12 @@ import type { LedgerAddress, ResourceAddress } from '@dbsp/types';
 import { renderCheckConstraintClause } from '../check-expression.js';
 import {
 	dbTypesEqual,
+	isBuiltInType,
+	normalizeIdentifierForComparison,
 	quoteTypeSchemaIdentifier,
+	spellingAdvice,
+	splitDbType,
+	splitQualifiedIdentifier,
 	stripDbTypeSchema,
 } from '../db-type.js';
 import {
@@ -1163,9 +1168,10 @@ function structuralMismatchField(
 	target: string,
 	field: string,
 	summary: 'count' | 'value' = 'value',
+	advice = '',
 ): Error {
 	return structuralMismatch(
-		`generated ${target} structural postcondition differs at ${field}: ${summary} mismatch (values redacted)`,
+		`generated ${target} structural postcondition differs at ${field}: ${summary} mismatch (values redacted)${advice}`,
 	);
 }
 
@@ -1783,6 +1789,15 @@ function columnDbTypesEqual(
 		actual.typeSchema === 'pg_catalog'
 			? actual.type
 			: `${quoteTypeSchemaIdentifier(actual.typeSchema)}.${stripDbTypeSchema(actual.type)}`;
+	// A schema written in the plan is a part of the type.
+	const written = splitQualifiedIdentifier(splitDbType(expected).base)?.schema;
+	if (written !== undefined)
+		return (
+			normalizeIdentifierForComparison(written) === actual.typeSchema &&
+			(actual.typeSchema === 'pg_catalog'
+				? isBuiltInType(actual.type, expected)
+				: dbTypesEqual(catalogRendering, expected))
+		);
 	if (dbTypesEqual(catalogRendering, expected)) return true;
 	// A plan saved by an earlier release names a type of `public` without its
 	// schema; the catalog says that this is the type the column has.
@@ -1865,6 +1880,8 @@ async function verifyTableStructure(input: {
 							: actual.name !== specification.name
 								? `columns[${ordinal}].name`
 								: `columns[${ordinal}].${mismatch}`,
+						'value',
+						mismatch === 'type' ? spellingAdvice(specification.type) : '',
 					);
 			}
 			return {
@@ -1951,7 +1968,7 @@ async function verifyColumnStructure(input: {
 			);
 			if (mismatch !== undefined)
 				throw structuralMismatch(
-					`generated column ${input.target.name} ${mismatch} postcondition differs`,
+					`generated column ${input.target.name} ${mismatch} postcondition differs${mismatch === 'type' ? spellingAdvice(expected.type) : ''}`,
 				);
 			return {
 				kind: 'column' as const,

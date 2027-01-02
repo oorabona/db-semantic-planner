@@ -24,7 +24,10 @@ import {
 	type PhysicalNameEntry,
 	type PhysicalNameInventory,
 } from '@dbsp/types/internal';
-import { validatePgSerialDefault } from '../ddl/column-emission-decision.js';
+import {
+	refuseNullableSerial,
+	withoutSerialWord,
+} from '../ddl/column-emission-decision.js';
 import { quoteCatalogIdentifier } from '../ddl/index-operations.js';
 import {
 	getNamingPluginForDbCasing,
@@ -458,6 +461,10 @@ export function createPgPhysicalModel(
 ): PgPhysicalModel {
 	assertInput(input);
 	assertModelTarget(input.model, input.schema);
+	if (input.mode === 'logical')
+		for (const table of input.model.tables.values())
+			for (const column of table.columns)
+				refuseNullableSerial(column, input.schema);
 	return buildPgPhysicalModel(input);
 }
 
@@ -488,6 +495,8 @@ export function buildPgPhysicalModel(
 	/** Constraints under a computed name: a declared constraint of that name comes first. */
 	const computedEntries: PhysicalNameEntry[] = [];
 	const claims = new ClaimCollector();
+	/** The sequences of SERIAL and identity columns, by the name that PostgreSQL gives when it is free. */
+	const generatedSequences = new Map<string, string>();
 	/** The constraint names declared as the database's, by table: the renderers quote any of them. */
 	const catalogueConstraintNames = new Map<string, Set<string>>();
 	const keepCatalogueName = (table: string, constraint: string) => {
@@ -536,8 +545,8 @@ export function buildPgPhysicalModel(
 		const columnNames = new Map<string, string>();
 		for (const column of table.columns)
 			columnNames.set(column.name, name(column.name));
-		const columns = table.columns.map((column) => {
-			validatePgSerialDefault(column, tableSchema);
+		const columns = table.columns.map((declared) => {
+			const column = withoutSerialWord(declared, tableSchema);
 			const physicalColumn = columnNames.get(column.name)!;
 			let uniqueConstraintName: string | undefined;
 			entries.push(
@@ -594,20 +603,12 @@ export function buildPgPhysicalModel(
 				);
 			}
 			if (physical && (column.autoIncrement || column.identity)) {
-				const logicalSequence = `${table.name}_${column.name}_seq`;
 				const physicalSequence = makeObjectName(
 					physicalTable,
 					physicalColumn,
 					'seq',
 				);
-				entries.push({
-					...entry('sequence', tableSchema, logicalSequence, physicalSequence),
-					sequenceProvenance: 'generated',
-				});
-				claims.add(
-					'pg_class',
-					tableSchema,
-					undefined,
+				generatedSequences.set(
 					physicalSequence,
 					`generated sequence ${table.name}.${column.name}`,
 				);
@@ -944,6 +945,12 @@ export function buildPgPhysicalModel(
 			`standalone sequence ${sequence.name}`,
 		);
 	}
+
+	// PostgreSQL takes another name when this one is used, so it is only kept
+	// from the names that dbsp computes.
+	for (const [sequence, origin] of generatedSequences)
+		if (!claims.has('pg_class', input.schema, undefined, sequence))
+			claims.add('pg_class', input.schema, undefined, sequence, origin);
 
 	const indexInputTables = readOnlyMap(new Map(tables));
 	const observed = observedPgIndexes(input.model);

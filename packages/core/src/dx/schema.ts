@@ -2315,7 +2315,7 @@ function validateColumnJsReadType(
 		(columnType === 'decimal' || columnType === 'bigint')
 	) {
 		const exactDecimal =
-			/^(?:pg_catalog\.)?(?:numeric|decimal)(?:\s*\(\s*\d+\s*(?:,\s*-?\d+\s*)?\))?$/i.test(
+			/^(?:(?:pg_catalog\.)?(?:numeric|decimal)|dec)(?:\s*\(\s*\d+\s*(?:,\s*-?\d+\s*)?\))?$/i.test(
 				storageName,
 			);
 		const exactBigint =

@@ -84,6 +84,7 @@ const VALUES: { readonly [N in keyof DbTypeValues]: Sample<DbTypeValues[N]> } =
 		bytea: ['\\xdeadbeef', 'bytes'],
 		point: ['(1,2)', 'point'],
 		circle: ['<(1,2),3>', 'circle'],
+		dec: ['1.50', 'string'],
 	};
 const ELEMENTS: {
 	readonly [N in keyof DbTypeArrayElements]: Sample<DbTypeArrayElements[N]>;
@@ -132,6 +133,11 @@ const ELEMENTS: {
 	'time with time zone': ['03:04:05+00', 'string'],
 	numrange: ['[1,3)', 'string'],
 	regproc: ['now', 'string'],
+	dec: ['1234567890.12345678901', 'string'],
+	'char varying': ['a', 'string'],
+	'nchar varying': ['a', 'string'],
+	'national char varying': ['a', 'string'],
+	'national character varying': ['a', 'string'],
 };
 
 const TYPES = [
@@ -262,6 +268,10 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 		expectTypeOf<Read<'"int8"'>>().toEqualTypeOf<bigint>();
 		expectTypeOf<Read<'"pg_catalog"."int8"'>>().toEqualTypeOf<bigint>();
 		expectTypeOf<Read<'numeric(10, 2)'>>().toEqualTypeOf<string>();
+		expectTypeOf<Read<'dec(5,2)'>>().toEqualTypeOf<string>();
+		expectTypeOf<Read<'char varying(8)[]'>>().toEqualTypeOf<
+			(string | null)[]
+		>();
 		expectTypeOf<Read<'double  precision'>>().toEqualTypeOf<number>();
 		expectTypeOf<Read<'timestamp(3) with time zone'>>().toEqualTypeOf<Date>();
 		expectTypeOf<
@@ -317,6 +327,32 @@ describe('the type a dbType gives and the value read (#1921, #1922)', () => {
 			.where({ ownerId: 1 })
 			.all();
 		if (row === undefined) throw new Error('the sample row is missing');
+		const other = createOrm({
+			schema: schema({
+				samples: {
+					v34: { type: 'number', dbType: 'dec(5,2)' },
+					a44: { type: 'integer', dbType: 'dec(5,2)[]' },
+					a45: { type: 'text', dbType: 'char varying(8)[]' },
+					a46: { type: 'text', dbType: 'nchar varying(8)[]' },
+				},
+			} as const),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const [named] = await other
+			.select('samples')
+			.columns(['v34', 'a44', 'a45', 'a46'])
+			.all();
+		if (named === undefined) throw new Error('the sample row is missing');
+		expect(named).toEqual({
+			v34: '1.50',
+			a44: ['1234567890.12345678901', null],
+			a45: ['a', null],
+			a46: ['a', null],
+		});
+		expectTypeOf(named.v34).toEqualTypeOf<string>();
+		expectTypeOf(named.a44).toEqualTypeOf<(string | null)[]>();
+		expectTypeOf(named.a45).toEqualTypeOf<(string | null)[]>();
+		expectTypeOf(named.a46).toEqualTypeOf<(string | null)[]>();
 		expectTypeOf(row.v16).toEqualTypeOf<bigint>();
 		expectTypeOf(row.v19).toEqualTypeOf<string>();
 		expectTypeOf(row.v28).toEqualTypeOf<IntervalValue>();
