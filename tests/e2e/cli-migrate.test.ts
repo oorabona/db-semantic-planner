@@ -762,7 +762,7 @@ export default schema({
 
 describe('a column declared with a serial word (#2194)', () => {
 	const noSequence =
-		'Enable generated auto-increment for "n": its default does not call a sequence that the column owns. Write an integer type without autoIncrement and without a serial word, or make such a sequence the default';
+		'Enable generated auto-increment for "n": its default is not the one of a serial column on a sequence that the column owns. Write an integer type without autoIncrement and without a serial word, or give the column that default';
 	const nullable =
 		'Remove nullable: true from the column "n", or write its integer type without autoIncrement and without a serial word';
 	const plain = 'int NOT NULL';

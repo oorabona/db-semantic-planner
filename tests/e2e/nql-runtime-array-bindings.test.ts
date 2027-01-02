@@ -2765,6 +2765,10 @@ insert into copied from saved where v = 'ab' | select id`.all(),
 saved | where v = 'abx' | select id`.all(),
 				).resolves.toEqual([]);
 				await expect(
+					db.nql`update source set label='new' where id = 1 | select id, v | bind saved
+saved | where v = ${'ab  x'} | select id`.all(),
+				).resolves.toEqual([]);
+				await expect(
 					db.nql`source | where v = ${'ab  x'} | select id`.all(),
 				).resolves.toEqual([]);
 				expect(

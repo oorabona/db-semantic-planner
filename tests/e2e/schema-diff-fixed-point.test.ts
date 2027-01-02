@@ -3730,7 +3730,7 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 		};
 		const ofSerial = { type: 'integer', dbType: 'serial' } as const;
 		const missingSequence =
-			'Enable generated auto-increment for "n": its default does not call a sequence that the column owns. Write an integer type without autoIncrement and without a serial word, or make such a sequence the default';
+			'Enable generated auto-increment for "n": its default is not the one of a serial column on a sequence that the column owns. Write an integer type without autoIncrement and without a serial word, or give the column that default';
 
 		// biome-ignore format: one line for each family.
 		const spellings = [
@@ -3930,6 +3930,35 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 				name: 'n',
 				autoIncrement: true,
 			});
+
+			// The sequence exists and the default is lost: its counter never goes back.
+			for (const [given, values, next] of [
+				[`setval('items_n_seq', 100)`, '(1, 20)', 101],
+				[`setval('items_n_seq', 5)`, '(1, 20)', 21],
+				[`setval('items_n_seq', 20)`, '(1, 20)', 21],
+				[`setval('items_n_seq', 1, false)`, '(1, 1)', 2],
+				[`setval('items_n_seq', 1, false)`, '(1, -3)', 1],
+				[`setval('items_n_seq', 7)`, undefined, 8],
+			] as const) {
+				await run(
+					`ALTER TABLE items ALTER COLUMN n DROP DEFAULT; TRUNCATE items; SELECT ${given}`,
+				);
+				if (values !== undefined)
+					await run(`INSERT INTO items VALUES ${values}`);
+				expect(await migrated(serial, 'check')).toBe(
+					`converge refuses change alter_column_auto_increment; items: ${missingSequence}`,
+				);
+				await run(`BEGIN;
+					LOCK TABLE items IN ACCESS EXCLUSIVE MODE;
+					SELECT setval('items_n_seq', max(n)) FROM items HAVING max(n) >= (SELECT last_value FROM items_n_seq);
+					ALTER TABLE items ALTER COLUMN n SET DEFAULT nextval('items_n_seq');
+					COMMIT`);
+				expect(await migrated(serial, 'check')).toBe('no-drift');
+				await run('INSERT INTO items (id) VALUES (2)');
+				expect(
+					(await pool.query(`SELECT n FROM ${SCHEMA}.items WHERE id = 2`)).rows,
+				).toEqual([{ n: next }]);
+			}
 		});
 
 		it.each([
