@@ -7,7 +7,6 @@ import {
 	SUBQUERY_EXPRESSION_BRAND,
 } from '@dbsp/types/internal';
 import { isFts5Function } from './fts5.js';
-import { jsonAssembly } from './json-assembly.js';
 import { isSqliteListOperator } from './json-predicates.js';
 import { isVectorDistanceFunction } from './vector-distance.js';
 
@@ -34,7 +33,6 @@ export function checkSqliteExpressions(
 ): boolean {
 	let usesFts5 = false;
 	const listCasts = new WeakSet<object>();
-	const jsonCasts = new WeakSet<object>();
 	forEachIntentNode(intent, isQuery, (node) => {
 		const read = (key: string): unknown =>
 			Object.getOwnPropertyDescriptor(node, key)?.value;
@@ -97,28 +95,6 @@ export function checkSqliteExpressions(
 			usesFts5 = true;
 		}
 		const typeName = read('typeName');
-		if (
-			(kind === 'customFn' || kind === 'call') &&
-			typeof name === 'string' &&
-			jsonAssembly(name)
-		) {
-			const args = read('args');
-			if (Array.isArray(args))
-				for (const arg of args) registerBoundCast(arg, jsonCasts);
-		}
-		if (isQuery) {
-			if (
-				kind === 'cast' &&
-				typeof typeName === 'string' &&
-				typeName.toLowerCase().replace(/^pg_catalog\./, '') === 'text' &&
-				!jsonCasts.has(node)
-			) {
-				throw new InvalidOperationError(
-					'SQLite computed read',
-					'Select the typed value and format it in the application. Use a separate revision for an exact temporal version.',
-				);
-			}
-		}
 		if (
 			kind === 'array' ||
 			kind === 'unnestCte' ||

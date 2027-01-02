@@ -152,7 +152,10 @@ export function streamSqliteRows<T>(
 					decode =
 						projection && block.columns
 							? sqliteRowDecoder<T>(block.columns, projection)
-							: (row) => row as T;
+							: (row) =>
+									(statement.raw
+										? Object.assign(Object.create(null), row)
+										: row) as T;
 				}
 				for (const row of block.rows) {
 					if (terminal) return;

@@ -180,9 +180,28 @@ export function isComputedReadIntent(expression: ExpressionIntent): boolean {
 		case 'function':
 			return isComputedReadFunction(expression.name);
 		case 'cast':
-			return isInt32CountCast(expression);
+		case 'param':
+			return true;
 		default:
 			return false;
+	}
+}
+
+/** The scalar type that a cast names, or nothing for another type or a length. */
+function castType(node: SqlNode): ScalarType | undefined {
+	if (!('TypeCast' in node)) return;
+	const type = node.TypeCast.typeName;
+	const names = type?.names?.map(outputName);
+	if (!names || type?.typmods?.length || type?.arrayBounds?.length) return;
+	try {
+		return scalarType({
+			name: 'cast',
+			type: 'string',
+			originalDbType: names.join('.'),
+			nullable: true,
+		});
+	} catch {
+		return;
 	}
 }
 
@@ -664,6 +683,31 @@ export function sqliteComputedRead(
 				refuse('Use a number, text, Boolean or NULL value.')
 			);
 		}
+		if ('TypeCast' in node && node.TypeCast.arg && !countCast(node)) {
+			const value = lower(node.TypeCast.arg);
+			const type = castType(node);
+			const text = value.type === 'unknown' && parameterOrLiteral(value.node);
+			if (
+				type === 'timestamptz' &&
+				typeof text === 'string' &&
+				!/(?:z|[+-]\d{2}(?::?\d{2}){0,2})$/i.test(text)
+			)
+				return refuse(
+					'Write the offset of a timestamp with a time zone, such as 2024-01-31T12:34:56Z or 2024-01-31T12:34:56+02:00.',
+				);
+			const keepsValue =
+				type &&
+				(value.type === 'unknown' ||
+					value.type === 'null' ||
+					commonType([value, { node, type }]) === type);
+			return keepsValue
+				? { node: convert(value, type), type }
+				: refuse(
+						type === 'text'
+							? 'Select the typed value and format it in the application. Use a separate revision for an exact temporal version.'
+							: 'Cast a value to its own type, or a number to a wider one. Use a number, text, Boolean, UUID, date or time type without a length.',
+					);
+		}
 		if ('CaseExpr' in node) {
 			const branches = (node.CaseExpr.args ?? []).map((parameter) => {
 				if (
@@ -826,10 +870,24 @@ export function sqliteComputedRead(
 		| {
 				node: SqlNode;
 				column: ReturnType<typeof computedColumn>;
-				name: string;
+				/** Absent when PostgreSQL would name the output after its input or its type. */
+				name: string | undefined;
 		  }
 		| undefined {
-		if (!node || !hasComputedNode(node)) return;
+		if (!node) return;
+		if ('ParamRef' in node) {
+			const value = parameterOrLiteral(node);
+			if (value !== null && typeof value !== 'string')
+				return refuse(
+					'Cast a bound value to its type to select it. Only text needs no cast.',
+				);
+			return {
+				node: convert(lower(node), 'text'),
+				column: computedColumn('text'),
+				name: '?column?',
+			};
+		}
+		if (!hasComputedNode(node) && !('TypeCast' in node)) return;
 		if ('TypeCast' in node && countCast(node)) {
 			if (!projected)
 				return refuse('Project the COUNT cast and order by its alias.');
@@ -867,11 +925,13 @@ export function sqliteComputedRead(
 			node: result.node,
 			column: computedColumn(result.type),
 			name:
-				'CaseExpr' in node
-					? 'case'
-					: 'CoalesceExpr' in node
-						? 'coalesce'
-						: (callName(node) ?? '?column?'),
+				'TypeCast' in node
+					? undefined
+					: 'CaseExpr' in node
+						? 'case'
+						: 'CoalesceExpr' in node
+							? 'coalesce'
+							: (callName(node) ?? '?column?'),
 		};
 	}
 

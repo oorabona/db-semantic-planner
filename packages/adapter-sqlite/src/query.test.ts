@@ -5953,6 +5953,63 @@ test('refuses recursive includes with unsupported keys or a sibling JOIN before 
 	expect(prepare).not.toHaveBeenCalled();
 });
 
+test('refuses a standalone expression whose value or name would differ', () => {
+	const database = openSqliteDatabase();
+	try {
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		const otherCast =
+			'Cast a value to its own type, or a number to a wider one.';
+		for (const [expression, message] of [
+			[param(5).as('v'), 'Cast a bound value to its type to select it.'],
+			[param(true).as('v'), 'Cast a bound value to its type to select it.'],
+			[cast(param('true'), 'boolean').as('v'), 'Use a valid boolean value'],
+			[
+				cast(param('1.5'), 'float8').as('v'),
+				'Use a valid double precision value',
+			],
+			[cast(literal(1.5), 'int').as('v'), otherCast],
+			[
+				cast(literal(1), 'text').as('v'),
+				'Select the typed value and format it in the application.',
+			],
+			[cast(param('{}'), 'jsonb').as('v'), otherCast],
+			[cast(param('2024-02-30'), 'date').as('v'), 'Use a valid date value'],
+			[cast(param(5), 'int'), 'Name the cast with .as().'],
+			[fn('now').as('v'), 'not supported yet'],
+			[fn('nextval', literal('s')).as('v'), 'not supported yet'],
+			[
+				fn('generate_series', literal(1), literal(3)).as('v'),
+				'not supported yet',
+			],
+			[star(), "selectExpression() cannot read column '*'"],
+			[
+				cast(param('2024-01-31 12:34:56'), 'timestamptz').as('v'),
+				'Write the offset of a timestamp with a time zone',
+			],
+		] as const)
+			expect(() => orm.selectExpression(expression).sql, message).toThrow(
+				message,
+			);
+		expect(() => cast(param('1.25'), 'numeric(3,1)')).toThrow(
+			'Invalid type name: numeric(3,1)',
+		);
+		// A filter compares with the value itself.
+		const read = orm.select('employees').columns(['id']);
+		for (const filtered of [
+			read.where(gt('id', cast(param(1), 'int'))),
+			read.groupBy(['id']).having(gt('id', cast(param(1), 'int'))),
+		])
+			expect(() => filtered.dump()).toThrow('Expression in a comparison');
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
 test('refuses unsupported grouped reads before preparing SQL', async () => {
 	const database = openSqliteDatabase();
 	try {
@@ -8737,13 +8794,14 @@ test('refuses the removed option dialectCapabilities first, at every compile ent
 				o,
 			),
 		compileSetOperation: (o) => adapter.compileSetOperation(both, model, o),
+		compileSelectExpression: (o) =>
+			adapter.compileSelectExpression(literal(1).intent, o),
 	};
 	const never = undefined as never;
 	const deferred: Record<string, Call> = {
 		compileInsertFrom: (o) => adapter.compileInsertFrom(never, o),
 		compileUpsertFrom: (o) => adapter.compileUpsertFrom(never, o),
 		compileRecursive: (o) => adapter.compileRecursive(never, model, o),
-		compileSelectExpression: (o) => adapter.compileSelectExpression(never, o),
 	};
 	const absent = { model, dialectCapabilities: undefined };
 	for (const [name, call] of Object.entries(written))

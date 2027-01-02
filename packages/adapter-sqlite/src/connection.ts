@@ -45,8 +45,48 @@ class Queue {
 
 /** An operation that holds the connection outside a transaction. */
 interface RootOperation {
-	/** Whether its `COMMIT` was sent and has no answer yet. */
+	/** Whether its `COMMIT`, or one inside it, was sent and has no answer yet. */
 	committing: boolean;
+	/** The pinned callback that it runs in. */
+	readonly outer: RootOperation | undefined;
+}
+
+/** A `transaction()` or a `withPinnedConnection()` that a callback started. */
+interface SqliteChild {
+	awaited: boolean;
+	ended: boolean;
+	/** Whether it can have committed work by itself. */
+	committed: boolean;
+	/** Why it failed. */
+	failure?: { readonly error: unknown };
+	/** Resolves once it has ended, with its failure recorded. */
+	settled?: Promise<unknown>;
+}
+
+/** The errors that say that a callback has ended. They are not the failure of its work. */
+const endedScopes = new WeakSet<object>();
+
+/** Tells when somebody waits for it: `await` and `Promise.all()` call `then()`. */
+class ChildPromise<T> extends Promise<T> {
+	static override get [Symbol.species](): PromiseConstructor {
+		return Promise;
+	}
+
+	private readonly onAwait: () => void;
+
+	constructor(work: Promise<T>, onAwait: () => void) {
+		super((resolve) => resolve(work));
+		this.onAwait = onAwait;
+	}
+
+	// biome-ignore lint/suspicious/noThenProperty: a promise that reports its use.
+	override then<Value = T, Reason = never>(
+		onfulfilled?: ((value: T) => Value | PromiseLike<Value>) | null,
+		onrejected?: ((reason: unknown) => Reason | PromiseLike<Reason>) | null,
+	): Promise<Value | Reason> {
+		this.onAwait();
+		return super.then(onfulfilled, onrejected);
+	}
 }
 
 interface TransactionRoot {
@@ -75,14 +115,26 @@ export interface SqliteImport<Prepared> {
 	insert(prepared: Prepared): Promise<number>;
 }
 
+/** A callback that has the connection for itself, in a transaction when it has a root. */
 export class SqliteScope {
 	readonly queue = new Queue();
 	open = true;
+	/** What it started and did not await to its end. */
+	readonly children = new Set<SqliteChild>();
+	/** The operation of a pinned callback, for the commits inside it. */
+	operation?: RootOperation;
 
 	constructor(
-		readonly root: TransactionRoot,
+		readonly root: TransactionRoot | undefined,
 		readonly parent?: SqliteScope,
+		readonly kind: 'transaction' | 'pinned connection' = 'transaction',
 	) {}
+
+	get ended(): Error {
+		const error = new Error(`This SQLite ${this.kind} has ended.`);
+		endedScopes.add(error);
+		return error;
+	}
 
 	/** Whether this scope runs inside `outer`, or inside the connection itself. */
 	isInside(outer: SqliteScope | undefined): boolean {
@@ -146,7 +198,6 @@ function transactionSettings(
 	return { readOnly, lockTimeoutMs };
 }
 
-const endedScopeMessage = 'This SQLite transaction has ended.';
 const closingMessage = 'This SQLite adapter is closing or closed.';
 const openStreamMessage =
 	'Finish or close the active SQLite stream before using this connection.';
@@ -235,9 +286,14 @@ export class SqliteConnection {
 	assertReadStreamScope(scope: SqliteScope | undefined): void {
 		this.assertUsable();
 		if (scope) {
-			if (!scope.open) throw scope.root.failure ?? new Error(endedScopeMessage);
-			if (activeScopes.getStore()?.get(this) !== scope)
-				throw new Error('Use the current SQLite transaction callback’s tx.');
+			if (!scope.open) throw scope.root?.failure ?? scope.ended;
+			const current = activeScopes.getStore()?.get(this);
+			if (current !== scope)
+				throw new Error(
+					current?.kind === 'pinned connection'
+						? 'Use the ORM that the current SQLite withPinnedConnection() gives its callback.'
+						: 'Use the current SQLite transaction callback’s tx.',
+				);
 		}
 	}
 
@@ -270,9 +326,12 @@ export class SqliteConnection {
 
 	private checkRootWaiting(): void {
 		const context = activeScopes.getStore();
-		if (context?.get(this)?.hasOpenScope())
+		const current = context?.get(this);
+		if (current?.hasOpenScope())
 			throw new Error(
-				'Use the SQLite transaction callback’s tx for this connection.',
+				current.kind === 'pinned connection'
+					? 'Use the ORM that the SQLite withPinnedConnection() gives its callback for this connection.'
+					: 'Use the SQLite transaction callback’s tx for this connection.',
 			);
 		if (
 			this.queue.pending &&
@@ -322,12 +381,15 @@ export class SqliteConnection {
 		scope: SqliteScope | undefined,
 		work: () => T | Promise<T>,
 	): Promise<T> {
-		const operation: RootOperation = { committing: false };
+		const operation: RootOperation = {
+			committing: false,
+			outer: scope?.operation,
+		};
 		try {
 			return await this.port.hold(
 				queue.add(() => {
 					this.assertUsable();
-					if (!scope) this.operation = operation;
+					if (!scope?.root) this.operation = operation;
 					return work();
 				}),
 			);
@@ -346,16 +408,20 @@ export class SqliteConnection {
 		statement: () => T | Promise<T>,
 	): Promise<T> {
 		return this.schedule(scope, async () => {
-			if (scope) await this.checkTransaction(scope.root);
-			else await this.port.call('checkRoot');
+			await this.checkPlace(scope);
 			return statement();
 		});
 	}
 
-	/** Refuse what would stay open in a scope whose outer one has ended. */
-	private assertOuterScopesOpen(scope: SqliteScope | undefined): void {
-		for (let outer = scope?.parent; outer; outer = outer.parent)
-			if (!outer.open) throw new Error(endedScopeMessage);
+	private async checkPlace(scope: SqliteScope | undefined): Promise<void> {
+		if (scope?.root) await this.checkTransaction(scope.root);
+		else await this.port.call('checkRoot');
+	}
+
+	/** Refuse what would run in a scope that has ended, or in one whose outer one has. */
+	private assertOpen(scope: SqliteScope | undefined): void {
+		for (let item = scope; item; item = item.parent)
+			if (!item.open) throw item.ended;
 	}
 
 	async runReadStream(
@@ -365,8 +431,18 @@ export class SqliteConnection {
 		lockTable: string | undefined,
 		lifetime: SqliteStreamLifetime,
 	): Promise<void> {
-		const settings = transactionSettings(options, scope !== undefined);
-		this.assertOuterScopesOpen(scope);
+		const settings = transactionSettings(options, scope?.root !== undefined);
+		// An isolation level alone asks for one view of the rows, not for the writer.
+		if (
+			lockTable === undefined &&
+			Object.entries(options ?? {}).every(
+				([name, value]) => name === 'isolationLevel' || value === undefined,
+			)
+		)
+			settings.readOnly = true;
+		this.assertOpen(scope?.parent);
+		// A reader that opened now would hold the connection that close() waits for.
+		if (this.closing) throw new Error(closingMessage);
 		const queue = request.csv
 			? this.admitTransfer(scope)
 			: this.admission(scope);
@@ -423,7 +499,10 @@ export class SqliteConnection {
 					this.active = request.csv ? 'transfer' : 'stream';
 					let transactionStarted = false;
 					try {
-						if (scope || (options === undefined && lockTable === undefined))
+						if (
+							scope?.root ||
+							(options === undefined && lockTable === undefined)
+						)
 							await run(scope);
 						else
 							await this.rootTransaction(
@@ -432,12 +511,15 @@ export class SqliteConnection {
 									transactionStarted = true;
 									return run(active);
 								},
-								lockTable !== undefined,
-								() => {
-									if (lifetime.stopped)
-										throw new Error(
-											'SQLite stream closed before acquiring a transaction.',
-										);
+								{
+									parent: scope,
+									requiresWritableHandle: lockTable !== undefined,
+									beforeBegin() {
+										if (lifetime.stopped)
+											throw new Error(
+												'SQLite stream closed before acquiring a transaction.',
+											);
+									},
 								},
 							);
 					} catch (error) {
@@ -464,7 +546,7 @@ export class SqliteConnection {
 		scope: SqliteScope | undefined,
 		transfer: SqliteImport<Prepared>,
 	): Promise<number> {
-		this.assertOuterScopesOpen(scope);
+		this.assertOpen(scope?.parent);
 		const queue = this.admitTransfer(scope);
 		this.streams.set(transfer, scope);
 		try {
@@ -475,8 +557,10 @@ export class SqliteConnection {
 					transfer.check();
 					const prepared = await transfer.prepare();
 					transfer.check();
-					if (!scope) return await this.importAlone(transfer, prepared);
+					if (!scope?.root)
+						return await this.importAlone(transfer, prepared, scope);
 					return await this.savepoint(
+						scope.root,
 						scope,
 						() => transfer.insert(prepared),
 						transfer.check,
@@ -495,10 +579,9 @@ export class SqliteConnection {
 	private async checkImportPlace(
 		scope: SqliteScope | undefined,
 	): Promise<void> {
-		if (scope) await this.checkTransaction(scope.root);
-		else await this.port.call('checkRoot');
+		await this.checkPlace(scope);
 		if (
-			scope?.root.readOnly ||
+			scope?.root?.readOnly ||
 			(await this.port.call('getFlag', 'query_only')) === 1
 		)
 			throw new InvalidOperationError(
@@ -515,6 +598,7 @@ export class SqliteConnection {
 	private importAlone<Prepared>(
 		transfer: SqliteImport<Prepared>,
 		prepared: Prepared,
+		parent: SqliteScope | undefined,
 	): Promise<number> {
 		return this.rootTransaction(
 			{ readOnly: false, lockTimeoutMs: 0 },
@@ -524,17 +608,18 @@ export class SqliteConnection {
 				await this.port.call('exec', 'PRAGMA defer_foreign_keys = ON');
 				return transfer.insert(prepared);
 			},
-			false,
-			undefined,
-			async () => {
-				transfer.check();
-				try {
-					return await this.sendCommit();
-				} catch (error) {
-					throw error === this.port.failure
-						? error
-						: withPlace(error, `importCsv ${transfer.table}, at the commit`);
-				}
+			{
+				parent,
+				commit: async () => {
+					transfer.check();
+					try {
+						return await this.sendCommit();
+					} catch (error) {
+						throw error === this.port.failure
+							? error
+							: withPlace(error, `importCsv ${transfer.table}, at the commit`);
+					}
+				},
 			},
 		);
 	}
@@ -644,30 +729,123 @@ export class SqliteConnection {
 			};
 		};
 		if (options?.atomicWrite)
-			return this.transaction(scope, undefined, (current) =>
+			return this.atomically(scope, undefined, (current) =>
 				statement(current.root),
 			);
-		if (scope || lockTable === undefined)
+		if (scope?.root || lockTable === undefined)
 			return this.schedule(scope, () => statement(scope?.root));
-		return this.schedule(undefined, () =>
+		return this.schedule(scope, () =>
 			this.rootTransaction(
 				{ readOnly: false, lockTimeoutMs: 0 },
 				(current) => statement(current.root),
-				true,
+				{ parent: scope, requiresWritableHandle: true },
 			),
 		);
 	}
 
-	async transaction<T>(
+	/** Run a statement and its checks in a transaction or a savepoint of their own. */
+	atomically<T>(
+		parent: SqliteScope | undefined,
+		options: TransactionOptions | undefined,
+		callback: (scope: SqliteScope) => Promise<T>,
+		child?: SqliteChild,
+	): Promise<T> {
+		const root = parent?.root;
+		const settings = transactionSettings(options, root !== undefined);
+		const check = () => {
+			if (child) this.assertOpen(parent);
+		};
+		/** The callbacks around it can end while SQLite opens the transaction. */
+		const enter = (scope: SqliteScope) => {
+			check();
+			return callback(scope);
+		};
+		return this.schedule(parent, async () => {
+			check();
+			if (parent && root) return this.savepoint(root, parent, enter, check);
+			return this.rootTransaction(settings, enter, {
+				parent,
+				commit: async () => {
+					check();
+					const committed = await this.sendCommit();
+					if (child) child.committed = committed;
+					return committed;
+				},
+			});
+		});
+	}
+
+	/** Follow what a callback starts, so that it cannot end without it unnoticed. */
+	private startChild<T>(
+		parent: SqliteScope | undefined,
+		start: (child: SqliteChild) => Promise<T>,
+	): Promise<T> {
+		const child: SqliteChild = {
+			awaited: false,
+			ended: false,
+			committed: false,
+		};
+		let started: Promise<T>;
+		try {
+			started = start(child);
+		} catch (error) {
+			// The connection refused it, so nothing is left behind.
+			return Promise.reject(error);
+		}
+		if (!parent) return started;
+		const forget = () => {
+			if (child.awaited && child.ended) parent.children.delete(child);
+		};
+		parent.children.add(child);
+		const work = started
+			.catch((error: unknown) => {
+				child.failure = { error };
+				throw error;
+			})
+			.finally(() => {
+				child.ended = true;
+				forget();
+			});
+		child.settled = work.catch(() => undefined);
+		const promise = new ChildPromise(work, () => {
+			child.awaited = true;
+			forget();
+		});
+		void Promise.prototype.then.call(promise, undefined, () => undefined);
+		return promise;
+	}
+
+	transaction<T>(
 		parent: SqliteScope | undefined,
 		options: TransactionOptions | undefined,
 		callback: (scope: SqliteScope) => Promise<T>,
 	): Promise<T> {
-		const settings = transactionSettings(options, parent !== undefined);
-		return this.schedule(parent, () =>
-			parent
-				? this.savepoint(parent, callback)
-				: this.rootTransaction(settings, callback),
+		return this.startChild(parent, (child) =>
+			this.atomically(parent, options, callback, child),
+		);
+	}
+
+	/**
+	 * Give the connection to a callback. Outside a transaction, each of its
+	 * statements commits by itself. Inside one, they belong to it.
+	 */
+	pinned<T>(
+		parent: SqliteScope | undefined,
+		callback: (scope: SqliteScope) => Promise<T>,
+	): Promise<T> {
+		return this.startChild(parent, (child) =>
+			this.schedule(parent, async () => {
+				this.assertOpen(parent);
+				await this.checkPlace(parent);
+				const root = parent?.root;
+				const scope = new SqliteScope(root, parent, 'pinned connection');
+				if (!root && this.operation) scope.operation = this.operation;
+				return this.runScope(scope, (current) => {
+					this.assertOpen(parent);
+					child.committed = root === undefined;
+					return callback(current);
+				});
+			}),
 		);
 	}
 
@@ -773,34 +951,57 @@ export class SqliteConnection {
 	}
 
 	private async runScope<T>(
-		root: TransactionRoot,
+		scope: SqliteScope,
 		callback: (scope: SqliteScope) => Promise<T>,
-		parent?: SqliteScope,
 	): Promise<T> {
-		const scope = new SqliteScope(root, parent);
+		const { root } = scope;
 		const context = new Map(activeScopes.getStore());
 		context.set(this, scope);
-		let value: T;
-		let pending: boolean;
+		let outcome: { readonly value: T } | { readonly error: unknown };
 		try {
-			value = await this.port.hold(
-				activeScopes.run(context, () => callback(scope)),
+			outcome = {
+				value: await this.port.hold(
+					activeScopes.run(context, () => callback(scope)),
+				),
+			};
+		} catch (error) {
+			outcome = { error };
+		}
+		const forgotten = [...scope.children];
+		// Outside a transaction, a statement that nobody awaits commits by itself.
+		const pending =
+			forgotten.length > 0 || (root !== undefined && scope.queue.pending > 0);
+		scope.open = false;
+		for (const [stream, admittedScope] of this.streams)
+			if (admittedScope === scope || admittedScope?.isInside(scope))
+				stream.stop(scope.ended);
+		await scope.queue.drain();
+		await Promise.all(forgotten.map(({ settled }) => settled));
+		const failed = forgotten.find(
+			({ failure }) => failure && !endedScopes.has(Object(failure.error)),
+		)?.failure;
+		const committed =
+			!root && forgotten.some((child) => child.committed)
+				? ' What it did not await can have been committed.'
+				: '';
+		if ('error' in outcome) {
+			if (!committed) throw outcome.error;
+			throw new Error(
+				`The callback of a SQLite pinned connection failed.${committed}`,
+				{ cause: outcome.error },
 			);
-			pending = scope.queue.pending > 0;
-		} finally {
-			scope.open = false;
-			for (const [stream, admittedScope] of this.streams)
-				if (admittedScope === scope || admittedScope?.isInside(scope))
-					stream.stop(new Error(endedScopeMessage));
-			await scope.queue.drain();
 		}
 		if (pending) {
-			if (root.failure) throw root.failure;
+			if (root?.failure) throw root.failure;
 			throw new Error(
-				'Await SQLite transaction work before returning from its callback.',
+				(root
+					? 'Await SQLite transaction work before returning from its callback.'
+					: 'Await the transactions of a SQLite pinned connection before returning from its callback.') +
+					committed,
+				failed && { cause: failed.error },
 			);
 		}
-		return value;
+		return outcome.value;
 	}
 
 	private markUnusable(errors: unknown[]): AggregateError {
@@ -819,15 +1020,18 @@ export class SqliteConnection {
 	}
 
 	private async sendCommit(): Promise<boolean> {
-		const operation = this.operation;
-		if (operation) operation.committing = true;
+		const { operation } = this;
+		const mark = (committing: boolean) => {
+			for (let item = operation; item; item = item.outer)
+				item.committing = committing;
+		};
+		mark(true);
 		try {
 			const committed = await this.port.call('commit');
-			if (operation) operation.committing = false;
+			mark(false);
 			return committed;
 		} catch (error) {
-			if (operation && error !== this.port.failure)
-				operation.committing = false;
+			if (error !== this.port.failure) mark(false);
 			throw error;
 		}
 	}
@@ -835,9 +1039,18 @@ export class SqliteConnection {
 	private async rootTransaction<T>(
 		settings: { readOnly: boolean; lockTimeoutMs: number },
 		callback: (scope: SqliteScope) => Promise<T>,
-		requiresWritableHandle = false,
-		beforeBegin?: () => void,
-		commit = () => this.sendCommit(),
+		{
+			parent,
+			requiresWritableHandle = false,
+			beforeBegin,
+			commit = () => this.sendCommit(),
+		}: {
+			/** The pinned connection that the transaction is opened from. */
+			readonly parent?: SqliteScope | undefined;
+			readonly requiresWritableHandle?: boolean;
+			readonly beforeBegin?: () => void;
+			readonly commit?: () => Promise<boolean>;
+		} = {},
 	): Promise<T> {
 		this.assertUsable();
 		await this.port.call('checkRoot');
@@ -863,7 +1076,10 @@ export class SqliteConnection {
 				readOnly: settings.readOnly,
 				nextSavepoint: 0,
 			};
-			const result = await this.runScope(root, callback);
+			const result = await this.runScope(
+				new SqliteScope(root, parent),
+				callback,
+			);
 			if (root.failure) throw root.failure;
 			if (!(await commit())) this.ended(root);
 			outcome = { result };
@@ -899,17 +1115,20 @@ export class SqliteConnection {
 	}
 
 	private async savepoint<T>(
+		root: TransactionRoot,
 		parent: SqliteScope,
 		callback: (scope: SqliteScope) => Promise<T>,
 		beforeRelease?: () => void,
 	): Promise<T> {
-		const { root } = parent;
 		if (root.failure) throw root.failure;
 		const name = `dbsp_${++root.nextSavepoint}`;
 		if (!(await this.port.call('execInTransaction', `SAVEPOINT ${name}`)))
 			this.ended(root);
 		try {
-			const result = await this.runScope(root, callback, parent);
+			const result = await this.runScope(
+				new SqliteScope(root, parent),
+				callback,
+			);
 			if (root.failure) throw root.failure;
 			beforeRelease?.();
 			if (!(await this.port.call('execInTransaction', `RELEASE ${name}`)))

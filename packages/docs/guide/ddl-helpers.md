@@ -436,7 +436,7 @@ Between SQLite and PostgreSQL, the file carries the same values for integers, `d
 
 **An import on its own** runs in one transaction. It takes the writer once the header is accepted, and does not wait for it: when another connection holds it, the import is refused. It accepts its rows in any order, and its commit checks the foreign keys. In a `transaction()`, it runs in a savepoint.
 
-**Where a transfer is refused.** Both methods refuse an adapter without a connection, a callback of `migrateSqlite()` and a connection on which you ran `BEGIN` yourself. An import also refuses a read-only transaction, a connection with `query_only`, and `journal_mode = off`, where SQLite could not undo it. `withSchema()` and `withPinnedConnection()` are refused, as for any operation of this adapter.
+**Where a transfer is refused.** Both methods refuse an adapter without a connection, a callback of `migrateSqlite()` and a connection on which you ran `BEGIN` yourself. An import also refuses a read-only transaction, a connection with `query_only`, and `journal_mode = off`, where SQLite could not undo it. In `withPinnedConnection()`, open a `transaction()` and run the transfer with its ORM. `withSchema()` is refused, as for any operation of this adapter.
 
 **The table.** Both methods look at the real table first. They refuse a view, a virtual table and the tables that belong to it, a table of SQLite itself, a declared column that the table lacks or generates, and two declared names of one column.
 
