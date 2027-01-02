@@ -1,10 +1,5 @@
-import {
-	createOrm,
-	POSTGRESQL_CAPABILITIES,
-	plan,
-	ref,
-	schema,
-} from '@dbsp/core';
+import { createOrm, plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { IncludeIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -27,7 +22,7 @@ function compile(include: IncludeIntent, includeStrategy?: 'cte' | 'lateral') {
 		{ type: 'select', from: 'users', include: [include] },
 		model,
 		{
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			...(includeStrategy && { defaultIncludeStrategy: includeStrategy }),
 		},
 	);
@@ -169,7 +164,7 @@ it('refuses missing total order', () => {
 				include: [{ relation: 'posts', limit: 1 }],
 			},
 			noKey,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		createPgCompileOnlyAdapter({ model: noKey }).compile(report, {
 			model: noKey,
@@ -203,7 +198,7 @@ for (const option of ['limit', 'orderBy'] as const) {
 						],
 					},
 					tree,
-					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+					{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 				),
 			`Recursive include option ${option} is not supported`,
 		);
@@ -227,7 +222,7 @@ it('chunks 51 selected fields independently', () => {
 			include: [{ relation: 'posts', select: { type: 'fields', fields } }],
 		},
 		wide,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 	const result = createPgCompileOnlyAdapter({ model: wide }).compile(report, {
 		model: wide,
@@ -291,7 +286,7 @@ for (const option of ['limit', 'orderBy'] as const) {
 						],
 					},
 					tree,
-					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+					{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 				),
 			'Recursive include option include is not supported',
 		);
@@ -352,7 +347,7 @@ it('excludes partial-select alternatives', () => {
 			],
 		},
 		model,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 	expect(
 		report.decisions.find((d) => d.type === 'include-strategy')?.alternatives,
@@ -421,7 +416,7 @@ for (const select of [
 					include: [{ relation: 'posts', select }],
 				},
 				model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			),
 		).toThrow(
 			select.type === 'fields'
@@ -453,7 +448,7 @@ for (const strategy of ['json_agg', 'lateral', 'join'] as const) {
 					},
 					model,
 					{
-						dialectCapabilities: POSTGRESQL_CAPABILITIES,
+						adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 						defaultIncludeStrategy: strategy,
 					},
 				),
@@ -479,7 +474,7 @@ for (const strategy of ['json_agg', 'lateral', 'join'] as const) {
 					},
 					model,
 					{
-						dialectCapabilities: POSTGRESQL_CAPABILITIES,
+						adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 						defaultIncludeStrategy: strategy,
 					},
 				),
@@ -501,7 +496,7 @@ it('refuses a wildcard limited include compiled without a model', () => {
 			include: [{ relation: 'posts', limit: 1 }],
 		},
 		model,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 	exactError(
 		() => createPgCompileOnlyAdapter().compile(report),
@@ -541,7 +536,9 @@ for (const select of [
 				: `JSON_AGG include 'posts.comments' does not support select form '${select.type}'`;
 		exactError(
 			() =>
-				plan(intent, model, { dialectCapabilities: POSTGRESQL_CAPABILITIES }),
+				plan(intent, model, {
+					adapter: { resolveIncludeStrategy: selectIncludeStrategy },
+				}),
 			message,
 		);
 		const valid = plan(
@@ -551,7 +548,7 @@ for (const select of [
 				include: [{ relation: 'posts', include: [{ relation: 'comments' }] }],
 			},
 			model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		exactError(
 			() => createPgCompileOnlyAdapter({ model }).compile({ ...valid, intent }),
@@ -570,7 +567,7 @@ for (const strategy of ['json_agg', 'lateral'] as const) {
 				},
 				model,
 				{
-					dialectCapabilities: POSTGRESQL_CAPABILITIES,
+					adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 					defaultIncludeStrategy: strategy,
 				},
 			);
@@ -594,7 +591,7 @@ it('revalidates recorded total order against a compile model without a key', () 
 			include: [{ relation: 'posts', limit: 1 }],
 		},
 		model,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 	const noKey: typeof model = Object.assign(Object.create(model), {
 		getTable(name: string) {

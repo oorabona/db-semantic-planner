@@ -23,12 +23,12 @@ import {
 	existsSubquery,
 	or,
 	outerRef,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ref,
 	SubqueryExpression,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -354,7 +354,7 @@ describe('nested exists — string[] relationFilter inside outer exists', () => 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -397,7 +397,7 @@ describe('nested exists — string[] relationFilter inside outer exists', () => 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		// mode='every' produces a NOT-wrapped inner condition — must not throw.
 		expect(() =>
@@ -462,7 +462,7 @@ describe('nested multi-hop fail-closed for undeclared hops', () => {
 					},
 				},
 				testSchema.model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 		expect(() =>
 			adapter.compile(planReport(), { model: testSchema.model }),
@@ -495,7 +495,7 @@ describe('nested multi-hop fail-closed for undeclared hops', () => {
 					},
 				},
 				testSchema.model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 		expect(() =>
 			adapter.compile(planReport(), { model: testSchema.model }),
@@ -527,7 +527,7 @@ describe('nested multi-hop fail-closed for undeclared hops', () => {
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		expect(() =>
 			adapter.compile(planReport, { model: testSchema.model }),

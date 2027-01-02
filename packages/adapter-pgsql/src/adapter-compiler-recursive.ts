@@ -27,7 +27,6 @@ import type {
 	CompiledQuery,
 	CompileOptions,
 	CteQueryIntent,
-	DialectCapabilities,
 	ModelIR,
 	NqlBindingRelationFilterMetadata,
 	OutputDescriptor,
@@ -188,7 +187,6 @@ export function bindingOf(query: QueryIntent, deps: AdapterCompilerDeps) {
 	return {
 		relations: source?.bindingRelations,
 		besideWrite: source?.besideWrite,
-		dialectCapabilities: deps.dialectCapabilities,
 		resolveIncludeStrategy: deps.nqlBindingOutputSchemas
 			? deps.resolveIncludeStrategy
 			: undefined,
@@ -204,7 +202,6 @@ export function createPlanReportForQuery(
 	binding?: {
 		readonly relations: NqlBindingRelationFilterMetadata | undefined;
 		readonly besideWrite: true | undefined;
-		readonly dialectCapabilities: DialectCapabilities | undefined;
 		readonly resolveIncludeStrategy?: AdapterCompilerDeps['resolveIncludeStrategy'];
 	},
 ): PlanReport {
@@ -222,7 +219,6 @@ export function createPlanReportForQuery(
 					query,
 					relations,
 					model,
-					binding.dialectCapabilities,
 					binding.resolveIncludeStrategy,
 					defaultFilters,
 				)
@@ -318,9 +314,6 @@ export function createPlanReportForCteQuery(
 		deps.model,
 		{
 			...(issued.filters && { defaultFilters: issued.filters }),
-			...(deps.dialectCapabilities !== undefined && {
-				dialectCapabilities: deps.dialectCapabilities,
-			}),
 		},
 		{ classifySource, ...includePlanningScope(deps) },
 	);

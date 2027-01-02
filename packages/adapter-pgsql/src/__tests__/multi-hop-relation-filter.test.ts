@@ -20,7 +20,8 @@
  * no thrown error for a declared-relation multi-hop path.
  */
 
-import { and, POSTGRESQL_CAPABILITIES, plan, ref, schema } from '@dbsp/core';
+import { and, plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { WhereIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -78,7 +79,7 @@ function compileMultiHop(
 			},
 		},
 		testSchema.model,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 	return adapter.compile(planReport, { model: testSchema.model });
 }
@@ -164,7 +165,7 @@ describe('2. fail-closed guard — declared multi-hop path does not throw', () =
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -204,7 +205,7 @@ describe('2. fail-closed guard — declared multi-hop path does not throw', () =
 					} as any,
 				},
 				schemaWithAuditLog.model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 		expect(() =>
 			adapterLocal.compile(planReport(), { model: schemaWithAuditLog.model }),
@@ -247,7 +248,7 @@ describe('3. multi-hop relationFilter nested under OR', () => {
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql } = adapter.compile(planReport, { model: testSchema.model });
 		const normalized = ws(sql);
@@ -284,7 +285,7 @@ describe('4. single-hop exists — no regression', () => {
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -312,7 +313,7 @@ describe('4. single-hop exists — no regression', () => {
 				} as any,
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -412,7 +413,7 @@ describe('5. nested-EXISTS chain — correct correlations and inner where (Item 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -459,7 +460,7 @@ describe('6. multi-hop nested under OR — nested chain + inline position (Item 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -512,7 +513,7 @@ describe('7. mode notExists/every on multi-hop — quantifier at OUTERMOST hop (
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -561,7 +562,7 @@ describe('7. mode notExists/every on multi-hop — quantifier at OUTERMOST hop (
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -611,7 +612,7 @@ describe('7. mode notExists/every on multi-hop — quantifier at OUTERMOST hop (
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -645,7 +646,7 @@ describe('7. mode notExists/every on multi-hop — quantifier at OUTERMOST hop (
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -676,7 +677,7 @@ describe('7. mode notExists/every on multi-hop — quantifier at OUTERMOST hop (
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -733,7 +734,7 @@ describe('8. nested exists-in-where — correct inner FK correlation (nested-exi
 				},
 			} as any,
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -769,7 +770,7 @@ describe('8. nested exists-in-where — correct inner FK correlation (nested-exi
 				} as any,
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql } = adapter.compile(planReport, { model: testSchema.model });
 		const normalized = ws(sql);
@@ -813,7 +814,7 @@ describe('8. nested exists-in-where — correct inner FK correlation (nested-exi
 				} as any,
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -844,7 +845,7 @@ describe('8. nested exists-in-where — correct inner FK correlation (nested-exi
 				} as any,
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -897,7 +898,7 @@ describe('9. DEFECT-2 — multi-hop mode:every with empty predicate is vacuously
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql } = adapter.compile(planReport, { model: testSchema.model });
 		const normalized = ws(sql);
@@ -923,7 +924,7 @@ describe('9. DEFECT-2 — multi-hop mode:every with empty predicate is vacuously
 					},
 				},
 				testSchema.model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			),
 		).not.toThrow();
 	});
@@ -947,7 +948,7 @@ describe('9. DEFECT-2 — multi-hop mode:every with empty predicate is vacuously
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,

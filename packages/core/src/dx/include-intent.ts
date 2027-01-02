@@ -6,10 +6,6 @@
  */
 
 import { findDeclaredRelation, type Mutable } from '@dbsp/types/internal';
-import {
-	type DialectCapabilities,
-	POSTGRESQL_CAPABILITIES,
-} from '../dialects/index.js';
 import type { IncludeIntent, IncludeRecursiveOptions } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { validateRecursiveIncludeStrategy } from '../planner.js';
@@ -171,7 +167,6 @@ export function validateRecursiveInclude(
 	sourceTable: string,
 	relationName: string,
 	options: RecursiveIncludeOptions,
-	capabilities: DialectCapabilities = POSTGRESQL_CAPABILITIES,
 ): void {
 	const name = options.via ?? relationName;
 	const relation = findDeclaredRelation(model, sourceTable, name);
@@ -198,7 +193,6 @@ export function validateRecursiveInclude(
 			relation,
 			'include[0]',
 			relationName,
-			capabilities,
 			undefined,
 			undefined,
 			false,

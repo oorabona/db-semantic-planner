@@ -19,7 +19,6 @@ import {
 import { enableCountReads } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, Dump } from '../adapter.js';
-import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
 import { ref as exprRef, fn } from './expressions.js';
 import { and, distinct, eq, inArray } from './filters.js';
 import { createHookManager, type ErrorHookContext } from './hooks.js';
@@ -3062,38 +3061,6 @@ describe('count with distinct() helper', () => {
 // ============================================================================
 
 describe('include() with recursive options', () => {
-	it('uses plan-option capabilities for early recursive validation', () => {
-		const treeSchema = schema({
-			categories: {
-				id: { type: 'integer', primaryKey: true },
-				parentId: ref('categories', {
-					nullable: true,
-					roles: { parent: 'parent', children: 'children' },
-				}),
-			},
-		});
-		const { adapter } = createSpyAdapter([], true);
-		adapter.dialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsRecursiveCTE: false,
-		};
-		const orm = createOrm({ adapter, schema: treeSchema });
-		expect(orm.select('categories').ctx.compilation.compiler).toBeDefined();
-		const include = (builder) =>
-			builder.include('children', {
-				recursive: true,
-				direction: 'descendants',
-			});
-		expect(() => include(orm.select('categories'))).toThrow();
-		expect(() =>
-			include(
-				orm.select('categories').withPlanOptions({
-					dialectCapabilities: POSTGRESQL_CAPABILITIES,
-				}),
-			),
-		).not.toThrow();
-	});
-
 	it('should handle recursive include on self-referential table', async () => {
 		const treeSchema = schema({
 			categories: {

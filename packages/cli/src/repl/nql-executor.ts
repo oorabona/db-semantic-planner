@@ -304,7 +304,6 @@ export async function compileNqlToSql(
 								compiled.query,
 								compiled,
 								model,
-								adapter.dialectCapabilities,
 							),
 						}
 					: {}),
@@ -313,10 +312,7 @@ export async function compileNqlToSql(
 
 	if (compiled.query) {
 		const queryIntent = compiled.query;
-		// Read capabilities from adapter (always available on BaseAdapter)
-		const planReport = plan(queryIntent, model, {
-			dialectCapabilities: adapter.dialectCapabilities,
-		});
+		const planReport = plan(queryIntent, model, { adapter });
 		const compiledQuery = adapter.compile(planReport, { model });
 
 		return {

@@ -8,7 +8,6 @@
 import type {
 	CompilingAdapter,
 	DbCasing,
-	DialectCapabilities,
 	IncludePayloadShape,
 	ModelIR,
 	NqlBindingOutputSchema,
@@ -82,7 +81,6 @@ export interface AdapterCompilerDeps {
 	readonly physicalModel?: PgPhysicalModel | undefined;
 	/** Resolves declared model objects; query-local names never go through it. */
 	readonly declaredNames?: DeclaredNameResolver | undefined;
-	readonly dialectCapabilities?: DialectCapabilities;
 	readonly resolveIncludeStrategy?: NonNullable<
 		CompilingAdapter['resolveIncludeStrategy']
 	>;

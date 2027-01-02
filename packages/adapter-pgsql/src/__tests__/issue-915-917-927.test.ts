@@ -4,7 +4,6 @@ import {
 	exprRef,
 	fn,
 	literal,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ref,
 	schema,
@@ -33,7 +32,7 @@ const model = schema({
 }).model;
 const adapter = createPgCompileOnlyAdapter({ model });
 const orm = createOrm({ model, adapter });
-const caps = { dialectCapabilities: POSTGRESQL_CAPABILITIES };
+const caps = { adapter };
 function errorOf(run: () => unknown): Error {
 	try {
 		run();

@@ -3,11 +3,11 @@ import {
 	exprRef,
 	plan as nativePlan,
 	op,
-	POSTGRESQL_CAPABILITIES,
 	param,
 	ref,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 /**
  * INCLUDE-WHERE-SCOPE-2HOP regression test.
@@ -89,7 +89,7 @@ describe('INCLUDE-WHERE-SCOPE-2HOP: 2-hop include WHERE compiled', () => {
 				],
 			},
 			compileModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const result = compile(plan);
@@ -120,7 +120,7 @@ describe('INCLUDE-WHERE-SCOPE-2HOP: 2-hop include WHERE compiled', () => {
 				],
 			},
 			compileModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const result = compile(plan);
@@ -145,7 +145,7 @@ describe('INCLUDE-WHERE-SCOPE-2HOP: 2-hop include WHERE compiled', () => {
 				],
 			},
 			compileModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const result = compile(plan);

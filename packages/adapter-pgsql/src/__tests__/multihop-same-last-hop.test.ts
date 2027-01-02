@@ -19,7 +19,8 @@
  *   (context.relationPath is absent for them).
  */
 
-import { POSTGRESQL_CAPABILITIES, plan, ref, schema } from '@dbsp/core';
+import { plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -102,7 +103,7 @@ function compileDualHop(
 			},
 		},
 		testSchema.model,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 	return adapter.compile(planReport, { model: testSchema.model });
 }
@@ -169,7 +170,7 @@ describe('dual multi-hop paths ending in same relation name — no cross-wiring'
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		expect(() =>
 			adapter.compile(singleHopReport, { model: testSchema.model }),

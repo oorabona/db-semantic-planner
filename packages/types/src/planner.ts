@@ -6,7 +6,6 @@
  */
 
 import type { ColumnListInput } from './column-list.js';
-import type { DialectCapabilities } from './dialects.js';
 import type { QueryIntent, RecursiveIntent } from './intent-ast.js';
 import type { IncludeStrategy, RelationType } from './model-ir.js';
 import type { NestedOutputReadHandling } from './output-provenance.js';
@@ -289,19 +288,12 @@ export interface PlanOptions {
 	 * - 'lateral': Use LATERAL JOIN (PostgreSQL) / CROSS APPLY (MSSQL); a
 	 *   to-many include with nested output refuses it
 	 * - 'json_agg': Use JSON aggregation (PostgreSQL/MySQL/DuckDB)
-	 * - 'auto': Smart selection based on relation type + dialect capabilities
+	 * - 'auto': the adapter chooses
 	 * Applies only to non-recursive includes. Recursive includes always use 'cte',
 	 * regardless of this default; their relation hint must be 'auto' or 'cte'.
 	 * @default 'auto'
 	 */
 	defaultIncludeStrategy?: IncludeStrategy;
-
-	/**
-	 * Dialect capabilities for smart strategy selection.
-	 * When provided, 'auto' strategy uses dialect-aware selection.
-	 * When absent, 'auto' falls back to 'join'.
-	 */
-	dialectCapabilities?: DialectCapabilities;
 }
 
 // ============================================================================

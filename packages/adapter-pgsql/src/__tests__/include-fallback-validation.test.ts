@@ -1,4 +1,5 @@
-import { POSTGRESQL_CAPABILITIES, plan, ref, schema } from '@dbsp/core';
+import { plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { IncludeIntent, PlanReport } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { compileSelect } from '../adapter-compiler-select.js';
@@ -28,7 +29,7 @@ function planned(extra: Partial<IncludeIntent> = {}) {
 			include: [{ relation: 'enclosing_symbol', join: 'left', ...extra }],
 		},
 		model,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 }
 
@@ -248,7 +249,7 @@ for (const [strategy, expectedSql] of [
 			},
 			noKey,
 			{
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 				defaultIncludeStrategy: strategy,
 			},
 		);

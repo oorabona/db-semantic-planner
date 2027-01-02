@@ -61,12 +61,12 @@ and the choice required by the author's explicit join, relation hint, or applica
 strategy and supplies its reason and candidates, or refuses. Core checks that the choice can preserve the requested
 result and filters candidates against adjacent includes. A free strategy for a nested include preserves the root rows,
 including when a default filter hides a required target. An explicit author choice retains its semantics. The plan
-records the answer used to emit SQL. Fluent reads and ordinary NQL reads without bindings use this route. A captured
+records the answer used to emit SQL. Fluent reads and the NQL reads of a table use this route. A captured
 compiler supplies its own answer. A stored plan can be reused in its scope. A replan uses the receiving compiler and
 the issuer's authored options.
 
-Standalone `plan()` and adapters without `resolveIncludeStrategy` use the declarations-based compatibility policy.
-PostgreSQL uses that same policy to preserve its include choices and honors explicit planner and compiler overrides.
+Standalone `plan()` without an adapter and adapters without `resolveIncludeStrategy` plan a join where the author chose
+nothing (the capability rule below).
 The issuing compiler supplies its effective casing when it registers a builder read.
 
 The published safeguards for set-operation tails and duplicate batch matches, row-lock warnings, `matchInput`, and
@@ -89,6 +89,11 @@ execution errors.
    the construct. No flag announces the decision: core hands over what is asked, and the adapter writes it or refuses
    it (#2236).
    - The cause does not matter: an engine limit, a partial translation, or a choice.
+   - How an include is read is the adapter's choice too, after what the author wrote: core asks
+     `resolveIncludeStrategy()`. Core does not ask in two cases. A recursive include is always `cte`. A relation that an
+     NQL program reads from a bound name is always `json_agg`, except with an adapter that has
+     `preflightNqlProgramStep()`, as SQLite does: that adapter chooses there too. Without an adapter, an include for which the
+     author chose no strategy is planned as a join, and refused where a join cannot give the result.
    - For a demand that an older adapter may not know, and would leave out without a word, the compiled statement says
      what it does (`answers`). Core refuses a demand without its answer, before the statement runs.
    - Example: a compiler that cannot realise a requested `lateral` include refuses the strategy.

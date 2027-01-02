@@ -1,4 +1,5 @@
-import { POSTGRESQL_CAPABILITIES, plan, ref, schema } from '@dbsp/core';
+import { plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 /**
  * Regression tests: op() expressions in include({ where }) are compiled.
@@ -89,7 +90,7 @@ function makePlanWithRegexIncludeWhere(
 			],
 		},
 		compileModel,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 }
 

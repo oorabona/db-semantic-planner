@@ -7,6 +7,7 @@ import type { Adapter } from '../adapter.js';
 import { copyDefaultFilters } from '../default-filter-map.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
+import { refuseDialectCapabilities } from '../removed-options.js';
 import {
 	type CompileCacheLimits,
 	compileCacheLimits,
@@ -37,8 +38,15 @@ import type {
 import { createTablesProxy } from './table-ref-factory.js';
 import type { OrmInstance } from './types.js';
 
-type OptionalProfile<Operations> = Omit<Operations, 'dialectCapabilities'> & {
+type OptionalProfile<Operations> = Omit<
+	Operations,
+	'dialectCapabilities' | 'resolveIncludeStrategy'
+> & {
 	readonly dialectCapabilities?: DialectCapabilities | undefined;
+	/** Without it, includes are planned as by `plan()` without an adapter. */
+	readonly resolveIncludeStrategy?:
+		| Adapter['resolveIncludeStrategy']
+		| undefined;
 };
 
 type AdapterCompiler = NonNullable<
@@ -257,10 +265,15 @@ export function createOrm<T extends SchemaDefinition>(
 export function createOrm<T extends SchemaDefinition>(
 	options: OrmConstructionOptions<T>,
 ): OrmInstance<InferDB<T>, InferDBInput<T>> {
+	const globalPlanOptions = options.planOptions;
+	refuseDialectCapabilities(
+		globalPlanOptions,
+		'createOrm planOptions',
+		'Use defaultIncludeStrategy to choose how to read the includes.',
+	);
 	const {
 		schema: schemaObj,
 		model: modelDirect,
-		planOptions: globalPlanOptions,
 		hooks: hookManager,
 		onHookError,
 		onObserverError,
@@ -358,7 +371,6 @@ export function createOrm<T extends SchemaDefinition>(
 			{}, // relationHints removed in ARCH-006
 			executionAdapter,
 			undefined, // schemaName
-			profile,
 			schemaDefinition,
 			globalPlanOptions,
 			defaultFilters,

@@ -227,9 +227,7 @@ async function main() {
 			let params: readonly unknown[];
 
 			if (compiled.query) {
-				const planReport = plan(compiled.query, model, {
-					dialectCapabilities: adapter.dialectCapabilities,
-				});
+				const planReport = plan(compiled.query, model, { adapter });
 				const compiledQuery = adapter.compile(planReport, { model });
 				sql = compiledQuery.sql;
 				params = compiledQuery.parameters;

@@ -4,7 +4,7 @@ title: Relations & Includes
 
 # Relations and Includes
 
-Includes load related records in a single round trip. You declare which relations to load, and the adapter chooses how to read them.
+Includes load related records in a single round trip. You declare which relations to load, not how to read them.
 
 ---
 
