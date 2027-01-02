@@ -7163,6 +7163,16 @@ describe('a migration that removes a column and what depends on it', () => {
 		include: ['badge'],
 		...extra,
 	});
+	const unique = (name: string, extra: object = {}) => ({
+		table: 'employees',
+		name,
+		columns: ['code'],
+		include: ['badge'],
+		nullsNotDistinct: false,
+		deferrable: false,
+		initiallyDeferred: false,
+		...extra,
+	});
 	const diffOf = (
 		declared: readonly TableIR[],
 		live: readonly TableIR[],
@@ -7193,11 +7203,6 @@ describe('a migration that removes a column and what depends on it', () => {
 	});
 
 	it('adds a kept key again without the column of its INCLUDE (#2190)', () => {
-		const pair = (include?: readonly string[]) => ({
-			name: 'pair',
-			columns: ['area', 'code'],
-			...(include && { include }),
-		});
 		const diff = diffOf(
 			[
 				{
@@ -7214,7 +7219,7 @@ describe('a migration that removes a column and what depends on it', () => {
 						),
 						'pk_employees',
 					),
-					uniqueConstraints: [pair()],
+					uniqueConstraints: [{ name: 'pair', columns: ['area', 'code'] }],
 				},
 			],
 			[
@@ -7242,16 +7247,14 @@ describe('a migration that removes a column and what depends on it', () => {
 					}),
 					key('employees', 'who', {}),
 				],
-				unique: [
-					{
-						table: 'employees',
-						...pair(),
-						include: ['badge'],
-						nullsNotDistinct: false,
-						deferrable: false,
-						initiallyDeferred: false,
-					},
+				columnUnique: [
+					unique('by code', {
+						include: ['badge', 'note'],
+						nullsNotDistinct: true,
+						deferrable: true,
+					}),
 				],
+				unique: [unique('pair', { columns: ['area', 'code'] })],
 			},
 		);
 		expect(diff.changes.map(({ kind, details }) => [kind, details])).toEqual([
@@ -7266,7 +7269,7 @@ describe('a migration that removes a column and what depends on it', () => {
 			],
 			[
 				'unique_constraint_mismatch',
-				'UNIQUE constraint "pair" on "employees" is declared as UNIQUE ("area", "code"); the database has that name on UNIQUE ("area", "code") INCLUDE ("badge"). The removal of "badge" removes the constraint too: the migration adds the declared one',
+				'UNIQUE constraint "pair" on "employees" is declared as UNIQUE ("area", "code"); the database has that name on UNIQUE ("area", "code") INCLUDE ("badge"). The removal of "badge" removes it too: the migration adds the declared constraint',
 			],
 		]);
 		expect(sqlOf(diff)).toEqual({
@@ -7291,37 +7294,62 @@ describe('a migration that removes a column and what depends on it', () => {
 		).toEqual([]);
 	});
 
-	it('adds the key again when the schema was read from the database and then lost the column', () => {
+	it('adds the key again, without another change, when the schema was read from the database and then lost the column', () => {
 		const employees = (...more: ColumnIR[]) =>
-			named(makeTable('employees', [id, ...more], 'id'), 'who');
-		const facts = { keyOptions: [key('employees', 'who', {})] };
-		expect(
-			sqlOf(diffOf([employees()], [employees(column('badge'))], facts, facts))
-				.up,
-		).toEqual([
+			named(makeTable('employees', [id, column('note'), ...more], 'id'), 'who');
+		const facts = {
+			keyOptions: [
+				key('employees', 'who', {
+					options: 'INCLUDE, DEFERRABLE',
+					include: ['badge', 'note'],
+				}),
+			],
+		};
+		const diff = diffOf(
+			[employees()],
+			[employees(column('badge'))],
+			facts,
+			facts,
+		);
+		expect(diff.changes.map(({ kind }) => kind)).toEqual(['drop_column']);
+		expect(sqlOf(diff).up).toEqual([
 			'ALTER TABLE "hr"."employees" DROP COLUMN "badge";',
-			'ALTER TABLE "hr"."employees" ADD CONSTRAINT "who" PRIMARY KEY ("id");',
+			'ALTER TABLE "hr"."employees" ADD CONSTRAINT "who" PRIMARY KEY ("id") INCLUDE ("note") DEFERRABLE;',
 		]);
 	});
 
-	it('does not add a UNIQUE constraint again when another one of the column stays', () => {
-		const code = column('code', { unique: true, uniqueConstraintName: 'wide' });
-		const diff = diffOf(
-			[makeTable('employees', [id, code], 'id')],
-			[makeTable('employees', [id, code, column('badge')], 'id')],
-			{
-				keyOptions: [
-					key('employees', 'wide', { column: 'code', hasPlainTwin: true }),
-				],
-			},
-		);
-		expect(sqlOf(diff)).toEqual({
-			up: ['ALTER TABLE "hr"."employees" DROP COLUMN "badge";'],
-			down: [
-				'-- WARNING: Cannot reverse drop_column "employees"."badge" -- column data was lost',
-			],
-		});
-	});
+	it.each([
+		['has no INCLUDE', { include: [] }, false],
+		['keeps its INCLUDE', { include: ['note'] }, false],
+		['also loses a column', { include: ['note', 'badge'] }, true],
+		[
+			'treats NULL in another way',
+			{ include: [], nullsNotDistinct: true },
+			true,
+		],
+		['is deferrable', { include: [], deferrable: true }, true],
+	] as const)(
+		'looks at the guarantee of another UNIQUE constraint of the column, which %s',
+		(_, other, added) => {
+			const code = column('code', {
+				unique: true,
+				uniqueConstraintName: 'wide',
+			});
+			const employees = [id, code, column('note')];
+			const { up } = sqlOf(
+				diffOf(
+					[makeTable('employees', employees, 'id')],
+					[makeTable('employees', [...employees, column('badge')], 'id')],
+					{ columnUnique: [unique('wide'), unique('other', other)] },
+				),
+			);
+			expect(
+				up.includes(
+					'ALTER TABLE "hr"."employees" ADD CONSTRAINT "wide" UNIQUE ("code");',
+				),
+			).toBe(added);
+		},
+	);
 
 	it('does not write a primary key again on a removed column (#2191)', () => {
 		const diff = diffOf(
@@ -7486,6 +7514,24 @@ describe('a migration that removes a column and what depends on it', () => {
 		expect(sqlOf(diff).down).toEqual([
 			'-- WARNING: Cannot reverse drop_column "employees"."badge" -- column data was lost',
 			'CREATE POLICY "own rows" ON "hr"."employees" AS PERMISSIVE FOR ALL USING (badge > 0);',
+		]);
+	});
+
+	it('writes a CHECK constraint again when the model has no fact about its columns', () => {
+		const diff = diffOf(
+			[makeTable('employees', [id], 'id')],
+			[
+				{
+					...makeTable('employees', [id, column('badge')], 'id'),
+					checkConstraints: [
+						{ name: 'badge_range', expression: 'CHECK (badge > 0)' },
+					],
+				},
+			],
+		);
+		expect(sqlOf(diff).down).toEqual([
+			'-- WARNING: Cannot reverse drop_column "employees"."badge" -- column data was lost',
+			`DO $$ BEGIN ALTER TABLE "hr"."employees" ADD CONSTRAINT "badge_range" CHECK (badge > 0); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"hr"."employees"'::pg_catalog.regclass AND conname = 'badge_range' AND contype = 'c') THEN RAISE; END IF; END $$;`,
 		]);
 	});
 });

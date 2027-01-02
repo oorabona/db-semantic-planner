@@ -384,6 +384,9 @@ DOWN does not restore everything:
   place that names what is missing, and its other statements run. A CHECK constraint of a model
   that was not read from a database is the exception: DOWN writes it, and fails when it reads a
   removed column.
+- DOWN writes a removed foreign key again when its columns and the ones it refers to are there.
+  PostgreSQL refuses it when the migration changed the key that it refers to, for example the columns
+  of a UNIQUE constraint.
 - A policy that reads a removed column makes DOWN fail at its `CREATE POLICY`. DOWN stops on
   purpose: without the policy, the table could show more rows than before the migration. Run DOWN
   in one transaction, and write the policies of that table yourself.
@@ -405,10 +408,19 @@ ALTER TABLE "hr"."employees" DROP COLUMN "badge";
 ALTER TABLE "hr"."employees" ADD CONSTRAINT "employees_id" PRIMARY KEY ("id");
 ```
 
-The key keeps its name and its other options. A constraint over several columns gets its declared
-definition. When another UNIQUE constraint on the same column stays, the removed one is not added again. Run the migration in
-one transaction: between the two statements, the table accepts duplicates. When a foreign key uses the key,
-PostgreSQL refuses to remove the column: drop the foreign key first.
+The key keeps its name, `DEFERRABLE`, `NULLS NOT DISTINCT`, `WITHOUT OVERLAPS` and the other columns of its `INCLUDE`. Its index is a new
+one: it has the default storage parameters, such as `fillfactor`, and the default tablespace. It is no longer the
+replica identity of the table. If the table used it with `REPLICA IDENTITY USING INDEX`, run
+`ALTER TABLE … REPLICA IDENTITY USING INDEX …` after the migration: until then, PostgreSQL refuses updates and deletes
+when the table is in a publication that has them.
+
+A constraint over several columns gets its declared definition, also when a unique index stood for it. A UNIQUE
+constraint on one column is not added again when another one of this column stays, with the same treatment of
+`NULL` and the same `DEFERRABLE`.
+
+Run the migration in one transaction: between the two statements, the table accepts duplicates. When a foreign key uses the key,
+PostgreSQL refuses to remove the column: drop the foreign key first. When a partition gets a key that its parent
+also gets again, DOWN leaves the partition's key if PostgreSQL made it a part of the parent's.
 
 `dbsp apply` and `migratePg` do not remove such a column. They refuse it and change nothing.
 
@@ -493,8 +505,7 @@ A name declared with [`ref(…, { name })`](/guide/schema#foreign-key-attributes
   ordinary foreign key, both renderers throw.
 - A primary key, or a UNIQUE constraint on one column, can have options that a schema cannot declare
   (`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT`, `WITHOUT OVERLAPS`). When both sides have the key, the comparison
-  reports the options that differ as `key_option_mismatch`. That change renders no SQL, unless the migration
-  [removes a column of the `INCLUDE`](#a-removed-column-in-the-include-of-a-key), and `dbsp apply` and
+  reports the options that differ as `key_option_mismatch`. That change renders no SQL, and `dbsp apply` and
   `migratePg` ignore it.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.

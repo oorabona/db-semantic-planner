@@ -86,7 +86,6 @@ import {
 	type EnumColumnTransition,
 	indexComparisonKey,
 	isManagedIndex,
-	type KeyAddedAgain,
 	type LiveForeignKeyState,
 	type NeededColumn,
 	needsDataMigration,
@@ -614,10 +613,18 @@ function changesAppliedByUp(
 	const pairedDrops = new Set(
 		[...indexReplacementPairs(supportedChanges).values()].flat(),
 	);
-	return supportedChanges.filter(
+	const applied = supportedChanges.filter(
 		(change) =>
 			change.meta?.lookupReplacement === undefined || pairedDrops.has(change),
 	);
+	// A key that goes with a removed column and stays in the schema is added again.
+	const withKeys = applied.flatMap((change) => [
+		change,
+		...((change.meta?.keysAddedAgain ?? []) as readonly SchemaChange[]),
+	]);
+	return withKeys.length === applied.length
+		? applied
+		: orderPartitionTrees(withKeys, 'up');
 }
 
 function assertNoRetainedLookupAddressReuse(
@@ -786,8 +793,7 @@ export function generateMigrationSQL(
 	);
 	const uniqueConstraintSpecs = changes.flatMap((change) => {
 		const constraint =
-			change.kind === 'add_unique_constraint' ||
-			keyAddedAgain(change) !== undefined
+			change.kind === 'add_unique_constraint'
 				? uniqueConstraintForChange(change)
 				: undefined;
 		return constraint ? [uniqueConstraintIndexSpec(constraint)] : [];
@@ -1003,8 +1009,6 @@ function groupByPhase(changes: readonly SchemaChange[]): SchemaChange[][] {
 			phase = UNUSED_OBJECT_PHASE;
 		if (change.meta?.followsParentKey === true)
 			phase = getPhase('alter_foreign_key') + 1;
-		if (keyAddedAgain(change) !== undefined)
-			phase = getPhase('add_primary_key');
 		phases[phase]!.push(change);
 	}
 	// Only a column change can still need the old object beside the new one.
@@ -1315,8 +1319,8 @@ function removedKeyOptions(
 	return change.meta?.keyOptions as PgObservedKeyOptions | undefined;
 }
 
-/** The name of the object that a change removes, for a message. */
-function removedObjectName(change: SchemaChange): string {
+/** The name of the object that a change adds or removes. */
+function changedObjectName(change: SchemaChange): string {
 	const { meta } = change;
 	const named = (meta?.index ?? meta?.check ?? meta?.uniqueConstraint) as
 		| { readonly name?: string }
@@ -1327,8 +1331,10 @@ function removedObjectName(change: SchemaChange): string {
 		liveForeignKey(change)?.name ??
 		(fk && foreignKeyLabel(fk)) ??
 		removedKeyOptions(change)?.name ??
-		(meta?.name as string | undefined) ??
-		pgPrimaryKeyName(change.table)
+		((meta?.name ?? meta?.constraintName) as string | undefined) ??
+		(change.column === undefined
+			? pgPrimaryKeyName(change.table)
+			: pgUniqueConstraintName(change.table, change.column))
 	);
 }
 
@@ -1343,35 +1349,34 @@ function lostList(table: string, lost: readonly NeededColumn[]): string {
 	return `this migration also removes ${lost.map(label).join(', ')}`;
 }
 
-/** An object cannot be added back once the migration also removes a column or a table that it needs. */
-function irreversibleRemoval(change: SchemaChange): DownChangeSQL | undefined {
+/**
+ * What DOWN says instead of a statement, when the migration also removes a column or a
+ * table that the former object needs. A key that UP added again stays: without it, the
+ * table would have none.
+ */
+function irreversibleChange(change: SchemaChange): DownChangeSQL | undefined {
 	const lost = change.meta?.lostNeeds as readonly NeededColumn[] | undefined;
-	return (
-		lost && {
-			sql: `-- WARNING: Cannot reverse ${change.kind} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(removedObjectName(change))}" -- ${lostList(change.table, lost)}`,
-			destructive: true,
-		}
-	);
+	if (lost === undefined) return undefined;
+	const subject =
+		change.meta?.addedAgain === true
+			? 'restore the former definition of key'
+			: `reverse ${change.kind}`;
+	return {
+		sql: `-- WARNING: Cannot ${subject} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(changedObjectName(change))}" -- ${lostList(change.table, lost)}`,
+		destructive: true,
+	};
 }
 
-function keyAddedAgain(change: SchemaChange): KeyAddedAgain | undefined {
-	return change.meta?.addedAgain as KeyAddedAgain | undefined;
-}
-
-/** The key that PostgreSQL removed with a column, without that column. */
-function upAddKeyAgain(
+/** PostgreSQL refuses to remove a key that became part of the one that the parent keeps. */
+function unlessOfParent(
 	change: SchemaChange,
-	schemaName?: string,
-): string | undefined {
-	const again = keyAddedAgain(change);
-	if (again === undefined) return undefined;
-	const { name, key } = again;
-	if (key === undefined) {
-		const constraint = uniqueConstraintForChange(change);
-		return constraint && addUniqueConstraintSQL(constraint, schemaName);
-	}
-	const kind = key.options.column === undefined ? 'PRIMARY KEY' : 'UNIQUE';
-	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${quoteCatalogIdentifier(name)} ${keyClause(kind, key.columns, key.options.options === '' ? undefined : key.options)};`;
+	sql: string,
+	schemaName: string | undefined,
+): string {
+	const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
+	return buildDoBlock(
+		`BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = ${literal(qualifyTable(change.table, schemaName))}::pg_catalog.regclass AND conname = ${literal(changedObjectName(change))} AND conparentid <> 0) THEN ${sql} END IF; END`,
+	);
 }
 
 function addColumnUniqueSQL(
@@ -1437,13 +1442,17 @@ function primaryKeyConstraint(table: string, name: string | undefined): string {
 }
 
 function upAddPrimaryKey(change: SchemaChange, schemaName?: string): string {
-	const columns = change.meta?.columns as string[];
-	const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
+	const key = keyClause(
+		'PRIMARY KEY',
+		change.meta?.columns as string[],
+		// Only a key that UP adds again has options.
+		removedKeyOptions(change),
+	);
 	const name = primaryKeyConstraint(
 		change.table,
 		change.meta?.name as string | undefined,
 	);
-	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${name} PRIMARY KEY (${pkCols});`;
+	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${name} ${key};`;
 }
 
 function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
@@ -1790,12 +1799,10 @@ function changeToUpSQL(
 		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
-			// Diagnostic only: the repair is the operator's, no SQL is rendered.
-			return undefined;
 		case 'unique_constraint_mismatch':
 		case 'key_option_mismatch':
-			// Diagnostic only, unless the key goes with a removed column.
-			return upAddKeyAgain(change, schemaName);
+			// Diagnostic only: the repair is the operator's, no SQL is rendered.
+			return undefined;
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR;
 			// A parent constraint drop can already remove the inherited child check.
@@ -2458,18 +2465,9 @@ function changeToDownSQL(
 		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
-			return { sql: undefined, destructive: false };
 		case 'unique_constraint_mismatch':
-		case 'key_option_mismatch': {
-			// The key stays as UP added it: removing it would leave the table without one.
-			const again = keyAddedAgain(change);
-			return {
-				sql:
-					again &&
-					`-- WARNING: Cannot restore the former definition of key "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(again.name)}" -- ${lostList(change.table, again.lost)}`,
-				destructive: again !== undefined,
-			};
-		}
+		case 'key_option_mismatch':
+			return { sql: undefined, destructive: false };
 		case 'validate_constraint':
 			// DOWN: VALIDATE CONSTRAINT cannot be reversed in PostgreSQL
 			return {
@@ -2589,7 +2587,7 @@ export function generateDownMigrationSQL(
 				? { sql: grouped.get(change), destructive: true }
 				: drops === undefined
 					? // Without the destructive changes, UP removed no column and no table.
-						((includeDestructive ? irreversibleRemoval(change) : undefined) ??
+						((includeDestructive ? irreversibleChange(change) : undefined) ??
 						changeToDownSQL(change, schemaName, indexContext))
 					: {
 							sql: replacementSQL(
@@ -2604,7 +2602,11 @@ export function generateDownMigrationSQL(
 			if (!includeDestructive && down.destructive) continue;
 			destructive = down.destructive || destructive;
 			if (down.sql) {
-				statements.push(down.sql);
+				statements.push(
+					includeDestructive && change.meta?.parentKeepsKey === true
+						? unlessOfParent(change, down.sql, schemaName)
+						: down.sql,
+				);
 				collectChangeScopeEvidence(change, scope);
 			}
 		}

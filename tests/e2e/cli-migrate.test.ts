@@ -1,5 +1,6 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createPgPhysicalModel, migratePg } from '@dbsp/adapter-pgsql';
 import { schema as defineSchema, ref } from '@dbsp/core';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -50,6 +51,127 @@ function prepared() {
 }
 
 afterEach(() => fixtures.cleanup());
+
+describe('the removal of a column that a kept key includes', () => {
+	const employees = (columns: string) =>
+		`{ employees: { id: { type: 'integer', primaryKey: true }, area: 'integer', code: ${columns} } }`;
+	const source = (body: string, pair: boolean) =>
+		`import { schema } from '@dbsp/core';
+export default schema(${body}, { employees: { primaryKey: { name: 'e_id' }${pair ? ", uniqueConstraints: [{ name: 'e_pair', columns: ['area', 'code'] }]" : ''} } });
+`;
+
+	it.each([
+		{
+			key: 'the primary key',
+			name: 'e_id',
+			clause: 'PRIMARY KEY (id)',
+			code: "'integer'",
+			verifyExit: 0,
+			applyExit: 59,
+			applied: '"outcome": "destructive-authority-refused"',
+			allowed: 'dependent object constraint e_id on table',
+		},
+		{
+			key: 'a UNIQUE constraint',
+			name: 'employees_code_key',
+			clause: 'UNIQUE (code)',
+			code: "{ type: 'integer', unique: true }",
+			verifyExit: 0,
+			applyExit: 59,
+			applied: '"outcome": "destructive-authority-refused"',
+			allowed: 'dependent object constraint employees_code_key on table',
+		},
+		{
+			key: 'a UNIQUE constraint over several columns',
+			name: 'e_pair',
+			clause: 'UNIQUE (area, code)',
+			code: "'integer'",
+			verifyExit: 1,
+			applyExit: 29,
+			applied: 'generator planning refuses UNIQUE constraint',
+			allowed: 'converge refuses UNIQUE constraint "e_pair"',
+		},
+	])(
+		'is refused by every command and changes nothing, for $key',
+		async ({ name, clause, code, verifyExit, applyExit, applied, allowed }) => {
+			const pair = name === 'e_pair';
+			const fixture = await fixtures.prepared(
+				source(employees(`${code}, badge: 'integer'`), pair),
+			);
+			const { databaseUrl, directory, pool, schema, schemaFile } = fixture;
+			const cli = (...args: string[]) => {
+				const { status, stdout, stderr } = execute(directory, args);
+				return { status, output: `${stdout}${stderr}` };
+			};
+			const db = ['--db', databaseUrl];
+			const migrate = ['migrate', './schema.ts', ...db, '--schema', schema];
+			expect(cli(...migrate)).toMatchObject({ status: 0 });
+			const table = `"${schema}".employees`;
+			await pool.query(
+				`ALTER TABLE ${table} DROP CONSTRAINT ${name}, ADD CONSTRAINT ${name} ${clause} INCLUDE (badge)`,
+			);
+			await writeFile(schemaFile, source(employees(code), pair), 'utf8');
+			const catalogue = async () =>
+				(
+					await pool.query(
+						`SELECT attname::text AS object FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
+						 UNION ALL SELECT oid || conname || pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = $1::regclass
+						 ORDER BY 1`,
+						[table],
+					)
+				).rows;
+			const before = await catalogue();
+			const model = (
+				await import(`${pathToFileURL(schemaFile).href}?${schema}`)
+			).default.model;
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema,
+			});
+
+			const verified = cli(
+				...['verify', '-s', './schema.ts', ...db, '--schema-name', schema],
+			);
+			expect(verified.status, verified.output).toBe(verifyExit);
+			const apply = ['apply', ...db, '--schema-file', './schema.ts'];
+			const args = [...apply, '--schema', schema, '--format', 'json'];
+			const digest = /destructive-plan-accepted:[0-9a-f]{64}/.exec(
+				cli(...args, '--dry-run').output,
+			)?.[0];
+			const answer = cli(
+				...args,
+				'--yes',
+				...(digest === undefined ? [] : ['--accept', digest]),
+			);
+			expect(answer.output).toContain(applied);
+			expect(answer.status).toBe(applyExit);
+			expect(cli(...migrate)).toMatchObject({
+				status: 74,
+				output: expect.stringContaining('converge refuses'),
+			});
+			const triggers = await pool.query('SELECT evtname FROM pg_event_trigger');
+			for (const [options, detail] of [
+				[{}, 'converge refuses change drop_column'],
+				[
+					{
+						allowDropColumns: [{ table: 'employees', column: 'badge' }],
+						// The image has some: without this, they refuse the removal first.
+						allowEventTriggers: triggers.rows.map(({ evtname }) => evtname),
+					},
+					allowed,
+				],
+			] as const)
+				await expect(
+					migratePg(pool, { physical }, { mode: 'apply', ...options }),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: expect.stringContaining(detail),
+				});
+			expect(await catalogue()).toEqual(before);
+		},
+	);
+});
 
 describe('dbsp migrate CLI convergence', { concurrent: false }, () => {
 	it.each([

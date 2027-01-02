@@ -27,11 +27,9 @@ export interface PgObservedKeyOptions {
 	readonly options: string;
 	/** The columns of `INCLUDE`, which `options` only names. */
 	readonly include: readonly string[];
-	/** The column has another UNIQUE constraint, without `INCLUDE`. */
-	readonly hasPlainTwin?: true;
 }
 
-/** The columns that a CHECK constraint names. PostgreSQL removes it with any of them. */
+/** The columns that a CHECK constraint names, without those of a whole row. PostgreSQL removes it with any of them. */
 export interface PgObservedCheckColumns {
 	readonly table: string;
 	readonly name: string;
@@ -41,6 +39,8 @@ export interface PgObservedCheckColumns {
 /** Catalogue constraints that a snapshot carries beside its tables. */
 export interface PgObservedConstraints {
 	readonly unique: readonly PgObservedUniqueConstraint[];
+	/** The UNIQUE constraints on one column, which the model has as `ColumnIR.unique`. */
+	readonly columnUnique?: readonly PgObservedUniqueConstraint[];
 	readonly keyOptions?: readonly PgObservedKeyOptions[];
 	readonly checks?: readonly PgObservedCheckColumns[];
 }
@@ -153,6 +153,13 @@ export function observedPgKeyOptions(
 	});
 }
 
+/** The observed UNIQUE constraints on one column. */
+export function observedPgColumnUnique(
+	model: ModelIR,
+): readonly PgObservedUniqueConstraint[] {
+	return recordedConstraints(model)?.columnUnique ?? [];
+}
+
 /** The columns of the observed CHECK constraints. */
 export function observedPgCheckColumns(
 	model: ModelIR,
@@ -190,9 +197,25 @@ export function physicalizeObservedPgConstraints(
 	const observed = observedPgConstraints(model);
 	const keyOptions = observedPgKeyOptions(model);
 	const checks = observedPgCheckColumns(model);
-	if (observed === undefined && keyOptions.length === 0 && checks.length === 0)
+	const columnUnique = observedPgColumnUnique(model);
+	if (
+		observed === undefined &&
+		keyOptions.length === 0 &&
+		checks.length === 0 &&
+		columnUnique.length === 0
+	)
 		return undefined;
 	return Object.freeze({
+		columnUnique: Object.freeze(
+			columnUnique.map((constraint) =>
+				Object.freeze({
+					...constraint,
+					table: map(constraint.table),
+					columns: Object.freeze(constraint.columns.map(map)),
+					include: Object.freeze(constraint.include.map(map)),
+				}),
+			),
+		),
 		checks: Object.freeze(
 			checks.map((check) =>
 				Object.freeze({

@@ -1819,8 +1819,8 @@ snapshots of this SQL.
 
 | Change | Before | Now | Find it |
 |---|---|---|---|
-| `generateMigrationSQL()`, when the `INCLUDE` of a key that the schema keeps has the removed column | the column and the key were gone, and the table accepted duplicates until the next migration | the key is [added again without the column](./schema-versioning.md#a-removed-column-in-the-include-of-a-key) | the change `key_option_mismatch` or `unique_constraint_mismatch` beside `drop_column` |
-| `generateDownSQL()`, for a key, a foreign key, an index or a CHECK constraint that needs a removed column or table | the statement that creates it, which PostgreSQL refused | a `-- WARNING: Cannot reverse …` line, and the other statements run | DOWN scripts that stop with the error `42703` or `42P01` |
+| `generateMigrationSQL()`, when the `INCLUDE` of a key that the schema keeps has the removed column | the column and the key were gone, and the table accepted duplicates until the next migration | the key is [added again without the column](./schema-versioning.md#a-removed-column-in-the-include-of-a-key) | `drop_column` for a column that an `INCLUDE` of the database has |
+| `generateDownSQL()`, for a key, a foreign key, an index or a CHECK constraint that needs a removed column or table | the statement that creates it, which PostgreSQL refused | a `-- WARNING: Cannot reverse …` line; [the guide](./schema-versioning.md#undoing-a-migration) has the cases where DOWN still stops | DOWN scripts that stop with the error `42703` or `42P01` |
 
 To find the keys of a database that a past migration removed this way, run `dbsp verify`: a missing primary key gives
 `primary_key_mismatch`, and a missing UNIQUE constraint `unique_mismatch` or `missing_unique_constraint`.
