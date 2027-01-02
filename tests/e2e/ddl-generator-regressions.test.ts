@@ -429,15 +429,17 @@ export default withRowSecurity(
 					source({ policies: [{ name: 'own', using: 'true' }] }),
 				);
 				const { databaseUrl, directory, pool, schema, schemaFile } = fixture;
-				const cli = (...args: string[]) =>
-					executeCli(directory, [...args, '--db', databaseUrl]);
+				const cliAt = (url: string, ...args: string[]) =>
+					executeCli(directory, [...args, '--db', url]);
+				const cli = (...args: string[]) => cliAt(databaseUrl, ...args);
 				return {
 					...fixture,
 					cli,
 					write: (text: string) => writeFile(schemaFile, text),
-					plan: () =>
+					plan: (url = databaseUrl) =>
 						JSON.parse(
-							cli(
+							cliAt(
+								url,
 								'plan',
 								schemaFile,
 								'--schema',
@@ -566,16 +568,15 @@ export default withRowSecurity(
 						},
 					},
 				);
-				await executeDdl(
-					generatePhysicalDDL(
-						createPgPhysicalModel({
-							mode: 'logical',
-							schema: fixture.schema,
-							model,
-							dbCasing: 'snake_case',
-						}),
-					),
-				);
+				const physicalOf = (wanted: typeof model) =>
+					createPgPhysicalModel({
+						mode: 'logical',
+						schema: fixture.schema,
+						model: wanted,
+						dbCasing: 'snake_case',
+					});
+				const physical = physicalOf(model);
+				await executeDdl(generatePhysicalDDL(physical));
 				expect(await fixture.tables()).toEqual([
 					{ relname: 'employees', relrowsecurity: true },
 				]);
@@ -585,7 +586,144 @@ export default withRowSecurity(
 						qual: "(tenant_id = current_setting('app.tenant'::text))",
 					},
 				]);
+				const diff = await comparePgDatabaseSchema(
+					createPgAdapter(fixture.pool),
+					physical,
+				);
+				expect(diff.changes).toEqual([]);
+
+				const adopted = {
+					physical: physicalOf(
+						new ModelIRImpl(
+							new Map(
+								[...model.tables].map(([name, item]) => [
+									name,
+									{ ...item, adopt: true },
+								]),
+							),
+							new Map(),
+						) as unknown as typeof model,
+					),
+				};
+				expect(
+					await migratePg(fixture.pool, adopted, {
+						initialize: 'adopt-existing',
+					}),
+				).toEqual({ kind: 'applied', applied: ['adopt_table'] });
+				expect(await migratePg(fixture.pool, adopted)).toMatchObject({
+					kind: 'no-drift',
+				});
 			}, 60_000);
+
+			it.each([
+				['public', 'a function of public'],
+				[
+					'own',
+					'a function of a schema that only the connection has in its path',
+				],
+			])(
+				'reads in the plan as in the comparison %s: %s (#2365)',
+				async (place) => {
+					const fixture = await prepared();
+					const { databaseUrl, schema } = fixture;
+					const known = `${schema}_known`;
+					const owner =
+						place === 'public' ? 'public' : cliFixtures.schemaName();
+					if (owner !== 'public') await createSchema(owner);
+					// It has a function of the same name and arguments.
+					const elsewhere = cliFixtures.schemaName();
+					await createSchema(elsewhere);
+					await fixture.pool.query(`
+					CREATE FUNCTION ${owner}.${known}(integer) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+					CREATE FUNCTION ${elsewhere}.${known}(integer) RETURNS boolean LANGUAGE sql AS 'SELECT false';
+					CREATE TABLE ${schema}.employees (badge integer NOT NULL);
+					ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
+					CREATE POLICY own ON ${schema}.employees USING (${owner}.${known}(badge) AND badge > 0)`);
+					const connection = (path?: string) => {
+						const url = new URL(databaseUrl);
+						if (path !== undefined)
+							url.searchParams.set('options', `-c search_path=${path}`);
+						const pool = new pg.Pool({ connectionString: url.href });
+						return { url: url.href, pool };
+					};
+					const usual = connection(owner === 'public' ? undefined : owner);
+					const other = connection(elsewhere);
+					onTestFinished(async () => {
+						await usual.pool.end();
+						await other.pool.end();
+						await fixture.pool.query(
+							`DROP FUNCTION IF EXISTS ${owner}.${known} CASCADE`,
+						);
+					});
+					const answers = async (using: string, { url, pool } = usual) => {
+						const entry = { policies: [{ name: 'own', using }] };
+						await fixture.write(source(entry));
+						const { compareKind, proveKind } = fixture.plan(url);
+						const { model } = withRowSecurity(
+							declaring({ employees: { badge: 'integer' } }),
+							{ employees: entry },
+						);
+						const { changes } = await comparePgDatabaseSchema(
+							createPgAdapter(pool),
+							createPgPhysicalModel({ mode: 'logical', schema, model }),
+						);
+						return [compareKind, proveKind, changes.map(({ kind }) => kind)];
+					};
+					const answerBoth = async () => {
+						expect(await answers(`${known}(badge) and badge>0`)).toEqual([
+							'no-drift',
+							'no-drift',
+							[],
+						]);
+						const different = [
+							'unsupported',
+							'blocked',
+							['drop_policy', 'create_policy'],
+						];
+						expect(await answers(`${known}(badge) and badge>1`)).toEqual(
+							different,
+						);
+						// The same text, which names the other function there.
+						expect(await answers(`${known}(badge) and badge>0`, other)).toEqual(
+							different,
+						);
+					};
+					await answerBoth();
+					// The same on a table that dbsp manages.
+					const { model } = withRowSecurity(
+						declaring(
+							{ employees: { badge: 'integer' } },
+							{ employees: { adopt: true } },
+						),
+						{
+							employees: {
+								policies: [
+									{ name: 'own', using: `${known}(badge) and badge>0` },
+								],
+							},
+						},
+					);
+					expect(
+						await migratePg(
+							usual.pool,
+							{
+								physical: createPgPhysicalModel({
+									mode: 'logical',
+									schema,
+									model,
+								}),
+							},
+							{ initialize: 'adopt-existing' },
+						),
+					).toEqual({ kind: 'applied', applied: ['adopt_table'] });
+					const { rows: adoptions } = await fixture.pool.query(
+						`SELECT address_name FROM ${schema}.dbsp_ledger_event WHERE event_kind = 'adopt'`,
+					);
+					expect(adoptions).toEqual([{ address_name: 'employees' }]);
+					await answerBoth();
+				},
+				120_000,
+			);
 
 			it('plans another change only beside row-level security that is the same', async () => {
 				const fixture = await prepared();
@@ -682,6 +820,15 @@ export default withRowSecurity(
 				};
 				expect(await outcome(undefined)).toMatchObject(planned);
 				expect(await outcome({ policies: [same] })).toMatchObject(planned);
+				// Another writing, which PostgreSQL reads as the same (#2365).
+				const respelled = {
+					name: 'own',
+					using: String.raw`${schema}.known(badge) and current_user <> E'a\\b'`,
+				};
+				expect(await outcome({ policies: [respelled] })).toMatchObject(planned);
+				expect(await outcome({ policies: [respelled] }, '{}')).toMatchObject({
+					compareKind: 'no-drift',
+				});
 				expect(await outcome({ policies: [other] })).toMatchObject(blocked);
 				expect(await outcome({ policies: [other] }, '{}')).toMatchObject(
 					blocked,
@@ -1136,6 +1283,695 @@ export default withRowSecurity(
 			);
 			expect(await enabled()).toEqual([{ enabled: true }]);
 			expect(await liveRoles()).toEqual([{ roles: [reader] }]);
+		});
+	});
+
+	describe('a policy written in another way than PostgreSQL stores it (#2365)', () => {
+		const lib = `${target}_lib`;
+		const member = `proof_member_${suffix}`;
+		const column = (name: string, type: string): ColumnIR =>
+			({ name, type, nullable: true }) as ColumnIR;
+		const employees: TableIR['columns'] = [
+			column('id', 'integer'),
+			column('tenant_id', 'integer'),
+			column('owner_id', 'integer'),
+			column('a', 'boolean'),
+			column('b', 'boolean'),
+			column('c', 'boolean'),
+			column('kind', 'text'),
+			{ ...column('rate', 'float'), originalDbType: 'double precision' },
+		];
+		const declare = (policy: Omit<PgPolicy, 'name'>) =>
+			table('employees', {
+				columns: employees,
+				rowSecurity: { policies: [{ name: 'p', ...policy }] },
+			});
+		const changed = ['drop_policy', 'create_policy'];
+
+		beforeEach(async () => {
+			await createSchema(lib);
+			await executeDdl([
+				`CREATE ROLE ${member}`,
+				`CREATE TABLE ${namespace}.employees (id integer, tenant_id integer, owner_id integer, a boolean, b boolean, c boolean, kind text, rate double precision)`,
+				`ALTER TABLE ${namespace}.employees ENABLE ROW LEVEL SECURITY`,
+				...[target, lib].map(
+					(owner) =>
+						`CREATE FUNCTION ${owner}.known(integer) RETURNS boolean STABLE LANGUAGE sql AS 'SELECT true'`,
+				),
+			]);
+		});
+		afterEach(async () => {
+			await dropSchema(target);
+			await dropSchema(lib);
+			await executeDdl([`DROP OWNED BY ${member}`, `DROP ROLE ${member}`]);
+		});
+
+		/** A session whose path has the schema of the table, with these settings. */
+		function session(...settings: string[]) {
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				options: [`search_path=${target}`, ...settings]
+					.map((setting) => `-c ${setting}`)
+					.join(' '),
+			});
+			onTestFinished(() => pool.end());
+			return pool;
+		}
+
+		/** The statements that the clients of a pool send; `before` runs ahead of each one. */
+		function recorded(pool: pg.Pool, before = async (_sql: string) => {}) {
+			const sent: string[] = [];
+			pool.on('connect', (client) => {
+				const query = client.query.bind(client) as (
+					...args: unknown[]
+				) => Promise<unknown>;
+				Object.assign(client, {
+					query: async (...args: unknown[]) => {
+						const [first] = args;
+						const sql =
+							typeof first === 'string'
+								? first
+								: (first as pg.QueryConfig).text;
+						sent.push(sql);
+						await before(sql);
+						return query(...args);
+					},
+				});
+			});
+			return sent;
+		}
+		const views = (sent: readonly string[]) =>
+			sent.filter((sql) => sql.startsWith('CREATE TEMP VIEW')).length;
+
+		async function diffOf(
+			tables: readonly TableIR[],
+			pool: pg.Pool | pg.PoolClient = session(),
+			options: Parameters<typeof comparePgDatabaseSchema>[2] = {},
+		) {
+			return comparePgDatabaseSchema(
+				'release' in pool
+					? createPgAdapter(pool, { borrowedClient: true })
+					: createPgAdapter(pool),
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: target,
+					model: new ModelIRImpl(
+						new Map(tables.map((item) => [item.name, item])),
+						new Map(),
+					),
+				}),
+				options,
+			);
+		}
+		const kinds = async (...args: Parameters<typeof diffOf>) =>
+			(await diffOf(...args)).changes.map(({ kind }) => kind);
+		const live = (sql: string, name = 'employees') =>
+			executeDdl([
+				`CREATE POLICY p ON ${namespace}.${name} ${sql.replaceAll('@lib', lib).replaceAll('@', target)}`,
+			]);
+
+		it.each<[string, string, Omit<PgPolicy, 'name'>]>([
+			[
+				'the policy of the guide',
+				`USING (kind = current_setting('app.tenant'))`,
+				{ using: "kind = current_setting('app.tenant')" },
+			],
+			[
+				'two clauses on other columns',
+				'USING (tenant_id = 1) WITH CHECK (owner_id = 2)',
+				{ using: 'tenant_id=1', withCheck: 'owner_id=2' },
+			],
+			[
+				'a function that the path finds',
+				'USING (@.known(id) AND a)',
+				{ using: 'known(id) and a' },
+			],
+			[
+				'a subquery on the table of the policy',
+				'USING (EXISTS (SELECT 1 FROM @.employees e WHERE e.id = employees.owner_id))',
+				{
+					using:
+						'exists (select 1 from employees e where e.id = employees.owner_id)',
+				},
+			],
+			[
+				'the name of the table in a subquery on it, with a group and an order',
+				'USING (tenant_id IN (SELECT max(e.tenant_id) FROM @.employees e WHERE e.owner_id = employees.owner_id GROUP BY e.kind ORDER BY e.kind))',
+				{
+					using:
+						'tenant_id in (select max(e.tenant_id) from employees e where e.owner_id = employees.owner_id group by e.kind order by e.kind)',
+				},
+			],
+			[
+				'expressions that PostgreSQL has a syntax for',
+				"USING (CASE WHEN coalesce(kind, 'x') LIKE 'a%' THEN greatest(id, 2) = ANY (ARRAY[1, owner_id]) ELSE nullif(id, 1) IS DISTINCT FROM 2 AND (a IS TRUE) AND current_user <> 'x' COLLATE \"C\" END)",
+				{
+					using:
+						"case when coalesce(kind, 'x') like 'a%' then greatest(id, 2) = any (array[1, owner_id]) else nullif(id, 1) is distinct from 2 and (a is true) and current_user <> 'x' collate \"C\" end",
+				},
+			],
+			[
+				'a name that looks like a part of a stored expression',
+				'USING (EXISTS (SELECT 1 FROM @.employees "{X :opno 5}" WHERE "{X :opno 5}".a))',
+				{
+					using:
+						'exists (select 1 from employees "{X :opno 5}" where "{X :opno 5}".a)',
+				},
+			],
+			[
+				'a check alone',
+				'FOR INSERT WITH CHECK (tenant_id = 1)',
+				{ command: 'INSERT', withCheck: 'tenant_id=1' },
+			],
+		])('finds no change for %s', async (_, sql, policy) => {
+			await live(sql);
+			expect((await diffOf([declare(policy)])).changes).toEqual([]);
+		});
+
+		describe('a list that PostgreSQL writes in two ways', () => {
+			/** The changes of a policy with the list and `rest`, stored as after a dump and its restoration. */
+			const changesWith = async (rest: string, pool = session()) => {
+				await executeDdl([
+					`CREATE TABLE ${namespace}.badges (kind varchar(9), owner_id integer)`,
+					`ALTER TABLE ${namespace}.badges ENABLE ROW LEVEL SECURITY`,
+				]);
+				await live(`USING (kind IN ('x', 'y')${rest})`, 'badges');
+				const text = async () =>
+					(
+						await (
+							await getTestPool()
+						).query(
+							"SELECT qual FROM pg_policies WHERE schemaname = $1 AND tablename = 'badges'",
+							[target],
+						)
+					).rows[0].qual as string;
+				const first = await text();
+				await executeDdl([`DROP POLICY p ON ${namespace}.badges`]);
+				await live(`USING (${first})`, 'badges');
+				expect(await text()).not.toBe(first);
+				const badges = table('badges', {
+					columns: [
+						{ ...column('kind', 'text'), originalDbType: 'varchar(9)' },
+						column('owner_id', 'integer'),
+					],
+					rowSecurity: {
+						policies: [{ name: 'p', using: `kind in ('x', 'y')${rest}` }],
+					},
+				});
+				return kinds(
+					[badges, table('employees', { columns: employees })],
+					pool,
+				);
+			};
+
+			it('finds no change', async () => {
+				expect(await changesWith('')).toEqual([]);
+			});
+
+			it('reports another operator that the text does not name', async () => {
+				await executeDdl([
+					`CREATE OPERATOR ${lib}.= (LEFTARG = integer, RIGHTARG = integer, FUNCTION = pg_catalog.int4eq)`,
+				]);
+				const rest = ` and owner_id is distinct from 2 and owner_id operator(${lib}.=) 1`;
+				expect(
+					await changesWith(
+						rest,
+						session(`search_path=${lib},pg_catalog,${target}`),
+					),
+				).toEqual(changed);
+			});
+		});
+
+		it('finds no change on a table whose name is not a plain identifier', async () => {
+			await executeDdl([
+				`CREATE TABLE ${namespace}."café ""1""" (id integer)`,
+				`ALTER TABLE ${namespace}."café ""1""" ENABLE ROW LEVEL SECURITY`,
+				`CREATE POLICY p ON ${namespace}."café ""1""" USING (id = 1)`,
+			]);
+			const answer = async (using: string) =>
+				(
+					await comparePgDatabaseSchema(
+						createPgAdapter(session()),
+						createPgPhysicalModel({
+							mode: 'physical',
+							schema: target,
+							model: new ModelIRImpl(
+								new Map([
+									[
+										'café "1"',
+										table('café "1"', {
+											columns: [column('id', 'integer')],
+											rowSecurity: { policies: [{ name: 'p', using }] },
+										}),
+									],
+								]),
+								new Map(),
+							),
+						}),
+					)
+				).changes
+					// The table that every test of this block has is not declared here.
+					.filter(({ table: name }) => name !== 'employees')
+					.map(({ kind }) => kind);
+			expect(await answer('id=1')).toEqual([]);
+			expect(await answer('id=2')).toEqual(changed);
+		});
+
+		it('finds no change on a partitioned table and its partition', async () => {
+			await executeDdl([
+				`CREATE TABLE ${namespace}.events (id integer NOT NULL) PARTITION BY RANGE (id)`,
+				`CREATE TABLE ${namespace}.events_low PARTITION OF ${namespace}.events FOR VALUES FROM (0) TO (10)`,
+				`ALTER TABLE ${namespace}.events ENABLE ROW LEVEL SECURITY`,
+				`ALTER TABLE ${namespace}.events_low ENABLE ROW LEVEL SECURITY`,
+			]);
+			await live('USING (id > 1)', 'events');
+			await live('USING (id > 2)', 'events_low');
+			const policies = (using: string) => ({
+				rowSecurity: { policies: [{ name: 'p', using }] },
+			});
+			const answer = async (parent: string, partition: string) =>
+				(
+					await diffOf([
+						table('events', {
+							...policies(parent),
+							partition: { strategy: 'RANGE', columns: ['id'] },
+						}),
+						table('events_low', policies(partition)),
+						table('employees', { columns: employees }),
+					])
+				).changes.map(({ kind, table: name }) => `${kind} ${name}`);
+			expect(await answer('id>1', 'id>2')).toEqual([]);
+			expect(await answer('id>1', 'id>3')).toEqual([
+				'drop_policy events_low',
+				'create_policy events_low',
+			]);
+		});
+
+		it.each<[string, string, Omit<PgPolicy, 'name'>]>([
+			['another constant', 'USING (tenant_id = 1)', { using: 'tenant_id=2' }],
+			[
+				'a function of another schema',
+				'USING (@lib.known(id))',
+				{ using: 'known(id)' },
+			],
+			[
+				'the functions of the two clauses exchanged',
+				'USING (@.known(id)) WITH CHECK (@lib.known(id))',
+				{ using: `${lib}.known( id )`, withCheck: 'known( id )' },
+			],
+			[
+				'a condition moved to the other clause',
+				'USING (a AND b) WITH CHECK (c)',
+				{ using: 'a', withCheck: 'b and c' },
+			],
+			[
+				'a check that the database does not have',
+				'USING (a AND b)',
+				{ using: 'a and b', withCheck: 'c' },
+			],
+			[
+				'a check that the schema does not declare',
+				'USING (a AND b) WITH CHECK (b)',
+				{ using: 'a and b' },
+			],
+			[
+				'another command',
+				'FOR SELECT USING (a AND b)',
+				{ command: 'UPDATE', using: 'a and b' },
+			],
+			['another kind', 'AS RESTRICTIVE USING (a AND b)', { using: 'a and b' }],
+			[
+				'other declared roles',
+				'TO pg_read_all_data USING (a AND b)',
+				{ roles: ['pg_monitor'], using: 'a and b' },
+			],
+			[
+				'a comparison of two rows, which dbsp does not read',
+				'USING ((id, tenant_id) < (10, 20))',
+				{ using: '(id, tenant_id) < (10, 20)' },
+			],
+		])('reports %s', async (_, sql, policy) => {
+			await live(sql);
+			expect(await kinds([declare(policy)])).toEqual(changed);
+		});
+
+		it('reports another constant that the session would round', async () => {
+			await live("USING (rate = '0.30000000000000004'::float8)");
+			const rounding = session('extra_float_digits=0');
+			expect(
+				await kinds([declare({ using: "rate = '0.3'::float8" })], rounding),
+			).toEqual(changed);
+			expect(
+				await kinds(
+					[declare({ using: "rate = '0.30000000000000004'::float8" })],
+					rounding,
+				),
+			).toEqual([]);
+		});
+
+		it('reports a call that now has another function of the same name', async () => {
+			const overload = (type: string, answer: boolean) =>
+				`CREATE FUNCTION ${target}.h(${type}) RETURNS boolean STABLE LANGUAGE sql AS 'SELECT ${answer}'`;
+			await executeDdl([overload('anyelement', false)]);
+			await live('USING (@.h(id) AND @.h(kind))');
+			const using = `${target}.h(id) and ${target}.h(kind)`;
+			expect(await kinds([declare({ using })])).toEqual([]);
+			await executeDdl([overload('integer', true)]);
+			expect(await kinds([declare({ using })])).toEqual(changed);
+			// The policy now uses the two functions, as the declared SQL does.
+			await executeDdl([
+				`ALTER POLICY p ON ${namespace}.employees WITH CHECK (${target}.h(owner_id))`,
+			]);
+			expect(
+				await kinds([declare({ using, withCheck: `${target}.h(owner_id)` })]),
+			).toEqual(changed);
+		});
+
+		it('reports two calls that are exchanged in the same text', async () => {
+			const mark = `${target}.mark`;
+			const casts = (ofText: string, ofVarchar: string) => [
+				`CREATE CAST (text AS ${mark}) WITH FUNCTION ${target}.${ofText}(text)`,
+				`CREATE CAST (varchar AS ${mark}) WITH FUNCTION ${target}.${ofVarchar}(text)`,
+			];
+			await executeDdl([
+				`CREATE TYPE ${mark} AS (ok boolean)`,
+				...['yes', 'no'].map(
+					(name) =>
+						`CREATE FUNCTION ${target}.${name}(text) RETURNS ${mark} IMMUTABLE LANGUAGE sql AS 'SELECT ROW(${name === 'yes'})::${mark}'`,
+				),
+				...casts('yes', 'no'),
+			]);
+			await live('USING ((kind::@.mark).ok AND ((kind::varchar)::@.mark).ok)');
+			const using = `(kind::${mark}).ok and ((kind::varchar)::${mark}).ok`;
+			expect(await kinds([declare({ using })])).toEqual([]);
+			await executeDdl([
+				`DROP CAST (text AS ${mark})`,
+				`DROP CAST (varchar AS ${mark})`,
+				...casts('no', 'yes'),
+			]);
+			expect(await kinds([declare({ using })])).toEqual(changed);
+		});
+
+		describe('when PostgreSQL does not answer', () => {
+			const policy = { using: `${lib}.known(id) and a` };
+			const both = async (pool: pg.Pool) => [
+				await kinds([declare(policy)], pool),
+				await kinds([declare(policy)], pool, {
+					requireExpressionCanonicalization: true,
+				}),
+			];
+			const trigger = async (body: string) => {
+				await executeDdl([
+					`CREATE FUNCTION ${lib}.on_view() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN ${body} END $$`,
+					`CREATE EVENT TRIGGER view_${suffix} ON ddl_command_start WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION ${lib}.on_view()`,
+				]);
+				onTestFinished(() =>
+					executeDdl([`DROP EVENT TRIGGER IF EXISTS view_${suffix}`]),
+				);
+			};
+
+			beforeEach(async () => {
+				await live('USING (@lib.known(id) AND a)');
+				await executeDdl([
+					`GRANT USAGE ON SCHEMA ${target}, ${lib} TO ${member}`,
+					`GRANT INSERT ON ${namespace}.employees TO ${member}`,
+					// Another test file of this database may have created it.
+					`DO $$ BEGIN IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+						GRANT USAGE ON SCHEMA dbsp_meta TO ${member};
+						GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO ${member};
+					END IF; END $$`,
+				]);
+				expect(await both(session())).toEqual([[], []]);
+				expect(await both(session(`role=${member}`))).toEqual([[], []]);
+			});
+			afterEach(() =>
+				executeDdl([`DROP EVENT TRIGGER IF EXISTS view_${suffix}`]),
+			);
+
+			it('reports the difference in a read-only session', async () => {
+				expect(await both(session('default_transaction_read_only=on'))).toEqual(
+					[changed, changed],
+				);
+			});
+
+			it('reports the difference to a role without TEMP', async () => {
+				const { rows } = await (await getTestPool()).query(
+					'SELECT quote_ident(current_database()) AS name',
+				);
+				const right = (grant: string) =>
+					executeDdl([grant.replace('@', rows[0].name)]);
+				await right('REVOKE TEMP ON DATABASE @ FROM PUBLIC');
+				try {
+					expect(await both(session(`role=${member}`))).toEqual([
+						changed,
+						changed,
+					]);
+				} finally {
+					await right('GRANT TEMP ON DATABASE @ TO PUBLIC');
+				}
+			});
+
+			it('reports the difference to a role without USAGE on a schema', async () => {
+				await executeDdl([`REVOKE USAGE ON SCHEMA ${lib} FROM ${member}`]);
+				expect(await both(session(`role=${member}`))).toEqual([
+					changed,
+					changed,
+				]);
+			});
+
+			it('reports the difference when an event trigger refuses the view', async () => {
+				await trigger("RAISE EXCEPTION 'no view here';");
+				expect(await both(session())).toEqual([changed, changed]);
+			});
+
+			it('throws when the query is cancelled', async () => {
+				await trigger(
+					'PERFORM pg_cancel_backend(pg_backend_pid()); PERFORM pg_sleep(20);',
+				);
+				await expect(both(session())).rejects.toMatchObject({ code: '57014' });
+			});
+
+			it('reports a text that PostgreSQL refuses', async () => {
+				expect(
+					await kinds([declare({ using: 'no_such_function(id)' })]),
+				).toEqual(changed);
+			});
+
+			it('sends no view for a text that dbsp does not write', async () => {
+				const pool = session();
+				const sent = recorded(pool);
+				expect(
+					await kinds([declare({ using: `${policy.using} -- same` })], pool),
+				).toEqual(changed);
+				expect(views(sent)).toBe(0);
+				expect(await kinds([declare(policy)], pool)).toEqual([]);
+				expect(views(sent)).toBe(2);
+			});
+
+			it('sends no view without the canonical forms', async () => {
+				const pool = session();
+				const sent = recorded(pool);
+				expect(
+					await kinds([declare(policy)], pool, {
+						canonicalizeExpressions: false,
+					}),
+				).toEqual(changed);
+				expect(sent.filter((sql) => /\bCREATE\b/i.test(sql))).toEqual([]);
+				// The option holds for its call only.
+				expect(await kinds([declare(policy)], pool)).toEqual([]);
+				expect(views(sent)).toBe(2);
+			});
+		});
+
+		it.each([
+			['the check', { using: 'tenant_id=1', withCheck: 'owner_id=3' }],
+			['the filter', { using: 'tenant_id=3', withCheck: 'owner_id=2' }],
+		])(
+			'creates again in DOWN the two texts that it read when %s differs',
+			async (_, policy) => {
+				await live('USING (tenant_id = 1) WITH CHECK (owner_id = 2)');
+				const diff = await diffOf([declare(policy)]);
+				expect(generatePhysicalDownSQL(diff)).toEqual([
+					`DROP POLICY IF EXISTS "p" ON ${namespace}."employees";`,
+					`CREATE POLICY "p" ON ${namespace}."employees" AS PERMISSIVE FOR ALL USING ((tenant_id = 1)) WITH CHECK ((owner_id = 2));`,
+				]);
+			},
+		);
+
+		it.each([
+			[2, 1, []],
+			[1, 2, changed],
+		])(
+			'reports a policy that changed after it was read, from %i to %i',
+			async (before, after, next) => {
+				await live(`USING (tenant_id = ${before})`);
+				let alterations = 0;
+				const pool = session();
+				recorded(pool, async (sql) => {
+					if (alterations > 0 || !sql.startsWith('CREATE TEMP VIEW')) return;
+					alterations += 1;
+					await executeDdl([
+						`ALTER POLICY p ON ${namespace}.employees USING (tenant_id = ${after})`,
+					]);
+				});
+				const declared = [declare({ using: 'tenant_id=1' })];
+				expect(await kinds(declared, pool)).toEqual(changed);
+				expect(alterations).toBe(1);
+				expect(await kinds(declared, pool)).toEqual(next);
+			},
+		);
+
+		it('makes a change of the policy wait for the end of the proof', async () => {
+			const observer = await getTestPool();
+			// As a dump and its restoration store it: the proof then reads a third view.
+			const using = "kind::varchar in ('x', 'y')";
+			await live(`USING (${using})`);
+			const { rows: stored } = await observer.query(
+				"SELECT qual FROM pg_policies WHERE schemaname = $1 AND tablename = 'employees'",
+				[target],
+			);
+			await executeDdl([
+				`ALTER POLICY p ON ${namespace}.employees USING (${stored[0].qual})`,
+			]);
+			const other = await session(
+				'lock_timeout=20s',
+				'application_name=change',
+			).connect();
+			const waitsForProof = async () => {
+				const blocking = await observer.query(
+					`SELECT proof.application_name AS by
+					   FROM pg_stat_activity waiting, pg_stat_activity proof
+					  WHERE waiting.application_name = 'change' AND proof.pid = ANY(pg_blocking_pids(waiting.pid))`,
+				);
+				expect(blocking.rows).toEqual([{ by: 'proof' }]);
+			};
+			let altered: Promise<unknown> | undefined;
+			let created = 0;
+			let ended = false;
+			const pool = session('application_name=proof');
+			recorded(pool, async (sql) => {
+				if (sql.startsWith('CREATE TEMP VIEW')) created += 1;
+				// The first view is there, and the second one is not.
+				if (created === 2 && altered === undefined) {
+					altered = other
+						.query(
+							`ALTER POLICY p ON ${namespace}.employees USING (tenant_id = 2)`,
+						)
+						.then(
+							() => 'done',
+							(error: unknown) => error,
+						);
+					await vi.waitFor(waitsForProof, { timeout: 10_000, interval: 50 });
+				}
+				// Before each statement, and the one that gives the lock back.
+				if (altered === undefined || ended) return;
+				await waitsForProof();
+				ended = created === 3 && sql.startsWith('ROLLBACK');
+			});
+			try {
+				const declared = [declare({ using })];
+				expect(await kinds(declared, pool)).toEqual([]);
+				expect([created, ended]).toEqual([3, true]);
+				expect(await altered).toBe('done');
+				expect(await kinds(declared)).toEqual(changed);
+			} finally {
+				await altered;
+				other.release();
+			}
+		});
+
+		it('leaves a lent client and its transaction as they were', async () => {
+			await live('USING (tenant_id = 1)');
+			const client = await session().connect();
+			try {
+				await client.query('BEGIN');
+				await client.query(`SET LOCAL search_path TO ${target}, ${lib}`);
+				await client.query('SET LOCAL extra_float_digits TO 0');
+				await client.query(`SET LOCAL DateStyle TO 'SQL, DMY'`);
+				await client.query('SET LOCAL IntervalStyle TO iso_8601');
+				await client.query('CREATE TEMP VIEW own_view AS SELECT 1 AS one');
+				await client.query(
+					`INSERT INTO ${namespace}.employees (id) VALUES (7)`,
+				);
+				const state = async () =>
+					(
+						await client.query(
+							`SELECT current_setting('search_path') AS path, current_setting('extra_float_digits') AS digits,
+							        current_setting('DateStyle') AS dates, current_setting('IntervalStyle') AS intervals,
+							        (SELECT one FROM pg_temp.own_view) AS one,
+							        ARRAY(SELECT relname::text FROM pg_class WHERE relnamespace = pg_my_temp_schema()) AS temporary,
+							        ARRAY(SELECT id FROM ${namespace}.employees) AS ids`,
+						)
+					).rows[0];
+				const expected = {
+					path: `${target}, ${lib}`,
+					digits: '0',
+					dates: 'SQL, DMY',
+					intervals: 'iso_8601',
+					one: 1,
+					temporary: ['own_view'],
+					ids: [7],
+				};
+				expect(await state()).toEqual(expected);
+				expect(
+					await kinds([declare({ using: 'tenant_id=1' })], client),
+				).toEqual([]);
+				expect(await state()).toEqual(expected);
+				expect(
+					await kinds([declare({ using: 'no_such_function(id)' })], client),
+				).toEqual(changed);
+				expect(await state()).toEqual(expected);
+				// The server ends the second view of the proof, and the error is thrown.
+				await executeDdl([
+					`CREATE FUNCTION ${lib}.on_view() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+						IF EXISTS (SELECT FROM pg_catalog.pg_class WHERE relnamespace = pg_my_temp_schema() AND relname LIKE '\\_dbsp\\_policy\\_%') THEN
+							RAISE WARNING 'second view'; PERFORM pg_cancel_backend(pg_backend_pid()); PERFORM pg_sleep(20);
+						END IF; END $$`,
+					`CREATE EVENT TRIGGER view_${suffix} ON ddl_command_start WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION ${lib}.on_view()`,
+				]);
+				const notices: unknown[] = [];
+				client.on('notice', ({ message }) => notices.push(message));
+				try {
+					await expect(
+						kinds([declare({ using: 'tenant_id=1' })], client),
+					).rejects.toMatchObject({ code: '57014' });
+					expect(notices).toEqual(['second view']);
+				} finally {
+					await executeDdl([`DROP EVENT TRIGGER view_${suffix}`]);
+				}
+				expect(await state()).toEqual(expected);
+			} finally {
+				// Before the schema is dropped: the transaction has locks on it.
+				await client.query('ROLLBACK');
+				client.release();
+			}
+		});
+
+		it('adopts the table with migratePg, which then has nothing to do', async () => {
+			await live('USING (tenant_id = 1)');
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				model: new ModelIRImpl(
+					new Map([
+						[
+							'employees',
+							{ ...declare({ using: 'tenant_id=1' }), adopt: true },
+						],
+					]),
+					new Map(),
+				),
+			});
+			const pool = session();
+			const first = await migratePg(
+				pool,
+				{ physical },
+				{ initialize: 'adopt-existing' },
+			);
+			expect(first).toEqual({ kind: 'applied', applied: ['adopt_table'] });
+			expect(await migratePg(pool, { physical })).toMatchObject({
+				kind: 'no-drift',
+			});
 		});
 	});
 

@@ -98,6 +98,8 @@ const rootNames = [
 	// The EXISTS filters over a structured subquery (#1730).
 	'WhereExistsSubqueryIntent',
 	'WhereNotExistsSubqueryIntent',
+	// What a compiled statement says that it does (#2236).
+	'CompiledAnswer',
 	// The options of the adapter's optional explain() (#1818).
 	'ExplainReadOptions',
 	// The declared UNIQUE constraint over several columns (#1763).

@@ -38,7 +38,6 @@ import {
 	nqlRaw,
 	op,
 	outerRef,
-	POSTGRESQL_CAPABILITIES,
 	param,
 	plan as planQuery,
 	planRecursive,
@@ -7445,7 +7444,7 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 	);
 
 	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
-		'guards portable array IN operands with %s named plans',
+		'guards array IN operands with %s named plans',
 		async (mode) => {
 			const client = await (await getTestPool()).connect();
 			try {
@@ -7460,10 +7459,6 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 					borrowedClient: true,
 					preparedStatements: true,
 				});
-				const capabilities = {
-					...POSTGRESQL_CAPABILITIES,
-					supportsArrayType: false,
-				};
 				const values = [
 					['a', 'b'],
 					['c', null],
@@ -7484,12 +7479,9 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 								? not(condition)
 								: condition,
 					};
-					return adapter.compile(
-						planQuery(intent, arraySchema.model, {
-							dialectCapabilities: capabilities,
-						}),
-						{ model: arraySchema.model, dialectCapabilities: capabilities },
-					);
+					return adapter.compile(planQuery(intent, arraySchema.model), {
+						model: arraySchema.model,
+					});
 				};
 				const positive = compile(false);
 				const negative = compile(true);
@@ -7573,7 +7565,6 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 			}
 		},
 	);
-
 	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
 		'guards array comparisons and independent bounds with %s named plans',
 		async (mode) => {

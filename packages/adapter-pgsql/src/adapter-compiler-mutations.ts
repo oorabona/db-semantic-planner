@@ -1,5 +1,6 @@
 import nodeTypes, { isDate, isProxy } from 'node:util/types';
 import { EXPRESSION_BRAND, REF_BRAND } from '@dbsp/types';
+import { preventCompiledQueryRebuild } from '@dbsp/types/adapter-sdk';
 import {
 	FLUENT_BATCH_ROW_IDENTITY,
 	isIssuedValue,
@@ -2100,9 +2101,15 @@ export function compileBatchUpdate(
 			},
 		}),
 		'write',
+		['duplicateMatchCheck'],
 	);
-	if (!intent.returning || intent.returning.length === 0)
+	if (!intent.returning || intent.returning.length === 0) {
 		checkedBatchUpdatesWithoutReturning.add(compiled);
+		preventCompiledQueryRebuild(
+			compiled,
+			'batchSet duplicateMatchCheck: recompile the mutation instead of rebuilding its compiled query',
+		);
+	}
 	return compiled;
 }
 
@@ -3284,6 +3291,7 @@ function compileMatchInput(
 			ast,
 		}),
 		'write',
+		['matchInput'],
 	);
 	recordMatchInputResult(compiled, {
 		ordinal,

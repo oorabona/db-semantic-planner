@@ -83,6 +83,8 @@ export type ProjectionEnvelope<T = unknown> = {
 	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
 	readonly cursorSlots?: readonly CursorReadSlot[];
+	/** What the statement does of the demands; kept while the adapter completes it. */
+	readonly answers?: CompiledQuery['answers'];
 	readonly __resultType?: T;
 };
 
@@ -227,6 +229,7 @@ type EnvelopeFields = {
 	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
 	readonly cursorSlots?: readonly CursorReadSlot[];
+	readonly answers?: CompiledQuery['answers'];
 };
 
 type CompiledQueryWithHydrationPlan<T> = CompiledQuery<T> & {
@@ -453,6 +456,7 @@ function makeEnvelope<T = unknown>(
 		...(fields.hydrationPlan !== undefined
 			? { hydrationPlan: fields.hydrationPlan }
 			: {}),
+		...(fields.answers && { answers: fields.answers }),
 	} as ProjectionEnvelope<T>;
 }
 
@@ -549,6 +553,7 @@ export function fromCompiledQuery<T = unknown>(
 		...(compiled.hydrationPlan !== undefined
 			? { hydrationPlan: compiled.hydrationPlan }
 			: {}),
+		...(compiled.answers && { answers: compiled.answers }),
 	});
 }
 
@@ -1136,6 +1141,7 @@ export function preserveOneToOne<T = unknown>(
 			effectiveUuidOutputs: source.effectiveUuidOutputs,
 		}),
 		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
+		...(source.answers && { answers: source.answers }),
 	});
 }
 
@@ -1533,6 +1539,7 @@ export function expressionColumn(
 export function finalizeEnvelope<T = unknown>(
 	env: ProjectionEnvelope,
 	mode: 'read' | 'write' = 'read',
+	answers = env.answers,
 ): CompiledQuery<T> {
 	const columnMetadata = new Map<string, CompiledColumnMetadata>();
 	const outputKeyMap = new Map<string, string>();
@@ -1590,6 +1597,7 @@ export function finalizeEnvelope<T = unknown>(
 		...(env.hydrationPlan !== undefined
 			? { hydrationPlan: env.hydrationPlan }
 			: {}),
+		...(answers !== undefined && { answers }),
 	};
 	const compiled: CompiledQueryWithHydrationPlan<T> =
 		compiledQueryFromProjection(fields);

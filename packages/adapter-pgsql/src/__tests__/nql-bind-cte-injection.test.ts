@@ -3562,15 +3562,11 @@ ${before}b | select id, dept.*`,
 		});
 
 		it('names the binding when the adapter has no JSON aggregation', () => {
-			expect(() =>
-				adapter.compile(program(), {
-					model,
-					dialectCapabilities: {
-						...POSTGRESQL_CAPABILITIES,
-						supportsJsonAgg: false,
-					},
-				}),
-			).toThrow(
+			const without = createPgCompileOnlyAdapter({ model });
+			Object.defineProperty(without, 'dialectCapabilities', {
+				value: { ...POSTGRESQL_CAPABILITIES, supportsJsonAgg: false },
+			});
+			expect(() => without.compile(program(), { model })).toThrow(
 				"NQL binding-final query 'b' cannot use relation include 'dept' (ref-#192): JSON aggregation for binding includes is not supported by this adapter.",
 			);
 		});

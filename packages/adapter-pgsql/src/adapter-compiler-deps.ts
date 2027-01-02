@@ -83,7 +83,6 @@ export interface AdapterCompilerDeps {
 	/** Resolves declared model objects; query-local names never go through it. */
 	readonly declaredNames?: DeclaredNameResolver | undefined;
 	readonly dialectCapabilities?: DialectCapabilities;
-	readonly dialectCapabilitiesOverride?: DialectCapabilities;
 	readonly resolveIncludeStrategy?: NonNullable<
 		CompilingAdapter['resolveIncludeStrategy']
 	>;
@@ -108,6 +107,5 @@ export interface AdapterCompilerDeps {
 export function includePlanningScope(deps: AdapterCompilerDeps) {
 	return {
 		resolveIncludeStrategy: deps.resolveIncludeStrategy,
-		dialectCapabilitiesOverride: deps.dialectCapabilitiesOverride,
 	};
 }

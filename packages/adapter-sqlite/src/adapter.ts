@@ -5,11 +5,13 @@ import {
 	assertNqlDefaultFilters,
 	compileNqlRead,
 	hydratedResultColumns,
+	refuseDialectCapabilities,
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import type {
 	Adapter,
 	AdapterCapabilities,
+	AdapterStreamOptions,
 	AdapterTypedStreamOptions,
 	AlterColumnOptions,
 	BatchUpdateIntent,
@@ -27,17 +29,22 @@ import type {
 	Dump,
 	DumpMeta,
 	ExplainReadOptions,
+	ExpressionIntent,
 	IncludeStrategyDecision,
 	IncludeStrategyRequest,
 	IndexInfo,
+	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
 	ModelIR,
+	PinnedConnectionOptions,
 	PlanReport,
+	RecursivePlanReport,
 	SetOperationIntent,
 	TransactionOptions,
 	TruncateOptions,
 	UpdateIntent,
+	UpsertFromIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
 } from '@dbsp/types';
@@ -64,6 +71,7 @@ import {
 } from './nql-read.js';
 import {
 	compileSqliteCteRead,
+	compileSqliteExpression,
 	compileSqliteRead,
 	deferredRead,
 	deferredWrite,
@@ -127,7 +135,7 @@ const capabilities: AdapterCapabilities = {
 	supportsStreaming: true,
 	supportsTransactions: true,
 	supportsTransactionOptions: true,
-	supportsSetOperationTail: true,
+	supportsPinnedConnections: true,
 };
 
 const available = { status: 'available' } as const;
@@ -212,11 +220,21 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				operation,
 				'a SQLite migration callback cannot run a transfer. Use typed ORM operations.',
 			);
+		if (this.scope && !this.scope.root)
+			throw new InvalidOperationError(
+				operation,
+				'a pinned connection runs a transfer inside a transaction(). Open one in the callback.',
+			);
 		return connection;
 	}
 
 	get inTransaction(): boolean {
-		return this.scope?.open === true && this.scope.root.failure === undefined;
+		const { scope } = this;
+		return (
+			scope?.root !== undefined &&
+			scope.open &&
+			scope.root.failure === undefined
+		);
 	}
 
 	getSchemaName(): string {
@@ -281,6 +299,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		bundle: CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledNqlQuery {
+		refuseDialectCapabilities(options);
 		return validateSqliteNqlProgram(bundle, options?.model);
 	}
 
@@ -288,6 +307,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		original: CompiledNqlQuery,
 		options: CompileOptions,
 	): void {
+		refuseDialectCapabilities(options);
 		const model = requireSqliteModel(options);
 		const bundle = prepareSqliteNqlBundle(original, model);
 		const { mutation } = bundle;
@@ -313,6 +333,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		plan: PlanReport | CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
 		if (!('rootTable' in plan)) {
 			const model = requireSqliteModel(options);
 			const bundle = prepareSqliteNqlBundle(plan, model);
@@ -412,6 +433,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 		scope?: SqliteWriteScope,
 	): CompiledQuery {
+		refuseDialectCapabilities(options);
 		const { query, projection, mixedInsert } = compileSqliteWrite(
 			intent,
 			options,
@@ -458,19 +480,39 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	): CompiledQuery {
 		return this.compileWrite(intent, options);
 	}
-	compileInsertFrom = () => deferredWrite('INSERT from a query');
+	compileInsertFrom(
+		_intent: InsertFromIntent,
+		options?: CompileOptions,
+	): CompiledQuery {
+		refuseDialectCapabilities(options);
+		return deferredWrite('INSERT from a query');
+	}
 	compileBatchUpdate(
 		intent: BatchUpdateIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
 		return this.compileWrite(intent, options);
 	}
-	compileUpsertFrom = () => deferredWrite('UPSERT from a query');
-	compileRecursive = () => deferredRead('Recursive query');
+	compileUpsertFrom(
+		_intent: UpsertFromIntent,
+		options?: CompileOptions,
+	): CompiledQuery {
+		refuseDialectCapabilities(options);
+		return deferredWrite('UPSERT from a query');
+	}
+	compileRecursive<T>(
+		_report: RecursivePlanReport,
+		_model: ModelIR,
+		options?: CompileOptions,
+	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
+		return deferredRead('Recursive query');
+	}
 	compileCteQuery<T>(
 		intent: CteQueryIntent,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
 		const { query, projection } = compileSqliteCteRead<T>(
 			intent,
 			this,
@@ -483,6 +525,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
 		const { query, projection } = compileSqliteSetOperation<T>(
 			intent,
 			model,
@@ -491,7 +534,17 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 		return this.capture(query, { kind: 'read', projection });
 	}
-	compileSelectExpression = () => deferredRead('Standalone SQL expression');
+	compileSelectExpression<T>(
+		expression: ExpressionIntent,
+		options?: CompileOptions,
+	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
+		const { query, projection } = compileSqliteExpression<T>(
+			expression,
+			options,
+		);
+		return this.capture(query, { kind: 'read', projection });
+	}
 
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {
 		return {
@@ -632,6 +685,27 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			},
 			prepared.projection,
 			prepared.lockTable,
+			options,
+		);
+	}
+
+	/** Read the caller's SELECT row by row, with the values that `executeRaw()` gives. */
+	streamRaw<T = unknown>(
+		sql: string,
+		parameters: readonly unknown[] = [],
+		options?: AdapterStreamOptions,
+	): AsyncIterableIterator<T> {
+		validateSqliteStreamOptions(options);
+		return streamSqliteRows<T>(
+			this.requireNativeSql(),
+			this.scope,
+			{
+				sql,
+				parameters: {},
+				raw: Array.from(parameters, (value) => snapshotBinding(value, true)),
+			},
+			undefined,
+			undefined,
 			options,
 		);
 	}
@@ -787,9 +861,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return imported;
 	}
 
-	private checkedTableWrite(action: SqliteTableWrite): Promise<void> {
+	private async checkedTableWrite(action: SqliteTableWrite): Promise<void> {
 		const connection = this.requireNativeSql();
-		return connection.transaction(this.scope, undefined, (scope) =>
+		return connection.atomically(this.scope, undefined, (scope) =>
 			connection.execute(scope, () =>
 				connection.port.call('tableWrite', action),
 			),
@@ -856,21 +930,52 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		});
 	}
 
-	async transaction<T>(
+	// Not async: the promise of the connection tells whether the callback awaits it.
+	transaction<T>(
 		fn: (adapter: Adapter<DB>) => Promise<T>,
 		options?: TransactionOptions,
 	): Promise<T> {
-		const connection = this.requireConnection();
+		let connection: SqliteConnection;
+		try {
+			connection = this.requireConnection();
+		} catch (error) {
+			return Promise.reject(error);
+		}
 		return connection.transaction(this.scope, options, (scope) =>
-			fn(
-				new SqliteAdapter<DB>(
-					connection,
-					scope,
-					this.statements,
-					this.allowRaw,
-					this.onEmptyResultColumns,
-				),
-			),
+			fn(this.inScope(connection, scope)),
+		);
+	}
+
+	withPinnedConnection<T>(
+		fn: (adapter: Adapter<DB>) => Promise<T>,
+		options?: PinnedConnectionOptions,
+	): Promise<T> {
+		let connection: SqliteConnection;
+		try {
+			connection = this.requireConnection('withPinnedConnection');
+			if (options?.signal !== undefined)
+				throw new InvalidOperationError(
+					'withPinnedConnection',
+					'signal needs a connection that can be taken back from the callback. This adapter has one connection: check the signal in the callback.',
+				);
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		return connection.pinned(this.scope, (scope) =>
+			fn(this.inScope(connection, scope)),
+		);
+	}
+
+	private inScope(
+		connection: SqliteConnection,
+		scope: SqliteScope,
+	): SqliteAdapter<DB> {
+		return new SqliteAdapter<DB>(
+			connection,
+			scope,
+			this.statements,
+			this.allowRaw,
+			this.onEmptyResultColumns,
 		);
 	}
 
@@ -887,6 +992,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 
 type ConnectedSqliteAdapter<DB> = Adapter<DB> & {
 	executeDDL(sql: string): Promise<void>;
+	streamRaw: NonNullable<Adapter<DB>['streamRaw']>;
 };
 
 export interface OwnedSqliteAdapter<DB = unknown>

@@ -61,7 +61,12 @@ import {
 	wMin,
 	wSum,
 } from '@dbsp/core';
-import type { QueryIntent } from '@dbsp/types';
+import type {
+	Adapter,
+	CompileOptions,
+	QueryIntent,
+	SetOperationIntent,
+} from '@dbsp/types';
 import { issueValue, NQL_QUERY_NAMES } from '@dbsp/types/internal';
 import { getLoadablePath } from 'sqlite-vec';
 import { expect, test, vi } from 'vitest';
@@ -2307,6 +2312,9 @@ test('limits the whole first read while after-query hooks can transform the full
 	await expect(ranked(orm).limit(0).first()).resolves.toBeUndefined();
 	expect(prepared()).toStrictEqual([[`${sql} LIMIT 0`]]);
 	prepare.mockClear();
+	await expect(ranked(orm).limit(2).first()).resolves.toStrictEqual({ id: 1 });
+	expect(prepared()).toStrictEqual([[`${sql} LIMIT 1`]]);
+	prepare.mockClear();
 	const beforeTransform = vi.fn();
 	const observed = vi.fn();
 	const observers = createHookManager().observeAfterQuery(
@@ -2347,6 +2355,16 @@ test('limits the whole first read while after-query hooks can transform the full
 		{ id: 3 },
 	]);
 	expect(prepared()).toStrictEqual([[sql]]);
+	// A written limit is sent as it is, under both kinds of hooks.
+	for (const root of [hooked, observedOrm]) {
+		prepare.mockClear();
+		observed.mockClear();
+		await ranked(root).limit(2).first();
+		expect(prepared()).toStrictEqual([[`${sql} LIMIT 2`]]);
+		expect(observed.mock.calls).toStrictEqual([
+			['first', [{ id: 1 }, { id: 2 }]],
+		]);
+	}
 });
 
 test('executes and explains a three-leaf multiset with its original bindings in one native statement', async (test) => {
@@ -5935,6 +5953,63 @@ test('refuses recursive includes with unsupported keys or a sibling JOIN before 
 	expect(prepare).not.toHaveBeenCalled();
 });
 
+test('refuses a standalone expression whose value or name would differ', () => {
+	const database = openSqliteDatabase();
+	try {
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		const otherCast =
+			'Cast a value to its own type, or a number to a wider one.';
+		for (const [expression, message] of [
+			[param(5).as('v'), 'Cast a bound value to its type to select it.'],
+			[param(true).as('v'), 'Cast a bound value to its type to select it.'],
+			[cast(param('true'), 'boolean').as('v'), 'Use a valid boolean value'],
+			[
+				cast(param('1.5'), 'float8').as('v'),
+				'Use a valid double precision value',
+			],
+			[cast(literal(1.5), 'int').as('v'), otherCast],
+			[
+				cast(literal(1), 'text').as('v'),
+				'Select the typed value and format it in the application.',
+			],
+			[cast(param('{}'), 'jsonb').as('v'), otherCast],
+			[cast(param('2024-02-30'), 'date').as('v'), 'Use a valid date value'],
+			[cast(param(5), 'int'), 'Name the cast with .as().'],
+			[fn('now').as('v'), 'not supported yet'],
+			[fn('nextval', literal('s')).as('v'), 'not supported yet'],
+			[
+				fn('generate_series', literal(1), literal(3)).as('v'),
+				'not supported yet',
+			],
+			[star(), "selectExpression() cannot read column '*'"],
+			[
+				cast(param('2024-01-31 12:34:56'), 'timestamptz').as('v'),
+				'Write the offset of a timestamp with a time zone',
+			],
+		] as const)
+			expect(() => orm.selectExpression(expression).sql, message).toThrow(
+				message,
+			);
+		expect(() => cast(param('1.25'), 'numeric(3,1)')).toThrow(
+			'Invalid type name: numeric(3,1)',
+		);
+		// A filter compares with the value itself.
+		const read = orm.select('employees').columns(['id']);
+		for (const filtered of [
+			read.where(gt('id', cast(param(1), 'int'))),
+			read.groupBy(['id']).having(gt('id', cast(param(1), 'int'))),
+		])
+			expect(() => filtered.dump()).toThrow('Expression in a comparison');
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
 test('refuses unsupported grouped reads before preparing SQL', async () => {
 	const database = openSqliteDatabase();
 	try {
@@ -8274,9 +8349,23 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 		});
 		const orm = createOrm({ schema: definition, adapter });
 		const insert = orm.insert('employees').values({ id: 1 });
-		expect(() => insert.returning(['id'], { matchInput: true }).dump()).toThrow(
-			'Invalid insert: returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput',
-		);
+		const upsert = orm
+			.upsert('employees')
+			.values({ id: 1 })
+			.onConflict(['id'])
+			.doNothing();
+		for (const [operation, write] of [
+			['insert', insert.returning(['id'], { matchInput: true })],
+			['upsert', upsert.returning(['id'], { matchInput: true })],
+		] as const) {
+			const refusal = new InvalidOperationError(
+				operation,
+				'SQLite does not match returned rows to their inputs. Return the key and match the rows in your application.',
+			);
+			expect(() => write.dump()).toThrow(refusal);
+			await expect(write.execute()).rejects.toThrow(refusal);
+		}
+		expect(prepare).not.toHaveBeenCalled();
 		const aliased = adapter.compileInsert(
 			{
 				type: 'insert',
@@ -8571,7 +8660,134 @@ test('uses source types and the issuer default filter when inserting a batch', a
 			.update('employees')
 			.batchSet('id', [{ id: 1, label: 'A' }], { duplicateMatchCheck: true })
 			.dump(),
-	).toThrow('batchSet duplicateMatchCheck is not supported by this adapter');
+	).toThrow(
+		'Invalid batchSet: SQLite does not run duplicateMatchCheck. Use batchSet with distinct scalar match keys.',
+	);
+});
+
+/** Each way to give the removed option. Reading another option first is an error. */
+function removedOptions(): object[] {
+	const unread = (target: object) =>
+		Object.defineProperties(
+			target,
+			Object.fromEntries(
+				['model', 'schemaName', 'defaultFilters'].map((name) => [
+					name,
+					{
+						enumerable: true,
+						get() {
+							throw new Error(`${name} was read before the refusal`);
+						},
+					},
+				]),
+			),
+		);
+	return [
+		unread({ dialectCapabilities: {} }),
+		unread({ dialectCapabilities: false }),
+		unread(Object.create({ dialectCapabilities: {} })),
+		unread(Object.assign(() => {}, { dialectCapabilities: {} })),
+	];
+}
+
+test('refuses the removed option dialectCapabilities first, at every compile entry', (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const adapter = createSqliteAdapter(database) as Required<Adapter>;
+	const table = 'employees';
+	const db = schema({
+		employees: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+	});
+	const { model } = db;
+	const orm = createOrm({ schema: db, adapter });
+	const read = {
+		type: 'select',
+		from: table,
+		select: { type: 'fields', fields: ['id'] },
+	} as const;
+	const where = eq('id', 1);
+	const ids = orm.select(table).columns(['id']);
+	const both = (ids.union(ids) as unknown as { intent: SetOperationIntent })
+		.intent;
+	const batch = batchValues([[1], ['x']], ['id', 'name'], ['integer', 'text'], {
+		alias: 'b',
+	});
+	const insertSelect = orm.insert(table).from(batch).dump().intent as never;
+	const upsertSelect = orm
+		.upsert(table)
+		.from(batch)
+		.onConflict(['id'])
+		.doNothing()
+		.dump().intent as never;
+	const onConflict = { columns: ['id'] };
+	const action = { type: 'doNothing' } as const;
+	type Call = (options?: CompileOptions) => { sql: string };
+	const written: Record<string, Call> = {
+		compile: (o) => adapter.compile(plan(read, model), o),
+		'compile of a bundle': (o) => adapter.compile({ query: read }, o),
+		compileInsert: (o) =>
+			adapter.compileInsert({ type: 'insert', table, values: [{ id: 1 }] }, o),
+		compileInsertSelect: (o) => adapter.compileInsertSelect(insertSelect, o),
+		compileUpdate: (o) =>
+			adapter.compileUpdate(
+				{ type: 'update', table, set: { id: 2 }, where },
+				o,
+			),
+		compileBatchUpdate: (o) =>
+			adapter.compileBatchUpdate(
+				{
+					type: 'batchUpdate',
+					table,
+					matchColumns: ['id'],
+					updates: [{ id: 1, name: 'x' }],
+				},
+				o,
+			),
+		compileDelete: (o) =>
+			adapter.compileDelete({ type: 'delete', table, where }, o),
+		compileUpsert: (o) =>
+			adapter.compileUpsert(
+				{ type: 'upsert', table, values: [{ id: 1 }], onConflict, action },
+				o,
+			),
+		compileUpsertSelect: (o) => adapter.compileUpsertSelect(upsertSelect, o),
+		compileCteQuery: (o) =>
+			adapter.compileCteQuery(
+				{
+					kind: 'cteQuery',
+					ctes: [{ kind: 'simpleCte', name: 'picked', query: read }],
+					query: { type: 'select', from: 'picked' },
+				},
+				o,
+			),
+		compileSetOperation: (o) => adapter.compileSetOperation(both, model, o),
+		compileSelectExpression: (o) =>
+			adapter.compileSelectExpression(literal(1).intent, o),
+	};
+	const never = undefined as never;
+	const deferred: Record<string, Call> = {
+		compileInsertFrom: (o) => adapter.compileInsertFrom(never, o),
+		compileUpsertFrom: (o) => adapter.compileUpsertFrom(never, o),
+		compileRecursive: (o) => adapter.compileRecursive(never, model, o),
+	};
+	const absent = { model, dialectCapabilities: undefined };
+	for (const [name, call] of Object.entries(written))
+		expect(call(absent).sql, name).toBe(call({ model }).sql);
+	for (const [name, call] of Object.entries(deferred))
+		expect(() => call(absent), name).toThrow('not supported yet (#2341)');
+	for (const [name, call] of Object.entries({
+		...written,
+		...deferred,
+		validateNqlBundle: ((o) =>
+			adapter.validateNqlBundle({ query: read }, o)) as Call,
+	}))
+		for (const options of removedOptions())
+			expect(() => call(options), name).toThrow(
+				new InvalidOperationError(
+					'compile',
+					'the option dialectCapabilities no longer exists. The adapter decides what it can compile.',
+				),
+			);
 });
 
 test('applies target conversions to proposals and refuses a generated key supplied as NULL', async (test) => {

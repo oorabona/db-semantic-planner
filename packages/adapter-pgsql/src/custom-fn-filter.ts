@@ -176,9 +176,6 @@ export function buildCustomFnFilter(
 		}),
 		...(ctx.dbCasing !== undefined && { dbCasing: ctx.dbCasing }),
 		...(ctx.schema !== undefined && { schemaName: ctx.schema }),
-		...(ctx.dialectCapabilities !== undefined && {
-			dialectCapabilities: ctx.dialectCapabilities,
-		}),
 		...(ctx.compilerDialect !== undefined && {
 			compilerDialect: ctx.compilerDialect,
 		}),

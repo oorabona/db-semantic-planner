@@ -75,6 +75,37 @@ describe('CompiledQuery constructors', () => {
 		});
 	});
 
+	it('keeps the answers of a statement for its own SQL and parameters only', () => {
+		const answers: ('matchInput' | 'setOperationTail')[] = ['setOperationTail'];
+		const sql = 'select id from users union select id from users limit $1';
+		for (const query of [
+			compiledQueryFromProjection({
+				sql,
+				parameters: [1],
+				columnMetadata: metadata,
+				answers,
+			}),
+			projectionlessCompiledQuery({ sql, parameters: [1], answers }, 'answers'),
+		]) {
+			expect(query.answers).toEqual(['setOperationTail']);
+			expect(Object.isFrozen(query.answers)).toBe(true);
+			expect(
+				rebuildCompiledQuery(query, { sql, parameters: [1] }).answers,
+			).toEqual(['setOperationTail']);
+			for (const parameters of [[null], [], [1, 2]])
+				expect(
+					rebuildCompiledQuery(query, { sql, parameters }).answers,
+				).toBeUndefined();
+			expect(
+				rebuildCompiledQuery(query, {
+					sql: 'select id from users',
+					parameters: [1],
+				}).answers,
+			).toBeUndefined();
+		}
+		expect(projectionless.answers).toBeUndefined();
+	});
+
 	it('freezes compiled query objects and parameter arrays before branding', () => {
 		const sourceParams: unknown[] = [1n];
 		const queries = [

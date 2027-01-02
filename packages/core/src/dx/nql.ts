@@ -8,10 +8,12 @@ import {
 	validateRecursiveSetOperation,
 } from '../planner.js';
 import { recursivePredicateDecisions } from '../recursive-predicates.js';
+import { refuseDialectCapabilities } from '../removed-options.js';
 import {
 	observeIncludeDecisions,
 	resolveReportIncludes,
 } from '../resolved-includes.js';
+import { demandsOf, requireAnswers } from './compiled-answers.js';
 import { assertUnsupportedNqlDefaultFilters } from './default-filter-refusals.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 /**
@@ -1927,9 +1929,6 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 	}
 
 	private compile(): CompiledNqlIntent {
-		const refusal = this.adapter?.capabilities?.nqlRefusal;
-		if (refusal)
-			throw new NotYetSupportedError('NQL', refusal.position, refusal.issue);
 		if (this._compiled) {
 			return this._compiled;
 		}
@@ -2106,6 +2105,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 	}
 
 	dump(meta?: DumpMetaInput): Dump | MutationDump {
+		refuseDialectCapabilities(meta);
 		const compiledIntent = this.compile();
 		if (hasExecutableNqlProgramSequence(compiledIntent.bundle)) {
 			return this.dumpNqlProgramSequence(compiledIntent, meta);
@@ -2181,10 +2181,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			};
 		}
 
-		const compiled = this.adapter.compile<T>(
-			bundle,
-			this.nqlBundleCompileOptions(),
-		);
+		const compiled = this.compileUnplannedRead<T>(this.adapter, bundle);
 		return {
 			sql: compiled.sql,
 			params: compiled.parameters as readonly unknown[],
@@ -2194,6 +2191,18 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				...meta,
 			},
 		};
+	}
+
+	/** Compile a `with` or a set operation, and refuse a tail that is left out. */
+	private compileUnplannedRead<R>(
+		adapter: Adapter<unknown>,
+		bundle: CompiledNqlQuery,
+	): CompiledQuery<R> {
+		const demands = bundle.setOperation ? demandsOf(bundle.setOperation) : [];
+		return requireAnswers(
+			demands,
+			adapter.compile<R>(bundle, this.nqlBundleCompileOptions()),
+		);
 	}
 
 	private requireAdapter(operation: string): Adapter<unknown> {
@@ -2613,7 +2622,8 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					);
 				}
 			} else if (step.kind === 'unplannedRead') {
-				const compiled = adapter.compile(
+				const compiled = this.compileUnplannedRead(
+					adapter,
 					createNqlStatementBundle(
 						unplannedReadStatement(step.intent),
 						priorBindings,
@@ -2621,7 +2631,6 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						sourceBundle,
 						step.bindingDependencies,
 					),
-					this.nqlBundleCompileOptions(),
 				);
 				sequence.push({
 					kind: 'query',
@@ -2864,8 +2873,12 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		adapter: Adapter<unknown>,
 	): void {
 		const bundle = intent.bundle;
+		// A set operation that asks for a tail is compiled before the first write.
+		const asksForTail =
+			bundle.setOperation !== undefined &&
+			demandsOf(bundle.setOperation).length > 0;
 		if (
-			!adapter.preflightNqlProgramStep ||
+			(!adapter.preflightNqlProgramStep && !asksForTail) ||
 			!bundle.nqlProgramSequence?.some(({ kind }) => kind === 'mutation')
 		)
 			return;
@@ -2879,20 +2892,20 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		for (const step of steps) {
 			const snapshot = step.kind === 'query' && step.snapshot === true;
 			if (step.final || snapshot || step.kind === 'mutation') {
-				adapter.preflightNqlProgramStep(
-					createNqlStatementBundle(
-						step.kind === 'mutation'
-							? { mutation: step.intent }
-							: step.kind === 'query'
-								? { query: step.intent }
-								: unplannedReadStatement(step.intent),
-						prior,
-						captures,
-						bundle,
-						step.bindingDependencies,
-					),
-					options,
+				const statement = createNqlStatementBundle(
+					step.kind === 'mutation'
+						? { mutation: step.intent }
+						: step.kind === 'query'
+							? { query: step.intent }
+							: unplannedReadStatement(step.intent),
+					prior,
+					captures,
+					bundle,
+					step.bindingDependencies,
 				);
+				adapter.preflightNqlProgramStep?.(statement, options);
+				if (asksForTail && step.kind === 'unplannedRead')
+					this.compileUnplannedRead(adapter, statement);
 			}
 			const name = step.bindName;
 			if (name === undefined) continue;
@@ -2933,10 +2946,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			resultType,
 			inTransaction,
 			() => {
-				const compiled = adapter.compile<T>(
-					bundle,
-					this.nqlBundleCompileOptions(),
-				);
+				const compiled = this.compileUnplannedRead<T>(adapter, bundle);
 				this.showAnswer(compiled);
 				return {
 					intent: outer,

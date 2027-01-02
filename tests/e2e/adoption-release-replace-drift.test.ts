@@ -1661,6 +1661,18 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			]);
 		});
 
+		it('adopts a table whose policy is written in another way (#2365)', async () => {
+			const { events, apply } = await securedTable('id>0');
+			await expect(apply()).resolves.toMatchObject({ outcome: 'completed' });
+			expect((await events()).map(({ event_kind }) => event_kind)).toEqual([
+				'adopt-intent',
+				'adopt',
+			]);
+			// The table is managed now, and the same schema is accepted again.
+			await expect(apply()).resolves.toMatchObject({ outcome: 'completed' });
+			expect(await events()).toHaveLength(2);
+		});
+
 		it('refuses to adopt a table with another predicate', async () => {
 			const { events, apply } = await securedTable('(id > 1)');
 			await expect(apply()).resolves.toMatchObject({
@@ -1669,29 +1681,35 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			expect(await events()).toEqual([]);
 		});
 
-		it('refuses the adoption when the predicate changes after the locks', async () => {
-			const { events, apply, pool, schema } = await securedTable('(id > 0)');
-			let reached = 0;
-			reviewedRunObserver = async (point) => {
-				if (point !== 'post-lock-integrity-before-append') return;
-				reached += 1;
-				await pool.query(
-					`ALTER POLICY own ON ${quote(schema)}.orders USING (true)`,
-				);
-			};
-			try {
-				await expect(apply()).resolves.toMatchObject({
-					outcome: 'adoption-refused',
-				});
-			} finally {
-				reviewedRunObserver = undefined;
-			}
-			expect(reached).toBe(1);
-			expect((await events()).map(({ event_kind }) => event_kind)).toEqual([
-				'refused',
-				'adopt-intent',
-			]);
-		});
+		it.each([
+			['', '(id > 0)'],
+			[', from another writing (#2365)', 'id>0'],
+		])(
+			'refuses the adoption when the predicate changes after the locks%s',
+			async (_, using) => {
+				const { events, apply, pool, schema } = await securedTable(using);
+				let reached = 0;
+				reviewedRunObserver = async (point) => {
+					if (point !== 'post-lock-integrity-before-append') return;
+					reached += 1;
+					await pool.query(
+						`ALTER POLICY own ON ${quote(schema)}.orders USING (true)`,
+					);
+				};
+				try {
+					await expect(apply()).resolves.toMatchObject({
+						outcome: 'adoption-refused',
+					});
+				} finally {
+					reviewedRunObserver = undefined;
+				}
+				expect(reached).toBe(1);
+				expect((await events()).map(({ event_kind }) => event_kind)).toEqual([
+					'refused',
+					'adopt-intent',
+				]);
+			},
+		);
 	});
 
 	describe('live foreign-key state of a declared adoption', () => {

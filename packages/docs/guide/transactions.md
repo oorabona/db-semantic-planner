@@ -365,7 +365,7 @@ await orm.withPinnedConnection((pinned) => pinned.sql('SELECT 1').all(), { signa
 - **While the callback runs**, it rejects with the same error and closes the connection, so PostgreSQL rolls the transaction back. By default a statement in progress first runs to its end on the server, and the transaction keeps its locks until then. Set `statementTimeoutMs` as well to bound that time; the server setting `client_connection_check_interval` makes PostgreSQL look for a closed connection during a statement.
 - **Once the commit starts**, the signal has no effect.
 
-On an adapter that takes its connections from the pool, `withPinnedConnection()` and `withAdvisoryLock()` take the same `signal` and reject with `PgPinnedConnectionAbortSignalError`. After it has acquired the lock, `withAdvisoryLock()` can still reject this way while it waits for the unlock to be confirmed, although the callback has returned. An adapter already bound to one connection refuses the option with `PgTransactionOptionsError`.
+On an adapter that takes its connections from the pool, `withPinnedConnection()` and `withAdvisoryLock()` take the same `signal` and reject with `PgPinnedConnectionAbortSignalError`. After it has acquired the lock, `withAdvisoryLock()` can still reject this way while it waits for the unlock to be confirmed, although the callback has returned. An adapter already bound to one connection refuses the option with `PgTransactionOptionsError`. The SQLite adapter has one connection, and refuses it too.
 
 ## What it guarantees
 
