@@ -15471,6 +15471,22 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 				(async () => named(orm, name, 'x').execute())(),
 				name,
 			).rejects.toThrow(name);
+		expect(
+			await orm
+				.upsert('people')
+				.values({ id: 30, email: 'free@x', team: 'free', badge: 30 })
+				.onConflictConstraint('people_badge')
+				.doNothing()
+				.returning(['id'])
+				.execute(),
+		).toStrictEqual([{ id: 30 }]);
+		expect(
+			await orm
+				.delete('people')
+				.where(eq('id', 30))
+				.returning(['email'])
+				.execute(),
+		).toStrictEqual([{ email: 'free@x' }]);
 		// The address is in conflict, and it is not the key that the write names.
 		await expect(
 			orm.transaction((tx) =>
@@ -15491,8 +15507,12 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 			.onConflictConstraint('people_key')
 			.doUpdate()
 			.execute();
-		const receipts = [21, 20, 1].map((person) => ({ person }));
-		expect(await orm.select('receipts').all()).toStrictEqual(receipts);
+		const receipts = orm.select('receipts').orderBy('person');
+		expect(await receipts.all()).toStrictEqual([
+			{ person: 1 },
+			{ person: 20 },
+			{ person: 21 },
+		]);
 		await orm
 			.withCte('same')
 			.as(
@@ -15509,9 +15529,11 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 					.doUpdate(),
 			)
 			.execute();
-		expect(await orm.select('receipts').all()).toStrictEqual([
-			...receipts,
+		expect(await receipts.all()).toStrictEqual([
 			{ person: 1 },
+			{ person: 1 },
+			{ person: 20 },
+			{ person: 21 },
 		]);
 		await orm.insert('tokens').values({ id: 1 }).execute();
 		expect(
@@ -15524,6 +15546,9 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 				.execute(),
 		).toStrictEqual([{ id: 1 }]);
 
+		expect(
+			await orm.nql`insert into archive from people limit ${0} | select id`.all(),
+		).toStrictEqual([]);
 		// The copy reads the table as a read does, with its default filter.
 		expect(
 			await orm.nql`insert into archive from people where id > ${1} | select id, email, note`.all(),
@@ -15629,6 +15654,24 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 			},
 		]);
 	}
+	// A file can hold a key in another spelling. Its branch ends there.
+	database.exec(`PRAGMA foreign_keys = OFF;
+		INSERT INTO nodes VALUES ('00000000-0000-0000-0000-00000000000d', '${ids.first.toUpperCase()}');
+		PRAGMA foreign_keys = ON`);
+	expect(
+		await sqlite
+			.select('nodes')
+			.columns(['id'])
+			.where(eq('id', ids.first))
+			.include('children', {
+				recursive: true,
+				flat: true,
+				omitSelf: true,
+				direction: 'descendants',
+				select: { type: 'fields', fields: ['id'] },
+			})
+			.all(),
+	).toStrictEqual([{ id: ids.first, children: [] }]);
 });
 
 it('groups by dates, times, timestamps and UUIDs on both databases', async () => {
@@ -15910,6 +15953,8 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 			id: { type: 'integer', primaryKey: true },
 			wide: 'bigint',
 			amount: { type: 'decimal', dbType: 'numeric(20,2)' },
+			rate: { type: 'number', dbType: 'double precision' },
+			huge: { type: 'decimal', nullable: true },
 		},
 	});
 	for (const statement of generatePgDDL(
@@ -15948,8 +15993,20 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 		await orm
 			.insert('ledger')
 			.values([
-				{ id: 1, wide: 9007199254740993n, amount: '9007199254740992.00' },
-				{ id: 2, wide: 9007199254740993n, amount: '9007199254740993.00' },
+				{
+					id: 1,
+					wide: 9007199254740993n,
+					amount: '9007199254740992.00',
+					rate: 9007199254740992,
+					huge: null,
+				},
+				{
+					id: 2,
+					wide: 9007199254740993n,
+					amount: '9007199254740993.00',
+					rate: 9007199254740992,
+					huge: `1${'0'.repeat(309)}`,
+				},
 			])
 			.execute();
 		expect(
@@ -15959,6 +16016,21 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 				.where(eq('amount', exprRef('wide')))
 				.all(),
 		).toStrictEqual([{ id: 2 }]);
+		expect(
+			await orm
+				.select('ledger')
+				.columns(['id'])
+				.where(eq('wide', exprRef('rate')))
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		await expect(
+			orm
+				.select('ledger')
+				.columns(['id'])
+				.where(gt('huge', exprRef('rate')))
+				.all(),
+		).rejects.toThrow('is out of range for type double precision');
 		await orm
 			.insert('sales')
 			.values([
@@ -16239,6 +16311,20 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 				])
 				.all(),
 		).rejects.toThrow('division by zero');
+		// SQLite alone would compare the amount as a double, and find no row.
+		const exact = eq('amount', exprRef('wide'));
+		expect(
+			await orm
+				.update('ledger')
+				.set({ rate: 1 })
+				.where(exact)
+				.returning(['id'])
+				.execute(),
+		).toStrictEqual([{ id: 2 }]);
+		await orm.delete('ledger').where(exact).execute();
+		expect(await orm.select('ledger').columns(['id']).all()).toStrictEqual([
+			{ id: 1 },
+		]);
 	}
 });
 
