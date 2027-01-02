@@ -33,6 +33,12 @@ const ROW_WRITING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
 const COMMIT_ROLLED_BACK =
 	'PostgreSQL rolled the transaction back because one of its statements failed';
 
+/** Said once, in place of what would have run on the new connection. */
+const NEW_CONNECTION =
+	'The connection to PostgreSQL was lost, and with it the settings of the session, such as a SET ROLE. ' +
+	'Nothing was run. A new connection is open, with the role of --db: ' +
+	'set what you need, then enter the statement again.';
+
 /** What a `.dump` or a `.load` can ask of the session that runs it. */
 export interface TransferSession {
 	/**
@@ -90,6 +96,11 @@ export interface DbConnection {
 	rollbackTransaction(): Promise<void>;
 	/** Whether a transaction is currently active */
 	readonly inTransaction: boolean;
+	/**
+	 * How many statements or commands did not run because the connection with the
+	 * settings of the session was gone.
+	 */
+	readonly refusals?: number;
 	/**
 	 * Whether the session is in a transaction that may hold writes, which closing
 	 * it would roll back. PostgreSQL also counts a transaction that locked rows,
@@ -195,27 +206,52 @@ export async function createDbConnection(
 		connectionString,
 		max: 1, // Single connection for REPL
 		connectionTimeoutMillis: 10000,
-		idleTimeoutMillis: 30000,
+		// The settings of the session live as long as its connection.
+		idleTimeoutMillis: 0,
 	});
 
 	// The pool drops an idle client whose connection is lost. The next query
 	// opens another one.
 	pool.on('error', () => {});
 
-	// Test connection
+	// The client that has the settings of the session.
+	let sessionClient: pg.PoolClient;
 	try {
-		await pool.query('SELECT 1');
+		sessionClient = await connectPgCheckout(pool);
+		try {
+			await sessionClient.query('SELECT 1');
+		} finally {
+			releasePgCheckout(sessionClient);
+		}
 	} catch (error) {
 		await pool.end();
 		const message = error instanceof Error ? error.message : String(error);
 		throw new Error(`Failed to connect to database: ${message}`);
 	}
 
+	let refusals = 0;
+
+	/** Take the client of the session from the pool, or refuse what would run. */
+	async function takeClient(): Promise<pg.PoolClient> {
+		let client: pg.PoolClient;
+		try {
+			client = await connectPgCheckout(pool);
+		} catch (error) {
+			refusals += 1;
+			throw error;
+		}
+		const lost = lostPgCheckout(client);
+		if (!lost && client === sessionClient) return client;
+		refusals += 1;
+		if (!lost) sessionClient = client;
+		releasePgCheckout(client);
+		throw lost ?? new Error(NEW_CONNECTION);
+	}
+
 	// The client of an open transaction, whether `.begin` or a raw BEGIN opened
-	// it. In the pool, a pause would close its connection, and the next write
-	// would be committed on another one. If the connection is
-	// lost once PostgreSQL has answered in the transaction, the client stays:
-	// every statement is refused until the user ends the transaction.
+	// it. If the connection is lost once PostgreSQL has answered in the
+	// transaction, the client stays: every statement is refused until the user
+	// rolls the transaction back.
 	let txClient: pg.PoolClient | null = null;
 	let closing = false;
 	let closed: Promise<void> | undefined;
@@ -234,6 +270,7 @@ export async function createDbConnection(
 	async function learnState(client: pg.PoolClient): Promise<void> {
 		try {
 			await queryPgCheckout(client, () => client.query(''));
+			silentClients.delete(client);
 		} catch {
 			silentClients.add(client);
 		}
@@ -281,6 +318,8 @@ export async function createDbConnection(
 			throw new Error('No active transaction. Use .begin first.');
 		}
 		const client = txClient;
+		const lost = lostPgCheckout(client);
+		if (lost && sql === 'COMMIT') throw describeLoss(client, lost);
 		let failure: unknown;
 		try {
 			const result = await queryPgCheckout(client, () => client.query(sql));
@@ -321,7 +360,7 @@ export async function createDbConnection(
 		// This statement may have waited for the one in progress.
 		assertNotClosing();
 		const held = txClient !== null;
-		const client = txClient ?? (await connectPgCheckout(pool));
+		const client = txClient ?? (await takeClient());
 		try {
 			const answer = await ask(client, () => client.query(query));
 			settle(client, held);
@@ -405,7 +444,7 @@ export async function createDbConnection(
 		// What runs opens no transaction that outlives it: a client of the pool
 		// goes back at its end, the client of an open transaction stays.
 		const held = txClient !== null;
-		const client = txClient ?? (await connectPgCheckout(pool));
+		const client = txClient ?? (await takeClient());
 		let failure: unknown;
 		let ended = (): void => {};
 		if (held)
@@ -600,7 +639,7 @@ export async function createDbConnection(
 					'Transaction already active. Use .commit or .rollback first.',
 				);
 			}
-			const client = await connectPgCheckout(pool);
+			const client = await takeClient();
 			let begun = false;
 			try {
 				await ask(client, () => client.query('BEGIN'));
@@ -618,6 +657,10 @@ export async function createDbConnection(
 
 		async rollbackTransaction(): Promise<void> {
 			return runTransactionControl('ROLLBACK');
+		},
+
+		get refusals(): number {
+			return refusals;
 		},
 
 		get inTransaction(): boolean {

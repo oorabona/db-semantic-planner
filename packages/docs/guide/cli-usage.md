@@ -300,6 +300,37 @@ The reports of `--input` and the other commands do not change the characters tha
 or a pipe in this way. The interactive session always uses this form, except in the line that you type,
 and a narrow table can cut it in two.
 
+## The connection of a session
+
+On PostgreSQL, a session keeps one connection until it ends, also over a pause. So a `SET ROLE`, any other `SET` and a
+temporary table stay. The server can still close the connection: a restart, an administrator, `idle_session_timeout`.
+
+The first statement or command that needs the database after that is refused, and nothing of it runs:
+
+```text
+The connection to PostgreSQL was lost, and with it the settings of the session, such as a SET ROLE. Nothing was run. A new connection is open, with the role of --db: set what you need, then enter the statement again.
+```
+
+When the connection ends while a statement runs, that statement shows the error, and the next one is refused. In an open
+transaction, every statement and `.commit` are refused until `.rollback`, and then the next one is refused in this way.
+
+- **What waits is dropped.** In the terminal, the inputs that you typed during the statement are shown with
+  `Not run: the connection was lost before this input.`
+- **A batch stops.** With `--eval` or `--input`, the refused statement is reported as failed, the ones after it as not
+  run, and the exit code is 1. This is also so when no new connection can be opened; the error is then the one of the
+  connection.
+- **What was written.** What PostgreSQL confirmed outside a transaction, or with a commit, stays. The writes of a
+  transaction that was still open are undone, also those that a batch reports as executed. When the connection is lost
+  during a commit, or a write outside a transaction, its error does not say whether it was done: look at your data.
+- **`query_timeout` in the connection URL.** After a statement that exceeds it, dbsp asks PostgreSQL for the state of the
+  session. Without an answer in the same time, outside a transaction, dbsp closes the connection, and the next statement
+  is refused. With an answer, the session goes on with its settings.
+- **A pooler** must be in session mode. In transaction mode it can give each transaction another connection of the server,
+  which dbsp cannot see: use a direct connection for a `SET`.
+
+`.import` after `.use <schema>` runs the file with `SET search_path TO "<schema>", public` before it. This stays for the
+statements that follow, and the message says so. `!RESET search_path` goes back to the one of the connection.
+
 ## NQL programs that write
 
 In the PostgreSQL REPL, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
@@ -337,7 +368,7 @@ write, and these rows have one of the following, even in a column that the state
 
 - a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO (NULL and `infinity`
   are accepted); add `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its
-  connection closes, such as after a pause of 30 seconds outside a transaction;
+  connection is lost;
 - an array that contains NULL, after `SET array_nulls = off`, but only when the statement uses it;
 - an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
 - a bind of more than about 536 million UTF-16 code units once written as JSON, the longest string of Node.js: bind
@@ -444,8 +475,8 @@ In a terminal, and with `--input /dev/stdin`, the standard input carries the com
 ### When a command fails
 
 A statement that fails outside a transaction leaves the session with its settings, such as the role of a `SET ROLE`. A
-rollback also undoes the `SET` that its transaction ran. Outside a transaction, when the connection is lost or after a pause of 30 seconds,
-the next statement opens another connection, with the role of `--db` and without these settings.
+rollback also undoes the `SET` that its transaction ran. See [the connection of a session](#the-connection-of-a-session)
+for a connection that is lost.
 
 A `.load` that PostgreSQL refuses leaves no row of the file in the table. When it succeeds, the message has the number of
 rows that PostgreSQL inserted: a trigger can skip some ([triggers and defaults](./ddl-helpers.md#known-limits)). When

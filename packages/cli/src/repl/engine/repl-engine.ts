@@ -129,6 +129,7 @@ export class ReplEngine {
 	private schemaPath: string;
 	private model: ModelIR;
 	private dbConnection: DbConnection | null = null;
+	private opening: Promise<void> | undefined;
 	private readonly sqlite: EngineConfig['sqlite'];
 	private sqliteSession:
 		| Awaited<ReturnType<typeof openSqliteSession>>
@@ -198,11 +199,15 @@ export class ReplEngine {
 			return this.sqliteOpening;
 		}
 		if (!this.databaseUrl) return;
+		this.opening = this.initPostgres(this.databaseUrl);
+		return this.opening;
+	}
 
+	private async initPostgres(databaseUrl: string): Promise<void> {
 		try {
-			this.dbConnection = await createDbConnection(this.databaseUrl);
+			this.dbConnection = await createDbConnection(databaseUrl);
 			this.state.connected = true;
-			const dbName = getDatabaseName(this.databaseUrl);
+			const dbName = getDatabaseName(databaseUrl);
 			this.emit({
 				type: 'info',
 				message: `✓ Connected to database: ${dbName}`,
@@ -353,6 +358,11 @@ export class ReplEngine {
 		this.sqliteAcceptingInput = false;
 	}
 
+	/** How many inputs did not run because the settings of the session were gone. */
+	get refusals(): number {
+		return this.dbConnection?.refusals ?? 0;
+	}
+
 	/** Whether closing now could lose writes that no COMMIT has kept. */
 	async mayHoldUncommittedWrites(): Promise<boolean> {
 		return (await this.dbConnection?.mayHoldUncommittedWrites()) ?? false;
@@ -370,6 +380,8 @@ export class ReplEngine {
 			);
 			return this.sqliteClosing;
 		}
+		// A connection that is still opening would keep the process.
+		await this.opening;
 		if (this.dbConnection) {
 			await this.dbConnection.close();
 			this.dbConnection = null;

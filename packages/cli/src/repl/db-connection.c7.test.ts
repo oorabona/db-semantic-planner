@@ -55,6 +55,8 @@ describe('DbConnection — runTransactionControl (SC-7)', () => {
 		vi.resetModules();
 
 		const conn = await createDbConnection('postgres://localhost/test');
+		// The connection test gave its client back.
+		mocks.release.mockClear();
 		return { conn, mocks };
 	}
 

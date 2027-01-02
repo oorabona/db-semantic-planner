@@ -408,6 +408,8 @@ export async function executeBatch(
 			if (events.some((e) => e.type === 'exit')) {
 				break;
 			}
+			// The rest would run without the settings that the batch gave the session.
+			if (engine?.refusals) break;
 		}
 		uncommittedWrites = (await engine?.mayHoldUncommittedWrites()) ?? false;
 	} finally {

@@ -62,7 +62,7 @@ describe('createDbConnection', () => {
 
 	describe('connection failure', () => {
 		it('throws and closes pool on initial connection failure', async () => {
-			mockQuery.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+			mockConnect.mockRejectedValueOnce(new Error('ECONNREFUSED'));
 			await expect(
 				createDbConnection('postgres://localhost/db'),
 			).rejects.toThrow('Failed to connect to database: ECONNREFUSED');
@@ -70,10 +70,11 @@ describe('createDbConnection', () => {
 		});
 
 		it('handles non-Error throw on initial connection', async () => {
-			mockQuery.mockRejectedValueOnce('string error');
+			mockClientQuery.mockRejectedValueOnce('string error');
 			await expect(
 				createDbConnection('postgres://localhost/db'),
 			).rejects.toThrow('Failed to connect to database: string error');
+			expect(mockRelease).toHaveBeenCalledOnce();
 		});
 	});
 
@@ -143,6 +144,35 @@ describe('createDbConnection', () => {
 					left: null,
 				},
 			]);
+		});
+
+		it('announces no new connection that is lost already', async () => {
+			const conn = await createDbConnection('postgres://localhost/testdb');
+			mockClientQuery.mockClear();
+			const client = (on?: unknown) => ({
+				query: mockClientQuery,
+				release: mockRelease,
+				on,
+				removeListener: vi.fn(),
+			});
+			const open = client(vi.fn());
+			mockConnect
+				.mockResolvedValueOnce(
+					client((_: string, lose: (error: Error) => void) =>
+						lose(new Error('server is shutting down')),
+					),
+				)
+				.mockResolvedValue(open);
+
+			expect((await conn.executeRaw('SELECT 1')).error).toBe(
+				'PostgreSQL connection lost while dbsp held it: server is shutting down',
+			);
+			expect((await conn.executeRaw('SELECT 1')).error).toContain(
+				'A new connection is open',
+			);
+			expect(mockClientQuery).not.toHaveBeenCalled();
+			expect((await conn.executeRaw('SELECT 1')).error).toBeUndefined();
+			expect(conn.refusals).toBe(2);
 		});
 
 		it('returns error on query failure', async () => {
@@ -362,6 +392,7 @@ describe('createDbConnection', () => {
 			// With max:1 pool, failure to release the client deadlocks all subsequent
 			// pool.connect() calls.
 			const conn = await createDbConnection('postgres://localhost/testdb');
+			mockRelease.mockClear();
 			mockClientQuery.mockRejectedValueOnce(new Error('BEGIN failed'));
 
 			await expect(conn.beginTransaction()).rejects.toThrow('BEGIN failed');

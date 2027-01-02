@@ -407,6 +407,9 @@ const handleCommit: DotCommandHandler = (_arg, _schema, state) =>
 const handleRollback: DotCommandHandler = (_arg, _schema, state) =>
 	runTransactionAction(state, 'rollback');
 
+const IMPORT_PATH =
+	'the search_path of the session is now the one of this import. To go back to the one of the connection: !RESET search_path';
+
 async function handleImport(
 	arg: string,
 	_schema: LoadedSchema,
@@ -444,11 +447,17 @@ async function handleImport(
 		}
 
 		dbSuccess = false;
+		const { refusals } = state.dbConnection;
 		const result = await state.dbConnection.executeRaw(sqlContent, []);
 
 		if (result.error !== undefined) {
+			// An error undoes the SET, unless the file had committed before.
+			const note =
+				state.schemaName && state.dbConnection.refusals === refusals
+					? `\nIf the file committed before the error, ${IMPORT_PATH}`
+					: '';
 			return {
-				output: `❌ Import failed: ${result.error}`,
+				output: `❌ Import failed: ${result.error}${note}`,
 				success: false,
 				dbSuccess,
 				error: result.error,
@@ -460,7 +469,9 @@ async function handleImport(
 			result.affectedRows !== undefined
 				? ` (${result.affectedRows} rows affected)`
 				: '';
-		const schemaInfo = state.schemaName ? ` (schema: ${state.schemaName})` : '';
+		const schemaInfo = state.schemaName
+			? ` (schema: ${state.schemaName})\nNote: ${IMPORT_PATH}`
+			: '';
 		return {
 			output: `✅ Imported: ${arg}${rowInfo}${schemaInfo}`,
 			success: true,

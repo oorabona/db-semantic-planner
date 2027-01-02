@@ -367,6 +367,7 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 				const entry = conversation.addEntry(trimmed);
 				currentEntryIdRef.current = entry.id;
 				setEntries([...conversation.getEntries()]);
+				const { refusals } = engine;
 				try {
 					await engine.submit(trimmed);
 				} catch (error) {
@@ -377,6 +378,16 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 					});
 					setEntries([...conversation.getEntries()]);
 				}
+				if (engine.refusals === refusals) continue;
+				// These were typed for the settings that are gone.
+				for (const waiting of submitQueueRef.current.splice(0)) {
+					history.add(waiting, true);
+					conversation.appendEvent(conversation.addEntry(waiting).id, {
+						type: 'error',
+						message: 'Not run: the connection was lost before this input.',
+					});
+				}
+				setEntries([...conversation.getEntries()]);
 			}
 		} finally {
 			currentEntryIdRef.current = null;
