@@ -2930,7 +2930,7 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 		});
 	});
 
-	it('preserves index capability overrides and provisions INCLUDE with NULLS NOT DISTINCT', async () => {
+	it('provisions an index with INCLUDE and NULLS NOT DISTINCT', async () => {
 		const tables = {
 			accounts: {
 				id: { type: 'integer', primaryKey: true },

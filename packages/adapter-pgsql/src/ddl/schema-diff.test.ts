@@ -1,4 +1,5 @@
 import {
+	createOrm,
 	InvalidOperationError,
 	ModelIRImpl,
 	POSTGRESQL_CAPABILITIES,
@@ -17,11 +18,12 @@ import type {
 	TableIR,
 } from '@dbsp/types';
 import type { PartitionIR } from '@dbsp/types/internal';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	canonicalizeCheckConstraints,
 	comparePgDatabaseSchema,
 	compareSchemata as comparePhysicalSchemata,
+	createPgAdapter,
 	createPgCompileOnlyAdapter,
 	createPgPhysicalModel,
 	generateDDL,
@@ -29,6 +31,7 @@ import {
 	generateMigrationSQL as generatePublicMigrationSQL,
 	PgPhysicalNameCollisionError,
 } from '../index.js';
+import { generateDDL as internalGenerateDDL } from '../internal.js';
 import {
 	SequenceNameCollisionError,
 	SequenceNameMapKeyMismatchError,
@@ -5893,10 +5896,16 @@ describe('the removed option dialectCapabilities', () => {
 		},
 	) as never;
 	const wholeSchema =
-		'Remove the option: the whole schema is written. generateDDL() returns a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.';
+		'Remove the option: every part of the schema that dbsp can generate is written. generateDDL() returns a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.';
 	const everyChange =
 		'Remove the option: every change is compared and written. generateMigrationSQL() and generateDownSQL() return a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.';
 	const empty = physicalOf([]);
+	const offices = physicalOf([
+		makeTable({ name: 'offices', columns: [makeCol({ name: 'code' })] }),
+	]);
+	const officesDDL = [
+		'CREATE TABLE "public"."offices" (\n  "code" VARCHAR(255) NOT NULL\n);',
+	];
 	const noChange = expect.objectContaining({ changes: [] });
 	const live = {
 		introspect: async () => makeModel([]),
@@ -5913,15 +5922,26 @@ describe('the removed option dialectCapabilities', () => {
 			'generateDDL',
 			wholeSchema,
 			(options) => generateDDL(unread, options),
-			(options) => generateDDL(empty, options),
-			[],
+			(options) => generateDDL(offices, options),
+			officesDDL,
+		],
+		[
+			'generateDDL',
+			wholeSchema,
+			(options) => internalGenerateDDL(unread, options),
+			(options) =>
+				internalGenerateDDL(
+					offices.model,
+					Object.assign(options, { schemaName: 'public' }),
+				),
+			officesDDL,
 		],
 		[
 			'generateDDL',
 			wholeSchema,
 			(options) => createPgCompileOnlyAdapter().generateDDL(unread, options),
-			(options) => createPgCompileOnlyAdapter().generateDDL(empty, options),
-			[],
+			(options) => createPgCompileOnlyAdapter().generateDDL(offices, options),
+			officesDDL,
 		],
 		[
 			'compareSchemata',
@@ -6002,6 +6022,86 @@ describe('the removed option dialectCapabilities', () => {
 				expect(await valid(options)).toEqual(result);
 		},
 	);
+});
+
+it('no flag of the PostgreSQL profile takes a part out of the DDL', async ({
+	onTestFinished,
+}) => {
+	const flags = { ...POSTGRESQL_CAPABILITIES };
+	onTestFinished(() => {
+		Object.assign(POSTGRESQL_CAPABILITIES, flags);
+	});
+	for (const name of Object.keys(flags))
+		if (name !== 'name')
+			Object.assign(POSTGRESQL_CAPABILITIES, { [name]: false });
+	const model = Object.assign(
+		makeModelWithEnums(
+			[
+				makeTable({
+					name: 'employees',
+					comment: 'people',
+					columns: [
+						makeCol({ name: 'id', type: 'integer' }),
+						makeCol({ name: 'label', type: 'text', comment: 'shown' }),
+					],
+					checkConstraints: [{ name: 'label_set', expression: "label <> ''" }],
+					indexes: [
+						{
+							name: 'employees_label',
+							columns: ['label'],
+							unique: true,
+							include: ['id'],
+							nullsNotDistinct: true,
+							where: 'id > 0',
+						},
+					],
+				}),
+			],
+			new Map([['mood', { name: 'mood', values: ['ok'] }]]),
+		),
+		{
+			extensions: [{ name: 'hstore', schema: 'public' }],
+			sequences: new Map([['tickets', { name: 'tickets' }]]),
+		},
+	);
+	const execute = vi.fn(async (_sql: string) => ({ rows: [] }));
+	const adapter = createPgAdapter({ query: execute } as never, { model });
+	expect(
+		adapter.generateDDL(
+			createPgPhysicalModel({
+				mode: 'physical',
+				schema: 'public',
+				model,
+			}),
+		),
+	).toEqual([
+		'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "public";',
+		'CREATE SEQUENCE "public"."tickets";',
+		'CREATE TYPE "public"."mood" AS ENUM (\'ok\');',
+		'CREATE TABLE "public"."employees" (\n  "id" INTEGER NOT NULL,\n  "label" TEXT NOT NULL\n);',
+		'ALTER TABLE "public"."employees" ADD CONSTRAINT "label_set" CHECK (label <> \'\');',
+		'CREATE UNIQUE INDEX "employees_label" ON "public"."employees" ("label") INCLUDE ("id") NULLS NOT DISTINCT WHERE id > 0;',
+		'COMMENT ON TABLE "public"."employees" IS \'people\';',
+		'COMMENT ON COLUMN "public"."employees"."label" IS \'shown\';',
+	]);
+	await createOrm({
+		model,
+		adapter,
+		unsupportedFeatures: 'ignore',
+	}).tables.employees!.indexes.create({
+		name: 'employees_key',
+		columns: ['label'],
+		unique: true,
+		dialectOptions: {
+			method: 'btree',
+			include: ['id'],
+			nullsNotDistinct: true,
+			where: 'id > 0',
+		},
+	});
+	expect(execute.mock.calls.map(([sql]) => sql)).toEqual([
+		'CREATE UNIQUE INDEX "employees_key" ON "public"."employees" USING btree ("label") INCLUDE ("id") NULLS NOT DISTINCT WHERE id > 0',
+	]);
 });
 
 describe('compareSchemata: enums and CHECK constraints', () => {

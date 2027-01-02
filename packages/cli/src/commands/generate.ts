@@ -94,11 +94,11 @@ export const generateCommand = new Command('generate')
 				}
 
 				if (options.postgresqlVersion !== undefined) {
-					const { assertSupportedPostgresqlVersion } = await import(
+					const { assertPostgresqlTargetVersion } = await import(
 						'@dbsp/adapter-pgsql'
 					);
 					try {
-						assertSupportedPostgresqlVersion(options.postgresqlVersion);
+						assertPostgresqlTargetVersion(options.postgresqlVersion);
 					} catch (error) {
 						const reason = error instanceof Error ? ` ${error.message}` : '';
 						throw new Error(

@@ -11,6 +11,7 @@ import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import {
 	generateDDL as generateDDLForPhysicalModel,
 	type GenerateDDLOptions as InternalGenerateDDLOptions,
+	refuseDDLCapabilities,
 } from './ddl-generator.js';
 import {
 	comparePgDatabaseSchema as comparePgsqlDatabaseSchemaForModel,
@@ -106,11 +107,7 @@ export function generateDDL(
 	physical: PgPhysicalModel,
 	options: GenerateDDLOptions = {},
 ): string[] {
-	refuseDialectCapabilities(
-		options,
-		'generateDDL',
-		'Remove the option: the whole schema is written. generateDDL() returns a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.',
-	);
+	refuseDDLCapabilities(options);
 	assertPgComputedNamesAreFree(physical, () => true);
 	return generateDDLForPhysicalModel(physical.model, {
 		...options,

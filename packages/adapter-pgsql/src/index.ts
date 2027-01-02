@@ -200,7 +200,7 @@ export {
 	PgPhysicalNameCollisionError,
 	type PgPhysicalNamespace,
 } from './physical-model/index.js';
-export { assertSupportedPostgresqlVersion } from './postgresql-capabilities.js';
+export { assertPostgresqlTargetVersion } from './postgresql-capabilities.js';
 // Redaction (params logging safety)
 export {
 	DEFAULT_REDACTION_PATTERNS,

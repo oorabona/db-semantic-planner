@@ -17,14 +17,18 @@ import type {
 	PgMigrateResult,
 } from '@dbsp/adapter-pgsql';
 import {
+	type assertCreateIndexesSupported,
+	type assertCreateIndexSupported,
 	type canonicalizeCheckConstraints,
 	type compareSchemata,
+	type generateCreateIndex,
 	type generateDDL,
 	type generateDownSQL,
 	type generateMigrationSQL,
 	type comparePgDatabaseSchema as publicComparePgDatabaseSchema,
 	readPgObservationContextFromClient,
 	readPgObservationContextFromLessor,
+	type renderCreateIndex,
 } from '@dbsp/adapter-pgsql';
 import {
 	comparePgDatabaseSchema,
@@ -130,6 +134,14 @@ const ddlWithoutCapabilities: [
 	HasCapabilities<Parameters<typeof canonicalizeCheckConstraints>[3]>,
 ] = [false, false, false, false, false, false];
 void ddlWithoutCapabilities;
+type OnlyUndefined<Argument> = [Argument] extends [undefined] ? true : false;
+const indexWithoutCapabilities: [
+	OnlyUndefined<Parameters<typeof generateCreateIndex>[3]>,
+	OnlyUndefined<Parameters<typeof renderCreateIndex>[1]>,
+	OnlyUndefined<Parameters<typeof assertCreateIndexSupported>[1]>,
+	OnlyUndefined<Parameters<typeof assertCreateIndexesSupported>[1]>,
+] = [true, true, true, true];
+void indexWithoutCapabilities;
 
 const compileOnlyOptions: PgCompileOnlyAdapterOptions = {};
 void compileOnlyOptions;

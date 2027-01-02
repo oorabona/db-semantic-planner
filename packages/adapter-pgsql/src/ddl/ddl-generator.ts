@@ -7,7 +7,10 @@
  * @module ddl/ddl-generator
  */
 
-import { readForeignKeyName } from '@dbsp/core/internal';
+import {
+	readForeignKeyName,
+	refuseDialectCapabilities,
+} from '@dbsp/core/internal';
 import type {
 	ColumnIR,
 	ForeignKeyIR,
@@ -133,6 +136,15 @@ export function assertPartitionStrategy(value: string): PartitionStrategy {
 // Main DDL Generation
 // ============================================================================
 
+/** Refuse the option before anything of the schema is read. */
+export function refuseDDLCapabilities(options: object): void {
+	refuseDialectCapabilities(
+		options,
+		'generateDDL',
+		'Remove the option: every part of the schema that dbsp can generate is written. generateDDL() returns a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.',
+	);
+}
+
 /**
  * Generate DDL statements from a ModelIR schema.
  *
@@ -149,6 +161,7 @@ export function generateDDL(
 	schema: ModelIR,
 	options: GenerateDDLOptions = {},
 ): string[] {
+	refuseDDLCapabilities(options);
 	const { naming, ...renderOptions } = options;
 	assertModelTarget(schema, renderOptions.schemaName ?? 'public');
 	const temporal = [...schema.tables.values()].flatMap((table) =>

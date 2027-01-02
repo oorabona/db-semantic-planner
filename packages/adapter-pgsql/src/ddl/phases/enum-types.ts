@@ -16,7 +16,7 @@ import { qualifyEnumType, validateEnumLabel } from './utils.js';
 /**
  * Generate CREATE TYPE ... AS ENUM statements for all enum types in the schema.
  *
- * @param ctx - Phase context with schema, schemaName, and capabilities
+ * @param ctx - Phase context with schema and schemaName
  * @returns Array of DDL statements, or empty if the model has no enum type
  */
 export function generateEnumTypesPhase(ctx: PhaseContext): string[] {

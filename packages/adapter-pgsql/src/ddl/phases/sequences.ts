@@ -14,7 +14,7 @@ import { quoteIdent as quoteId } from './utils.js';
 /**
  * Generate CREATE SEQUENCE statements for all sequences in the schema.
  *
- * @param ctx - Phase context with schema, schemaName, and capabilities
+ * @param ctx - Phase context with schema and schemaName
  * @returns Array of DDL statements, or empty if the model has no sequence
  */
 export function generateSequencesPhase(ctx: PhaseContext): string[] {

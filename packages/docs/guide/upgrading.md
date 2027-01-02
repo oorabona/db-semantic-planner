@@ -1850,10 +1850,10 @@ accepts an adapter without `dialectCapabilities`. The fields are gone from `@dbs
 | the option `dialectCapabilities` | `createOrm({ planOptions })`, `withPlanOptions()` and `plan()` | `defaultIncludeStrategy`, or the adapter given to `plan()` (below) |
 | the option `dialectCapabilities` | `compareSchemata()`, `comparePgDatabaseSchema()`, `generateMigrationSQL()` and `generateDownSQL()` of `@dbsp/adapter-pgsql` | nothing: every change is compared and written (below) |
 | the option `dialectCapabilities` | `canonicalizeCheckConstraints()` of `@dbsp/adapter-pgsql` | its option `canonicalizeCheckConstraints: false` skips the work |
-| the option `dialectCapabilities` | `generateDDL()` of `@dbsp/adapter-pgsql`, the function and the method of the adapter | nothing: the whole schema is written (below) |
-| the last argument with `caps` and `targetVersion` | `generateCreateIndex()`, `renderCreateIndex()`, `assertCreateIndexSupported()` and `assertCreateIndexesSupported()` of `@dbsp/adapter-pgsql` | nothing (below) |
+| the option `dialectCapabilities` | `generateDDL()` of `@dbsp/adapter-pgsql`, the function and the method of the adapter | nothing: every part of the schema that dbsp can generate is written (below) |
+| the capability argument, with `caps` and `targetVersion` | `generateCreateIndex()`, `renderCreateIndex()`, `assertCreateIndexSupported()` and `assertCreateIndexesSupported()` of `@dbsp/adapter-pgsql` | nothing (below) |
 | imports of `IndexCapabilityContext` and `IndexFeatureUnsupportedError` | `@dbsp/adapter-pgsql` | nothing throws or takes them |
-| `derivePgCapabilitiesForVersion()` | `@dbsp/adapter-pgsql` | `assertSupportedPostgresqlVersion()` (below) |
+| `derivePgCapabilitiesForVersion()` | `@dbsp/adapter-pgsql` | `assertPostgresqlTargetVersion()` (below) |
 
 An application that reads one of these fields gets `undefined` now, so a test such as
 `if (adapter.capabilities.supportsReturning)` takes the other branch without an error. Search your code for the names. Decide
@@ -1868,13 +1868,13 @@ The option `dialectCapabilities` is refused with an `InvalidOperationError`: an 
 you asked for. Delete it. Nothing replaces `supportsArrayType: false`, which made the
 PostgreSQL adapter write `IN ($1, $2)` in place of `= ANY ($1)`.
 
-In the DDL, in the comparison of a schema and in its migration, remove the option: everything is compared and written. `generateDDL()`, `generateMigrationSQL()` and `generateDownSQL()` return a list of statements; to leave
+In the DDL, in the comparison of a schema and in its migration, remove the option: every change is compared, and every part of the schema that dbsp can generate is written. `generateDDL()`, `generateMigrationSQL()` and `generateDownSQL()` return a list of statements; to leave
 something out, read the list and keep the statements that you want to run. dbsp does not check what is left.
 
 The functions that write or check one index refuse the argument with the capabilities. In `generateCreateIndex()`, `ifNotExists`
 stays the fifth argument: pass `undefined` before it.
 
-`derivePgCapabilitiesForVersion(version)` is now `assertSupportedPostgresqlVersion(version)`. It refuses the same texts and the same
+`derivePgCapabilitiesForVersion(version)` is now `assertPostgresqlTargetVersion(version)`. It refuses the same texts and the same
 versions, with the same messages, and returns nothing: each version that dbsp supports gets the same SQL.
 
 **If you wrote an adapter, a compiled statement says what it does.** Three demands change the rows or the safety of a

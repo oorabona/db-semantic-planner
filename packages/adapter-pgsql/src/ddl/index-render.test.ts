@@ -1,4 +1,4 @@
-import { InvalidOperationError } from '@dbsp/core';
+import { InvalidOperationError, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import type { IndexIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -7,7 +7,7 @@ import {
 	markEngineCanonicalCheck,
 	markEngineCanonicalIndex,
 } from '../expression-provenance.js';
-import { assertSupportedPostgresqlVersion } from '../index.js';
+import { assertPostgresqlTargetVersion } from '../index.js';
 import { generateCreateIndex } from './ddl-generator.js';
 import { generateCreateIndexSQL } from './index-operations.js';
 import {
@@ -442,7 +442,13 @@ describe('CREATE INDEX features', () => {
 	it.each(entries)(
 		'%s() refuses the removed capabilities, before it reads the index',
 		(operation, call) => {
-			for (const removed of [{ caps: {} }, {}, null, true])
+			for (const removed of [
+				{ caps: POSTGRESQL_CAPABILITIES, targetVersion: '15' },
+				{ caps: {} },
+				{},
+				null,
+				true,
+			])
 				expect(() => call(removed as never)).toThrow(
 					expect.toSatisfy(
 						(error) =>
@@ -454,6 +460,21 @@ describe('CREATE INDEX features', () => {
 			expect(() => call(undefined as never)).toThrow(/^read /);
 		},
 	);
+
+	it('checks every index of the list', () => {
+		const spec = (...columns: string[]) => ({
+			name: 'users_email',
+			table: 'users',
+			unique: false,
+			keys: columns.map((column) => ({ column })),
+		});
+		expect(() =>
+			assertCreateIndexesSupported([spec('email'), spec('email')]),
+		).not.toThrow();
+		expect(() => assertCreateIndexesSupported([spec('email'), spec()])).toThrow(
+			'CREATE INDEX requires at least one key',
+		);
+	});
 
 	it('keeps the place of ifNotExists', () => {
 		const index = { name: 'users_email', columns: ['email'] };
@@ -612,7 +633,7 @@ describe('PostgreSQL target versions', () => {
 	it.each(['9', '10', '11', '12', '13', '14', '14.24'])(
 		'rejects PostgreSQL target %s below the minimum',
 		(version) => {
-			expect(() => assertSupportedPostgresqlVersion(version)).toThrow(
+			expect(() => assertPostgresqlTargetVersion(version)).toThrow(
 				new Error(
 					`Unsupported PostgreSQL version "${version}"; minimum supported major version is 15`,
 				),
@@ -621,19 +642,19 @@ describe('PostgreSQL target versions', () => {
 	);
 
 	it('validates version strings before comparing the target major', () => {
-		expect(() => assertSupportedPostgresqlVersion('garbage')).toThrow(
+		expect(() => assertPostgresqlTargetVersion('garbage')).toThrow(
 			'Invalid PostgreSQL version "garbage"',
 		);
 		for (const version of ['14junk', '14.evil', '', 'v14', '14.0.5.6']) {
-			expect(() => assertSupportedPostgresqlVersion(version)).toThrow(
+			expect(() => assertPostgresqlTargetVersion(version)).toThrow(
 				`Invalid PostgreSQL version "${version}"`,
 			);
 		}
-		expect(() => assertSupportedPostgresqlVersion('140005')).toThrow(
+		expect(() => assertPostgresqlTargetVersion('140005')).toThrow(
 			'PostgreSQL version "140005" must be a dotted or major version string, not server_version_num form',
 		);
 		for (const version of ['14.100', '14.0.100', '15.100', '15.0.100']) {
-			expect(() => assertSupportedPostgresqlVersion(version)).toThrow(
+			expect(() => assertPostgresqlTargetVersion(version)).toThrow(
 				'minor/patch segments must be below 100',
 			);
 		}
@@ -642,7 +663,7 @@ describe('PostgreSQL target versions', () => {
 	it.each(['15', '15.20', ' 15.20.1 ', '16', '16.99', '17', '18', '19.0'])(
 		'accepts PostgreSQL target %s',
 		(version) => {
-			expect(assertSupportedPostgresqlVersion(version)).toBeUndefined();
+			expect(assertPostgresqlTargetVersion(version)).toBeUndefined();
 		},
 	);
 

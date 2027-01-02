@@ -31,7 +31,7 @@ export function renderCreateExtension(name: string, schema: unknown): string {
 /**
  * Generate CREATE EXTENSION statements for all extensions in the schema.
  *
- * @param ctx - Phase context with schema and capabilities
+ * @param ctx - Phase context with the schema
  * @returns Array of DDL statements, or empty if the model has no extension
  */
 export function generateExtensionsPhase(ctx: PhaseContext): string[] {
