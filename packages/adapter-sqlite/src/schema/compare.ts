@@ -3,11 +3,7 @@ import {
 	shouldEmitAutoFkIndex,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl } from '@dbsp/core';
-import {
-	enumAddDelta,
-	escapeDiagnosticText,
-	SQLITE_CAPABILITIES,
-} from '@dbsp/core/internal';
+import { enumAddDelta, escapeDiagnosticText } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	ColumnIR,
@@ -78,10 +74,6 @@ const INTERNAL_NAME = '\0';
 
 const STRUCTURE_OPTIONS = {
 	schema: 'main',
-	dialectCapabilities: {
-		...SQLITE_CAPABILITIES,
-		supportsDDLCheckConstraints: true,
-	},
 	// SQLite supplies its own lookup indexes. No snapshot index is a PostgreSQL
 	// automatic lookup, even when its spelling happens to match.
 	observedIndexInventory: {

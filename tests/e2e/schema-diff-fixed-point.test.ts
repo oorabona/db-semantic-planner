@@ -31,7 +31,6 @@ import {
 	type ColumnDef,
 	createOrm,
 	ModelIRImpl,
-	POSTGRESQL_CAPABILITIES,
 	schema,
 } from '@dbsp/core';
 import type {
@@ -3418,17 +3417,6 @@ export default { ...schema({}), model: new ModelIRImpl(
 			expect(generatePhysicalMigrationSQL(diff)).toEqual([
 				'CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA "public";',
 			]);
-		}
-		for (const diff of await compare(declaration(['hstore']), {
-			ignoreUnmanagedExtensions: false,
-			dialectCapabilities: {
-				...POSTGRESQL_CAPABILITIES,
-				supportsDDLExtensions: false,
-			},
-		})) {
-			expect(diff.changes).toEqual([]);
-			expect(diff.hasDestructive).toBe(false);
-			expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
 		}
 
 		const directory = await mkdtemp(join(process.cwd(), '.dbsp-p16-verify-'));

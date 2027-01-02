@@ -1,7 +1,6 @@
 import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import type { ColumnIR, EnumIR, ModelIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
-import { guardedDrop } from '../__tests__/helpers/guarded-drop.js';
 import { generateDDL } from './ddl-generator.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import type { SchemaChange, SchemaDiff } from './schema-diff.js';
@@ -349,41 +348,6 @@ describe('schema-scoped DDL guard', () => {
 		expect(() => generateMigrationSQL(diff)).toThrowError(
 			expectedDiffMessage(['tenant_1']),
 		);
-	});
-
-	it('keeps UP and DOWN in step when a scoped enum is filtered out by the dialect', () => {
-		const diff = makeDiff([
-			{
-				kind: 'create_enum',
-				table: '',
-				destructive: false,
-				details: 'Create status enum',
-				meta: {
-					enum: { name: 'status', schema: 'tenant_1', values: ['active'] },
-				},
-			},
-			{
-				kind: 'create_table',
-				table: 'accounts',
-				destructive: false,
-				details: 'Create accounts',
-				meta: {
-					table: makeTable([makeColumn({ name: 'id', type: 'integer' })]),
-				},
-			},
-		]);
-		const options = { dialectCapabilities: NO_ENUM_CAPS };
-
-		// A dialect without enum DDL emits neither the CREATE TYPE nor its rollback,
-		// so no schema-scoped SQL is generated and neither direction may refuse.
-		expect(generateMigrationSQL(diff, options)).toEqual([
-			`CREATE TABLE "accounts" (
-  "id" INTEGER NOT NULL
-);`,
-		]);
-		expect(generateDownSQL(diff, options)).toEqual([
-			guardedDrop(`'"accounts"'`),
-		]);
 	});
 
 	it('detects scoped columns on alter_column_type meta.fromColumn', () => {

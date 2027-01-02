@@ -172,7 +172,6 @@ interface CompilerContext {
   readonly declaredNames?: DeclaredNameResolver;
   readonly dbCasing?: DbCasing;
   readonly schema?: string;
-  readonly dialectCapabilities?: DialectCapabilities;
   readonly rootTable: string;
   readonly currentAlias?: string;
   readonly aliases?: ReadonlyMap<string, string>;
