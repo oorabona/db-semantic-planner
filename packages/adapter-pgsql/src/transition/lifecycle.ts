@@ -49,6 +49,7 @@ import {
 	pgLiveForeignKeyFacts,
 	readPgIndexInventory,
 } from '../introspection.js';
+import { createPgAdapter } from '../pgsql-adapter.js';
 import {
 	applyPgAutomaticIndexProjection,
 	observedPgIndexes,
@@ -62,6 +63,7 @@ import {
 	observedPgConstraints,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
+import { withProvenPolicies } from '../policy-proof.js';
 import {
 	createPgExecutionContract,
 	PgExecutionContractDerivationError,
@@ -275,6 +277,12 @@ export async function planPgTransitionRun(
 			);
 		current = await readLiveSchema(
 			introspectionLease.client as unknown as TransitionSessionClient,
+			schema,
+		);
+		current = await withProvenPolicies(
+			createPgAdapter(introspectionLease.client, { borrowedClient: true }),
+			physical.model,
+			current,
 			schema,
 		);
 		inventory = observedPgIndexes(current);

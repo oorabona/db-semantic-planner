@@ -255,7 +255,8 @@ export function withRowSecurity<
 	return withValue(schema, 'model', withTables(model, Object.freeze(tables)));
 }
 
-function withTables(
+/** A copy of a model with other tables; what the model knows about the database stays. */
+export function withTables(
 	model: ModelIR,
 	tables: ReadonlyMap<string, TableIR>,
 ): ModelIR {
@@ -301,6 +302,50 @@ function comparable(policy: PgPolicy) {
 		permissive: policy.permissive ?? true,
 		roles: roles.includes('public') ? [] : [...new Set(roles)].sort(),
 	};
+}
+
+/** Whether two policies of one name say the same, without a server. */
+export function samePolicy(one: PgPolicy, other: PgPolicy): boolean {
+	const left = comparable(withWritableSql(one));
+	const right = comparable(withWritableSql(other));
+	return (
+		left.command === right.command &&
+		left.using === right.using &&
+		left.withCheck === right.withCheck &&
+		left.permissive === right.permissive &&
+		JSON.stringify(left.roles) === JSON.stringify(right.roles)
+	);
+}
+
+/** A policy with the SQL of another one. */
+export function withSqlOf(policy: PgPolicy, source: PgPolicy): PgPolicy {
+	const { using: _using, withCheck: _withCheck, ...facts } = policy;
+	const { using, withCheck } = source;
+	return {
+		...facts,
+		...(using === undefined ? {} : { using }),
+		...(withCheck === undefined ? {} : { withCheck }),
+	};
+}
+
+/** The policies of a table that differ from the live ones in the text of their SQL only. */
+export function policiesWithOtherSql(
+	declaredTable: TableIR,
+	liveTable: TableIR | undefined,
+): { readonly declared: PgPolicy; readonly live: PgPolicy }[] {
+	const livePolicies = liveTable && checkedRowSecurity(liveTable)?.policies;
+	return (checkedRowSecurity(declaredTable)?.policies ?? []).flatMap(
+		(declared) => {
+			const live = livePolicies?.find(({ name }) => name === declared.name);
+			return live !== undefined &&
+				(live.using === undefined) === (declared.using === undefined) &&
+				(live.withCheck === undefined) === (declared.withCheck === undefined) &&
+				!samePolicy(declared, live) &&
+				samePolicy(declared, withSqlOf(live, declared))
+				? [{ declared, live }]
+				: [];
+		},
+	);
 }
 
 /**
@@ -367,14 +412,7 @@ export function rowSecurityChanges(
 			});
 			continue;
 		}
-		const left = comparable(withWritableSql(policy));
-		if (
-			left.command !== right.command ||
-			left.using !== right.using ||
-			left.withCheck !== right.withCheck ||
-			left.permissive !== right.permissive ||
-			JSON.stringify(left.roles) !== JSON.stringify(right.roles)
-		) {
+		if (!samePolicy(policy, livePolicy)) {
 			drop(livePolicy, ' (changed)');
 			create(policy, true);
 		}
