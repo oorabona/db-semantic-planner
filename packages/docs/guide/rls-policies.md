@@ -98,6 +98,7 @@ On an existing database, write the change yourself, then check it with [`dbsp ve
 - RLS that is on or off in one side only: `ALTER TABLE … ENABLE` or `DISABLE ROW LEVEL SECURITY`.
 - A policy to add or to remove: `CREATE POLICY` or `DROP POLICY`.
 - A policy that changes: `DROP POLICY` then `CREATE POLICY`, never `ALTER POLICY`. Execute these two statements in one transaction: between them, the table does not have the policy.
+- A new type of a column that a policy names: PostgreSQL refuses it while the policy is there, and dbsp does not remove a policy that does not change. In one transaction, drop the policy, change the type, and create the policy again.
 - A policy that the database limits to roles and that the schema declares without `roles`: `policy_roles_undeclared`, for which dbsp writes no SQL. `generateMigrationSQL()` and `generateDownSQL()` throw `PolicyRolesUndeclaredError`, unless they refuse another change first, and `dbsp verify` reports an error. The message gives the roles of the database: write them in `roles` to keep them, or write `roles: ['public']` to open the policy to all roles. With `includeDestructive: false`, both functions leave the policy as it is and treat the other changes as they do without this policy.
 
 `DROP POLICY` and `DISABLE ROW LEVEL SECURITY` are destructive, and so is the `CREATE POLICY` of a policy that changes, because PostgreSQL refuses it while the old policy is there. `includeDestructive: false` leaves them out of the SQL, and the changes of the comparison still list them with `destructive: true`. A new policy and `ENABLE ROW LEVEL SECURITY` stay. Before you execute this SQL, read the changes that it leaves out: a new permissive policy beside a restrictive policy that stays as it was can open rows that the whole schema would not. A new collation stays too, and PostgreSQL refuses it for a column that a policy of the database names: change that policy first.
@@ -130,7 +131,15 @@ expect(generateMigrationSQL(compareSchemata(wanted, current))).toEqual([
 ]);
 ```
 
-The comparison with a database compares the SQL of the conditions, and PostgreSQL stores them in its own form: `tenant_id = 'a'` becomes `(tenant_id = 'a'::text)`. Write them in that form, which `dbsp introspect` gives, or `dbsp verify` reports a difference.
+PostgreSQL stores a condition in its own form: `tenant_id = 'a'` becomes `(tenant_id = 'a'::text)`. When only the text of the conditions differs, a comparison with a database asks PostgreSQL whether the declared policy is the stored one, on temporary views that it rolls back, and shows no difference when the answer is yes. It shows a difference when there is no answer:
+
+- the role has no `TEMP` right on the database or no `USAGE` right on a schema that the condition names, the session is read-only, or an event trigger refuses the view;
+- PostgreSQL or dbsp refuses the condition, or it has a form that dbsp does not compare, such as a comparison of two rows or a window function;
+- `compareSchemata()`, which has no connection, and `canonicalizeExpressions: false` compare the text only.
+
+In these cases, write the condition as PostgreSQL stores it, which `dbsp introspect` gives.
+
+Two conditions with the same text are taken as the same, without a question to PostgreSQL. If somebody adds a function with the name of one that the policy calls and with other argument types, the text can then name the new function while the policy still calls the old one. On a connection with `extra_float_digits` at 0 or less, PostgreSQL rounds the floating-point constants that it gives, and a declared constant equal to the rounded one shows no difference.
 
 The RLS of a partitioned table is read and compared like that of any other table. The option `FORCE ROW LEVEL SECURITY` cannot be declared: a warning of `dbsp introspect` names the tables that have it.
 
