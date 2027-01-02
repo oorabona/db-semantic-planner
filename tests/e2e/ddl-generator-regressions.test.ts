@@ -736,10 +736,9 @@ export default withRowSecurity(
 						schema,
 						...args,
 					).stdout;
+				const report = () => JSON.parse(verify('--json'));
 				const messages = (): string[] =>
-					JSON.parse(verify('--json')).issues.map(
-						({ message }: { message: string }) => message,
-					);
+					report().issues.map(({ message }: { message: string }) => message);
 
 				/** The lines of the text that have a part of the name. */
 				const named = (text: string) =>
@@ -749,6 +748,7 @@ export default withRowSecurity(
 				expect(messages()).toEqual([]);
 				await fixture.write(source({ policies: [] }));
 				expect(messages()).toEqual(['Drop policy "own\nrows" on "employees"']);
+				expect(report().hasDestructive).toBe(true);
 				expect(named(verify())).toEqual([
 					String.raw`   Drop policy "own\nrows" on "employees"`,
 				]);

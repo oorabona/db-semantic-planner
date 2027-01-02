@@ -2440,8 +2440,23 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 	describe('the replacement of a table with row-level security', () => {
 		/** A managed table with one row, and an apply of its declared replacement. */
 		const replaceable = async (entry?: string) => {
-			const { pool, database: databaseId, schemas: names } = await fixture();
+			const other = unique('unit13_other');
+			const {
+				pool,
+				database: databaseId,
+				schemas: names,
+			} = await fixture(unique('unit13'), other);
 			const schema = names[0]!;
+			// A replaced table without row-level security comes first, and a table of
+			// the same name in another schema has it.
+			const first = `${quote(schema)}.${quote('first_one')}`;
+			await pool.query(`CREATE TABLE ${first} (id integer)`);
+			await pool.query(`INSERT INTO ${first} VALUES (1)`);
+			await adopt(address(schema, databaseId, 'first_one'));
+			await pool.query(`CREATE TABLE ${quote(other)}.replace_me (id integer)`);
+			await pool.query(
+				`ALTER TABLE ${quote(other)}.replace_me ENABLE ROW LEVEL SECURITY`,
+			);
 			const table = `${quote(schema)}.${quote('replace_me')}`;
 			await pool.query(`CREATE TABLE ${table} (id integer)`);
 			await pool.query(`INSERT INTO ${table} VALUES (1)`);
@@ -2449,7 +2464,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			const file = `${process.cwd()}/.unit13-${unique('replace-secured')}.mjs`;
 			schemaFiles.push(file);
 			const declared =
-				"schema({ added: { id: 'integer' }, replace_me: { id: 'integer' } }, { replace_me: { replace: true } })";
+				"schema({ added: { id: 'integer' }, first_one: { id: 'integer' }, replace_me: { id: 'integer' } }, { first_one: { replace: true }, replace_me: { replace: true } })";
 			await writeFile(
 				file,
 				`import { schema } from '@dbsp/core';\nimport { withRowSecurity } from '@dbsp/adapter-pgsql';\nexport default ${entry === undefined ? declared : `withRowSecurity(${declared}, { replace_me: ${entry} })`};\n`,
@@ -2467,7 +2482,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				preview: () => runGeneratorPlan({ ...input, dryRun: true }),
 				apply: (beforeExecution?: () => Promise<unknown>) =>
 					runNoArgumentApply(
-						{ ...input, yes: true, replace: ['replace_me'] },
+						{ ...input, yes: true, replace: ['first_one', 'replace_me'] },
 						async () => true,
 						async (runId, options) => {
 							await beforeExecution?.();
@@ -2487,16 +2502,20 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				state: async () =>
 					(
 						await pool.query(
-							`SELECT relrowsecurity AS secured, (SELECT count(*)::int FROM ${table}) AS rows, to_regclass($1) IS NOT NULL AS added FROM pg_class WHERE oid = $2::regclass`,
+							`SELECT relrowsecurity AS secured, (SELECT count(*)::int FROM ${table}) AS rows,
+							        (SELECT count(*)::int FROM ${first}) AS "firstRows", to_regclass($1) IS NOT NULL AS added,
+							        ARRAY(SELECT polname || ' ' || pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid = pg_class.oid) AS policies
+							   FROM pg_class WHERE oid = $2::regclass`,
 							[`${quote(schema)}.added`, table],
 						)
 					).rows[0],
-				detail: `table ${table} cannot be replaced: its row-level security is on in the database and the schema does not declare it, and the replacement would create the table again with row-level security off. Remove replace: true to keep the table, or, if every row may be open, run ALTER TABLE ${table} DISABLE ROW LEVEL SECURITY first`,
+				detail: `table ${table} cannot be replaced: its row-level security is on in the database and the schema does not declare it, and the replacement would create the table again with row-level security off. Remove replace: true to keep the table, or, if it has no policy and every row may be open, declare its row-level security with enabled: false`,
 			};
 		};
-		const refused = (detail: string) => ({
+		const refused = (detail: string, outcome: string) => ({
 			result: {
 				result: {
+					outcome,
 					detail,
 					refusal: {
 						withheldAuthority: 'destructive containment authority',
@@ -2515,7 +2534,9 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			expect(await table.state()).toEqual({
 				secured: true,
 				rows: 1,
+				firstRows: 1,
 				added: false,
+				policies: [],
 			});
 		});
 
@@ -2528,40 +2549,50 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			expect(await table.state()).toEqual({
 				secured: false,
 				rows: 0,
+				firstRows: 0,
 				added: true,
+				policies: [],
 			});
 		});
 
-		it('is refused when the schema declares it off and the table has a policy', async () => {
-			const table = await replaceable('{ enabled: false, policies: [] }');
-			await table.enable();
-			await table.policy();
-			await expect(table.apply()).resolves.toMatchObject({
-				result: {
+		it.each([true, false])(
+			'is refused when the schema declares it off and the table has a policy, on in the database: %s',
+			async (secured) => {
+				const table = await replaceable('{ enabled: false, policies: [] }');
+				if (secured) await table.enable();
+				await table.policy();
+				await expect(table.apply()).resolves.toMatchObject({
 					result: {
-						detail: `containment closure is undecidable: undecidable: unhandled catalogue class pg_policy for policy tenant_rows on table ${table.schema}.replace_me`,
-						refusal: {
-							withheldAuthority: 'destructive containment authority',
+						result: {
+							outcome: 'partially-applied',
+							detail: `containment closure is undecidable: undecidable: unhandled catalogue class pg_policy for policy tenant_rows on table ${table.schema}.replace_me`,
+							refusal: {
+								withheldAuthority: 'destructive containment authority',
+							},
 						},
 					},
-				},
-			});
-			expect(await table.state()).toEqual({
-				secured: true,
-				rows: 1,
-				added: true,
-			});
-		});
+				});
+				expect(await table.state()).toEqual({
+					secured,
+					rows: 1,
+					firstRows: 0,
+					added: true,
+					policies: ['tenant_rows (id = 1)'],
+				});
+			},
+		);
 
 		it('is refused before the first step when it was turned on after the plan', async () => {
 			const table = await replaceable();
 			await expect(table.apply(table.enable)).resolves.toMatchObject(
-				refused(table.detail),
+				refused(table.detail, 'destructive-authority-refused'),
 			);
 			expect(await table.state()).toEqual({
 				secured: true,
 				rows: 1,
+				firstRows: 1,
 				added: false,
+				policies: [],
 			});
 		});
 
@@ -2575,7 +2606,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			};
 			try {
 				await expect(table.apply()).resolves.toMatchObject(
-					refused(table.detail),
+					refused(table.detail, 'partially-applied'),
 				);
 			} finally {
 				reviewedRunObserver = undefined;
@@ -2583,7 +2614,9 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			expect(await table.state()).toEqual({
 				secured: true,
 				rows: 1,
+				firstRows: 0,
 				added: true,
+				policies: [],
 			});
 		});
 
@@ -2597,7 +2630,9 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			expect(await table.state()).toEqual({
 				secured: false,
 				rows: 0,
+				firstRows: 0,
 				added: true,
+				policies: [],
 			});
 		});
 	});

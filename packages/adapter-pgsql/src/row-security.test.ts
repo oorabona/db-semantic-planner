@@ -23,6 +23,7 @@ import {
 	rowSecurityOf,
 	withRowSecurity,
 } from './row-security.js';
+import { pgReplacedTablesToCheck } from './transition/removal-containment.js';
 
 const tenantRows = {
 	name: 'tenant_rows',
@@ -276,6 +277,9 @@ describe('the comparison with a live table', () => {
 			'DROP POLICY IF EXISTS "tenant_rows" ON "app"."employees";',
 			createRows,
 		]);
+		const off = changesOf({ enabled: false, policies: [tenantRows] }, live);
+		expect(generateDownSQL(off, { includeDestructive: false })).toEqual([]);
+		expect(generateDownSQL(off)).toEqual([enable]);
 	});
 
 	it('does not compare the schema that a policy was read from', () => {
@@ -290,6 +294,26 @@ describe('the comparison with a live table', () => {
 			[],
 		);
 	});
+});
+
+it('checks a replaced table that a removal step names as the root of its closure', () => {
+	const at = (name: string) => ({
+		engine: 'postgresql' as const,
+		databaseId: 'app',
+		schema: 'app',
+		kind: 'table' as const,
+		name,
+	});
+	const replaced = {
+		classification: 'removal',
+		selection: { kind: 'replacement', selector: 'table' },
+	};
+	expect(
+		pgReplacedTablesToCheck([
+			{ ...replaced, address: at('direct') },
+			{ ...replaced, closure: { root: at('root'), members: [] } },
+		] as unknown as Parameters<typeof pgReplacedTablesToCheck>[0]),
+	).toEqual([at('direct'), at('root')]);
 });
 
 describe('withRowSecurity', () => {

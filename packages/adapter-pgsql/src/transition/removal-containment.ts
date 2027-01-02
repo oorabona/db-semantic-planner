@@ -713,14 +713,16 @@ export function pgReplacedTablesToCheck(
 	steps: readonly NormalizedManagedStep[],
 ): LedgerAddress[] {
 	return steps.flatMap(
-		({ classification, selection, address, expectedDeclaration }) =>
-			classification === 'removal' &&
-			selection?.kind === 'replacement' &&
-			address !== undefined &&
-			(expectedDeclaration?.value as { rowSecurity?: unknown } | undefined)
-				?.rowSecurity !== false
-				? [address]
-				: [],
+		({ classification, selection, address, closure, expectedDeclaration }) => {
+			const removed = address ?? closure?.root;
+			return classification === 'removal' &&
+				selection?.kind === 'replacement' &&
+				removed !== undefined &&
+				(expectedDeclaration?.value as { rowSecurity?: unknown } | undefined)
+					?.rowSecurity !== false
+				? [removed]
+				: [];
+		},
 	);
 }
 
@@ -759,7 +761,7 @@ export async function readPgReplacementRowSecurityRefusal<
 	const table = qualifiedName(address.schema, address.name);
 	return {
 		address,
-		detail: `table ${table} cannot be replaced: its row-level security is on in the database and the schema does not declare it, and the replacement would create the table again with row-level security off. Remove replace: true to keep the table, or, if every row may be open, run ALTER TABLE ${table} DISABLE ROW LEVEL SECURITY first`,
+		detail: `table ${table} cannot be replaced: its row-level security is on in the database and the schema does not declare it, and the replacement would create the table again with row-level security off. Remove replace: true to keep the table, or, if it has no policy and every row may be open, declare its row-level security with enabled: false`,
 		withheldAuthority: 'destructive containment authority',
 	};
 }

@@ -1706,7 +1706,7 @@ only one of them can show a difference in `dbsp verify`.
 | `supportsDDLRowLevelSecurity`, and the DDL feature `rowLevelSecurity` | flags of a dialect | removed: only the PostgreSQL adapter has row-level security | custom dialects |
 | `generateMigrationSQL()` with `includeDestructive: false`, and the migration SQL of the desktop app | removed a policy, changed it and turned row-level security off | leaves these changes out; the comparison lists them with `destructive: true` | `includeDestructive: false` |
 | `hasDestructive` of a comparison and of `dbsp verify --json` | `false` for these changes | `true` | scripts that read it |
-| `dbsp apply` for a table with `replace: true` whose row-level security is on in the database, which the schema does not declare with `enabled: false` | replaced the table when it had no policy, and the new one had row-level security off | refused | `replace: true` |
+| `dbsp apply` for a table with `replace: true` whose row-level security is on in the database and not declared in the schema | replaced the table when it had no policy, and the new one had row-level security off | refused: declare `enabled: false` to replace a table without a policy | `replace: true` |
 | The refusal of a change of row-level security by `migratePg()`, `dbsp migrate` and `dbsp apply` | named the change | also says what to execute instead | tests on the message |
 
 ### `@dbsp/core` 13.0.0

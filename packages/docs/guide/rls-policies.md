@@ -100,7 +100,7 @@ On an existing database, write the change yourself, then check it with [`dbsp ve
 - A policy that changes: `DROP POLICY` then `CREATE POLICY`, never `ALTER POLICY`.
 - A policy that the database limits to roles and that the schema declares without `roles`: `policy_roles_undeclared`, for which dbsp writes no SQL. `generateMigrationSQL()` and `generateDownSQL()` throw `PolicyRolesUndeclaredError`, unless they refuse another change first, and `dbsp verify` reports an error. The message gives the roles of the database: write them in `roles` to keep them, or write `roles: ['public']` to open the policy to all roles. With `includeDestructive: false`, both functions leave the policy as it is and treat the other changes as they do without this policy.
 
-`DROP POLICY` and `DISABLE ROW LEVEL SECURITY` are destructive, and so is the `CREATE POLICY` of a policy that changes, because PostgreSQL refuses it while the old policy is there. `includeDestructive: false` leaves them out of the SQL, and the changes of the comparison still list them with `destructive: true`. A new policy and `ENABLE ROW LEVEL SECURITY` stay.
+`DROP POLICY` and `DISABLE ROW LEVEL SECURITY` are destructive, and so is the `CREATE POLICY` of a policy that changes, because PostgreSQL refuses it while the old policy is there. `includeDestructive: false` leaves them out of the SQL, and the changes of the comparison still list them with `destructive: true`. A new policy and `ENABLE ROW LEVEL SECURITY` stay. PostgreSQL refuses to change the type or the collation of a column that a policy reads, also when the policy is one that the SQL leaves as it is: change the policy first.
 
 The migration SQL enables RLS before it creates the policies.
 
