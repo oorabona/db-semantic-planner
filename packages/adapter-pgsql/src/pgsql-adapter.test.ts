@@ -2847,8 +2847,6 @@ describe('PgAdapter', () => {
 			expect(adapter).toBeInstanceOf(PgAdapter);
 			expect(adapter.dbCasing).toBe('preserve');
 			expect(adapter.capabilities).toEqual({
-				supportsReturning: true,
-				supportsSchemas: true,
 				supportsStreaming: true,
 				supportsTransactions: true,
 				supportsTransactionOptions: true,
@@ -2856,9 +2854,6 @@ describe('PgAdapter', () => {
 				supportsBatchDuplicateMatchCheck: true,
 				supportsInsertMatchInput: true,
 				supportsSetOperationTail: true,
-				supportsRecursiveCTE: true,
-				supportsWindowFunctions: true,
-				supportsArrayType: true,
 			});
 		});
 
@@ -3203,13 +3198,8 @@ describe('PgAdapter', () => {
 			const pool = createMockPool();
 			const adapter = createPgAdapter(pool);
 
-			expect(adapter.capabilities.supportsReturning).toBe(true);
-			expect(adapter.capabilities.supportsSchemas).toBe(true);
 			expect(adapter.capabilities.supportsStreaming).toBe(true);
 			expect(adapter.capabilities.supportsTransactions).toBe(true);
-			expect(adapter.capabilities.supportsRecursiveCTE).toBe(true);
-			expect(adapter.capabilities.supportsWindowFunctions).toBe(true);
-			expect(adapter.capabilities.supportsArrayType).toBe(true);
 		});
 	});
 

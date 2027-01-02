@@ -4,14 +4,14 @@ import {
 	selectStmt,
 	sqlResTarget,
 } from '@dbsp/adapter-pgsql/internal';
-import {
-	type ColumnIR,
-	type CompiledNqlQuery,
-	type InsertSelectIntent,
-	type ModelIR,
-	NotYetSupportedError,
-	type NqlRuntimeBinding,
-	type UnnestCteIntent,
+import { InvalidOperationError } from '@dbsp/core';
+import type {
+	ColumnIR,
+	CompiledNqlQuery,
+	InsertSelectIntent,
+	ModelIR,
+	NqlRuntimeBinding,
+	UnnestCteIntent,
 } from '@dbsp/types';
 import {
 	issuedValueMark,
@@ -44,10 +44,9 @@ function bindingColumn(
 ): ColumnIR {
 	const info = binding.columnTypes?.[name];
 	if (info === undefined)
-		throw new NotYetSupportedError(
-			`NQL binding column "${name}" without a declared type`,
+		throw new InvalidOperationError(
 			'SQLite operation',
-			2223,
+			`NQL binding column "${name}" without a declared type is not supported. Bind a declared column.`,
 		);
 	if (info.kind === 'aggregate')
 		return { name, type: 'bigint', nullable: false };
@@ -82,10 +81,9 @@ export function sqliteNqlRuntimeCte(
 		requireSqliteNestedOutputName(column);
 		const key = foldSqliteIdentifier(column);
 		if (folded.has(key))
-			throw new NotYetSupportedError(
-				`Colliding output column "${column}" in NQL binding "${name}"`,
+			throw new InvalidOperationError(
 				'SQLite operation',
-				2223,
+				`Colliding output column "${column}" in NQL binding "${name}" is not supported. Give each column a name that differs by more than letter case.`,
 			);
 		folded.add(key);
 		return bindingColumn(column, binding, model);

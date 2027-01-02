@@ -27,7 +27,6 @@ import type {
 	WhereIntent,
 } from './intent-ast.js';
 import type {
-	CheckConstraintIR,
 	ColumnDefaultFacts,
 	ColumnIR,
 	ColumnJsReadType,
@@ -39,10 +38,8 @@ import type {
 	IndexIR,
 	ModelIR,
 	NqlBindingRelationType,
-	PartitionIR,
 	RelationIR,
 	SchemaBinding,
-	SequenceIR,
 	UniqueConstraintIR,
 } from './model-ir.js';
 import type { OutputDescriptor } from './output-provenance.js';
@@ -80,10 +77,6 @@ export interface AdapterLogger {
 export interface AdapterCapabilities {
 	/** Withhold this adapter's NQL path before planning. */
 	readonly nqlRefusal?: { readonly position: string; readonly issue: number };
-	/** Describes support for returned mutation columns. The mutation compiler decides. */
-	readonly supportsReturning: boolean;
-	/** Describes schema support. The adapter's `withSchema()` method decides. */
-	readonly supportsSchemas: boolean;
 	readonly supportsStreaming: boolean;
 	readonly supportsTransactions: boolean;
 	/**
@@ -114,11 +107,6 @@ export interface AdapterCapabilities {
 	 * compileSetOperation() checks this flag itself.
 	 */
 	readonly supportsSetOperationTail?: boolean;
-	readonly supportsRecursiveCTE: boolean;
-	/** Describes window support. The SQL compiler decides which expressions it accepts. */
-	readonly supportsWindowFunctions: boolean;
-	/** Describes native array support. The SQL compiler decides which syntax it accepts. */
-	readonly supportsArrayType: boolean;
 }
 
 /**
@@ -1359,11 +1347,6 @@ interface CapturedCompiler
 	readonly dbCasing: DbCasing;
 	readonly compileCapabilities: Pick<
 		AdapterCapabilities,
-		| 'supportsReturning'
-		| 'supportsSchemas'
-		| 'supportsRecursiveCTE'
-		| 'supportsWindowFunctions'
-		| 'supportsArrayType'
 		| 'supportsBatchDuplicateMatchCheck'
 		| 'supportsInsertMatchInput'
 		| 'supportsSetOperationTail'
@@ -1437,14 +1420,6 @@ export interface SchemaFeatureAdmission {
 	readonly unsupported: Iterable<UnsupportedSchemaFeature>;
 }
 
-/** Version range for a DDL feature — resolved at createDialectCapabilities() time */
-export interface DDLFeatureVersionRange {
-	/** Minimum database version required (inclusive). E.g., '8.0.16' */
-	readonly min?: string;
-	/** Maximum database version supported (inclusive, optional). For deprecation. */
-	readonly max?: string;
-}
-
 /** Per-feature behavior overrides (global default + optional per-feature) */
 export interface FeatureBehaviorConfig {
 	/** Global default behavior (default: 'warning') */
@@ -1459,58 +1434,4 @@ export interface FeatureWarning {
 	readonly adapter: string;
 	readonly element: string;
 	readonly message: string;
-}
-
-// ============================================================================
-// Feature Translation Interface (CAPS-005 — design only)
-// ============================================================================
-
-/** Type-safe element map: DDLFeature → IR type (INV-12) */
-export interface DDLFeatureElementMap {
-	enum: EnumIR;
-	sequence: SequenceIR;
-	extension: string;
-	partition: PartitionIR;
-	checkConstraint: CheckConstraintIR;
-	onUpdateFK: ForeignKeyIR;
-	deferredFK: ForeignKeyIR;
-	identity: ColumnIR;
-	collation: ColumnIR;
-	comment: { target: 'table' | 'column'; name: string; comment: string };
-	indexMethod: IndexIR;
-	indexOpclass: IndexIR;
-	indexInclude: IndexIR;
-	partialIndex: IndexIR;
-	expressionIndex: IndexIR;
-	indexNullsNotDistinct: IndexIR;
-}
-
-/**
- * Interface for translating IR features to dialect-specific SQL.
- * Adapters register translators to handle features their way.
- *
- * @example PG enum translator
- * ```typescript
- * const pgEnumTranslator: FeatureTranslator<'enum'> = {
- *   feature: 'enum',
- *   translate(element, context) {
- *     return [`CREATE TYPE "${element.name}" AS ENUM (${element.values.map(v => `'${v}'`).join(', ')})`];
- *   },
- * };
- * ```
- */
-export interface FeatureTranslator<F extends DDLFeature = DDLFeature> {
-	/** Which IR feature this translator handles */
-	readonly feature: F;
-	/** Generate SQL for this feature. Return null to skip (use default behavior). */
-	translate(
-		element: DDLFeatureElementMap[F],
-		context: TranslationContext,
-	): string[] | null;
-}
-
-export interface TranslationContext {
-	readonly schemaName?: string;
-	readonly tableName?: string;
-	readonly dialectCapabilities: DialectCapabilities;
 }

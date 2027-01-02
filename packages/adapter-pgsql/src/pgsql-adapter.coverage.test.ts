@@ -104,7 +104,6 @@ describe('PgAdapter - Coverage Tests', () => {
 
 			expect(adapter).toBeDefined();
 			expect(adapter.dbCasing).toBe('preserve');
-			expect(adapter.capabilities.supportsReturning).toBe(true);
 			expect(adapter.capabilities.supportsStreaming).toBe(false);
 		});
 
@@ -184,14 +183,7 @@ describe('PgAdapter - Coverage Tests', () => {
 		it('compile-only adapter reports no execution support', () => {
 			const adapter = createPgCompileOnlyAdapter({ model: coverageModel });
 
-			expect(adapter.capabilities.supportsReturning).toBe(true);
 			expect(adapter.capabilities.supportsStreaming).toBe(false);
-		});
-
-		it('compile-only adapter reports schema support', () => {
-			const adapter = createPgCompileOnlyAdapter({ model: coverageModel });
-
-			expect(adapter.capabilities.supportsSchemas).toBe(true);
 		});
 	});
 

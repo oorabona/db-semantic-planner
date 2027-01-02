@@ -24,13 +24,8 @@ import {
 } from './adapter.js';
 
 const baseCapabilities = {
-	supportsReturning: false,
-	supportsSchemas: false,
 	supportsStreaming: false,
 	supportsTransactions: false,
-	supportsRecursiveCTE: false,
-	supportsWindowFunctions: false,
-	supportsArrayType: false,
 };
 
 // ============================================================================
@@ -338,19 +333,16 @@ describe('AdapterRequiredError', () => {
 describe('UnsupportedCapabilityError', () => {
 	it('sets name to "UnsupportedCapabilityError"', () => {
 		const error = new UnsupportedCapabilityError(
-			'withSchema',
-			'supportsSchemas',
+			'transaction',
+			'supportsTransactions',
 		);
 		expect(error.name).toBe('UnsupportedCapabilityError');
 	});
 
 	it('includes operation and capability in message', () => {
-		const error = new UnsupportedCapabilityError(
-			'recursiveQuery',
-			'supportsRecursiveCTE',
-		);
-		expect(error.message).toContain('recursiveQuery');
-		expect(error.message).toContain('supportsRecursiveCTE');
+		const error = new UnsupportedCapabilityError('stream', 'supportsStreaming');
+		expect(error.message).toContain('stream');
+		expect(error.message).toContain('supportsStreaming');
 	});
 
 	it('extends Error', () => {
@@ -376,41 +368,33 @@ describe('assertCapability', () => {
 	}
 
 	it('does not throw when capability is true', () => {
-		const adapter = makeAdapter({ supportsSchemas: true });
+		const adapter = makeAdapter({ supportsTransactions: true });
 		expect(() =>
-			assertCapability(adapter, 'supportsSchemas', 'withSchema'),
+			assertCapability(adapter, 'supportsTransactions', 'transaction'),
 		).not.toThrow();
 	});
 
 	it('throws UnsupportedCapabilityError when capability is false', () => {
-		const adapter = makeAdapter({ supportsSchemas: false });
+		const adapter = makeAdapter({ supportsTransactions: false });
 		expect(() =>
-			assertCapability(adapter, 'supportsSchemas', 'withSchema'),
+			assertCapability(adapter, 'supportsTransactions', 'transaction'),
 		).toThrow(UnsupportedCapabilityError);
 	});
 
 	it('thrown error contains correct operation and capability', () => {
-		const adapter = makeAdapter({ supportsRecursiveCTE: false });
+		const adapter = makeAdapter({ supportsStreaming: false });
 		try {
-			assertCapability(adapter, 'supportsRecursiveCTE', 'recursiveQuery');
+			assertCapability(adapter, 'supportsStreaming', 'stream');
 			expect.unreachable('should have thrown');
 		} catch (error) {
 			expect(error).toBeInstanceOf(UnsupportedCapabilityError);
-			expect((error as Error).message).toContain('recursiveQuery');
-			expect((error as Error).message).toContain('supportsRecursiveCTE');
+			expect((error as Error).message).toContain('stream');
+			expect((error as Error).message).toContain('supportsStreaming');
 		}
 	});
 
 	it('passes for each capability when set to true', () => {
-		const capabilities = [
-			'supportsReturning',
-			'supportsSchemas',
-			'supportsStreaming',
-			'supportsTransactions',
-			'supportsRecursiveCTE',
-			'supportsWindowFunctions',
-			'supportsArrayType',
-		] as const;
+		const capabilities = ['supportsStreaming', 'supportsTransactions'] as const;
 
 		for (const cap of capabilities) {
 			const adapter = makeAdapter({ [cap]: true });

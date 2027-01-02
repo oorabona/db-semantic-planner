@@ -6,9 +6,8 @@ import type { DDLFeature, DialectCapabilities, ModelIR } from '@dbsp/types';
 
 /**
  * Restricted key type: only keys of DialectCapabilities whose value is boolean
- * (or optional boolean). Prevents custom checkers from targeting non-boolean
- * fields (name, recursivePathStyle, identifierQuote, etc.) where a truthy
- * guard would silently break at runtime.
+ * (or optional boolean). Prevents custom checkers from targeting `name`, where a
+ * truthy guard would silently break at runtime.
  */
 export type DialectCapabilityFlag = Extract<
 	{

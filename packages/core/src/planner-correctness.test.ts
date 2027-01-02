@@ -16,7 +16,6 @@ import type { IncludeIntent } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
-	createDialectCapabilities,
 	POSTGRESQL_CAPABILITIES,
 	SQLITE_CAPABILITIES,
 } from './dialects/index.js';
@@ -37,18 +36,13 @@ import {
 // ============================================================================
 
 /** Dialect that declares NO strategy support — forces auto → join */
-const NO_CTE_CAPS = createDialectCapabilities({
+const NO_CTE_CAPS = {
+	...POSTGRESQL_CAPABILITIES,
 	name: 'test-no-cte',
-	identifierQuote: '"',
-	parameterStyle: 'dollar',
-	limitStyle: 'limit-offset',
-	booleanStyle: 'native',
-	recursivePathStyle: 'string',
-	stringConcatStyle: 'operator',
 	supportsLateralJoin: false,
 	supportsJsonAgg: false,
 	supportsRecursiveCTE: false,
-});
+};
 
 /** Dialect with full support including recursive CTE */
 const FULL_CAPS = POSTGRESQL_CAPABILITIES;
