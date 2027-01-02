@@ -4010,7 +4010,12 @@ test('reports from calculated aggregates and copies a table without a named read
 		price: 'decimal',
 		units: 'integer',
 	} as const;
-	const definition = schema({ lines: line, copies: line });
+	const definition = schema({
+		lines: line,
+		copies: line,
+		// The name that a copy would give its source.
+		__dbsp_source: line,
+	});
 	for (const statement of generateDDL(definition.model))
 		database.exec(statement);
 	const orm = createOrm({
@@ -4058,13 +4063,20 @@ test('reports from calculated aggregates and copies a table without a named read
 	).toStrictEqual([{ id: 1 }]);
 	const copy = orm.nql`insert into copies from lines where units > ${2} limit 5 | select id, price`;
 	expect(copy.dump()).toMatchObject({
-		sql: 'INSERT INTO "main"."copies" ("id", "team", "price", "units") WITH "__dbsp_source" AS (SELECT "lines"."id", "lines"."team", "lines"."price", "lines"."units" FROM "main"."lines" WHERE "lines"."units" > $1 LIMIT 5) SELECT "__dbsp_source"."id", "__dbsp_source"."team", "__dbsp_source"."price", "__dbsp_source"."units" FROM "__dbsp_source" RETURNING "copies"."id" AS "id", "copies"."price" AS "price"',
+		sql: 'INSERT INTO "main"."copies" ("id", "team", "price", "units") WITH "__dbsp_source_" AS (SELECT "lines"."id", "lines"."team", "lines"."price", "lines"."units" FROM "main"."lines" WHERE "lines"."units" > $1 LIMIT 5) SELECT "__dbsp_source_"."id", "__dbsp_source_"."team", "__dbsp_source_"."price", "__dbsp_source_"."units" FROM "__dbsp_source_" RETURNING "copies"."id" AS "id", "copies"."price" AS "price"',
 		params: [2n],
 	});
 	expect(await copy.all()).toStrictEqual([
 		{ id: 2, price: '0.10' },
 		{ id: 3, price: '9' },
 	]);
+	await orm
+		.insert('__dbsp_source')
+		.values({ id: 7, team: 'C', price: '7', units: 7 })
+		.execute();
+	expect(
+		await orm.nql`insert into copies from __dbsp_source | select id, team`.all(),
+	).toStrictEqual([{ id: 7, team: 'C' }]);
 });
 
 test('compares stored dates and UUIDs as keys only when a default cannot spell them differently', async (test) => {
@@ -4079,10 +4091,20 @@ test('compares stored dates and UUIDs as keys only when a default cannot spell t
 			default: { sql: "'2024-01-31 ' || '23:30:00-02:00'" },
 		},
 		day: { type: 'date', default: { sql: "date('2024-01-31')" } },
+		seen: {
+			...instant,
+			nullable: true,
+			default: { sql: "'2024-01-31 ' || '23:30:00-02:00'" },
+		},
 	} as const;
 	const definition = schema({
 		visits: visit,
-		copies: { id, instant, day: 'date' },
+		copies: {
+			id,
+			instant,
+			day: 'date',
+			seen: { ...instant, nullable: true },
+		},
 		stamps: {
 			id,
 			day: { type: 'date', default: { sql: "'2024-01-31'" } },
@@ -4112,19 +4134,35 @@ test('compares stored dates and UUIDs as keys only when a default cannot spell t
 		`  "instant" timestamptz_text NOT NULL DEFAULT '2024-02-01T01:30:00.000000Z',`,
 		`  "token" uuid_text NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',`,
 	]);
-	for (const statement of ddl) database.exec(statement);
+	// An older file holds the default as the schema writes it.
+	for (const statement of ddl)
+		database.exec(
+			statement.replace(
+				"'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'",
+				"'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'",
+			),
+		);
 	const orm = createOrm({
 		schema: definition,
 		adapter: createSqliteAdapter(database),
 	});
 	const visits = orm.select('visits');
-	await orm.insert('visits').values({ id: 1 }).execute();
+	await orm.insert('visits').values({ id: 1, seen: null }).execute();
+	await orm.insert('stamps').values({ id: 1 }).execute();
+	await expect(
+		orm
+			.select('stamps')
+			.columns([count().as('n')])
+			.groupBy(['token'])
+			.all(),
+	).rejects.toThrow('Invalid SQLite uuid storage for "token".');
 	await orm
 		.insert('visits')
 		.values({
 			id: 2,
 			instant: new Date('2024-02-01T01:30:00Z'),
 			day: new Date('2024-01-31'),
+			seen: null,
 		})
 		.execute();
 	const key = (column: string, type: string, table = 'visits') =>
@@ -4198,6 +4236,21 @@ test('compares stored dates and UUIDs as keys only when a default cannot spell t
 			'Invalid SQLite timestamptz storage for "instant".',
 		);
 	}
+	for (const read of [
+		second.intersectAll(first),
+		second.exceptAll(first),
+		visits
+			.join('stamps', { on: eq('stamps.id', 1) })
+			.columns(['id'])
+			.distinctOn('visits.instant')
+			.orderBy(exprRef('visits.instant')),
+	])
+		await expect(read.all()).rejects.toThrow(
+			'Invalid SQLite timestamptz storage for "instant".',
+		);
+	expect(await visits.columns(counted).groupBy(['seen']).all()).toStrictEqual([
+		{ n: 2n },
+	]);
 	// A computed default that stores the canonical text gives its groups.
 	expect(
 		await visits
@@ -4210,16 +4263,29 @@ test('compares stored dates and UUIDs as keys only when a default cannot spell t
 	expect(database.prepare('SELECT DISTINCT instant FROM copies').all()).toEqual(
 		[{ instant: '2024-02-01T01:30:00.000000Z' }],
 	);
-	for (const [type, sql] of [
+	await orm.delete('copies').where(gt('id', 0)).execute();
+	database.exec("UPDATE visits SET instant = 'never' WHERE id = 2");
+	await expect(
+		orm.nql`insert into copies from visits | select id`.all(),
+	).rejects.toThrow('instant');
+	expect(await orm.select('copies').all()).toStrictEqual([]);
+	for (const [type, sql, dbType] of [
 		['date', "'2024-02-30'"],
 		['date', '20240131'],
 		['time', "'25:00'"],
 		['uuid', "'a0eebc99'"],
+		['timestamp', "'2024-02-30 10:00'", 'timestamp'],
+		['timestamp', "'2024-02-30 10:00Z'", 'timestamptz'],
 	] as const)
 		expect(
 			() =>
 				generateDDL(
-					schema({ bad: { id, value: { type, default: { sql } } } }).model,
+					schema({
+						bad: {
+							id,
+							value: { type, default: { sql }, ...(dbType && { dbType }) },
+						},
+					}).model,
 				),
 			sql,
 		).toThrow('SQLite table "bad", column "value"');
@@ -4279,6 +4345,52 @@ test('copies an enum only to the same enum and finds a conflict key by its own n
 		'Table "tasks" declares no primary key or unique constraint named "tasks_code_key".',
 	);
 	expect(prepare).not.toHaveBeenCalled();
+	const code = { name: 'tasks_code_key', columns: ['rank'] };
+	const declared = definition.model.tables.get('tasks')!;
+	const target = (change: Partial<typeof declared>, name: string) =>
+		createOrm({
+			model: new ModelIRImpl(
+				new Map([
+					...definition.model.tables,
+					['tasks', { ...declared, checkConstraints: [], ...change }],
+				]),
+				new Map(),
+				new Map(definition.model.enums),
+			),
+			adapter: createSqliteAdapter(database),
+		})
+			.upsert('tasks')
+			.values({ id: 2, code: 'a', rank: 2 })
+			.onConflictConstraint(name)
+			.doNothing()
+			.dump().sql;
+	const conflict = (columns: string) =>
+		`INSERT INTO "main"."tasks" ("id", "code", "rank") VALUES ($1, $2, $3) ON CONFLICT (${columns}) DO NOTHING`;
+	expect(target({}, 'tasks_code_key')).toBe(conflict('"code"'));
+	for (const change of [
+		{ indexes: [code] },
+		{
+			foreignKeys: [
+				{ ...code, references: { table: 'copies', columns: ['id'] } },
+			],
+		},
+	])
+		expect(() => target(change, 'tasks_code_key')).toThrow(
+			'declares no primary key or unique constraint named "tasks_code_key"',
+		);
+	// A model read from a database names the key of a column.
+	expect(
+		target(
+			{
+				columns: declared.columns.map((column) =>
+					column.name === 'code'
+						? { ...column, uniqueConstraintName: 'code_uq' }
+						: column,
+				),
+			},
+			'code_uq',
+		),
+	).toBe(conflict('"code"'));
 	// The declared name comes before the one that the rank would have.
 	expect(upsert('tasks_rank_key').dump().sql).toBe(
 		'INSERT INTO "main"."tasks" ("id", "code", "state", "rank") VALUES ($1, $2, $3, $4) ON CONFLICT ("code", "rank") DO UPDATE SET "state" = $5',
@@ -7946,15 +8058,19 @@ test('checks named upsert proposals using every component of the conflict key', 
 	const fieldsToWrite = ['team', 'code', 'label'] as const;
 	const named = () =>
 		orm.withCte('picked').as(orm.select('incoming').columns(fieldsToWrite));
-	const query = () =>
-		named().query((db) =>
-			db
+	const query = (constraint?: string) =>
+		named().query((db) => {
+			const upsert = db
 				.upsert('archive')
-				.from('picked', { columns: fieldsToWrite })
-				.onConflict(['team', 'code'])
+				.from('picked', { columns: fieldsToWrite });
+			return (
+				constraint
+					? upsert.onConflictConstraint(constraint)
+					: upsert.onConflict(['team', 'code'])
+			)
 				.doUpdate()
-				.returning(fieldsToWrite),
-		);
+				.returning(fieldsToWrite);
+		});
 	const expected = [
 		{ team: 'A', code: 1, label: 'a1' },
 		{ team: 'A', code: 2, label: 'a2' },
@@ -7968,9 +8084,10 @@ test('checks named upsert proposals using every component of the conflict key', 
 		),
 	).toStrictEqual(expected);
 	database.exec("INSERT INTO incoming VALUES ('B', 1, 'later')");
-	await expect(query().execute()).rejects.toThrow(
-		'SQLite upsert source repeats a conflict key (team, code)',
-	);
+	for (const constraint of [undefined, 'archive_key'])
+		await expect(query(constraint).execute()).rejects.toThrow(
+			'SQLite upsert source repeats a conflict key (team, code)',
+		);
 	expect(await orm.select('archive').orderBy('label').all()).toStrictEqual(
 		expected,
 	);

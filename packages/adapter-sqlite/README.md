@@ -1184,7 +1184,9 @@ column outside an aggregate must appear in `groupBy()`. List the grouped
 outputs in `.columns(...)`. Grouping and aggregate
 `DISTINCT` accept integers, booleans, binary text, enums, UUIDs, dates, times,
 timestamps and canonical fixed-scale decimals. Two timestamps with a time zone are
-one group when they are the same instant. NULL is one group.
+one group when they are the same instant. NULL is one group. A value that you write with
+raw SQL must already be in the stored representation: the adapter writes dates, times,
+timestamps and UUIDs in one spelling, and compares them as text.
 
 `sum` and `avg` accept integers and decimals. `min` and `max` also accept
 binary text and SQL `date`. Date extrema decode to JavaScript `Date` using
@@ -2283,7 +2285,7 @@ try {
 | --- | --- | --- | --- |
 | NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles support ordinary reads, sets and `WITH`. The final plain read can follow a proven relation key from a binding. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
 | NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar captures, `INSERT` and `UPSERT` from a binding, and ordinary, `WITH`, or set results in one writer transaction. A captured read can supply the key for a later relation read. | Available for scalar captures |
-| NQL writes directly from a declared table | Read a declared table when the source and target satisfy name and type checks | Copy the columns by name when both tables have the same column names and matching types. Otherwise bind a `SELECT` with a named projection, and insert or upsert from that binding. | Available |
+| NQL writes directly from a declared table | Read a declared table when the source and target satisfy name and type checks | Copy the columns by name when both tables have the same column names and matching types. Otherwise bind a `SELECT` with a named projection, and insert or upsert from that binding. A `select` after the copy names the columns to return | Available |
 
 ### Observability and execution
 
