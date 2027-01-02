@@ -2439,7 +2439,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 
 	describe('the replacement of a table with row-level security', () => {
 		/** A managed table with one row, and an apply of its declared replacement. */
-		const replaceable = async (entry?: string) => {
+		const replaceable = async (entry?: string, secured = 'replace_me') => {
 			const other = unique('unit13_other');
 			const {
 				pool,
@@ -2467,7 +2467,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				"schema({ added: { id: 'integer' }, first_one: { id: 'integer' }, replace_me: { id: 'integer' } }, { first_one: { replace: true }, replace_me: { replace: true } })";
 			await writeFile(
 				file,
-				`import { schema } from '@dbsp/core';\nimport { withRowSecurity } from '@dbsp/adapter-pgsql';\nexport default ${entry === undefined ? declared : `withRowSecurity(${declared}, { replace_me: ${entry} })`};\n`,
+				`import { schema } from '@dbsp/core';\nimport { withRowSecurity } from '@dbsp/adapter-pgsql';\nexport default ${entry === undefined ? declared : `withRowSecurity(${declared}, { ${secured}: ${entry} })`};\n`,
 			);
 			const input = { db: process.env.DATABASE_URL!, schemaFile: file, schema };
 			const enable = () =>
@@ -2525,20 +2525,29 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			},
 		});
 
-		it('is refused by the plan when the schema does not declare it', async () => {
-			const table = await replaceable();
-			await table.enable();
-			const message = `generator planning refuses replacement replace_me: ${table.detail}`;
-			await expect(table.preview()).rejects.toThrow(new Error(message));
-			await expect(table.apply()).rejects.toThrow(new Error(message));
-			expect(await table.state()).toEqual({
-				secured: true,
-				rows: 1,
-				firstRows: 1,
-				added: false,
-				policies: [],
-			});
-		});
+		// A table declared off does not answer for another one.
+		const undeclared = [
+			{ other: 'not declared', entry: undefined },
+			{ other: 'declared off', entry: '{ enabled: false, policies: [] }' },
+		];
+
+		it.each(undeclared)(
+			'is refused by the plan when the schema does not declare it, the first table $other',
+			async ({ entry }) => {
+				const table = await replaceable(entry, 'first_one');
+				await table.enable();
+				const message = `generator planning refuses replacement replace_me: ${table.detail}`;
+				await expect(table.preview()).rejects.toThrow(new Error(message));
+				await expect(table.apply()).rejects.toThrow(new Error(message));
+				expect(await table.state()).toEqual({
+					secured: true,
+					rows: 1,
+					firstRows: 1,
+					added: false,
+					policies: [],
+				});
+			},
+		);
 
 		it('goes on when the schema declares it off', async () => {
 			const table = await replaceable('{ enabled: false, policies: [] }');
@@ -2582,19 +2591,22 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			},
 		);
 
-		it('is refused before the first step when it was turned on after the plan', async () => {
-			const table = await replaceable();
-			await expect(table.apply(table.enable)).resolves.toMatchObject(
-				refused(table.detail, 'destructive-authority-refused'),
-			);
-			expect(await table.state()).toEqual({
-				secured: true,
-				rows: 1,
-				firstRows: 1,
-				added: false,
-				policies: [],
-			});
-		});
+		it.each(undeclared)(
+			'is refused before the first step when it was turned on after the plan, the first table $other',
+			async ({ entry }) => {
+				const table = await replaceable(entry, 'first_one');
+				await expect(table.apply(table.enable)).resolves.toMatchObject(
+					refused(table.detail, 'destructive-authority-refused'),
+				);
+				expect(await table.state()).toEqual({
+					secured: true,
+					rows: 1,
+					firstRows: 1,
+					added: false,
+					policies: [],
+				});
+			},
+		);
 
 		it('is refused when it is turned on during the run', async () => {
 			const table = await replaceable();

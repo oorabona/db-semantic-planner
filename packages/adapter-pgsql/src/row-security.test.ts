@@ -253,7 +253,7 @@ describe('the comparison with a live table', () => {
 			kept: [enable, createRows],
 		},
 	])(
-		'keeps what protects the rows when removals are excluded: $name',
+		'leaves out the removals and the changes of policies when removals are excluded: $name',
 		({ declared, live, destructive, all, kept }) => {
 			const diff = changesOf(declared, live);
 			expect(diff.changes.map((change) => change.destructive)).toEqual(

@@ -418,7 +418,8 @@ describe('handleSchemaDiff', () => {
 		expect(result.hasDestructive).toBe(true);
 	});
 
-	it('leaves row-level security as it is in the SQL, and lists what it leaves out', async () => {
+	/** The real comparison and SQL, for "users" with the given row-level security. */
+	const givenRowSecurity = async () => {
 		givenLoadedSchema();
 		const actual = await vi.importActual<typeof import('@dbsp/adapter-pgsql')>(
 			'@dbsp/adapter-pgsql',
@@ -430,11 +431,18 @@ describe('handleSchemaDiff', () => {
 		const users = (rowSecurity: PgRowSecurity) =>
 			createPgPhysicalModel({
 				mode: 'logical',
-				model: withRowSecurity({ model: minimalModel }, { users: rowSecurity })
-					.model,
+				model: withRowSecurity(
+					{ definition: { users: { id: 'integer' } }, model: minimalModel },
+					{ users: rowSecurity },
+				).model,
 				schema: 'public',
 			});
-		const diff = actual.compareSchemata(
+		return { compareSchemata: actual.compareSchemata, users };
+	};
+
+	it('leaves row-level security as it is in the SQL, and lists what it leaves out', async () => {
+		const { compareSchemata, users } = await givenRowSecurity();
+		const diff = compareSchemata(
 			users({
 				enabled: false,
 				policies: [
@@ -471,6 +479,25 @@ describe('handleSchemaDiff', () => {
 			['Drop policy "removed" on "users"', true],
 		]);
 		expect(result.hasDestructive).toBe(true);
+	});
+
+	it('turns row-level security on in the SQL with a new policy', async () => {
+		const { compareSchemata, users } = await givenRowSecurity();
+		const diff = compareSchemata(
+			users({ policies: [{ name: 'own', using: 'id > 2' }] }),
+			users({ enabled: false, policies: [] }),
+		);
+
+		const result = await handleSchemaDiff(
+			{ connectionId: 'test-conn', schemaPath: '/project' },
+			comparisonReturning(diff),
+		);
+
+		expect(result.upSQL).toEqual([
+			'ALTER TABLE "public"."users" ENABLE ROW LEVEL SECURITY;',
+			'CREATE POLICY "own" ON "public"."users" AS PERMISSIVE FOR ALL USING (id > 2);',
+		]);
+		expect(result.hasDestructive).toBe(false);
 	});
 
 	it('rejects a missing schema path before it starts a comparison', async () => {
