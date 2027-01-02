@@ -178,6 +178,38 @@ test('loads SQLite libraries during worker startup and leaves their functions av
 	).toStrictEqual(['D:/SQLite libraries/vec0.dll']);
 });
 
+test('starts on a file that another connection locks once the lock is gone', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-locked-start-'));
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+	const path = join(directory, 'employees.sqlite');
+	const database = openSqliteDatabase(path);
+	onTestFinished(() => database.close());
+	database.exec(
+		"CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO employees VALUES (1, 'Ada')",
+	);
+	const { createSqliteAdapter: openOwned } = await import(
+		'@dbsp/adapter-sqlite'
+	);
+	database.exec('BEGIN EXCLUSIVE');
+	const [asked, waiting, unused] = [
+		openOwned(path),
+		openOwned(path),
+		openOwned(path),
+	];
+	// Only the call that meets the lock fails. By then the start of each adapter has met it.
+	await expect(
+		createOrm({ schema: employees, adapter: asked }).select('employees').all(),
+	).rejects.toThrow('database is locked');
+	await unused.close();
+	database.exec('COMMIT');
+	for (const adapter of [asked, waiting]) {
+		await expect(
+			createOrm({ schema: employees, adapter }).select('employees').all(),
+		).resolves.toStrictEqual([{ id: 1, name: 'Ada' }]);
+		await adapter.close();
+	}
+});
+
 test('denies later library loading and rejects writes when SQLite startup fails', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-vector-startup-'));
 	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
@@ -1479,6 +1511,8 @@ async function connectionFixture(
 			mode === 'worker'
 				? (await import('@dbsp/adapter-sqlite')).createSqliteAdapter(path)
 				: undefined;
+		// Its start reads the file, so it must be over before the test writes there.
+		await owned?.executeRaw('SELECT 1');
 		return {
 			database,
 			path,

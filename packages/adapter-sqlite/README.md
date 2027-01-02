@@ -139,6 +139,9 @@ Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
 file stays alongside the package. Node applications can use ESM `import`
 or CommonJS `require`.
 
+The adapter of a path starts in the background. While another connection keeps the file locked, a call fails with
+`database is locked`, and the next call starts the adapter again.
+
 A worker failure ends the adapter. The error indicates when a commit or a
 raw SQL statement may have run before the worker lost its acknowledgement.
 `close()` refuses new root work, and the availability checks still describe the

@@ -6,7 +6,7 @@ import {
 	type SqliteRequest,
 } from './driver.js';
 import { writeDriverError } from './driver-errors.js';
-import { SqliteNative } from './native.js';
+import { hasSqliteCode, SqliteNative } from './native.js';
 import { openNativeDatabase } from './native-open.js';
 
 const port = parentPort;
@@ -35,19 +35,33 @@ function initialize(path: string, libraries: readonly string[]): SqliteNative {
 	}
 }
 
-try {
-	const native = initialize(workerData.path, workerData.libraries);
-	port.on('message', async ({ id, command, args }: SqliteRequest) => {
-		try {
-			const value = await invokeSqliteCommand(native, command, args);
-			send({ kind: 'result', id, value });
-		} catch (error) {
+let native: SqliteNative | undefined;
+
+/** Start, or leave a locked file to the next command: only that command fails. */
+function start(id?: number): void {
+	try {
+		native = initialize(workerData.path, workerData.libraries);
+	} catch (error) {
+		if (!hasSqliteCode(error, 5)) {
+			send({ kind: 'startup-error', error: writeDriverError(error) });
+			port?.close();
+		} else if (id !== undefined)
 			send({ kind: 'error', id, error: writeDriverError(error) });
-		} finally {
-			if (command === 'close') port.close();
-		}
-	});
-} catch (error) {
-	send({ kind: 'startup-error', error: writeDriverError(error) });
-	port.close();
+	}
 }
+
+port.on('message', async ({ id, command, args }: SqliteRequest) => {
+	if (!native && command !== 'close') {
+		start(id);
+		if (!native) return;
+	}
+	try {
+		const value = native && (await invokeSqliteCommand(native, command, args));
+		send({ kind: 'result', id, value });
+	} catch (error) {
+		send({ kind: 'error', id, error: writeDriverError(error) });
+	} finally {
+		if (command === 'close') port.close();
+	}
+});
+start();
