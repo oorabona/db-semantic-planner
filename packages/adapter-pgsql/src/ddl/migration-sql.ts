@@ -11,7 +11,6 @@ import { readForeignKeyName } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	ColumnIR,
-	DialectCapabilities,
 	EnumIR,
 	ForeignKeyIR,
 	IndexIR,
@@ -36,7 +35,6 @@ import {
 	pgUniqueConstraintName,
 } from '../physical-model/index.js';
 import type { PgObservedKeyOptions } from '../physical-model/observed-constraints.js';
-import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import type { PgPolicy } from '../row-security.js';
 import { sqlStringLiteral } from '../sql-string-literal.js';
 import {
@@ -66,7 +64,6 @@ import { quoteCatalogIdentifier } from './index-operations.js';
 import {
 	AutoIncrementTransitionUnsupportedError,
 	assertCreateIndexesSupported,
-	type IndexCapabilityContext,
 	type IndexRenderSpec,
 	renderCreateIndex,
 } from './index-render.js';
@@ -284,8 +281,6 @@ export interface MigrationSQLOptions {
 	 * reads its own removal authority before each one.
 	 */
 	readonly managedStep?: boolean;
-	/** Dialect capabilities — unsupported index features throw during migration SQL generation */
-	readonly dialectCapabilities?: DialectCapabilities;
 }
 
 export interface DownMigrationSQL {
@@ -303,63 +298,6 @@ function failSafeUnknownDownChange(kind: never): DownChangeSQL {
 		sql: `-- WARNING: Cannot reverse unsupported SchemaChange kind "${sanitizeCommentText(kind)}"`,
 		destructive: true,
 	};
-}
-
-// ============================================================================
-// Capability Helpers
-// ============================================================================
-
-/** Check if a change kind is supported by the dialect capabilities */
-type DialectCapabilitiesWithForeignKeys = DialectCapabilities & {
-	readonly supportsDDLForeignKeys?: boolean;
-};
-
-function isChangeSupported(
-	change: SchemaChange,
-	caps: DialectCapabilities,
-): boolean {
-	switch (change.kind) {
-		case 'create_enum':
-		case 'drop_enum':
-		case 'enum_value_removal':
-		case 'enum_value_order':
-		case 'alter_enum_add_value':
-			return caps.supportsDDLEnumTypes === true;
-		case 'create_extension':
-		case 'drop_extension':
-			return caps.supportsDDLExtensions === true;
-		case 'create_sequence':
-		case 'drop_sequence':
-		case 'alter_sequence':
-			return caps.supportsDDLSequences === true;
-		case 'add_check_constraint':
-		case 'drop_check_constraint':
-			return caps.supportsDDLCheckConstraints === true;
-		case 'validate_constraint':
-			return isValidateConstraintSupported(change, caps);
-		case 'foreign_key_not_enforced':
-		case 'foreign_key_name_mismatch':
-		case 'foreign_key_name_taken':
-		case 'foreign_key_ambiguous':
-		case 'undeclared_temporal_foreign_key':
-		case 'unique_constraint_mismatch':
-		case 'key_option_mismatch':
-		case 'drop_unique_constraint':
-			return true;
-		case 'extension_schema_mismatch':
-			return caps.supportsDDLExtensions === true;
-		case 'add_comment':
-		case 'drop_comment':
-			return caps.supportsDDLComments === true;
-		case 'alter_column_collation':
-			return caps.supportsDDLCollation === true;
-		case 'alter_column_identity':
-			return caps.supportsDDLIdentityColumns === true;
-		case 'alter_column_auto_increment':
-			return false;
-		default:
-			return true;
-	}
 }
 
 function autoIncrementTransitionDirection(
@@ -387,22 +325,6 @@ function assertNoAutoIncrementTransitions(
 		change.column ?? '<unknown column>',
 		autoIncrementTransitionDirection(change, direction),
 	);
-}
-
-function isValidateConstraintSupported(
-	change: SchemaChange,
-	caps: DialectCapabilities,
-): boolean {
-	if (change.meta?.check !== undefined) {
-		return caps.supportsDDLCheckConstraints === true;
-	}
-	if (change.meta?.fk !== undefined) {
-		return (
-			(caps as DialectCapabilitiesWithForeignKeys).supportsDDLForeignKeys !==
-			false
-		);
-	}
-	return true;
 }
 
 /** Match a dependent removal to the same creation regardless of phase ordering. */
@@ -476,15 +398,14 @@ function replacementSQL(
 	create: SchemaChange,
 	drops: readonly SchemaChange[],
 	schema: string | undefined,
-	context: IndexCapabilityContext | undefined,
 	direction: 'up' | 'down',
 ): string {
 	const observedSchema = checkedIndexSchema(drops[0]!, schema);
 	const ordered = direction === 'up' ? [create, ...drops] : [...drops, create];
 	const statements = ordered.map((change) =>
 		direction === 'up'
-			? changeToUpSQL(change, observedSchema, context)
-			: changeToDownSQL(change, observedSchema, context).sql,
+			? changeToUpSQL(change, observedSchema)
+			: changeToDownSQL(change, observedSchema).sql,
 	);
 	return buildDoBlock(`BEGIN\n${statements.join('\n')}\nEND;`);
 }
@@ -535,12 +456,7 @@ function changesAppliedByUp(
 					c.kind !== 'policy_roles_undeclared',
 			);
 
-	const caps = options?.dialectCapabilities;
-	const supportedChanges = (
-		caps
-			? filteredChanges.filter((c) => isChangeSupported(c, caps))
-			: filteredChanges
-	).filter(
+	const supportedChanges = filteredChanges.filter(
 		(change) =>
 			options?.fkAutoIndex !== false ||
 			change.meta?.automaticForeignKeyIndex !== true,
@@ -706,19 +622,6 @@ function claimedRelationNames(
 	}
 }
 
-function indexContextFromOptions(
-	options: MigrationSQLOptions | undefined,
-): IndexCapabilityContext | undefined {
-	return options?.dialectCapabilities
-		? {
-				caps: options.dialectCapabilities,
-				targetVersion: getPostgresqlCapabilitiesTargetVersion(
-					options.dialectCapabilities,
-				),
-			}
-		: undefined;
-}
-
 function buildCreateIndexSpec(
 	change: SchemaChange,
 	schemaName: string | undefined,
@@ -776,7 +679,6 @@ export function generateMigrationSQL(
 	const referencedKeyConflicts = collectReferencedKeyRemovalConflicts(changes);
 	if (referencedKeyConflicts.length > 0)
 		throw new ReferencedKeyRemovalError(referencedKeyConflicts);
-	const indexContext = indexContextFromOptions(options);
 	const createIndexSpecs = changes.flatMap((change) =>
 		change.kind === 'create_index'
 			? (buildCreateIndexSpec(change, schemaName) ?? [])
@@ -789,10 +691,7 @@ export function generateMigrationSQL(
 				: undefined;
 		return constraint ? [uniqueConstraintIndexSpec(constraint)] : [];
 	});
-	assertCreateIndexesSupported(
-		[...createIndexSpecs, ...uniqueConstraintSpecs],
-		indexContext,
-	);
+	assertCreateIndexesSupported([...createIndexSpecs, ...uniqueConstraintSpecs]);
 	const paired = options?.managedStep
 		? new Map<SchemaChange, SchemaChange[]>()
 		: indexReplacementPairs(changes);
@@ -821,8 +720,8 @@ export function generateMigrationSQL(
 				: drops === undefined
 					? isPartitionDefaultInTransition(change, transitions)
 						? upAlterColumnDefault(change, schemaName, 'ONLY ')
-						: changeToUpSQL(change, schemaName, indexContext)
-					: replacementSQL(change, drops, schemaName, indexContext, 'up');
+						: changeToUpSQL(change, schemaName)
+					: replacementSQL(change, drops, schemaName, 'up');
 			if (sql && change.meta?.leftToUser === true)
 				statements.push(keyLeftToUser(change, sql));
 			else if (sql) {
@@ -1519,27 +1418,25 @@ function upAlterForeignKey(
 function upCreateIndex(
 	change: SchemaChange,
 	schemaName?: string,
-	context?: IndexCapabilityContext,
 ): string | undefined {
 	const idx = change.meta?.index as IndexIR | undefined;
 	const spec = buildCreateIndexSpec(
 		change,
 		checkedIndexSchema(change, schemaName),
 	);
-	return idx && spec ? `${renderCreateIndex(spec, context)};` : undefined;
+	return idx && spec ? `${renderCreateIndex(spec)};` : undefined;
 }
 
 function upDropIndex(
 	change: SchemaChange,
 	schemaName?: string,
-	context?: IndexCapabilityContext,
 ): string | undefined {
 	const idx = change.meta?.index as IndexIR;
 	if (!idx) return undefined;
 	schemaName = checkedIndexSchema(change, schemaName);
 	if (change.meta?.protectedIndexRemoval === true) {
 		const inverse = buildCreateIndexSpec(change, schemaName);
-		if (inverse !== undefined) renderCreateIndex(inverse, context);
+		if (inverse !== undefined) renderCreateIndex(inverse);
 	}
 	const indexName = quoteCatalogIdentifier(
 		requiredPhysicalIndexName(idx, change.table, schemaName),
@@ -1713,7 +1610,6 @@ function upSequenceName(
 function changeToUpSQL(
 	change: SchemaChange,
 	schemaName?: string,
-	indexContext?: IndexCapabilityContext,
 ): string | undefined {
 	switch (change.kind) {
 		case 'create_table': {
@@ -1765,9 +1661,9 @@ function changeToUpSQL(
 		case 'alter_foreign_key':
 			return upAlterForeignKey(change, schemaName);
 		case 'create_index':
-			return upCreateIndex(change, schemaName, indexContext);
+			return upCreateIndex(change, schemaName);
 		case 'drop_index':
-			return upDropIndex(change, schemaName, indexContext);
+			return upDropIndex(change, schemaName);
 		case 'add_check_constraint':
 			return upAddCheckConstraint(change, schemaName);
 		case 'add_unique_constraint': {
@@ -1888,7 +1784,6 @@ function changeToUpSQL(
 function changeToDownSQL(
 	change: SchemaChange,
 	schemaName?: string,
-	indexContext?: IndexCapabilityContext,
 ): DownChangeSQL {
 	// Fail-safe allowlist: DOWN is destructive unless this switch explicitly
 	// proves it only re-adds/restores recorded prior state. Any DROP, DISABLE,
@@ -2156,7 +2051,7 @@ function changeToDownSQL(
 				};
 			}
 			return {
-				sql: upCreateIndex(change, schemaName, indexContext),
+				sql: upCreateIndex(change, schemaName),
 				// Allowlisted: re-creates the dropped index from metadata.
 				destructive: false,
 			};
@@ -2549,7 +2444,6 @@ export function generateDownMigrationSQL(
 		'down',
 	);
 	assertPolicyRolesDeclared(changes);
-	const indexContext = indexContextFromOptions(options);
 
 	const phases = groupByPhase(changes);
 
@@ -2575,15 +2469,9 @@ export function generateDownMigrationSQL(
 				: drops === undefined
 					? // Without the destructive changes, UP removed no column and no table.
 						((includeDestructive ? irreversibleChange(change) : undefined) ??
-						changeToDownSQL(change, schemaName, indexContext))
+						changeToDownSQL(change, schemaName))
 					: {
-							sql: replacementSQL(
-								change,
-								drops,
-								schemaName,
-								indexContext,
-								'down',
-							),
+							sql: replacementSQL(change, drops, schemaName, 'down'),
 							destructive: true,
 						};
 			if (!includeDestructive && down.destructive) continue;

@@ -17,6 +17,11 @@ import type {
 	PgMigrateResult,
 } from '@dbsp/adapter-pgsql';
 import {
+	type canonicalizeCheckConstraints,
+	type compareSchemata,
+	type generateDownSQL,
+	type generateMigrationSQL,
+	type comparePgDatabaseSchema as publicComparePgDatabaseSchema,
 	readPgObservationContextFromClient,
 	readPgObservationContextFromLessor,
 } from '@dbsp/adapter-pgsql';
@@ -112,6 +117,17 @@ function readWithoutTarget(
 	void readPgObservationContextFromLessor(lessor, 'tenant');
 }
 void readWithoutTarget;
+
+type HasCapabilities<Options> =
+	'dialectCapabilities' extends keyof NonNullable<Options> ? true : false;
+const comparisonsWithoutCapabilities: [
+	HasCapabilities<Parameters<typeof compareSchemata>[2]>,
+	HasCapabilities<Parameters<typeof publicComparePgDatabaseSchema>[2]>,
+	HasCapabilities<Parameters<typeof generateMigrationSQL>[1]>,
+	HasCapabilities<Parameters<typeof generateDownSQL>[1]>,
+	HasCapabilities<Parameters<typeof canonicalizeCheckConstraints>[3]>,
+] = [false, false, false, false, false];
+void comparisonsWithoutCapabilities;
 
 const compileOnlyOptions: PgCompileOnlyAdapterOptions = {};
 void compileOnlyOptions;
