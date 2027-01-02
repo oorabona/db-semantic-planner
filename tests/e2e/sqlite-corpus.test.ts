@@ -15739,7 +15739,14 @@ it('groups by dates, times, timestamps and UUIDs on both databases', async () =>
 		await orm.insert('stamps').values({ id: 1 }).execute();
 		await orm
 			.insert('stamps')
-			.values({ ...rows[0], id: 2 })
+			.values({
+				id: 2,
+				day: new Date('2024-01-31'),
+				clock: '09:30:00',
+				civil: new Date('2024-01-31T09:30:00Z'),
+				instant: new Date('2024-02-01T01:30:00Z'),
+				token: first,
+			})
 			.execute();
 		const stamps = orm.select('stamps');
 		for (const field of [
