@@ -68,6 +68,7 @@ it('reads an include as its adapter chooses', async (test) => {
 	).toBe(
 		'SELECT posts.id, author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts JOIN users AS author ON posts."authorId" = author.id',
 	);
+	expect(choose).toHaveBeenCalledTimes(1);
 });
 
 const refusal =

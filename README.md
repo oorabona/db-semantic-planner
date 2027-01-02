@@ -278,7 +278,7 @@ See [Production: Observability & Logging](https://oorabona.github.io/db-semantic
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-The core package plans queries against schema models, and asks the adapter how to read each relation. The PostgreSQL adapter translates those plans into parameterized SQL through its PostgreSQL AST compiler and also provides PostgreSQL-specific helpers and DDL.
+The core package plans queries against schema models. It asks the adapter how to read an ordinary include; a recursive include, and on PostgreSQL an NQL include from a bound name, have a fixed strategy. The PostgreSQL adapter translates those plans into parameterized SQL through its PostgreSQL AST compiler and also provides PostgreSQL-specific helpers and DDL.
 
 ---
 

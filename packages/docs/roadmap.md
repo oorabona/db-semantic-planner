@@ -54,7 +54,7 @@ const orm = createOrm({ schema, adapter });
 
 ## Feature negotiation
 
-For a schema feature that the database does not have, such as an extension on SQLite, `createOrm()` warns or throws when you create the ORM. For a query, the adapter decides when it compiles: it chooses how to read each relation, and refuses what it cannot write.
+For a schema feature that the database does not have, such as an extension on SQLite, `createOrm()` warns or throws when you create the ORM. For a query, the adapter decides when it compiles: it chooses how to read an ordinary include ([the exceptions](./guide/production.md#include-strategy-selection)), and refuses what it cannot write.
 
 ## Contributing
 

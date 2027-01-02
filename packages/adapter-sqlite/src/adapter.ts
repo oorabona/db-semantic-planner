@@ -377,7 +377,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		assertNqlDefaultFilters(bundle, model, options?.defaultFilters);
 		const bindings = sqliteNqlCtes(bundle, model);
 		if (bundle.setOperation) {
-			const sources = prepareSqliteNqlSetSources<T>(bindings, {
+			const sources = prepareSqliteNqlSetSources<T>(bindings, this, {
 				...options,
 				model,
 			});

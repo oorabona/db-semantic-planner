@@ -265,14 +265,14 @@ export function plan(
 	intent: QueryIntent,
 	model: ModelIR,
 	options: PlanOptions & {
-		/** The adapter that will compile the plan: it chooses how to read each include. */
+		/** The adapter that will compile the plan: it chooses how to read an ordinary include. */
 		readonly adapter?: Pick<CompilingAdapter, 'resolveIncludeStrategy'>;
 	} = {},
 ): PlanReport {
 	refuseDialectCapabilities(
 		options,
 		'plan',
-		'Pass { adapter }: it chooses how to read each include.',
+		'Pass { adapter }: it chooses how to read the includes.',
 	);
 	return planInScope(intent, model, options, {
 		resolveIncludeStrategy: includeStrategyOf(options.adapter),

@@ -470,6 +470,11 @@ describe('planner: flat strategy with nested limit', () => {
 // ============================================================================
 
 describe('planner: LEFT JOIN ancestor cascade', () => {
+	const joinTypes = (report: ReturnType<typeof plan>) =>
+		report.decisions
+			.filter((d) => d.type === 'join-type')
+			.map((d) => [d.context.intentPath, d.choice]);
+
 	it('cascades LEFT JOIN to children when ancestor used optional LEFT JOIN', () => {
 		const intent: QueryIntent = {
 			type: 'select',
@@ -483,13 +488,10 @@ describe('planner: LEFT JOIN ancestor cascade', () => {
 			],
 		};
 		const report = plan(intent, simpleSchema, joins);
-		const joinDecisions = report.decisions.filter(
-			(d) => d.type === 'join-type',
-		);
-		expect(joinDecisions.length).toBeGreaterThan(0);
-		for (const d of joinDecisions) {
-			expect(d.choice).toBe('left');
-		}
+		expect(joinTypes(report)).toEqual([
+			['include[0]', 'left'],
+			['include[0].include[0]', 'left'],
+		]);
 	});
 
 	it('explicit include.join=inner on child resets cascade', () => {
@@ -505,10 +507,10 @@ describe('planner: LEFT JOIN ancestor cascade', () => {
 			],
 		};
 		const report = plan(intent, simpleSchema, joins);
-		const joinDecisions = report.decisions.filter(
-			(d) => d.type === 'join-type',
-		);
-		expect(joinDecisions.find((d) => d.choice === 'inner')).toBeDefined();
+		expect(joinTypes(report)).toEqual([
+			['include[0]', 'left'],
+			['include[0].include[0]', 'inner'],
+		]);
 	});
 });
 

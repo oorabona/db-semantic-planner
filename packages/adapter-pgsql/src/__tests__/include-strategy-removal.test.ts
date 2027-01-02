@@ -1,6 +1,6 @@
 import { createOrm, ref, schema } from '@dbsp/core';
 import type { IncludeStrategy, PlanReport } from '@dbsp/types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { asExternalReport } from './external-include-report.js';
 
@@ -73,6 +73,7 @@ describe('#894 removed include strategy refusal', () => {
 		const withoutProfile = Object.create(adapter, {
 			dialectCapabilities: { value: undefined },
 		});
+		const choose = vi.spyOn(adapter, 'resolveIncludeStrategy');
 		for (const local of [adapter, withoutProfile]) {
 			const dump = createOrm({ schema: db, adapter: local })
 				.select('categories')
@@ -83,6 +84,8 @@ describe('#894 removed include strategy refusal', () => {
 				[],
 			]);
 		}
+		expect(choose).not.toHaveBeenCalled();
+		choose.mockRestore();
 	});
 });
 

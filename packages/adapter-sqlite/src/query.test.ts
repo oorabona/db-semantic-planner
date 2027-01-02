@@ -8734,6 +8734,18 @@ ${root} | where id in (picked | select id) | select id, ${columns}`)}`.all(),
 			'Include in a named read in a SQLite read is not supported yet (#2341).',
 		);
 	}
+	const limited = 'users | select id, posts.id | limit posts 1 | flat';
+	expect(() =>
+		orm.nql`${nqlRaw(`users | select id | bind picked
+${limited.replace('users', 'users | where id in (picked | select id)')}`)}`.dump(),
+	).toThrow(
+		'Include in a named read in a SQLite read is not supported yet (#2341).',
+	);
+	expect(() =>
+		orm.nql`${nqlRaw(`${limited} | union all (users | select id, posts.id | flat)`)}`.dump(),
+	).toThrow(
+		'Flat include in a set-operation arm in a SQLite read is not supported yet (#2341). Read the relation in a separate typed SELECT.',
+	);
 	expect(() =>
 		orm
 			.withCte('picked')

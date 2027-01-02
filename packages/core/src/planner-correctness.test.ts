@@ -1331,7 +1331,7 @@ describe('the removed option dialectCapabilities', () => {
 	const entries: [string, string, (options: object) => unknown][] = [
 		[
 			'plan',
-			'Pass { adapter }: it chooses how to read each include.',
+			'Pass { adapter }: it chooses how to read the includes.',
 			(options) => plan(query, db.model, options),
 		],
 		[
@@ -1367,6 +1367,9 @@ describe('the removed option dialectCapabilities', () => {
 					),
 				);
 			expect(() => call({ dialectCapabilities: undefined })).not.toThrow();
+			expect(() =>
+				call(Object.create({ dialectCapabilities: undefined })),
+			).not.toThrow();
 		},
 	);
 
@@ -1390,16 +1393,13 @@ describe('the removed option dialectCapabilities', () => {
 		expect(() => plan(unread('intent'), db.model, planOptions)).toThrow(
 			removed,
 		);
-		const captureCompiler = vi.fn();
-		expect(() =>
-			createOrm({
-				schema: db,
-				adapter: { ...createMockAdapter(), captureCompiler },
-				compileCache: { maxEntries: 0 },
-				planOptions,
-			}),
-		).toThrow(removed);
-		expect(captureCompiler).not.toHaveBeenCalled();
+		const ormOptions = new Proxy({} as Parameters<typeof createOrm>[0], {
+			get(_target, key) {
+				if (key === 'planOptions') return planOptions;
+				throw new Error(`read options.${String(key)}`);
+			},
+		});
+		expect(() => createOrm(ormOptions)).toThrow(removed);
 		const read = createOrm({
 			schema: db,
 			adapter: createMockAdapter(),
@@ -1452,14 +1452,29 @@ describe('the adapter chooses how to read an include', () => {
 		const hinted = schema(db.definition);
 		for (const relation of hinted.model.relations.values())
 			Object.assign(relation, { includeStrategy: 'join' });
+		const resolveIncludeStrategy = vi.fn(selectIncludeStrategy);
+		const requested = () => resolveIncludeStrategy.mock.lastCall?.[0].requested;
 		expect(
 			choice(
 				plan(author, hinted.model, {
-					adapter: COMPILER,
+					adapter: { resolveIncludeStrategy },
 					defaultIncludeStrategy: 'json_agg',
 				}),
 			),
 		).toBe('join');
+		expect(requested()).toEqual({ strategy: 'join', reason: 'relation hint' });
+		createOrm({
+			schema: db,
+			adapter: { ...createMockAdapter(), resolveIncludeStrategy },
+		})
+			.select('posts')
+			.withPlanOptions({ defaultIncludeStrategy: 'join' })
+			.include('author')
+			.plan();
+		expect(requested()).toEqual({
+			strategy: 'join',
+			reason: 'defaultIncludeStrategy',
+		});
 	});
 
 	it('the ORM asks it with or without a profile, and plans a join without the method', () => {

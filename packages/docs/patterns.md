@@ -257,7 +257,7 @@ PostgreSQL, flat shape → direct/nested per-parent limit ? 'lateral' : 'join'
 PostgreSQL, nested shape → 'json_agg'
 ```
 
-The PostgreSQL adapter does not look at the cardinality of the relation: to-one and to-many relations get the same nested choice. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then the choice of the adapter; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
+The PostgreSQL adapter does not look at the cardinality of the relation: to-one and to-many relations get the same nested choice. For a non-recursive include of a table, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then the choice of the adapter; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap. An NQL include from a bound name is different: see [include strategy selection](./guide/production.md#include-strategy-selection).
 
 ### Convention
 

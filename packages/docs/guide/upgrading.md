@@ -1911,8 +1911,9 @@ with a `bind`, and no longer asks a flag in its place. It does not ask for a rel
 (`posts | bind p`, then `p | select id, author.*`): that one is always `json_agg`, unless your adapter has
 `preflightNqlProgramStep()`. The type `Adapter` requires `resolveIncludeStrategy()`. `createOrm()` accepts
 an adapter without it, and then plans as `plan()` without an adapter: an adapter with `supportsJsonAgg: true` and no method
-read a to-one include with a JSON aggregate, and now reads it with a join; its to-many includes are refused. A recursive
-include always has the strategy `cte`: refuse it when you compile, if you cannot write it.
+read a to-one include with a JSON aggregate, and now reads it with a join. A nested to-many include is refused where the
+application chose no strategy, and a recursive one in all cases. With the method, a recursive include always has the
+strategy `cte`, and dbsp does not ask: refuse it when you compile, if you cannot write it.
 
 `derivePgCapabilitiesForVersion()` of `@dbsp/adapter-pgsql` no longer returns `supportsTransactionTimeout`.
 `transactionTimeoutMs` still checks the version of the server.

@@ -57,11 +57,11 @@ type NoPolicies = TableIR['policies'];
 type NoRlsEnabled = TableIR['rlsEnabled'];
 // @ts-expect-error The capabilities of a dialect do not name row-level security.
 type NoRlsCapability = DialectCapabilities['supportsDDLRowLevelSecurity'];
-// @ts-expect-error The adapter chooses how to read a recursive include.
+// @ts-expect-error A profile does not say whether a recursive include can be read.
 type NoRecursiveCte = DialectCapabilities['supportsRecursiveCTE'];
-// @ts-expect-error The adapter chooses whether an include is a lateral join.
+// @ts-expect-error A profile does not say whether a lateral join can be written.
 type NoLateralJoin = DialectCapabilities['supportsLateralJoin'];
-// @ts-expect-error The adapter chooses whether an include is a JSON aggregate.
+// @ts-expect-error A profile does not say whether a JSON aggregate can be written.
 type NoJsonAgg = DialectCapabilities['supportsJsonAgg'];
 // @ts-expect-error A plan takes no capabilities.
 type NoPlanCapabilities = PlanOptions['dialectCapabilities'];

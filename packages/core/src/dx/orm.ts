@@ -265,10 +265,15 @@ export function createOrm<T extends SchemaDefinition>(
 export function createOrm<T extends SchemaDefinition>(
 	options: OrmConstructionOptions<T>,
 ): OrmInstance<InferDB<T>, InferDBInput<T>> {
+	const globalPlanOptions = options.planOptions;
+	refuseDialectCapabilities(
+		globalPlanOptions,
+		'createOrm planOptions',
+		'Use defaultIncludeStrategy to choose how to read the includes.',
+	);
 	const {
 		schema: schemaObj,
 		model: modelDirect,
-		planOptions: globalPlanOptions,
 		hooks: hookManager,
 		onHookError,
 		onObserverError,
@@ -277,11 +282,6 @@ export function createOrm<T extends SchemaDefinition>(
 	} = options;
 	// The ORM already treats an absent live or captured profile as unavailable.
 	const adapter = options.adapter as Adapter<unknown>;
-	refuseDialectCapabilities(
-		globalPlanOptions,
-		'createOrm planOptions',
-		'Use defaultIncludeStrategy to choose how to read the includes.',
-	);
 	const cacheLimits = compileCacheLimits(compileCache);
 
 	// ARCH-006: Either schema or model is required

@@ -132,6 +132,7 @@ describe('handleRunAssertions', () => {
 		expect(result.queryResults[0]?.sql).toBe(
 			'SELECT sales.id, shop.id AS "shop.id", shop.id AS __dbsp_presence_shop FROM sales JOIN shops AS shop ON sales."shopId" = shop.id',
 		);
+		expect(choose).toHaveBeenCalledTimes(1);
 	});
 
 	describe('nominal (compile-only)', () => {

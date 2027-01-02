@@ -3979,6 +3979,7 @@ export function compileSqliteCteRead<T>(
 
 export function prepareSqliteNqlSetSources<T>(
 	ctes: CteQueryIntent['ctes'],
+	adapter: Adapter,
 	options: CompileOptions,
 ): {
 	ctes: readonly SqlNode[];
@@ -3991,9 +3992,15 @@ export function prepareSqliteNqlSetSources<T>(
 	) => ReturnType<typeof compileSqliteRead<T>>;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
-	const prepared = prepareSqliteNamedReads(compilerDeps(options), ctes, {
-		nql: true,
-	});
+	const resolveIncludeStrategy = includeStrategyOf(adapter);
+	const prepared = prepareSqliteNamedReads(
+		{
+			...compilerDeps(options),
+			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
+		},
+		ctes,
+		{ nql: true },
+	);
 	const { cteNodes, allCteParams, visibleCteDeps, cteProjectionByName } =
 		compileCteDefinitions(
 			{ ctes },

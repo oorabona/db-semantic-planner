@@ -255,6 +255,12 @@ p | select id, author.*`.dump();
 			`WITH p AS (SELECT posts.* FROM pg_temp.posts) SELECT p.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.users AS __t__ WHERE __t__.id = p."authorId"), '[]'::json) AS author_json FROM p`,
 		);
 		expect(strategies(whole)).toEqual(['json_agg']);
+		const list = orm.nql`posts | bind p
+p | select id, tags.*`.dump();
+		expect(list.sql).toBe(
+			`WITH p AS (SELECT posts.* FROM pg_temp.posts) SELECT p.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'postId', __t__."postId") ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.tags AS __t__ WHERE __t__."postId" = p.id), '[]'::json) AS tags_json FROM p`,
+		);
+		expect(strategies(list)).toEqual(['json_agg']);
 		for (const [root, column, sql] of [
 			[
 				'posts',
