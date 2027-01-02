@@ -207,9 +207,7 @@ export class ReplEngine {
 
 	private async initPostgres(databaseUrl: string): Promise<void> {
 		try {
-			this.dbConnection = await createDbConnection(databaseUrl, {
-				interactive: this.interactive,
-			});
+			this.dbConnection = await createDbConnection(databaseUrl);
 			this.state.connected = true;
 			const dbName = getDatabaseName(databaseUrl);
 			this.emit({
@@ -360,6 +358,11 @@ export class ReplEngine {
 	/** Cancel submissions still waiting to open the SQLite session. */
 	stopAcceptingSqliteInput(): void {
 		this.sqliteAcceptingInput = false;
+	}
+
+	/** Whether the settings of the session went with a lost connection. */
+	get connectionReplaced(): boolean {
+		return this.dbConnection?.connectionReplaced ?? false;
 	}
 
 	/** Whether closing now could lose writes that no COMMIT has kept. */

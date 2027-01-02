@@ -45,6 +45,12 @@ import type { EngineEvent } from '../../packages/cli/src/repl/engine/engine-type
 import { ReplEngine } from '../../packages/cli/src/repl/engine/repl-engine.js';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
+/** What the first statement after a lost connection answers. */
+const NEW_CONNECTION =
+	'The connection to PostgreSQL was lost, and with it the settings of the session, such as a SET ROLE. ' +
+	'Nothing was run. A new connection is open, with the role of --db: ' +
+	'set what you need, then enter the statement again.';
+
 const schemas: string[] = [];
 const directories: string[] = [];
 const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -486,6 +492,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				);
 				expect(await stored()).toEqual([]);
 				await engine.submit('.rollback');
+				expect((await submit(insert)).error).toBe(NEW_CONNECTION);
 				expect((await submit(insert)).affectedRows).toBe(1);
 				expect(await stored()).toEqual([{ id: 1 }]);
 			} finally {
@@ -549,11 +556,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		});
 	});
 
-	describe('the connection of an interactive session (#2378)', () => {
-		const refusal =
-			'The connection to PostgreSQL was lost, and with it the settings of the session, such as a SET ROLE. ' +
-			'Nothing was run. A new connection is open, with the role of --db: ' +
-			'set what you need, then enter the statement again.';
+	describe('the connection of a session (#2378)', () => {
 		const currentUser = '!SELECT current_user AS name';
 		const searchPath = "!SELECT current_setting('search_path') AS path";
 
@@ -610,9 +613,9 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					}
 					// The driver sees the loss before the first statement, or by it.
 					const first = (await submit(insert)).error;
-					if (first !== refusal) {
+					if (first !== NEW_CONNECTION) {
 						expect(first).toMatch(/terminat/i);
-						expect((await submit(insert)).error).toBe(refusal);
+						expect((await submit(insert)).error).toBe(NEW_CONNECTION);
 					}
 					expect(await stored()).toEqual([]);
 					expect((await submit(insert)).affectedRows).toBe(1);
@@ -630,17 +633,17 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				'insert into employees set id = 2 | select id | bind added\nemployees | select id!';
 			const settle = async (run: () => Promise<string | undefined>) => {
 				const first = await run();
-				return first?.includes(refusal) ? first : run();
+				return first?.includes(NEW_CONNECTION) ? first : run();
 			};
 			try {
 				await command(`.use ${scope}`);
 				await endBackend(opened);
-				expect(await settle(() => command('.begin'))).toContain(refusal);
+				expect(await settle(() => command('.begin'))).toContain(NEW_CONNECTION);
 				expect(await command('.begin')).toContain('Transaction started');
 				await command('.rollback');
 				await endBackend(opened);
 				expect(await settle(async () => (await submit(program)).error)).toBe(
-					refusal,
+					NEW_CONNECTION,
 				);
 				expect(await stored()).toEqual([]);
 				expect((await submit(program)).affectedRows).toBe(1);
@@ -665,8 +668,8 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					await command(`.use ${scope}`);
 					await endBackend(opened);
 					const first = await command(transfer);
-					if (!first?.includes(refusal))
-						expect(await command(transfer)).toContain(refusal);
+					if (!first?.includes(NEW_CONNECTION))
+						expect(await command(transfer)).toContain(NEW_CONNECTION);
 					expect(await stored()).toEqual([]);
 					expect(await readdir(directory)).toEqual(
 						name === '.load' ? ['rows.csv'] : [],
@@ -691,7 +694,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					/The transaction is lost: no statement runs before \.rollback\.$/,
 				);
 				await engine.submit('.rollback');
-				expect((await submit(insert)).error).toBe(refusal);
+				expect((await submit(insert)).error).toBe(NEW_CONNECTION);
 				expect(await stored()).toEqual([]);
 			} finally {
 				await engine.destroy();
@@ -747,8 +750,8 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					'SELECT pg_terminate_backend(pg_backend_pid())',
 				);
 				await command(`.use ${scope}`);
-				expect(await command(cut)).not.toContain(refusal);
-				expect((await submit(searchPath)).error).toBe(refusal);
+				expect(await command(cut)).not.toContain(NEW_CONNECTION);
+				expect((await submit(searchPath)).error).toBe(NEW_CONNECTION);
 
 				// PostgreSQL gives nothing back in the failed transaction of a file.
 				await command(`.use ${scope}`);
@@ -800,12 +803,11 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}
 		}, 60_000);
 
-		it('does not change a batch', async () => {
+		async function batch(lines: string[], setting?: string) {
 			if (!process.env.DATABASE_URL)
 				throw new Error('DATABASE_URL is required for CLI E2E');
-			const scope = testSchema();
-			schemas.push(scope);
-			await createSchema(scope);
+			const url = new URL(process.env.DATABASE_URL);
+			if (setting) url.searchParams.set('query_timeout', setting);
 			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
 			directories.push(directory);
 			for (const [name, text] of [
@@ -814,39 +816,61 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					"import { schema } from '@dbsp/core';\nexport default schema({});\n",
 				],
 				['import.sql', 'SELECT 1'],
-				[
-					'input.dbsp',
-					[
-						`.use ${scope}`,
-						'.import import.sql',
-						searchPath,
-						'!SELECT pg_terminate_backend(pg_backend_pid())',
-						searchPath,
-					].join('\n'),
-				],
+				['input.dbsp', lines.join('\n')],
 			] as const)
 				await writeFile(join(directory, name), text);
-			const result = execute(directory, [
+			const { status, stdout } = execute(directory, [
 				'repl',
 				'--db',
-				process.env.DATABASE_URL,
+				url.href,
 				'--input',
 				'input.dbsp',
 				'--format',
 				'json',
 			]);
-			const { queries } = JSON.parse(result.stdout) as {
-				queries: BatchResult[];
-			};
-			expect(queries.map(({ status }) => status)).toEqual([
-				'executed',
-				'executed',
-				'executed',
-				'failed',
-				'executed',
+			const { queries } = JSON.parse(stdout) as { queries: BatchResult[] };
+			return { status, queries };
+		}
+
+		it.each([
+			[
+				'its connection is lost',
+				'!RESET ROLE; SELECT pg_terminate_backend(pg_backend_pid())',
+				undefined,
+			],
+			['a statement gets no answer in time', '!SELECT pg_sleep(3)', '1000'],
+		])(
+			'stops a batch when %s',
+			async (_, cut, setting) => {
+				const { status, queries } = await batch(
+					['!SET ROLE pg_monitor', currentUser, cut, currentUser, currentUser],
+					setting,
+				);
+				expect(queries.map((query) => query.status)).toEqual([
+					'executed',
+					'executed',
+					'failed',
+					'failed',
+					'not-run',
+				]);
+				expect(queries[1]?.rows).toEqual([{ name: 'pg_monitor' }]);
+				expect(queries[3]?.error).toBe(`Database error: ${NEW_CONNECTION}`);
+				expect(status).toBe(1);
+			},
+			60_000,
+		);
+
+		it('keeps the search_path of an .import in a batch', async () => {
+			const scope = testSchema();
+			schemas.push(scope);
+			await createSchema(scope);
+			const { status, queries } = await batch([
+				`.use ${scope}`,
+				'.import import.sql',
+				searchPath,
 			]);
 			expect(queries[2]?.rows).toEqual([{ path: `${scope}, public` }]);
-			expect(queries[4]?.rows).toEqual([{ path: '"$user", public' }]);
+			expect(status).toBe(0);
 		}, 60_000);
 	});
 
@@ -5387,6 +5411,8 @@ id,doc_n
 		);
 		expect(await calls()).toBe(0);
 		await send('.rollback');
+		expect((await run(`${PROGRAM}!`)).ran.error).toBe(NEW_CONNECTION);
+		expect(await calls()).toBe(0);
 		expect((await run(`${PROGRAM}!`)).ran.rows).toHaveLength(3);
 	});
 
@@ -6555,6 +6581,9 @@ describe('.dump and .load', () => {
 			'❌ .dump failed: division by zero',
 		);
 		expect(dropped).toBe(1);
+		expect((await submit('!SELECT 1 AS one')).error).toBe(
+			`Database error: ${NEW_CONNECTION}`,
+		);
 		expect((await submit('!SELECT 1 AS one')).rows).toEqual([{ one: 1 }]);
 	});
 

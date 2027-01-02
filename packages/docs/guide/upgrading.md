@@ -1990,6 +1990,17 @@ options.
 | The messages | `Loaded 4 rows into notes (separator: ',', header: yes)` | `Loaded 4 rows into public.notes`, `Dumped 4 rows, 2 columns from public.notes to notes.csv` | `output.contains` in assertion files |
 | A `DbConnection` that a program gives to `processDotCommand` of `@dbsp/cli/batch` | no `runTransfer()` | a new operation, `runTransfer()`, which both commands need: without it, they refuse | objects typed `DbConnection` |
 
+### `dbsp repl` no longer goes on after a lost connection
+
+On PostgreSQL ([#2378](https://github.com/oorabona/db-semantic-planner/issues/2378)). See
+[the connection of a session](./cli-usage.md#the-connection-of-a-session).
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A statement of `--input` after the connection was lost, or after a statement that exceeded the `query_timeout` of the URL | ran on a new connection, with the role of `--db` and without the `SET` of the batch | fails, and the statements after it are reported as `not-run`; run the rest again with its `SET` | batches that close their own connection, and `query_timeout` in `--db` |
+| A statement of the terminal in the same case, and after a pause of 30 seconds | the same | the first one is refused once; a pause has no effect | |
+| A raw statement of the terminal after `.use <schema>` and `.import` | could find a name without a schema in the schema of the import | follows the `search_path` from before the import; write the schema | |
+
 ### A column declared with a `serial` word is an `autoIncrement` column
 
 `dbType: 'serial'`, `'smallserial'`, `'bigserial'` and their numbered names, such as `'serial4'`, now mean on PostgreSQL what

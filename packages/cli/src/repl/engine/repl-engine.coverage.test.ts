@@ -305,7 +305,6 @@ describe('ReplEngine — coverage', () => {
 
 			expect(mockCreateDbConnection).toHaveBeenCalledWith(
 				'postgres://localhost/test',
-				{ interactive: false },
 			);
 			expect(engine.getState().connected).toBe(true);
 			const info = events.find(

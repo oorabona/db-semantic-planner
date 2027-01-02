@@ -103,6 +103,8 @@ export interface DbConnection {
 	rollbackTransaction(): Promise<void>;
 	/** Whether a transaction is currently active */
 	readonly inTransaction: boolean;
+	/** Whether a new connection took the place of the one that had the settings. */
+	readonly connectionReplaced?: boolean;
 	/**
 	 * Whether the session is in a transaction that may hold writes, which closing
 	 * it would roll back. PostgreSQL also counts a transaction that locked rows,
@@ -187,14 +189,11 @@ function failedExecution(startTime: number, error: unknown): ExecutionResult {
  * Create a database connection from a PostgreSQL URL.
  *
  * @param connectionString - PostgreSQL connection URL (e.g., postgres://localhost/mydb)
- * @param options.interactive - Whether a user types the statements: then the
- *   first one after a lost connection is refused, and not run on another one.
  * @returns Database connection instance
  * @throws Error if connection fails
  */
 export async function createDbConnection(
 	connectionString: string,
-	{ interactive = false }: { interactive?: boolean | undefined } = {},
 ): Promise<DbConnection> {
 	// Validate connection string format
 	if (
@@ -230,13 +229,15 @@ export async function createDbConnection(
 
 	// The client that has the settings of the session.
 	let sessionClient: pg.PoolClient | undefined;
+	let connectionReplaced = false;
 
 	/** Take the client of the session from the pool, outside a transaction. */
 	async function takeClient(): Promise<pg.PoolClient> {
 		const client = await connectPgCheckout(pool);
 		const replaced = sessionClient !== undefined && sessionClient !== client;
 		sessionClient = client;
-		if (interactive && replaced) {
+		if (replaced) {
+			connectionReplaced = true;
 			releasePgCheckout(client);
 			throw new Error(NEW_CONNECTION);
 		}
@@ -684,6 +685,10 @@ export async function createDbConnection(
 
 		async rollbackTransaction(): Promise<void> {
 			return runTransactionControl('ROLLBACK');
+		},
+
+		get connectionReplaced(): boolean {
+			return connectionReplaced;
 		},
 
 		get inTransaction(): boolean {

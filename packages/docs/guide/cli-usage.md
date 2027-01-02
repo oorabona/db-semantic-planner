@@ -305,20 +305,23 @@ and a narrow table can cut it in two.
 On PostgreSQL, a session keeps one connection until it ends, also over a pause. So a `SET ROLE`, any other `SET` and a
 temporary table stay. The server can still close the connection: a restart, an administrator, `idle_session_timeout`.
 
-In the terminal, the first statement or command that needs the database after that is refused, and nothing of it runs:
+The first statement or command that needs the database after that is refused, and nothing of it runs:
 
 ```text
 The connection to PostgreSQL was lost, and with it the settings of the session, such as a SET ROLE. Nothing was run. A new connection is open, with the role of --db: set what you need, then enter the statement again.
 ```
 
 When the connection ends while a statement runs, that statement shows the error of PostgreSQL, and the next one is refused.
-In an open transaction, every statement is refused until `.rollback`, and then the next one is refused in this way.
+In an open transaction, every statement is refused until `.rollback`, and then the next one is refused in this way. dbsp
+itself closes the connection of a statement that gets no answer within the `query_timeout` of the connection URL.
 
-A batch (`--eval` or `--input`) does not stop there: its next statement runs on a new connection, with the role of `--db`.
+A batch (`--eval` or `--input`) stops at the refused statement: it is reported as failed, the ones after it as not run,
+and the exit code is 1. What ran before stays.
 
 In the terminal, `.import` after `.use <schema>` runs the file with this schema first in the `search_path`, then gives the
 `search_path` back as it was, also when the file changes it. When the file leaves a failed transaction open, PostgreSQL
-refuses this, and the message says so. In a batch, the `search_path` stays the one of the import.
+refuses this, and the message says so. In a batch, the `search_path` stays the one of the
+import, for the statements that follow it.
 
 ## NQL programs that write
 
