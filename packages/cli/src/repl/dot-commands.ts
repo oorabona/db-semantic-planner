@@ -47,6 +47,8 @@ export interface BatchState {
 	outputMode: 'json' | 'table' | 'csv';
 	/** DB column casing (intuitive). */
 	dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
+	/** Whether a user types the statements: `.import` then keeps the search_path. */
+	interactive?: boolean;
 	/** E16c: Whether a transaction is currently active */
 	inTransaction: boolean;
 }
@@ -444,7 +446,13 @@ async function handleImport(
 		}
 
 		dbSuccess = false;
-		const result = await state.dbConnection.executeRaw(sqlContent, []);
+		const result = await state.dbConnection.executeRaw(
+			sqlContent,
+			[],
+			...(state.interactive && state.schemaName
+				? [{ keepSearchPath: true }]
+				: []),
+		);
 
 		if (result.error !== undefined) {
 			return {

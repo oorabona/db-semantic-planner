@@ -81,6 +81,9 @@ export interface EngineState {
 /**
  * Configuration for creating a ReplEngine.
  */
-export type EngineConfig = ReplConfig;
+export type EngineConfig = ReplConfig & {
+	/** Whether a user types the statements, and not a batch. */
+	interactive?: boolean;
+};
 
 export type EngineEventHandler = (event: EngineEvent) => void;

@@ -365,58 +365,61 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		]);
 	}, 60_000);
 
+	/** A session on a table of its own. `interactive` is what the terminal gives. */
+	async function open(setting?: string, interactive = false) {
+		if (!process.env.DATABASE_URL)
+			throw new Error('DATABASE_URL is required for CLI E2E');
+		const databaseUrl = new URL(process.env.DATABASE_URL);
+		if (setting) databaseUrl.searchParams.set('query_timeout', setting);
+		const scope = testSchema();
+		schemas.push(scope);
+		await createSchema(scope);
+		const observer = await getTestPool();
+		const table = `${quoteIdent(scope)}.employees`;
+		await observer.query(`CREATE TABLE ${table} (id integer PRIMARY KEY)`);
+
+		const model = schema({
+			employees: { id: { type: 'integer', primaryKey: true } },
+		});
+		const engine = new ReplEngine({
+			schema: { definition: model, model: model.model } as never,
+			schemaPath: 'dbsp.schema.ts',
+			databaseUrl: databaseUrl.href,
+			initialExecMode: true,
+			interactive,
+		});
+		const results: ExecutionResult[] = [];
+		const messages: string[] = [];
+		engine.on((event) => {
+			if (event.type === 'execution-result') results.push(event.result);
+			if (event.type === 'error' || event.type === 'info')
+				messages.push(event.message);
+		});
+		await engine.init();
+		return {
+			engine,
+			scope,
+			table,
+			insert: `!INSERT INTO ${table} VALUES (1)`,
+			submit: async (input: string) => {
+				const before = results.length;
+				await engine.submit(input);
+				expect(results).toHaveLength(before + 1);
+				return results[before] as ExecutionResult;
+			},
+			command: async (input: string) => {
+				const before = messages.length;
+				await engine.submit(input);
+				expect(messages).toHaveLength(before + 1);
+				return messages[before];
+			},
+			stored: async () =>
+				(await observer.query(`SELECT id FROM ${table}`)).rows,
+			observer,
+		};
+	}
+
 	describe('a transaction opened by a raw BEGIN (#2184)', () => {
-		async function open(setting?: string) {
-			if (!process.env.DATABASE_URL)
-				throw new Error('DATABASE_URL is required for CLI E2E');
-			const databaseUrl = new URL(process.env.DATABASE_URL);
-			if (setting) databaseUrl.searchParams.set('query_timeout', setting);
-			const scope = testSchema();
-			schemas.push(scope);
-			await createSchema(scope);
-			const observer = await getTestPool();
-			const table = `${quoteIdent(scope)}.employees`;
-			await observer.query(`CREATE TABLE ${table} (id integer PRIMARY KEY)`);
-
-			const model = schema({
-				employees: { id: { type: 'integer', primaryKey: true } },
-			});
-			const engine = new ReplEngine({
-				schema: { definition: model, model: model.model } as never,
-				schemaPath: 'dbsp.schema.ts',
-				databaseUrl: databaseUrl.href,
-				initialExecMode: true,
-			});
-			const results: ExecutionResult[] = [];
-			const messages: string[] = [];
-			engine.on((event) => {
-				if (event.type === 'execution-result') results.push(event.result);
-				if (event.type === 'error' || event.type === 'info')
-					messages.push(event.message);
-			});
-			await engine.init();
-			return {
-				engine,
-				table,
-				insert: `!INSERT INTO ${table} VALUES (1)`,
-				submit: async (input: string) => {
-					const before = results.length;
-					await engine.submit(input);
-					expect(results).toHaveLength(before + 1);
-					return results[before] as ExecutionResult;
-				},
-				command: async (input: string) => {
-					const before = messages.length;
-					await engine.submit(input);
-					expect(messages).toHaveLength(before + 1);
-					return messages[before];
-				},
-				stored: async () =>
-					(await observer.query(`SELECT id FROM ${table}`)).rows,
-				observer,
-			};
-		}
-
 		it.each([
 			['!COMMIT', [{ id: 1 }]],
 			['!ROLLBACK', []],
@@ -544,6 +547,276 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				await engine.destroy();
 			}
 		});
+	});
+
+	describe('the connection of an interactive session (#2378)', () => {
+		const refusal =
+			'The connection to PostgreSQL was lost, and with it the settings of the session, such as a SET ROLE. ' +
+			'Nothing was run. A new connection is open, with the role of --db: ' +
+			'set what you need, then enter the statement again.';
+		const currentUser = '!SELECT current_user AS name';
+		const searchPath = "!SELECT current_setting('search_path') AS path";
+
+		/** Ends the connection of the session, from PostgreSQL. */
+		async function endBackend({
+			submit,
+			observer,
+		}: Awaited<ReturnType<typeof open>>) {
+			const { rows } = await submit('!SELECT pg_backend_pid() AS pid');
+			await observer.query('SELECT pg_terminate_backend($1::integer, 5000)', [
+				rows[0]?.pid,
+			]);
+		}
+
+		it('keeps its role over a pause', async () => {
+			const { engine, submit } = await open(undefined, true);
+			try {
+				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+				try {
+					await submit('!SET ROLE pg_monitor');
+					await vi.advanceTimersByTimeAsync(3_600_000);
+				} finally {
+					vi.useRealTimers();
+				}
+				expect((await submit(currentUser)).rows).toEqual([
+					{ name: 'pg_monitor' },
+				]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it.each(['pg_terminate_backend', 'idle_session_timeout'])(
+			'refuses one statement after %s, before it runs with other rights',
+			async (cause) => {
+				const opened = await open(undefined, true);
+				const { engine, insert, submit, stored, observer } = opened;
+				try {
+					await submit('!SET ROLE pg_monitor');
+					if (cause === 'pg_terminate_backend') await endBackend(opened);
+					else {
+						const { rows } = await submit('!SELECT pg_backend_pid() AS pid');
+						await submit('!SET idle_session_timeout = 50');
+						await vi.waitFor(async () =>
+							expect(
+								(
+									await observer.query(
+										'SELECT 1 FROM pg_stat_activity WHERE pid = $1',
+										[rows[0]?.pid],
+									)
+								).rows,
+							).toEqual([]),
+						);
+					}
+					// The driver sees the loss before the first statement, or by it.
+					const first = (await submit(insert)).error;
+					if (first !== refusal) {
+						expect(first).toMatch(/terminat/i);
+						expect((await submit(insert)).error).toBe(refusal);
+					}
+					expect(await stored()).toEqual([]);
+					expect((await submit(insert)).affectedRows).toBe(1);
+					expect(await stored()).toEqual([{ id: 1 }]);
+				} finally {
+					await engine.destroy();
+				}
+			},
+		);
+
+		it('refuses a .begin and a program in the same way', async () => {
+			const opened = await open(undefined, true);
+			const { engine, scope, submit, command, stored } = opened;
+			const program =
+				'insert into employees set id = 2 | select id | bind added\nemployees | select id!';
+			const settle = async (run: () => Promise<string | undefined>) => {
+				const first = await run();
+				return first?.includes(refusal) ? first : run();
+			};
+			try {
+				await command(`.use ${scope}`);
+				await endBackend(opened);
+				expect(await settle(() => command('.begin'))).toContain(refusal);
+				expect(await command('.begin')).toContain('Transaction started');
+				await command('.rollback');
+				await endBackend(opened);
+				expect(await settle(async () => (await submit(program)).error)).toBe(
+					refusal,
+				);
+				expect(await stored()).toEqual([]);
+				expect((await submit(program)).affectedRows).toBe(1);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('refuses the first statement after the .rollback of a lost transaction', async () => {
+			const opened = await open(undefined, true);
+			const { engine, insert, submit, stored } = opened;
+			try {
+				await submit('!SET ROLE pg_monitor');
+				await submit('!BEGIN');
+				await endBackend(opened);
+				expect((await submit(insert)).error).toMatch(
+					/The transaction is lost: no statement runs before \.rollback\.$/,
+				);
+				await engine.submit('.rollback');
+				expect((await submit(insert)).error).toBe(refusal);
+				expect(await stored()).toEqual([]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('gives the search_path back after an .import', async () => {
+			const { engine, scope, submit, command, stored } = await open(
+				undefined,
+				true,
+			);
+			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+			directories.push(directory);
+			const file = async (name: string, sql: string) => {
+				await writeFile(join(directory, name), sql);
+				return `.import ${join(directory, name)}`;
+			};
+			const path = async () => (await submit(searchPath)).rows[0]?.path;
+			const before = 'pg_temp, "Other, one"';
+			try {
+				const good = await file('good.sql', 'INSERT INTO employees VALUES (1)');
+				const inTransaction = await file(
+					'more.sql',
+					'INSERT INTO employees VALUES (2)',
+				);
+				const refused = await file('refused.sql', 'SELECT nope');
+				const halfway = await file(
+					'halfway.sql',
+					'BEGIN; INSERT INTO employees VALUES (3); COMMIT; BEGIN; SELECT nope; COMMIT;',
+				);
+				await submit(`!SET search_path TO ${before}`);
+				await command(`.use ${scope}`);
+
+				expect(await command(good)).toContain('✅ Imported');
+				expect(await path()).toBe(before);
+				expect(await command(refused)).toContain('column "nope"');
+				expect(await path()).toBe(before);
+
+				await command('.begin');
+				expect(await command(inTransaction)).toContain('✅ Imported');
+				expect(await path()).toBe(before);
+				await command('.commit');
+				expect(await path()).toBe(before);
+
+				await command('.use');
+				expect(await path()).toBe(before);
+				expect((await submit('!INSERT INTO employees VALUES (9)')).error).toBe(
+					'relation "employees" does not exist',
+				);
+
+				const cut = await file(
+					'cut.sql',
+					'SELECT pg_terminate_backend(pg_backend_pid())',
+				);
+				await command(`.use ${scope}`);
+				expect(await command(cut)).not.toContain(refusal);
+				expect((await submit(searchPath)).error).toBe(refusal);
+
+				// PostgreSQL gives nothing back in the failed transaction of a file.
+				await command(`.use ${scope}`);
+				expect(await command(halfway)).toBe(
+					`❌ Import failed: column "nope" does not exist\nThe search_path can still be the one of the import: after .rollback, read it with !SHOW search_path.`,
+				);
+				expect(await stored()).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('ends a terminal that is left while it connects', async () => {
+			if (!process.env.DATABASE_URL)
+				throw new Error('DATABASE_URL is required for CLI E2E');
+			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+			directories.push(directory);
+			await writeFile(
+				join(directory, 'dbsp.schema.ts'),
+				"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: { type: 'integer', primaryKey: true } } });\n",
+			);
+			const target = new URL(process.env.DATABASE_URL);
+			// A server that answers only once the terminal is left.
+			const waiting: Socket[] = [];
+			const server = createServer((socket) => {
+				socket.on('error', () => {});
+				waiting.push(socket);
+			});
+			await once(server.listen(0, '127.0.0.1'), 'listening');
+			const slow = new URL(target);
+			slow.hostname = '127.0.0.1';
+			slow.port = String((server.address() as AddressInfo).port);
+			const { terminal, waitForText, end } = openTerminal(directory, slow.href);
+			try {
+				await waitForText('Enter query');
+				await vi.waitFor(() => expect(waiting).toHaveLength(1), 8000);
+				terminal.stdin.write('\x03');
+				await delay(500);
+				const [socket] = waiting;
+				const upstream = connect(Number(target.port), target.hostname);
+				upstream.on('error', () => {});
+				socket?.pipe(upstream).pipe(socket);
+				// Before, the process stayed for the 30 seconds of an idle connection.
+				await waitForText('Terminal input mode restored');
+			} finally {
+				await end();
+				for (const socket of waiting) socket.destroy();
+				server.close();
+			}
+		}, 60_000);
+
+		it('does not change a batch', async () => {
+			if (!process.env.DATABASE_URL)
+				throw new Error('DATABASE_URL is required for CLI E2E');
+			const scope = testSchema();
+			schemas.push(scope);
+			await createSchema(scope);
+			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+			directories.push(directory);
+			for (const [name, text] of [
+				[
+					'dbsp.schema.ts',
+					"import { schema } from '@dbsp/core';\nexport default schema({});\n",
+				],
+				['import.sql', 'SELECT 1'],
+				[
+					'input.dbsp',
+					[
+						`.use ${scope}`,
+						'.import import.sql',
+						searchPath,
+						'!SELECT pg_terminate_backend(pg_backend_pid())',
+						searchPath,
+					].join('\n'),
+				],
+			] as const)
+				await writeFile(join(directory, name), text);
+			const result = execute(directory, [
+				'repl',
+				'--db',
+				process.env.DATABASE_URL,
+				'--input',
+				'input.dbsp',
+				'--format',
+				'json',
+			]);
+			const { queries } = JSON.parse(result.stdout) as {
+				queries: BatchResult[];
+			};
+			expect(queries.map(({ status }) => status)).toEqual([
+				'executed',
+				'executed',
+				'executed',
+				'failed',
+				'executed',
+			]);
+			expect(queries[2]?.rows).toEqual([{ path: `${scope}, public` }]);
+			expect(queries[4]?.rows).toEqual([{ path: '"$user", public' }]);
+		}, 60_000);
 	});
 
 	it('exports and reports every row of a table larger than the interactive display', async () => {

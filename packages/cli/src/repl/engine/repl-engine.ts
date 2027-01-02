@@ -129,6 +129,8 @@ export class ReplEngine {
 	private schemaPath: string;
 	private model: ModelIR;
 	private dbConnection: DbConnection | null = null;
+	private opening: Promise<void> | undefined;
+	private readonly interactive: boolean;
 	private readonly sqlite: EngineConfig['sqlite'];
 	private sqliteSession:
 		| Awaited<ReturnType<typeof openSqliteSession>>
@@ -146,6 +148,7 @@ export class ReplEngine {
 		this.model = config.schema.model;
 		this.databaseUrl = config.databaseUrl;
 		this.sqlite = config.sqlite;
+		this.interactive = config.interactive ?? false;
 		this.completionProvider = new CompletionProvider(config.schema);
 
 		this.state = {
@@ -198,11 +201,17 @@ export class ReplEngine {
 			return this.sqliteOpening;
 		}
 		if (!this.databaseUrl) return;
+		this.opening = this.initPostgres(this.databaseUrl);
+		return this.opening;
+	}
 
+	private async initPostgres(databaseUrl: string): Promise<void> {
 		try {
-			this.dbConnection = await createDbConnection(this.databaseUrl);
+			this.dbConnection = await createDbConnection(databaseUrl, {
+				interactive: this.interactive,
+			});
 			this.state.connected = true;
-			const dbName = getDatabaseName(this.databaseUrl);
+			const dbName = getDatabaseName(databaseUrl);
 			this.emit({
 				type: 'info',
 				message: `✓ Connected to database: ${dbName}`,
@@ -370,6 +379,8 @@ export class ReplEngine {
 			);
 			return this.sqliteClosing;
 		}
+		// A connection that is still opening would keep the process.
+		await this.opening;
 		if (this.dbConnection) {
 			await this.dbConnection.close();
 			this.dbConnection = null;
@@ -421,6 +432,7 @@ export class ReplEngine {
 			...(this.sqlite && { connected: this.state.connected }),
 			schemaName: this.state.schemaName as string | undefined,
 			dbConnection: this.dbConnection ?? undefined,
+			interactive: this.interactive,
 			sqliteTransfers: this.sqliteSession?.transfers,
 			explainMode: this.state.explainMode,
 			parseMode: this.state.parseMode,

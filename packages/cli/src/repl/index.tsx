@@ -64,6 +64,7 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 		engineRef.current = new ReplEngine({
 			schema: config.schema,
 			schemaPath: config.schemaPath,
+			interactive: true,
 			...(config.databaseUrl !== undefined && {
 				databaseUrl: config.databaseUrl,
 			}),

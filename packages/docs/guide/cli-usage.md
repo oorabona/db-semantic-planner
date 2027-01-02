@@ -300,6 +300,26 @@ The reports of `--input` and the other commands do not change the characters tha
 or a pipe in this way. The interactive session always uses this form, except in the line that you type,
 and a narrow table can cut it in two.
 
+## The connection of a session
+
+On PostgreSQL, a session keeps one connection until it ends, also over a pause. So a `SET ROLE`, any other `SET` and a
+temporary table stay. The server can still close the connection: a restart, an administrator, `idle_session_timeout`.
+
+In the terminal, the first statement or command that needs the database after that is refused, and nothing of it runs:
+
+```text
+The connection to PostgreSQL was lost, and with it the settings of the session, such as a SET ROLE. Nothing was run. A new connection is open, with the role of --db: set what you need, then enter the statement again.
+```
+
+When the connection ends while a statement runs, that statement shows the error of PostgreSQL, and the next one is refused.
+In an open transaction, every statement is refused until `.rollback`, and then the next one is refused in this way.
+
+A batch (`--eval` or `--input`) does not stop there: its next statement runs on a new connection, with the role of `--db`.
+
+In the terminal, `.import` after `.use <schema>` runs the file with this schema first in the `search_path`, then gives the
+`search_path` back as it was, also when the file changes it. When the file leaves a failed transaction open, PostgreSQL
+refuses this, and the message says so. In a batch, the `search_path` stays the one of the import.
+
 ## NQL programs that write
 
 In the PostgreSQL REPL, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
@@ -337,7 +357,7 @@ write, and these rows have one of the following, even in a column that the state
 
 - a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO (NULL and `infinity`
   are accepted); add `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its
-  connection closes, such as after a pause of 30 seconds outside a transaction;
+  connection is lost;
 - an array that contains NULL, after `SET array_nulls = off`, but only when the statement uses it;
 - an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
 - a bind of more than about 536 million UTF-16 code units once written as JSON, the longest string of Node.js: bind
@@ -444,8 +464,8 @@ In a terminal, and with `--input /dev/stdin`, the standard input carries the com
 ### When a command fails
 
 A statement that fails outside a transaction leaves the session with its settings, such as the role of a `SET ROLE`. A
-rollback also undoes the `SET` that its transaction ran. Outside a transaction, when the connection is lost or after a pause of 30 seconds,
-the next statement opens another connection, with the role of `--db` and without these settings.
+rollback also undoes the `SET` that its transaction ran. See [the connection of a session](#the-connection-of-a-session)
+for a connection that is lost.
 
 A `.load` that PostgreSQL refuses leaves no row of the file in the table. When it succeeds, the message has the number of
 rows that PostgreSQL inserted: a trigger can skip some ([triggers and defaults](./ddl-helpers.md#known-limits)). When
