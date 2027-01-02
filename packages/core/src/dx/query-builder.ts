@@ -46,6 +46,7 @@ import {
 	registerRelationalReadPolicy,
 	type SourceClassifier,
 } from '../relational-read-plans.js';
+import { refuseDialectCapabilities } from '../removed-options.js';
 import { requireServerBoolean } from '../server-boolean.js';
 import type { BatchValuesRef } from './batch-values.js';
 import { isBatchValuesRef } from './batch-values.js';
@@ -1054,6 +1055,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	}
 
 	dump(meta?: DumpMetaInput): Dump {
+		refuseDialectCapabilities(meta);
 		return isolateCompileWarnings(() => this.compileDump(meta));
 	}
 

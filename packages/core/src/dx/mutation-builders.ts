@@ -1,4 +1,6 @@
+import { refuseDialectCapabilities } from '../removed-options.js';
 import type { AllNames, BareNames, RangeMap, Reads } from './column-names.js';
+import { demandsOf, requireAnswers } from './compiled-answers.js';
 import type { CheckedCondition } from './query-builder-types.js';
 /**
  * @module mutation-builders
@@ -347,26 +349,11 @@ export function compileMutationIntent(
 	intent: MutationIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
-	const compiled = compileMutationByType(adapter, intent, options);
-	if (
-		(intent.type === 'insert' || intent.type === 'upsert') &&
-		intent.matchInput === true &&
-		!compiled.answers?.includes('matchInput')
-	)
-		throw new InvalidOperationError(
-			intent.type,
-			'returning({ matchInput }) is not supported by this adapter; its compiled statement does not say that it does it',
-		);
-	if (
-		intent.type === 'batchUpdate' &&
-		intent.duplicateMatchCheck === true &&
-		!compiled.answers?.includes('duplicateMatchCheck')
-	)
-		throw new InvalidOperationError(
-			'update',
-			'batchSet duplicateMatchCheck is not supported by this adapter; its compiled statement does not say that it does it',
-		);
-	return compiled;
+	const demands = demandsOf(intent);
+	return requireAnswers(
+		demands,
+		compileMutationByType(adapter, intent, options),
+	);
 }
 
 function compileMutationByType(
@@ -1494,6 +1481,7 @@ abstract class MutationBuilderBase<
 	}
 
 	dump(extraOptions?: CompileOptions): MutationDump {
+		refuseDialectCapabilities(extraOptions);
 		const adapter = this.requireAdapter('dump');
 		const intent = this.executionIntent();
 		const compileOptions: CompileOptions = {

@@ -25,6 +25,7 @@ import type {
 	SetOperationType,
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
+import { demandsOf, requireAnswers } from './compiled-answers.js';
 import { ExecutionError, InvalidOperationError } from './errors.js';
 import { hasAfterQueryHooks, hasHooks, type QueryResultType } from './hooks.js';
 import { validateLimit } from './limit-validation.js';
@@ -279,6 +280,18 @@ export class SetOperationBuilderImpl<TResult = unknown>
 					'orderBy',
 					'a set operation is ordered by the name of an output column of its first query',
 				);
+			for (const [name, value, accepted] of [
+				['direction', spec.direction, ['asc', 'desc']],
+				['nulls', spec.nulls, ['first', 'last']],
+			] as const)
+				if (
+					value !== undefined &&
+					!(accepted as readonly unknown[]).includes(value)
+				)
+					throw new InvalidOperationError(
+						'orderBy',
+						`${name} of '${spec.column}' must be '${accepted[0]}' or '${accepted[1]}'`,
+					);
 			return {
 				field: spec.column,
 				direction: spec.direction === undefined ? 'asc' : spec.direction,
@@ -343,14 +356,11 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		adapter: Adapter,
 		intent: SetOperationIntent,
 	): CompiledQuery<T> {
-		const compiled = adapter.compileSetOperation<T>(intent, this.model);
-		const tail = setOperationTail(intent);
-		if (tail && !compiled.answers?.includes('setOperationTail'))
-			throw new InvalidOperationError(
-				tail,
-				'ordering, limiting or offsetting a set operation is not supported by this adapter; its compiled statement does not say that it does it',
-			);
-		return compiled;
+		const demands = demandsOf(intent);
+		return requireAnswers(
+			demands,
+			adapter.compileSetOperation<T>(intent, this.model),
+		);
 	}
 
 	dump(): Dump {
@@ -432,17 +442,6 @@ export class SetOperationBuilderImpl<TResult = unknown>
 // ============================================================================
 // Factory helper
 // ============================================================================
-
-/** The first tail that a set operation or one of its set operands asks for. */
-function setOperationTail(
-	intent: SetOperationIntent | QueryIntent,
-): 'orderBy' | 'limit' | 'offset' | undefined {
-	if (!('kind' in intent) || intent.kind !== 'setOperation') return undefined;
-	if (intent.orderBy?.length) return 'orderBy';
-	if (intent.limit !== undefined) return 'limit';
-	if (intent.offset !== undefined) return 'offset';
-	return setOperationTail(intent.left) ?? setOperationTail(intent.right);
-}
 
 /**
  * Build a SetOperationIntent from two query intent sources.

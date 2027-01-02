@@ -14,14 +14,15 @@ describe('Dialect Capabilities', () => {
 			expect(SQLITE_CAPABILITIES.name).toBe('sqlite');
 		});
 
-		it('declares the PostgreSQL capabilities', () => {
-			expect(POSTGRESQL_CAPABILITIES).toMatchObject({
-				supportsRecursiveCTE: true,
-			});
-		});
-
-		it('declares the SQLite capabilities', () => {
-			expect(SQLITE_CAPABILITIES).toMatchObject({});
+		it.each([
+			'supportsArrayType',
+			'supportsRangeTypes',
+			'supportsJsonOperators',
+			'supportsRowLevelLocks',
+			'supportsLockWaitPolicies',
+		])('no profile declares %s, which the compilers decide', (name) => {
+			expect(POSTGRESQL_CAPABILITIES).not.toHaveProperty(name);
+			expect(SQLITE_CAPABILITIES).not.toHaveProperty(name);
 		});
 
 		it('a change of a copy leaves the capabilities as they are', () => {

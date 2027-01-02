@@ -61,7 +61,12 @@ import {
 	wMin,
 	wSum,
 } from '@dbsp/core';
-import type { QueryIntent, SetOperationIntent } from '@dbsp/types';
+import type {
+	Adapter,
+	CompileOptions,
+	QueryIntent,
+	SetOperationIntent,
+} from '@dbsp/types';
 import { issueValue, NQL_QUERY_NAMES } from '@dbsp/types/internal';
 import { getLoadablePath } from 'sqlite-vec';
 import { expect, test, vi } from 'vitest';
@@ -2307,6 +2312,9 @@ test('limits the whole first read while after-query hooks can transform the full
 	await expect(ranked(orm).limit(0).first()).resolves.toBeUndefined();
 	expect(prepared()).toStrictEqual([[`${sql} LIMIT 0`]]);
 	prepare.mockClear();
+	await expect(ranked(orm).limit(2).first()).resolves.toStrictEqual({ id: 1 });
+	expect(prepared()).toStrictEqual([[`${sql} LIMIT 1`]]);
+	prepare.mockClear();
 	const beforeTransform = vi.fn();
 	const observed = vi.fn();
 	const observers = createHookManager().observeAfterQuery(
@@ -2347,6 +2355,16 @@ test('limits the whole first read while after-query hooks can transform the full
 		{ id: 3 },
 	]);
 	expect(prepared()).toStrictEqual([[sql]]);
+	// A written limit is sent as it is, under both kinds of hooks.
+	for (const root of [hooked, observedOrm]) {
+		prepare.mockClear();
+		observed.mockClear();
+		await ranked(root).limit(2).first();
+		expect(prepared()).toStrictEqual([[`${sql} LIMIT 2`]]);
+		expect(observed.mock.calls).toStrictEqual([
+			['first', [{ id: 1 }, { id: 2 }]],
+		]);
+	}
 });
 
 test('executes and explains a three-leaf multiset with its original bindings in one native statement', async (test) => {
@@ -7814,9 +7832,23 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 		});
 		const orm = createOrm({ schema: definition, adapter });
 		const insert = orm.insert('employees').values({ id: 1 });
-		expect(() => insert.returning(['id'], { matchInput: true }).dump()).toThrow(
-			'Invalid insert: SQLite does not match returned rows to their inputs. Return the key and match the rows in your application.',
-		);
+		const upsert = orm
+			.upsert('employees')
+			.values({ id: 1 })
+			.onConflict(['id'])
+			.doNothing();
+		for (const [operation, write] of [
+			['insert', insert.returning(['id'], { matchInput: true })],
+			['upsert', upsert.returning(['id'], { matchInput: true })],
+		] as const) {
+			const refusal = new InvalidOperationError(
+				operation,
+				'SQLite does not match returned rows to their inputs. Return the key and match the rows in your application.',
+			);
+			expect(() => write.dump()).toThrow(refusal);
+			await expect(write.execute()).rejects.toThrow(refusal);
+		}
+		expect(prepare).not.toHaveBeenCalled();
 		const aliased = adapter.compileInsert(
 			{
 				type: 'insert',
@@ -8111,70 +8143,128 @@ test('uses source types and the issuer default filter when inserting a batch', a
 	);
 });
 
-test('refuses the removed option dialectCapabilities at every compile entry', (test) => {
+/** Each way to give the removed option. Reading another option first is an error. */
+function removedOptions(): object[] {
+	const unread = (target: object) =>
+		Object.defineProperties(
+			target,
+			Object.fromEntries(
+				['model', 'schemaName', 'defaultFilters'].map((name) => [
+					name,
+					{
+						enumerable: true,
+						get() {
+							throw new Error(`${name} was read before the refusal`);
+						},
+					},
+				]),
+			),
+		);
+	return [
+		unread({ dialectCapabilities: {} }),
+		unread({ dialectCapabilities: false }),
+		unread(Object.create({ dialectCapabilities: {} })),
+		unread(Object.assign(() => {}, { dialectCapabilities: {} })),
+	];
+}
+
+test('refuses the removed option dialectCapabilities first, at every compile entry', (test) => {
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
-	const adapter = createSqliteAdapter(database);
+	const adapter = createSqliteAdapter(database) as Required<Adapter>;
+	const table = 'employees';
 	const db = schema({
-		employees: { id: { type: 'integer', primaryKey: true } },
+		employees: { id: { type: 'integer', primaryKey: true }, name: 'text' },
 	});
 	const { model } = db;
+	const orm = createOrm({ schema: db, adapter });
 	const read = {
 		type: 'select',
-		from: 'employees',
+		from: table,
 		select: { type: 'fields', fields: ['id'] },
 	} as const;
 	const where = eq('id', 1);
-	const ids = createOrm({ schema: db, adapter })
-		.select('employees')
-		.columns(['id']);
+	const ids = orm.select(table).columns(['id']);
 	const both = (ids.union(ids) as unknown as { intent: SetOperationIntent })
 		.intent;
-	type Options = { model: typeof model };
-	const entries: Record<string, (options: Options) => { sql: string }> = {
-		compile: (options) => adapter.compile(plan(read, model), options),
-		'compile of an NQL bundle': (options) =>
-			adapter.compile({ query: read }, options),
-		compileInsert: (options) =>
-			adapter.compileInsert(
-				{ type: 'insert', table: 'employees', values: [{ id: 1 }] },
-				options,
-			),
-		compileUpdate: (options) =>
+	const batch = batchValues([[1], ['x']], ['id', 'name'], ['integer', 'text'], {
+		alias: 'b',
+	});
+	const insertSelect = orm.insert(table).from(batch).dump().intent as never;
+	const upsertSelect = orm
+		.upsert(table)
+		.from(batch)
+		.onConflict(['id'])
+		.doNothing()
+		.dump().intent as never;
+	const onConflict = { columns: ['id'] };
+	const action = { type: 'doNothing' } as const;
+	type Call = (options?: CompileOptions) => { sql: string };
+	const written: Record<string, Call> = {
+		compile: (o) => adapter.compile(plan(read, model), o),
+		'compile of a bundle': (o) => adapter.compile({ query: read }, o),
+		compileInsert: (o) =>
+			adapter.compileInsert({ type: 'insert', table, values: [{ id: 1 }] }, o),
+		compileInsertSelect: (o) => adapter.compileInsertSelect(insertSelect, o),
+		compileUpdate: (o) =>
 			adapter.compileUpdate(
-				{ type: 'update', table: 'employees', set: { id: 2 }, where },
-				options,
+				{ type: 'update', table, set: { id: 2 }, where },
+				o,
 			),
-		compileDelete: (options) =>
-			adapter.compileDelete(
-				{ type: 'delete', table: 'employees', where },
-				options,
+		compileBatchUpdate: (o) =>
+			adapter.compileBatchUpdate(
+				{
+					type: 'batchUpdate',
+					table,
+					matchColumns: ['id'],
+					updates: [{ id: 1, name: 'x' }],
+				},
+				o,
 			),
-		compileCteQuery: (options) =>
+		compileDelete: (o) =>
+			adapter.compileDelete({ type: 'delete', table, where }, o),
+		compileUpsert: (o) =>
+			adapter.compileUpsert(
+				{ type: 'upsert', table, values: [{ id: 1 }], onConflict, action },
+				o,
+			),
+		compileUpsertSelect: (o) => adapter.compileUpsertSelect(upsertSelect, o),
+		compileCteQuery: (o) =>
 			adapter.compileCteQuery(
 				{
 					kind: 'cteQuery',
 					ctes: [{ kind: 'simpleCte', name: 'picked', query: read }],
 					query: { type: 'select', from: 'picked' },
 				},
-				options,
+				o,
 			),
-		compileSetOperation: (options) =>
-			adapter.compileSetOperation(both, model, options),
+		compileSetOperation: (o) => adapter.compileSetOperation(both, model, o),
 	};
-	for (const [name, call] of Object.entries(entries)) {
-		expect(call({ model }).sql, name).not.toBe('');
-		for (const options of [
-			{ model, dialectCapabilities: adapter.dialectCapabilities },
-			Object.assign(Object.create({ dialectCapabilities: {} }), { model }),
-		])
+	const never = undefined as never;
+	const deferred: Record<string, Call> = {
+		compileInsertFrom: (o) => adapter.compileInsertFrom(never, o),
+		compileUpsertFrom: (o) => adapter.compileUpsertFrom(never, o),
+		compileRecursive: (o) => adapter.compileRecursive(never, model, o),
+		compileSelectExpression: (o) => adapter.compileSelectExpression(never, o),
+	};
+	const absent = { model, dialectCapabilities: undefined };
+	for (const [name, call] of Object.entries(written))
+		expect(call(absent).sql, name).toBe(call({ model }).sql);
+	for (const [name, call] of Object.entries(deferred))
+		expect(() => call(absent), name).toThrow('not supported yet (#2341)');
+	for (const [name, call] of Object.entries({
+		...written,
+		...deferred,
+		validateNqlBundle: ((o) =>
+			adapter.validateNqlBundle({ query: read }, o)) as Call,
+	}))
+		for (const options of removedOptions())
 			expect(() => call(options), name).toThrow(
 				new InvalidOperationError(
 					'compile',
 					'the option dialectCapabilities no longer exists. The adapter decides what it can compile.',
 				),
 			);
-	}
 });
 
 test('applies target conversions to proposals and refuses a generated key supplied as NULL', async (test) => {

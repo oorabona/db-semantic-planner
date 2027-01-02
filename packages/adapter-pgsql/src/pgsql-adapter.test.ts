@@ -2690,6 +2690,23 @@ describe('matchInput execution results', () => {
 		},
 	);
 
+	it.each(['insert', 'upsert'] as const)(
+		'refuses the matching form of an %s in an NQL bundle',
+		(type) => {
+			const adapter = createPgCompileOnlyAdapter({ model: cacheSchema.model });
+			const mutation = {
+				type,
+				table: 'files',
+				values: [{ id: 1 }],
+				matchInput: true,
+				returning: ['id'],
+			} as never;
+			expect(() => adapter.compile({ mutation })).toThrow(
+				'returning({ matchInput }) cannot be compiled in an NQL bundle',
+			);
+		},
+	);
+
 	it.each([false, true])(
 		'refuses SDK rebuild of the matching form (upsert %s)',
 		(upsert) => {

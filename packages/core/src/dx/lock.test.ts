@@ -9,6 +9,7 @@
  * - Transaction warning
  */
 
+import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
 import { InvalidOperationError } from './errors.js';
@@ -199,11 +200,53 @@ describe('E15 — Lock methods', () => {
 
 	it('warns when lock used outside transaction', () => {
 		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-		makeBuilder(false).forUpdate().plan();
-		expect(warnSpy).toHaveBeenCalledWith(
-			'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
-		);
-		warnSpy.mockRestore();
+		try {
+			makeBuilder(false).forUpdate().plan();
+			expect(warnSpy).toHaveBeenCalledWith(
+				'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
+			);
+		} finally {
+			warnSpy.mockRestore();
+		}
+	});
+
+	it('warns once when a stream with a lock starts, not when it is made', async () => {
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const base = createMockAdapter();
+			const rows = createOrm({
+				schema: testSchema,
+				adapter: {
+					...base,
+					capabilities: { ...base.capabilities, supportsStreaming: true },
+					compile: () =>
+						projectionlessCompiledQuery(
+							{ sql: 'SELECT 1', parameters: [] },
+							'lock stream test',
+						) as never,
+					createDump: (plan, query) => ({
+						plan,
+						sql: query.sql,
+						params: [],
+					}),
+					stream: async function* () {
+						yield { id: 1 } as never;
+					},
+				},
+			})
+				.select('jobs')
+				.forUpdate()
+				.stream();
+			expect(warnSpy).not.toHaveBeenCalled();
+			for await (const row of rows) expect(row).toEqual({ id: 1 });
+			expect(warnSpy.mock.calls).toEqual([
+				[
+					'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
+				],
+			]);
+		} finally {
+			warnSpy.mockRestore();
+		}
 	});
 
 	it('does not warn when the adapter is already in a transaction', () => {

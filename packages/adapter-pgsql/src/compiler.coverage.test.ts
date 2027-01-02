@@ -27,6 +27,7 @@ import {
 	inSubquery,
 	manyToMany,
 	not,
+	nqlRaw,
 	ref,
 	schema,
 	subquery,
@@ -417,6 +418,20 @@ describe('PlanCompiler - Coverage Tests', () => {
 	});
 
 	describe('binding relation columns', () => {
+		it.each([
+			'nodes | select id, parentId | bind n\nn | select id, ascendant.name',
+			'users | select id | bind u\nu | select id, authored.title',
+		])('writes a column of a relation without asking a flag: %s', (program) => {
+			const sql = (orm) => orm.nql`${nqlRaw(program)}`.dump().sql;
+			const withoutFlags = createCompileOrm(bindingDb, {}, (adapter) =>
+				withDialect(adapter, {
+					supportsRecursiveCTE: false,
+					supportsJsonAgg: false,
+				}),
+			);
+			expect(sql(withoutFlags)).toBe(sql(createCompileOrm(bindingDb)));
+		});
+
 		it('resolves binding-final many-to-many junction keys by declared address', () => {
 			const orm = createCompileOrm(bindingDb, { dbCasing: 'snake_case' });
 			const { sql, params } = orm.nql`posts | select id | bind projected_posts

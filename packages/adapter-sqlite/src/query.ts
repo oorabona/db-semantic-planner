@@ -149,7 +149,7 @@ import {
 	refuseRecursiveRead,
 } from './recursive-read.js';
 import {
-	checkSqliteCompileOptions,
+	checkSqliteCompileSchema,
 	checkSqliteExpressions,
 } from './refusals.js';
 import { unsupportedCollation } from './schema/feature-admission.js';
@@ -3677,7 +3677,7 @@ export function compileSqliteRead<T>(
 	ast: { SelectStmt: SelectStatement };
 	requiresWriter: boolean;
 } {
-	checkSqliteCompileOptions(options);
+	checkSqliteCompileSchema(options?.schemaName);
 	const deps = named?.deps ?? compilerDeps(options);
 	const cursorRead = cursorReadRequested(options);
 	let lowered:
@@ -3798,7 +3798,7 @@ export function compileSqliteCteRead<T>(
 	projection: SqliteReadProjection;
 	plan: PlanReport;
 } {
-	checkSqliteCompileOptions(options);
+	checkSqliteCompileSchema(options?.schemaName);
 	const resolveIncludeStrategy = bindingSchemas
 		? includeStrategyOf(adapter)
 		: undefined;
@@ -3846,7 +3846,7 @@ export function prepareSqliteNqlSetSources<T>(
 		composedRank: boolean,
 	) => ReturnType<typeof compileSqliteRead<T>>;
 } {
-	checkSqliteCompileOptions(options);
+	checkSqliteCompileSchema(options?.schemaName);
 	const prepared = prepareSqliteNamedReads(compilerDeps(options), ctes, {
 		nql: true,
 	});
@@ -4210,7 +4210,7 @@ export function sqliteMutationCompiler(
 	typedPredicates = false,
 	nqlCtes?: CteQueryIntent['ctes'],
 ): AdapterCompilerDeps {
-	checkSqliteCompileOptions(options);
+	checkSqliteCompileSchema(options?.schemaName);
 	const deps = compilerDeps(options);
 	let jsonWhere: ReturnType<typeof typedJsonPredicates> | undefined;
 	let mutationRoot: ResolvedRange | undefined;
