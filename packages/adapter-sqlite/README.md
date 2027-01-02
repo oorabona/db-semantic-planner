@@ -1068,6 +1068,13 @@ try {
 }
 ```
 
+A read with `distinct()` compares the related rows of a JSON include too: two
+roots are one row when their lists are equal. Two spellings of one JSON document
+are different texts on SQLite. An include that holds a document therefore needs the
+relation key in `.columns([...])`, such as `id` for the employees of a department.
+With `distinctOn()`, the include belongs to the row that is kept. The last read of
+`withCte()` can include the relations of a table that it reads.
+
 An explicit to-one `join: 'left'` or `join: 'inner'` controls root visibility.
 An authored `where` on that JOIN filters the root result. A target default
 filter stays in the JOIN condition. A to-one `lateral` hint with equivalent
@@ -1461,7 +1468,10 @@ Use `withCte()` to name one or more ordinary, grouped or ranked reads and typed
 input sources. List the output columns in SELECT producers and ranked receivers.
 A receiver without `distinctOn()` can read all columns of a closed binding.
 An earlier binding can supply an INNER or LEFT
-JOIN in a producer or receiver. Qualify projected columns from joined ranges.
+JOIN in a producer or receiver. An unqualified name in `.columns([...])` is a
+column of the table in `.select()`. Qualify the columns of joined ranges. A
+receiver that reads a table can include its relations. A producer cannot: NQL
+accepts an include there with `| flat`.
 Use a separate statement for a locking read.
 Choose another output name for `true` or `false` in any casing. SQLite renames
 these labels when building a named relation. This applies to typed batch
@@ -1577,7 +1587,8 @@ try {
 Combine reads issued in the same ORM scope, including the same transaction
 or savepoint. Each arm selects named outputs with matching positional storage
 and numeric read options. The result takes its names from the first arm.
-An arm can use `distinct()` for its own rows.
+An arm can use `distinct()` for its own rows. In NQL, an arm can read a relation
+with `| flat`. An include that returns nested rows needs a separate read.
 
 `unionAll()` keeps every row. `union()` keeps one copy of each row.
 `intersect()` keeps distinct rows present on both sides. `except()` keeps
@@ -2141,14 +2152,15 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite's native materialization hints on a named SELECT or typed source | Available |
 | Authored `orm.recursive()` reads | `WITH RECURSIVE` with a caller-provided anchor and step | Native recursive UNION or UNION ALL with one direct recursive input, typed positional outputs and an optional int32 depth bound | Available for admitted arms and receivers |
-| Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads |
+| Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads and for the receiver of a named read |
 | Flat NQL include with a per-parent limit | LEFT JOIN LATERAL with ordered child selection | Ordered selection of related primary keys followed by LEFT JOIN | Available on direct declared paths with non-null primary keys |
 | To-one LATERAL hint with equivalent JOIN output | LEFT JOIN LATERAL with dotted fields | LEFT JOIN preserves the root and dotted fields. A zero limit produces a null child | Available for equivalent to-one requests |
 | Recursive `.include()` on a self-reference | Correlated recursive CTE with an array of visited keys | Correlated recursive CTE with exact integer, UUID or binary text keys and typed JSON rows | Available in top-level typed `.all()` and `.first()` reads |
 | Many-to-many or authored `where` inside a JSON include | Shape-specific relation contracts and diagnostics | Shared refusals | Not yet |
-| DISTINCT or DISTINCT ON with an include | PostgreSQL applies its own strategy and projection rules | `DISTINCT` with an include planned as JOIN uses the shared invalid-operation error. `DISTINCT ON` and `DISTINCT` with other include strategies report `DISTINCT with an include` | Not yet |
-| Include in a set-operation arm | PostgreSQL applies its own arm projection rules | `Include in a set-operation arm` | Not yet |
-| Include in a named read producer or receiver | PostgreSQL applies its own binding and projection rules | `Include in a named read` | Not yet |
+| `DISTINCT` with an include | The list of related rows is one `jsonb` value, which DISTINCT compares. A JOIN include is refused | The list is one JSON text, which DISTINCT compares. A JOIN include is refused with the same error | Available. A JSON document in the include needs the relation key among the outputs |
+| `DISTINCT ON` with an include | The JSON or JOIN include of the kept row | Rank the roots, then keep the include of the first one | Available |
+| Include in a set-operation arm | `\| flat` in NQL. Nested rows are refused | Same flat rows, with a per-parent limit too. Nested rows are refused | Available for flat includes |
+| Include in a named read | Any include in the receiver, and `\| flat` in a producer. Nested rows in a producer are refused | Same rule | Available for a receiver that reads a table, and for flat includes in a producer |
 | `rowNumber`, `rank`, `denseRank` | `row_number()`, `rank()`, `dense_rank()` over column partitions and sorts | Native bigint results, peer groups and PostgreSQL default NULL placement | Available in named read projections |
 | `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input. Floating SUM/AVG and decimal window extrema are refused |
 | `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |

@@ -148,6 +148,7 @@ import {
 } from './ranked-read.js';
 import {
 	resolveSqliteImplicitOutputs,
+	type SqliteIncludedRows,
 	type SqliteReadOutput,
 	type SqliteReadProjection,
 	sqliteIncludedRows,
@@ -257,6 +258,18 @@ function compilerDeps(
 		deriveFk: defaultFkDerivation,
 		dialectCapabilities: SQLITE_CAPABILITIES,
 		compilerDialect: sqliteCompilerDialect,
+	};
+}
+
+/** The dependencies of a read that is planned here and can return an include. */
+function includeCompilerDeps(
+	options: CompileOptions | undefined,
+	adapter: Adapter,
+): AdapterCompilerDeps {
+	const resolveIncludeStrategy = includeStrategyOf(adapter);
+	return {
+		...compilerDeps(options),
+		...(resolveIncludeStrategy && { resolveIncludeStrategy }),
 	};
 }
 
@@ -1487,6 +1500,46 @@ function lowerSqliteIncludes(
 	};
 }
 
+function includedDocument(rows: SqliteIncludedRows): ColumnIR | undefined {
+	for (const { column, type } of rows.fields.values())
+		if (type.kind === 'json' || type.kind === 'jsonb') return column;
+	for (const child of rows.children.values()) {
+		const column = includedDocument(child);
+		if (column) return column;
+	}
+}
+
+/**
+ * DISTINCT compares the JSON text of an include. One document has several texts,
+ * so its rows are compared only where equal root rows read the same children.
+ */
+function checkDistinctIncludes(
+	outputs: readonly SqliteReadOutput[],
+	includes: readonly ResolvedIncludeNode[],
+): void {
+	const rootColumns = new Set<string>();
+	let allRootColumns = false;
+	for (const output of outputs) {
+		if (output.kind === 'star') allRootColumns = true;
+		else if (!output.computed && output.sourceTable === undefined)
+			rootColumns.add(output.column.name);
+	}
+	if (allRootColumns) return;
+	for (const output of outputs) {
+		const rows = output.kind === 'value' && output.included;
+		const document = rows && includedDocument(rows);
+		if (!document) continue;
+		const keys = includes
+			.find(({ publicKey }) => publicKey === rows.publicKey)
+			?.path.hops[0]?.pairs.map(({ fromColumn }) => fromColumn);
+		if (!keys?.every((key) => rootColumns.has(key)))
+			deferredRead(
+				`DISTINCT on document "${document.name}" of include "${rows.publicKey}"`,
+				`Select the relation key${keys?.length ? ` (${keys.join(', ')})` : ''} beside the include, or leave the document out of it.`,
+			);
+	}
+}
+
 function checkRecursiveIncludeKey(
 	left: ColumnIR,
 	right: ColumnIR,
@@ -1933,7 +1986,13 @@ function prepareReadTargets(
 		const includeOutput = item.name && includeOutputs?.get(item.name);
 		if (includeOutput) {
 			outputs.push(includeOutput);
-			return target;
+			// Under DISTINCT the shared compiler gives the array a PostgreSQL type.
+			const array =
+				includeOutput.included &&
+				item.val &&
+				'TypeCast' in item.val &&
+				item.val.TypeCast.arg;
+			return array ? { ResTarget: { ...item, val: array } } : target;
 		}
 		if (
 			literalScope === 'recursive' &&
@@ -2203,6 +2262,7 @@ function lowerReadOrdering(
 	);
 	for (const item of knownOutputs) {
 		const { kind } = classifySqliteColumn(item.column);
+		if ('included' in item && item.included) continue;
 		if (
 			distinct &&
 			(kind === 'decimal' ||
@@ -2734,6 +2794,7 @@ function prepareSqliteRead(
 		fts5Read = false,
 		vectorRead = false,
 		expandReceiverWildcard = false,
+		includes,
 		rankedComposition,
 		recursiveArm,
 		cursorRead,
@@ -2744,6 +2805,8 @@ function prepareSqliteRead(
 		readonly fts5Read?: boolean;
 		readonly vectorRead?: boolean;
 		readonly expandReceiverWildcard?: boolean;
+		/** The include output that this read can return. */
+		readonly includes?: 'nested' | 'flat' | undefined;
 		readonly rankedComposition?: 'withCte' | 'unionAll';
 		readonly recursiveArm?: RecursiveArm;
 		readonly cursorRead?: CursorRead;
@@ -2828,9 +2891,16 @@ function prepareSqliteRead(
 		refuseRecursiveRead(
 			'Apply grouping, aggregates and windows in the receiver of the recursive query.',
 		);
+	const joinedRoot = Boolean(
+		execution?.joins.length ||
+			execution?.includes.some(
+				({ strategy, outputMode }) =>
+					strategy === 'join' ||
+					(strategy === 'lateral' && outputMode === 'flat'),
+			),
+	);
 	const generalDistinctOn =
-		distinctOn &&
-		(windows.size > 0 || aggregateRead || !!execution?.joins.length);
+		distinctOn && (windows.size > 0 || aggregateRead || joinedRoot);
 	const requiresWriter = intent.lock !== undefined;
 	if (windows.size && requiresWriter)
 		throw new Error('Use forUpdate() without window outputs.');
@@ -2842,15 +2912,14 @@ function prepareSqliteRead(
 		throw new Error('Use forUpdate() without grouping or aggregates.');
 	if (requiresWriter && execution?.joins.length) deferredRead('Relation read');
 	if (execution?.includes.length) {
-		if ((!ordinaryRead || local) && !provenBindingIncludes)
+		const admitted =
+			includes === 'nested' ||
+			(includes === 'flat' &&
+				execution.includes.every(({ outputMode }) => outputMode === 'flat'));
+		if ((!admitted || local) && !provenBindingIncludes)
 			deferredRead(
 				bindings ? 'Include in a named read' : 'Include in a composed read',
 				'Read the relation in a separate typed SELECT.',
-			);
-		if (intent.distinct || intent.distinctOn?.length)
-			deferredRead(
-				'DISTINCT with an include',
-				'Read the relation without DISTINCT.',
 			);
 	}
 	if (intent.existsWrap || (intent.countWrap && !statementRead)) {
@@ -3013,16 +3082,6 @@ function prepareSqliteRead(
 				'Qualify the column with its table or join alias.',
 			);
 	};
-	if (bindings && execution?.joins.length) {
-		if (selected?.type === 'expressions') {
-			for (const column of selected.columns) {
-				if (column.kind === 'column' || column.kind === 'columnAlias')
-					checkUnqualifiedOutput(column.column);
-			}
-		} else if (selected?.type === 'fields' || selected?.type === 'aggregate') {
-			selected.fields?.forEach(checkUnqualifiedOutput);
-		}
-	}
 	const closedReceiverStar =
 		expandReceiverWildcard && binding !== undefined && !execution?.joins.length;
 	const outputColumn: ColumnLookup = (field, qualifier) => {
@@ -3106,14 +3165,6 @@ function prepareSqliteRead(
 		}
 	>();
 	const resolvedColumns = resolvedColumnOrigins();
-	const joinedRoot = Boolean(
-		execution?.joins.length ||
-			execution?.includes.some(
-				({ strategy, outputMode }) =>
-					strategy === 'join' ||
-					(strategy === 'lateral' && outputMode === 'flat'),
-			),
-	);
 	const jsonTextOperand = { isJsonText: (node: SqlNode) => jsonText.has(node) };
 	const includeOutputs = new Map<string, NamedReadOutput>();
 	const collectInclude = (shape: IncludePayloadShape) => {
@@ -3534,6 +3585,8 @@ function prepareSqliteRead(
 					ordinaryRead ? 'ordinary' : recursiveArm ? 'recursive' : undefined,
 					lowerScore,
 				);
+				if (intent.distinct && !distinctOn)
+					checkDistinctIncludes(outputs, execution?.includes ?? []);
 				const scores = outputs.flatMap((output) =>
 					output.kind === 'value' &&
 					(output.computed === 'fts5' || output.computed === 'vectorDistance')
@@ -3801,6 +3854,8 @@ export function compileSqliteRead<T>(
 				enclosingDialect,
 				{
 					ordinaryRead: ordinaryRead && read === plan,
+					// An arm of a set operation returns flat rows only.
+					...(read === plan && { includes: ordinaryRead ? 'nested' : 'flat' }),
 					fts5Read: ordinaryRead && read === plan && !named && !composedRank,
 					vectorRead: ordinaryRead && read === plan && !named && !composedRank,
 					expandReceiverWildcard: named !== undefined,
@@ -3947,13 +4002,9 @@ export function compileSqliteCteRead<T>(
 	plan: PlanReport;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
-	const resolveIncludeStrategy = bindingSchemas
-		? includeStrategyOf(adapter)
-		: undefined;
 	const deps = {
-		...compilerDeps(options),
+		...includeCompilerDeps(options, adapter),
 		...(bindingSchemas && { nqlBindingOutputSchemas: bindingSchemas }),
-		...(resolveIncludeStrategy && { resolveIncludeStrategy }),
 	};
 	let plan: PlanReport | undefined;
 	const prepared = prepareSqliteNamedReads(deps, intent.ctes, {
@@ -3983,6 +4034,7 @@ export function compileSqliteCteRead<T>(
 
 export function prepareSqliteNqlSetSources<T>(
 	ctes: CteQueryIntent['ctes'],
+	adapter: Adapter,
 	options: CompileOptions,
 ): {
 	ctes: readonly SqlNode[];
@@ -3995,9 +4047,11 @@ export function prepareSqliteNqlSetSources<T>(
 	) => ReturnType<typeof compileSqliteRead<T>>;
 } {
 	checkSqliteCompileSchema(options.schemaName);
-	const prepared = prepareSqliteNamedReads(compilerDeps(options), ctes, {
-		nql: true,
-	});
+	const prepared = prepareSqliteNamedReads(
+		includeCompilerDeps(options, adapter),
+		ctes,
+		{ nql: true },
+	);
 	const { cteNodes, allCteParams, visibleCteDeps, cteProjectionByName } =
 		compileCteDefinitions(
 			{ ctes },
@@ -4327,6 +4381,14 @@ export function prepareSqliteNamedReads(
 								rankedComposition: 'withCte',
 							}),
 						...(recursive && { recursiveArm: recursive.arm }),
+						...(deps.resolveIncludeStrategy && {
+							includes:
+								read === receiver
+									? 'nested'
+									: producers.has(read)
+										? 'flat'
+										: undefined,
+						}),
 						expandReceiverWildcard:
 							read === receiver ||
 							recursive !== undefined ||

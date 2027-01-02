@@ -405,7 +405,7 @@ if (
 
 `.distinct()` compares the values that the SQL query returns for a row. The list of related rows that `.include()` reads by default is one of them: two root rows are merged only when their lists are equal as well. Select the primary key to keep the root rows apart.
 
-On SQLite, joined, windowed or grouped `distinctOn()` reads rank the complete qualifying input to produce a page of representatives.
+On SQLite, a `.distinct()` read refuses an include that holds a JSON document, unless the relation key is selected beside it. Joined, windowed or grouped `distinctOn()` reads rank the complete qualifying input to produce a page of representatives.
 
 A SQLite `withCte().query()` read can rank its producer or receiver. A ranked `unionAll()` operand can order and page its own representatives before the compound applies its ordering and bounds. List each ranked SELECT's output columns explicitly. The [SQLite ranked CTE example](https://github.com/oorabona/db-semantic-planner/blob/main/packages/adapter-sqlite/README.md#jsonb-filters-and-one-row-per-group) shows a named producer with a JSONB filter and a window result.
 

@@ -376,7 +376,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 		const bindings = sqliteNqlCtes(bundle, model);
 		if (bundle.setOperation) {
-			const sources = prepareSqliteNqlSetSources<T>(bindings, {
+			const sources = prepareSqliteNqlSetSources<T>(bindings, this, {
 				...options,
 				model,
 			});

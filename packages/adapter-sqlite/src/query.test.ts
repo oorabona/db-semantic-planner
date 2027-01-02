@@ -4846,48 +4846,6 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 			],
 			[
 				orm
-					.withCte('input')
-					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.query((db) =>
-						db
-							.select('employees')
-							.join('input', { on: eq('employees.id', exprRef('input.id')) })
-							.columns(['id']),
-					),
-				'Ambiguous column reference "id"',
-			],
-			[
-				orm
-					.withCte('input')
-					.fromUnnest(
-						{ id: [99], employeeId: [1], label: ['X'] },
-						{ id: 'int4', employeeId: 'int4', label: 'text' },
-					)
-					.query((db) =>
-						db
-							.select('employees')
-							.join('input', {
-								on: eq('employees.id', exprRef('input.employeeId')),
-							})
-							.columns(['id', exprRef('input.label').as('sourceLabel')]),
-					),
-				'Ambiguous column reference "id"',
-			],
-			[
-				orm
-					.withCte('joined')
-					.as(
-						employees
-							.join('departments', {
-								on: eq('employees.departmentId', exprRef('departments.id')),
-							})
-							.columns(['id']),
-					)
-					.query((db) => db.select('joined')),
-				'Ambiguous column reference "id"',
-			],
-			[
-				orm
 					.withCte('counts')
 					.as(employees.columns([count().as('n'), count('label').as('N')]))
 					.query((db) => db.select('counts').columns(['n', 'N'])),

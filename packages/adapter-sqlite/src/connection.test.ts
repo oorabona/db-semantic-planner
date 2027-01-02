@@ -1649,7 +1649,11 @@ test.each(['direct', 'worker'] as const)(
 					id,
 					profileId: ref('profiles', { as: 'profile', inverse: 'employees' }),
 				},
-				profiles: { id, note: 'text' },
+				profiles: {
+					id,
+					note: 'text',
+					details: { type: 'jsonb', nullable: true },
+				},
 				audit: { id, profileId: 'integer' },
 				tags: { id },
 				employeeTags: { employeeId: ref('employees'), tagId: ref('tags') },
@@ -1672,7 +1676,7 @@ test.each(['direct', 'worker'] as const)(
 			for (const statement of generateDDL(definition.model))
 				database.exec(statement);
 			database.exec(
-				"INSERT INTO profiles VALUES (9, 'example'); INSERT INTO employees VALUES (1, 9); INSERT INTO audit VALUES (1, 9)",
+				"INSERT INTO profiles VALUES (9, 'example', NULL); INSERT INTO employees VALUES (1, 9); INSERT INTO audit VALUES (1, 9)",
 			);
 		});
 		onTestFinished(() => fixture.dispose());
@@ -1798,19 +1802,26 @@ test.each(['direct', 'worker'] as const)(
 				},
 			],
 			[
-				root.distinctOn('id').include('profile'),
-				{
-					constructor: NotYetSupportedError,
-					issue: 2341,
-					construct: 'DISTINCT with an include',
-				},
-			],
-			[
 				root.distinct().include('profile'),
 				{
 					constructor: NotYetSupportedError,
 					issue: 2341,
-					construct: 'DISTINCT with an include',
+					construct: 'DISTINCT on document "details" of include "profile"',
+				},
+			],
+			[
+				orm
+					.select('profiles')
+					.columns(['note'])
+					.distinct()
+					.include('employees', {
+						select: { type: 'fields', fields: ['id'] },
+						include: [{ relation: 'profile' }],
+					}),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2341,
+					construct: 'DISTINCT on document "details" of include "employees"',
 				},
 			],
 		] as const) {
@@ -1822,32 +1833,13 @@ test.each(['direct', 'worker'] as const)(
 			await expect(query.all()).rejects.toMatchObject({
 				name: 'InvalidOperationError',
 				message:
-					'Invalid SQLite read: Include in a set-operation arm is not supported. Read the relation in a separate typed SELECT.',
+					'Invalid SQLite read: Include in a set-operation arm is not supported. Use | flat in NQL, or read the relation in a separate typed SELECT.',
 			});
-		await expect(
-			orm.nql`employees | select id, profile.id | flat
-				| union all (employees | select id, profile.id | flat)`.all(),
-		).rejects.toMatchObject({
-			construct: 'Flat include in a set-operation arm',
-			issue: 2341,
-		});
 		await expect(
 			orm
 				.withCte('selected')
 				.as(typed)
 				.query((from) => from.select('selected').columns(['id']))
-				.all(),
-		).rejects.toMatchObject({
-			construct: 'Include in a named read',
-			issue: 2341,
-		});
-		await expect(
-			orm
-				.withCte('selected')
-				.as(root)
-				.query((from) =>
-					from.select('employees').columns(['id']).include('profile'),
-				)
 				.all(),
 		).rejects.toMatchObject({
 			construct: 'Include in a named read',
@@ -1906,7 +1898,7 @@ test.each(['direct', 'worker'] as const)(
 			),
 		});
 		expect(await control.all()).toStrictEqual([
-			{ id: 1, profile: { id: 9, note: 'example' } },
+			{ id: 1, profile: { id: 9, note: 'example', details: null } },
 		]);
 		const rows = [];
 		for await (const row of control.stream()) rows.push(row);
@@ -1915,8 +1907,35 @@ test.each(['direct', 'worker'] as const)(
 				id: 1,
 				'profile.id': 9,
 				'profile.note': 'example',
+				'profile.details': null,
 				__dbsp_presence_profile: 9,
 			},
+		]);
+		const note = { select: { type: 'fields', fields: ['note'] } } as const;
+		expect(await root.distinct().include('profile', note).all()).toStrictEqual([
+			{ id: 1, profile: { note: 'example' } },
+		]);
+		expect(
+			await orm
+				.withCte('selected')
+				.as(root)
+				.query((from) =>
+					from
+						.select('employees')
+						.columns(['id'])
+						.join('selected', {
+							on: eq('employees.id', exprRef('selected.id')),
+						})
+						.include('profile', note),
+				)
+				.all(),
+		).toStrictEqual([{ id: 1, profile: { note: 'example' } }]);
+		expect(
+			await orm.nql`employees | select id, profile.note | flat
+				| union all (employees | select id, profile.note | flat)`.all(),
+		).toStrictEqual([
+			{ id: 1, 'profile.note': 'example' },
+			{ id: 1, 'profile.note': 'example' },
 		]);
 		if (prepare) expect(prepare).toHaveBeenCalled();
 		if (worker)

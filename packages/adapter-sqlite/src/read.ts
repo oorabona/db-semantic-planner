@@ -57,7 +57,8 @@ export type SqliteReadOutput =
 				| 'window';
 	  });
 
-interface SqliteIncludedRows {
+export interface SqliteIncludedRows {
+	readonly publicKey: string;
 	readonly table: string;
 	readonly fields: ReadonlyMap<
 		string,
@@ -74,6 +75,7 @@ export function sqliteIncludedRows(
 	const table = model.getTable(shape.table);
 	if (!table) throw new Error(`Missing SQLite include table "${shape.table}".`);
 	return {
+		publicKey: shape.publicKey,
 		table: table.name,
 		fields: new Map(
 			shape.columns.map(({ publicKey, logicalName }) => {

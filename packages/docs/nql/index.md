@@ -129,7 +129,9 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | `DISTINCT` on a decimal or JSONB output, or with a literal output as the sort key | Refused. A text extraction supports `DISTINCT` and follows the alias rules above when used for ordering. |
 | Decimals with `IS DISTINCT FROM` | Refused. Use an ordinary comparison, and `is null` for a NULL. |
 | PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
-| A flat include with a per-parent limit | Supports direct relations to targets with declared non-null primary keys, including direct hops along a nested path. A parent without a selected child has null child fields. A query with `WITH` needs a separate read for this include. |
+| A flat include with a per-parent limit | Supports direct relations to targets with declared non-null primary keys, including direct hops along a nested path. A parent without a selected child has null child fields. |
+| An include in a `WITH`, or in an arm of a set operation | The last read of a `WITH` takes the includes of an ordinary read of a table. A named read and an arm of a set operation take a flat include only: add `\| flat`. |
+| `DISTINCT` with an include | Compares the related rows too. A JSON document in them needs the relation key in the `select`. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding in the final plain read | Select the relation key before `bind`. Select a related scalar field, a nested to-one `relation.*`, or a recursive text field such as `allReports.name`. For a target with a default filter, use a nested to-one include and project the field in the application. |
 | A relation read through a binding in a `WITH`, a set operation, a read captured for a later statement, or a write source or predicate | Refused. Read the relation in the final statement, or in a separate call. |

@@ -389,15 +389,11 @@ export function compileSqliteSetOperation<T>(
 				'Remove the modifier or run that read separately.',
 			);
 		}
-		const includes = plan.execution?.includes ?? [];
-		if (includes.some(({ outputMode }) => outputMode !== 'flat'))
+		if (
+			plan.execution?.includes.some(({ outputMode }) => outputMode !== 'flat')
+		)
 			refusedRead(
-				'Include in a set-operation arm is not supported. Read the relation in a separate typed SELECT.',
-			);
-		if (includes.length)
-			deferredRead(
-				'Flat include in a set-operation arm',
-				'Read the relation in a separate typed SELECT.',
+				'Include in a set-operation arm is not supported. Use | flat in NQL, or read the relation in a separate typed SELECT.',
 			);
 		const arm = named
 			? named.compileArm(plan, ranked)
