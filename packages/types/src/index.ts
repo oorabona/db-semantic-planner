@@ -76,7 +76,6 @@ export {
 	toColumnList,
 } from './column-list.js';
 // Dialect types (capabilities, column type unions)
-export type { DialectCapabilities } from './dialects.js';
 export { NotYetSupportedError } from './include-errors.js';
 // IntentAST types (shared between core and nql)
 export {

@@ -42,7 +42,6 @@ export {
 	resolveQueryIndex,
 } from './assert/index.js';
 export { copyDefaultFilters } from './default-filter-map.js';
-export { SQLITE_CAPABILITIES } from './dialects/index.js';
 export {
 	assertCompatibleValue,
 	coerceReference,
@@ -100,7 +99,6 @@ export {
 	readMutationCell,
 	requiresScalarDocumentTransport,
 } from './dx/mutation-capture.js';
-export { unsupportedSchemaFeatures } from './dx/negotiate-features.js';
 export {
 	assertNqlDefaultFilters,
 	compileNqlRead,

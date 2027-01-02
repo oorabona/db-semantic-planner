@@ -1477,10 +1477,9 @@ describe('the adapter chooses how to read an include', () => {
 		});
 	});
 
-	it('the ORM asks it with or without a profile, and plans a join without the method', () => {
+	it('the ORM asks it, and plans a join without the method', () => {
 		const mock = createMockAdapter();
 		const { resolveIncludeStrategy: _method, ...without } = mock;
-		const { dialectCapabilities: _profile, ...bare } = without;
 		const planned = (adapter: Parameters<typeof createOrm>[0]['adapter']) =>
 			choice(
 				createOrm({ schema: db, adapter })
@@ -1489,9 +1488,7 @@ describe('the adapter chooses how to read an include', () => {
 					.plan(),
 			);
 		expect(planned({ ...mock, resolveIncludeStrategy: own })).toBe('lateral');
-		expect(planned({ ...bare, resolveIncludeStrategy: own })).toBe('lateral');
 		expect(planned(without)).toBe('join');
-		expect(planned(bare)).toBe('join');
 		// @ts-expect-error The type of an adapter requires the method.
 		const typed: Adapter = without;
 		expect(typed).toBe(without);

@@ -53,7 +53,6 @@ import type {
 import { issueValue, PARAM_INTENT_IDENTITY } from '@dbsp/types/internal';
 import type { PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { SQLITE_CAPABILITIES } from '../../packages/core/src/dialects/index.js';
 import { createMockAdapter } from '../../packages/core/src/dx/test-utils.js';
 import {
 	closeTestDb,
@@ -489,7 +488,7 @@ posts | where id in (picked | select id) | select id, author.id`.all(),
 		const stored = receiver.compile(plan, { model: model.model });
 		expect([stored.sql, stored.parameters]).toEqual([jsonAuthor, [10]]);
 		expect(answer).not.toHaveBeenCalled();
-		const dialectCapabilities = issuer.dialectCapabilities;
+		const dialectCapabilities = { name: 'postgresql' };
 		const removed = { model: model.model, dialectCapabilities };
 		expect(() => receiver.compile(plan, removed)).toThrow(
 			'the option dialectCapabilities no longer exists',
@@ -593,14 +592,11 @@ posts | where id in (picked | select id) | select id, author.id`.all(),
 		expect(answer).toHaveBeenCalledTimes(1);
 	});
 
-	it('uses the issuing compiler casing in a composed read regardless of the dialect name', async () => {
+	it('uses the issuing compiler casing in a composed read', async () => {
 		const pg = createPgAdapter(client, {
 			borrowedClient: true,
 			schemaName: 'pg_temp',
 			dbCasing: 'snake_case',
-		});
-		Object.defineProperty(pg, 'dialectCapabilities', {
-			value: { ...pg.dialectCapabilities, name: 'another-dialect' },
 		});
 		const issuer = createOrm({ model: model.model, adapter: pg });
 		const receiver = createOrm({ model: model.model, adapter: adapter() });
@@ -4260,7 +4256,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					schema: model,
 					adapter: createMockAdapter({
 						dbCasing: 'snake_case',
-						dialectCapabilities: SQLITE_CAPABILITIES,
 					}),
 				}).withSchema(SCHEMA);
 				const body = (issuer: typeof source) =>

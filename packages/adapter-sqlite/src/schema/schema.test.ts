@@ -706,10 +706,8 @@ describe('SQLite schema feature admission', () => {
 		);
 	});
 
-	it('names its schema diagnostics when a decorator omits the SQLite profile', (test) => {
-		const adapter = Object.create(createSqliteAdapter(open(test)), {
-			dialectCapabilities: { value: undefined },
-		});
+	it('names SQLite in its diagnostics, also behind a wrapper', (test) => {
+		const adapter = Object.create(createSqliteAdapter(open(test)));
 		expect(
 			createOrm({ schema: definition, adapter, unsupportedFeatures: 'error' }),
 		).toBeDefined();

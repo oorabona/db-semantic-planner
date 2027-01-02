@@ -1,37 +1,7 @@
-import type { DDLFeature, DialectCapabilities, ModelIR } from '@dbsp/types';
+import type { DDLFeature, ModelIR } from '@dbsp/types';
 
-// ---------------------------------------------------------------------------
-// FeatureChecker interface (OCP-001: Open/Closed for feature negotiation)
-// ---------------------------------------------------------------------------
-
-/**
- * Restricted key type: only keys of DialectCapabilities whose value is boolean
- * (or optional boolean). Prevents custom checkers from targeting `name`, where a
- * truthy guard would silently break at runtime.
- */
-export type DialectCapabilityFlag = Extract<
-	{
-		[K in keyof DialectCapabilities]: NonNullable<
-			DialectCapabilities[K]
-		> extends boolean
-			? K
-			: never;
-	}[keyof DialectCapabilities],
-	string
->;
-
-/**
- * A self-contained checker for a single DDL feature.
- * Add a new feature by appending a FeatureChecker to DEFAULT_FEATURE_CHECKERS
- * -- no edits to negotiateFeatures() required.
- *
- * Note: when multiple checkers target the same `capability`, all run in array
- * order and each can emit warnings/errors. Deduplication by capability is the
- * caller's responsibility.
- */
+/** Finds the uses of one DDL feature in a schema. */
 export interface FeatureChecker {
-	/** Capability flag key — restricted to boolean-valued fields of DialectCapabilities. */
-	readonly capability: DialectCapabilityFlag;
 	/** DDLFeature name used in warn/error messages and behavior lookup. */
 	readonly feature: DDLFeature;
 	/**
@@ -49,24 +19,13 @@ export interface FeatureUsage {
 	readonly detail: string;
 }
 
-// ---------------------------------------------------------------------------
-// Default registry -- one entry per supportsDDL* capability flag
-// ---------------------------------------------------------------------------
-
-/**
- * Default feature checkers -- mirrors the 17 supportsDDL* flags that
- * negotiateFeatures() previously checked inline.
- *
- * Each checker preserves exactly the same detection logic (same guards,
- * same element label format) that was previously inlined in negotiateFeatures().
- */
+/** One checker for each DDL feature, in the order of the diagnostics. */
 export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 	Object.freeze<readonly FeatureChecker[]>([
 		// -----------------------------------------------------------------------
 		// Schema-level features
 		// -----------------------------------------------------------------------
 		{
-			capability: 'supportsDDLEnumTypes',
 			feature: 'enum',
 			detectUsage(model) {
 				if (!model.enums?.size) return [];
@@ -74,7 +33,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLSequences',
 			feature: 'sequence',
 			detectUsage(model) {
 				if (!model.sequences?.size) return [];
@@ -82,7 +40,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLExtensions',
 			feature: 'extension',
 			detectUsage(model) {
 				if (!model.extensions?.length) return [];
@@ -94,7 +51,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 		// Table-level features
 		// -----------------------------------------------------------------------
 		{
-			capability: 'supportsDDLPartitioning',
 			feature: 'partition',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -108,7 +64,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLComments',
 			feature: 'comment',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -131,7 +86,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLCheckConstraints',
 			feature: 'checkConstraint',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -150,7 +104,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLOnUpdateFK',
 			feature: 'onUpdateFK',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -169,7 +122,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLDeferredFK',
 			feature: 'deferredFK',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -192,7 +144,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 		// Column-level features
 		// -----------------------------------------------------------------------
 		{
-			capability: 'supportsDDLIdentityColumns',
 			feature: 'identity',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -212,7 +163,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLCollation',
 			feature: 'collation',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -236,7 +186,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 		// Index-level features
 		// -----------------------------------------------------------------------
 		{
-			capability: 'supportsDDLIndexMethods',
 			feature: 'indexMethod',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -253,7 +202,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLIndexOpclass',
 			feature: 'indexOpclass',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -270,7 +218,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLIndexInclude',
 			feature: 'indexInclude',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -287,7 +234,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLPartialIndexes',
 			feature: 'partialIndex',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -304,7 +250,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLExpressionIndexes',
 			feature: 'expressionIndex',
 			detectUsage(model) {
 				if (!model.tables) return [];
@@ -321,7 +266,6 @@ export const DEFAULT_FEATURE_CHECKERS: readonly FeatureChecker[] =
 			},
 		},
 		{
-			capability: 'supportsDDLIndexNullsNotDistinct',
 			feature: 'indexNullsNotDistinct',
 			detectUsage(model) {
 				if (!model.tables) return [];

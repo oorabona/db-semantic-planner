@@ -193,7 +193,7 @@ const dump = orm.select('users').where(eq('active', true)).dump();
 
 The planner records for each decision:
 - **Choice**: what strategy/approach was selected
-- **Reasoning**: why (dialect capabilities, relation type, user override)
+- **Reasoning**: why (the choice of the adapter, relation type, user override)
 - **Alternatives**: what other strategies were available
 - **Context**: source table, target table, relation type, foreign key
 
@@ -239,6 +239,6 @@ Key places to start:
 
 - **New database adapter:** Implement the `Adapter` interface from `packages/core/src/dx/adapter.ts`, following the same structure as `packages/adapter-pgsql`.
 - **New expression handler:** Add a handler under `packages/adapter-pgsql/src/handlers/expression/` and register it in the dispatcher.
-- **New planner strategy:** Extend the strategy selection algorithm in `packages/core/src/planner/` and add the corresponding capability flag to `DialectCapabilities`.
+- **New planner strategy:** Add it to `IncludeStrategy` in `packages/types`, and let the adapters choose it in `resolveIncludeStrategy()`.
 
 The architecture enforces a strict boundary: `packages/core` must never import from any adapter package. CI verifies this automatically.

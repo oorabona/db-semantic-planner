@@ -7,7 +7,6 @@
  * remain in @dbsp/core.
  */
 
-import type { DialectCapabilities } from './dialects.js';
 import type {
 	BatchUpdateIntent,
 	CteQueryIntent,
@@ -537,13 +536,6 @@ export interface BaseAdapter {
 	 * Compile-only adapters and adapters without an active transaction report false.
 	 */
 	readonly inTransaction: boolean;
-
-	/**
-	 * Dialect capabilities for planner strategy selection.
-	 * Determines which SQL features the adapter's database supports
-	 * (LATERAL JOIN, json_agg, window functions, etc.).
-	 */
-	readonly dialectCapabilities: DialectCapabilities;
 
 	/**
 	 * Validate an identifier (table name, column name, schema name).
@@ -1301,11 +1293,12 @@ export interface Adapter<DB = unknown>
 		captureModel: (source: ModelIR) => ModelIR | undefined,
 	): CapturedCompiler | undefined;
 
-	/** Report unsupported uses of DDL features for a new ORM. */
-	schemaFeatureAdmission?(
-		model: ModelIR,
-		profile?: DialectCapabilities,
-	): SchemaFeatureAdmission;
+	/**
+	 * Report the features that the schema of a new ORM uses and that this adapter
+	 * does not have, in the order to show them. `createOrm()` warns, refuses or
+	 * says nothing, as its option `unsupportedFeatures` asks.
+	 */
+	schemaFeatureAdmission(model: ModelIR): SchemaFeatureAdmission;
 
 	/**
 	 * Execute a DDL statement directly (e.g. TRUNCATE, VACUUM, ALTER TABLE, CREATE INDEX).
@@ -1374,7 +1367,7 @@ export type CompileOnlyAdapter<DB = unknown> = CompilingAdapter &
 /** Behavior when schema uses features the adapter doesn't support */
 export type UnsupportedFeatureBehavior = 'error' | 'warning' | 'ignore';
 
-/** Aligned with DialectCapabilities supportsDDL* flags (1:1 mapping) */
+/** A feature of a schema that a database can lack. */
 export type DDLFeature =
 	| 'enum'
 	| 'sequence'

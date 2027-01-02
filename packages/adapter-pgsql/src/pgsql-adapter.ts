@@ -10,7 +10,6 @@ import {
 	requireServerBoolean,
 	resolveFromlessExpression,
 	selectIncludeStrategy,
-	unsupportedSchemaFeatures,
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
 import {
@@ -42,7 +41,7 @@ import type {
 	TruncateOptions,
 	VacuumOptions,
 } from '@dbsp/core';
-import { InvalidOperationError, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import { InvalidOperationError } from '@dbsp/core';
 import {
 	getRelationalReadPolicy,
 	inspectMutationRows,
@@ -66,7 +65,6 @@ import type {
 	DbCasing,
 	DecodedJsonColumns,
 	DeleteIntent,
-	DialectCapabilities,
 	Dump,
 	DumpMeta,
 	ExplainReadOptions,
@@ -86,6 +84,7 @@ import type {
 	PlanReport,
 	QueryIntent,
 	RecursivePlanReport,
+	SchemaFeatureAdmission,
 	SetOperationIntent,
 	TableIR,
 	TransactionBeginOptions,
@@ -4875,8 +4874,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		if (isProxy(this) || Object.getPrototypeOf(this) !== PgAdapter.prototype)
 			return;
 		if (
-			Object.getOwnPropertyNames(this).some((name) =>
-				pgAdapterMethodNames.has(name),
+			Object.getOwnPropertyNames(this).some(
+				(name) =>
+					// It changes no statement, so a wrapper keeps the compile cache.
+					name !== 'schemaFeatureAdmission' && pgAdapterMethodNames.has(name),
 			)
 		)
 			return;
@@ -4912,8 +4913,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			!source
 		)
 			return;
-		const dialectCapabilities = captureDialectCapabilities();
-		if (!dialectCapabilities) return;
 		let model: ModelIR | undefined;
 		if (source.value !== undefined) {
 			if (source.value === null || typeof source.value !== 'object') return;
@@ -4928,7 +4927,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				defaultPk: defaultPk.value,
 				deriveFk: deriveFk.value,
 				model,
-				dialectCapabilities,
 				scope(
 					this: CapturedCompiler,
 					options: Pick<CompileOptions, 'schemaName'>,
@@ -5990,18 +5988,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return (this.client ?? this.pool) !== undefined;
 	}
 
-	/** PostgreSQL dialect capabilities for planner strategy selection */
-	get dialectCapabilities(): DialectCapabilities {
-		return POSTGRESQL_CAPABILITIES;
-	}
-
-	schemaFeatureAdmission(model: ModelIR, profile = this.dialectCapabilities) {
-		if (!profile)
-			return { adapter: POSTGRESQL_CAPABILITIES.name, unsupported: [] };
-		return {
-			adapter: profile.name,
-			unsupported: unsupportedSchemaFeatures(model, profile),
-		};
+	/** PostgreSQL has every feature that a schema can use. */
+	schemaFeatureAdmission(_model: ModelIR): SchemaFeatureAdmission {
+		return { adapter: 'postgresql', unsupported: [] };
 	}
 
 	/** What a schema made from the introspected model asks of PostgreSQL. */
@@ -11638,56 +11627,16 @@ const pgCompilerPrototype: object = Object.freeze(
 		null,
 		Object.fromEntries(
 			pgAdapterMethods.filter(
-				([name]) =>
-					name !== 'constructor' &&
-					name !== 'dialectCapabilities' &&
-					name !== 'dbCasing',
+				([name]) => name !== 'constructor' && name !== 'dbCasing',
 			),
 		),
 	),
 );
-const pgDialectCapabilityNames = Object.keys(POSTGRESQL_CAPABILITIES);
-
 function ownData(object: object, key: string): { value: unknown } | undefined {
 	const descriptor = Object.getOwnPropertyDescriptor(object, key);
 	return descriptor && 'value' in descriptor
 		? (descriptor as { value: unknown })
 		: undefined;
-}
-
-let lastDialectCapture:
-	| (DialectCapabilities & Readonly<Record<string, unknown>>)
-	| undefined;
-
-function captureDialectCapabilities(): DialectCapabilities | undefined {
-	if (
-		isProxy(POSTGRESQL_CAPABILITIES) ||
-		Object.getPrototypeOf(POSTGRESQL_CAPABILITIES) !== Object.prototype
-	)
-		return;
-	let changed: Record<string, unknown> | undefined;
-	for (const name of pgDialectCapabilityNames) {
-		const field = ownData(POSTGRESQL_CAPABILITIES, name);
-		if (
-			!field ||
-			(typeof field.value === 'object' && field.value !== null) ||
-			typeof field.value === 'function'
-		)
-			return;
-		if (
-			!lastDialectCapture ||
-			!Object.is(lastDialectCapture[name], field.value)
-		) {
-			changed ??= Object.assign(
-				Object.create(null) as Record<string, unknown>,
-				lastDialectCapture,
-			);
-			changed[name] = field.value;
-		}
-	}
-	if (changed)
-		lastDialectCapture = Object.freeze(changed) as typeof lastDialectCapture;
-	return lastDialectCapture;
 }
 
 /**

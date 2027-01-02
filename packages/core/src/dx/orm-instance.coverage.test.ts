@@ -202,12 +202,6 @@ describe('orm-instance coverage', () => {
 			expect(orm).toBeDefined();
 		});
 
-		it('should create ORM with dialectCapabilities', () => {
-			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, {}, adapter, undefined);
-			expect(orm).toBeDefined();
-		});
-
 		it('should create ORM with schemaDefinition', () => {
 			const adapter = createMockAdapter();
 			const schemaDefinition = { users: { id: 'uuid' } };

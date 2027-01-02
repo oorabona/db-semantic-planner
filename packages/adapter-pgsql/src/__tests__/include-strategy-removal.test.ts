@@ -69,13 +69,10 @@ describe('#894 removed include strategy refusal', () => {
 			'Recursive include at include[0](children) needs an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.',
 		);
 	});
-	it('reads a recursive include on an adapter without a profile', () => {
-		const withoutProfile = Object.create(adapter, {
-			dialectCapabilities: { value: undefined },
-		});
+	it('reads a recursive include without asking the adapter', () => {
 		const choose = vi.spyOn(adapter, 'resolveIncludeStrategy');
-		for (const local of [adapter, withoutProfile]) {
-			const dump = createOrm({ schema: db, adapter: local })
+		{
+			const dump = createOrm({ schema: db, adapter })
 				.select('categories')
 				.include('children', { recursive: true, direction: 'descendants' })
 				.dump();

@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
+import { InvalidOperationError } from './errors.js';
 import { isNull } from './filters.js';
 import { createHookManager } from './hooks.js';
 import { UnsupportedFeatureError } from './negotiate-features.js';
@@ -141,16 +141,13 @@ describe('Naming convention validation', () => {
 });
 
 // ============================================================================
-// dialectCapabilities auto-detection
+// Features of a schema that the adapter does not have
 // ============================================================================
 
-describe('dialectCapabilities', () => {
+describe('schemaFeatureAdmission', () => {
 	describe('a feature the adapter does not support', () => {
 		const adapter = createMockAdapter({
-			dialectCapabilities: {
-				...POSTGRESQL_CAPABILITIES,
-				supportsDDLExtensions: false,
-			},
+			unsupportedFeatures: ['extension'],
 		});
 		const model = {
 			...testSchema.model,
@@ -197,37 +194,56 @@ describe('dialectCapabilities', () => {
 			).toThrow(expect.objectContaining({ name: 'UnsupportedFeatureError' }));
 		});
 
-		it('accepts an empty adapter admission even when the profile would refuse', () => {
+		it('asks the adapter with the model, and accepts an empty report', () => {
 			const admission = vi.fn(() => ({ adapter: 'custom', unsupported: [] }));
 			const custom = Object.assign(createMockAdapter(), {
-				dialectCapabilities: adapter.dialectCapabilities,
 				schemaFeatureAdmission: admission,
 			});
 			expect(
 				createOrm({ model, adapter: custom, unsupportedFeatures: 'error' }),
 			).toBeDefined();
-			expect(admission).toHaveBeenCalledWith(
-				model,
-				adapter.dialectCapabilities,
-			);
+			expect(admission).toHaveBeenCalledExactlyOnceWith(model);
 		});
 
-		it('admits a schema through a legacy adapter without a profile', () => {
-			const { dialectCapabilities: _profile, ...operations } =
+		it('without the method, accepts a schema, and refuses an adapter with the former flags', () => {
+			const { schemaFeatureAdmission: _method, ...operations } =
 				createMockAdapter();
+			const create = (more: object) =>
+				createOrm({
+					model,
+					adapter: Object.assign(Object.create(more), operations),
+					unsupportedFeatures: 'error',
+				});
+			expect(create({})).toBeDefined();
+			expect(create({ dialectCapabilities: undefined })).toBeDefined();
+			for (const dialectCapabilities of [
+				{ name: 'custom', supportsDDLExtensions: true },
+				{},
+				null,
+				false,
+			]) {
+				const captureCompiler = vi.fn();
+				expect(() => create({ dialectCapabilities, captureCompiler })).toThrow(
+					new InvalidOperationError(
+						'createOrm adapter',
+						'its property dialectCapabilities no longer decides. Write schemaFeatureAdmission(model), which reports the features that the adapter does not have; unsupportedSchemaFeatures() of @dbsp/core finds their uses.',
+					),
+				);
+				expect(captureCompiler).not.toHaveBeenCalled();
+			}
+			// With the method, the report decides alone.
 			expect(
-				createOrm({ model, adapter: operations, unsupportedFeatures: 'error' }),
+				create({
+					dialectCapabilities: { name: 'custom' },
+					schemaFeatureAdmission: () => ({ adapter: 'c', unsupported: [] }),
+				}),
 			).toBeDefined();
 		});
 
-		it('uses the root admission for derived scopes and reads the live profile once', async (test) => {
+		it('asks once, for the ORM and the scopes made from it', async (test) => {
 			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			test.onTestFinished(() => warn.mockRestore());
 			const custom = createMockAdapter();
-			const readProfile = vi.fn(() => POSTGRESQL_CAPABILITIES);
-			Object.defineProperty(custom, 'dialectCapabilities', {
-				get: readProfile,
-			});
 			const admission = vi.fn(() => ({
 				adapter: 'custom',
 				unsupported: [{ feature: 'extension', element: 'vector' }],
@@ -254,7 +270,6 @@ describe('dialectCapabilities', () => {
 			expect(
 				await orm.withPinnedConnection(async (scoped) => scoped.inTransaction),
 			).toBe(false);
-			expect(readProfile).toHaveBeenCalledTimes(1);
 			expect(admission).toHaveBeenCalledTimes(1);
 			expect(warn.mock.calls).toStrictEqual([
 				[
@@ -315,7 +330,6 @@ describe('dialectCapabilities', () => {
 			const pulled: string[] = [];
 			const readElements: string[] = [];
 			const custom = Object.assign(createMockAdapter(), {
-				dialectCapabilities: undefined,
 				schemaFeatureAdmission: () => ({
 					adapter: 'custom',
 					unsupported: {
@@ -411,36 +425,6 @@ describe('dialectCapabilities', () => {
 			);
 			expect(pulled).toStrictEqual(['extension', 'collation', 'sequence']);
 		});
-	});
-
-	it('should use adapter dialectCapabilities when available', () => {
-		// Arrange
-		const adapter = createMockAdapter();
-		adapter.dialectCapabilities = {
-			canLateralJoin: true,
-			canExplain: true,
-			canMaterializeCTE: true,
-			canSkipLocked: true,
-			canOrderNullsFirstLast: true,
-		};
-
-		// Act
-		const orm = createOrm({ schema: testSchema, adapter });
-
-		// Assert - ORM created with capabilities
-		expect(orm).toBeDefined();
-	});
-
-	it('should handle adapter without explicit dialectCapabilities', () => {
-		// Arrange
-		const adapter = createMockAdapter();
-		adapter.dialectCapabilities = undefined as never;
-
-		// Act
-		const orm = createOrm({ schema: testSchema, adapter });
-
-		// Assert
-		expect(orm).toBeDefined();
 	});
 });
 

@@ -100,26 +100,21 @@ export const open = (adapter: core.Adapter) =>
 	createOrm({ schema: db, adapter });
 declare const adapter: core.Adapter;
 export const orm = createOrm({ schema: db, adapter });
-declare const adapterOperations: Omit<
-	core.Adapter,
-	'dialectCapabilities' | 'captureCompiler'
+declare const adapterOperations: Omit<core.Adapter, 'captureCompiler'>;
+declare const compilerOperations: NonNullable<
+	ReturnType<NonNullable<core.Adapter['captureCompiler']>>
 >;
-declare const compilerOperations: Omit<
-	NonNullable<ReturnType<NonNullable<core.Adapter['captureCompiler']>>>,
-	'dialectCapabilities'
->;
-export const ormWithoutProfile = createOrm({
+export const ormWithReport = createOrm({
 	schema: db,
 	adapter: {
 		...adapterOperations,
 		schemaFeatureAdmission: () => ({ adapter: 'custom', unsupported: [] }),
 	},
 });
-export const ormWithProfilelessCapture = createOrm({
+export const ormWithCapture = createOrm({
 	schema: db,
 	adapter: {
 		...adapterOperations,
-		dialectCapabilities: adapter.dialectCapabilities,
 		captureCompiler: () => compilerOperations,
 	},
 });
@@ -436,6 +431,8 @@ export const others = {
 	runAssertions: () => core.runAssertions([], [], []),
 	setLogger: () => core.setLogger(core.silentLogger),
 	singularize: () => core.singularize('a'),
+	unsupportedSchemaFeatures: () =>
+		core.unsupportedSchemaFeatures(db.model, ['extension']),
 	validateAssertionBlocks: () => core.validateAssertionBlocks([], 1, []),
 };
 

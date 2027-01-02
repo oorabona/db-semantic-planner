@@ -10,7 +10,7 @@ import { selectIncludeStrategy } from '@dbsp/core/internal';
  * - compile() with various decision types
  * - compile() with schema scoping
  * - withSchema() adapter cloning
- * - dialectCapabilities property
+ * - the report of the features of a schema
  * - Custom options: defaultPkColumnName, deriveFkColumnName
  * - Adapter capabilities (execution/streaming support)
  */
@@ -167,14 +167,13 @@ describe('PgAdapter - Coverage Tests', () => {
 		});
 	});
 
-	describe('dialectCapabilities', () => {
-		it('returns PostgreSQL capabilities', () => {
-			const adapter = createPgCompileOnlyAdapter({ model: coverageModel });
-			const caps = adapter.dialectCapabilities;
-
-			expect(caps).toBeDefined();
-			expect(caps.name).toBe('postgresql');
+	it('has every feature of a schema', () => {
+		const adapter = createPgCompileOnlyAdapter({ model: coverageModel });
+		expect(adapter.schemaFeatureAdmission(coverageModel)).toEqual({
+			adapter: 'postgresql',
+			unsupported: [],
 		});
+		expect(adapter).not.toHaveProperty('dialectCapabilities');
 	});
 
 	describe('capabilities', () => {

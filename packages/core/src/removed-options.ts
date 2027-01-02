@@ -21,3 +21,19 @@ export function refuseDialectCapabilities(
 			`the option dialectCapabilities no longer exists. ${instead}`,
 		);
 }
+
+/**
+ * Refuse an adapter that still says with flags which features of a schema it
+ * has. Without its report, `unsupportedFeatures: 'error'` would refuse nothing.
+ */
+export function refuseFlagsWithoutAdmission(adapter: object): void {
+	const { dialectCapabilities, schemaFeatureAdmission } = adapter as {
+		readonly dialectCapabilities?: unknown;
+		readonly schemaFeatureAdmission?: unknown;
+	};
+	if (dialectCapabilities !== undefined && !schemaFeatureAdmission)
+		throw new InvalidOperationError(
+			'createOrm adapter',
+			'its property dialectCapabilities no longer decides. Write schemaFeatureAdmission(model), which reports the features that the adapter does not have; unsupportedSchemaFeatures() of @dbsp/core finds their uses.',
+		);
+}

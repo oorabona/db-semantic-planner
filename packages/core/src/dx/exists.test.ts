@@ -97,8 +97,8 @@ function createHookProbeAdapter(executeResult: unknown[] = []) {
 	);
 	const executeSpy = vi.fn(() => Promise.resolve(executeResult));
 	// Shadow compile/execute as OWN properties on the real instance rather than
-	// spreading it: a spread drops prototype getters/methods (dialectCapabilities,
-	// createDump, dbCasing, …), leaving a non-faithful mock. Mutating keeps every
+	// spreading it: a spread drops prototype getters/methods
+	// (createDump, dbCasing, …), leaving a non-faithful mock. Mutating keeps every
 	// other member resolving through the real prototype with real private state.
 	Object.assign(real as object, {
 		compile: compileSpy,

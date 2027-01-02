@@ -1,20 +1,19 @@
 import type {
-	DialectCapabilities,
+	DDLFeature,
 	EnumIR,
 	FeatureBehaviorConfig,
 	ModelIR,
 	SequenceIR,
 	TableIR,
+	UnsupportedFeatureBehavior,
 } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
-import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
 import { ModelIRImpl } from '../model-impl.js';
+import { DEFAULT_FEATURE_CHECKERS } from './feature-checkers.js';
 import {
-	DEFAULT_FEATURE_CHECKERS,
-	type FeatureChecker,
-	type FeatureUsage,
-	negotiateFeatures,
+	applySchemaFeaturePolicy,
 	UnsupportedFeatureError,
+	unsupportedSchemaFeatures,
 } from './negotiate-features.js';
 
 // ============================================================================
@@ -47,49 +46,28 @@ function makeModel(
 	);
 }
 
-/**
- * Minimal DialectCapabilities with no DDL support.
- * All optional DDL flags are omitted (undefined = false for isSupported checks).
- */
-function noDDLCaps(): DialectCapabilities {
-	return {
-		name: 'test-adapter',
-	};
+const EVERY_FEATURE = DEFAULT_FEATURE_CHECKERS.map(({ feature }) => feature);
+
+/** What an adapter without these features gives for a schema. */
+function negotiate(
+	model: ModelIR,
+	missing: readonly DDLFeature[],
+	behavior: UnsupportedFeatureBehavior | FeatureBehaviorConfig = 'warning',
+) {
+	return applySchemaFeaturePolicy(
+		{
+			adapter: 'test-adapter',
+			unsupported: unsupportedSchemaFeatures(model, missing),
+		},
+		behavior,
+	);
 }
 
 // ============================================================================
 // SC-04: Default warning mode
 // ============================================================================
 
-describe('negotiateFeatures (CAPS-003)', () => {
-	it('uses one legacy behavior decision for all findings from a checker', () => {
-		const model = makeModel(new Map([['users', MINIMAL_TABLE]]));
-		let reads = 0;
-		const behavior: FeatureBehaviorConfig = {
-			default: 'warning',
-			overrides: {
-				get comment() {
-					reads++;
-					return reads === 1 ? 'warning' : 'ignore';
-				},
-			},
-		};
-		const checker: FeatureChecker = {
-			feature: 'comment',
-			capability: 'supportsDDLComments',
-			detectUsage: () => [
-				{ detail: 'users (table)' },
-				{ detail: 'users.id (column)' },
-			],
-		};
-		const result = negotiateFeatures(model, noDDLCaps(), behavior, [checker]);
-		expect(result.warnings.map(({ element }) => element)).toStrictEqual([
-			'users (table)',
-			'users.id (column)',
-		]);
-		expect(reads).toBe(1);
-	});
-
+describe('the report and the policy of the features of a schema', () => {
 	describe('SC-04: warning mode (default)', () => {
 		it('should emit a warning for an unsupported enum type', () => {
 			// Arrange
@@ -98,10 +76,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 					['status', { name: 'status', values: ['active', 'inactive'] }],
 				]),
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -117,10 +95,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
 				extensions: [{ name: 'pgvector', schema: 'public' }],
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps);
+			const result = negotiate(model, missing);
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -139,10 +117,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
 				enums: new Map([['status', { name: 'status', values: ['active'] }]]),
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act & Assert
-			expect(() => negotiateFeatures(model, caps, 'error')).toThrow(
+			expect(() => negotiate(model, missing, 'error')).toThrow(
 				UnsupportedFeatureError,
 			);
 		});
@@ -152,10 +130,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
 				sequences: new Map([['seq1', { name: 'seq1' } satisfies SequenceIR]]),
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act & Assert
-			expect(() => negotiateFeatures(model, caps, 'error')).toThrow(
+			expect(() => negotiate(model, missing, 'error')).toThrow(
 				expect.objectContaining({
 					feature: 'sequence',
 					adapter: 'test-adapter',
@@ -177,10 +155,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				sequences: new Map([['seq1', { name: 'seq1' } satisfies SequenceIR]]),
 				extensions: [{ name: 'pgvector', schema: 'public' }],
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'ignore');
+			const result = negotiate(model, missing, 'ignore');
 
 			// Assert
 			expect(result.warnings).toHaveLength(0);
@@ -199,10 +177,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				sequences: new Map([['seq1', { name: 'seq1' } satisfies SequenceIR]]),
 				extensions: [{ name: 'pgvector', schema: 'public' }],
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert — 3 features unsupported → 3 warnings
 			expect(result.warnings).toHaveLength(3);
@@ -227,11 +205,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			});
 
 			// Act
-			const result = negotiateFeatures(
-				model,
-				POSTGRESQL_CAPABILITIES,
-				'warning',
-			);
+			const result = negotiate(model, [], 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(0);
@@ -248,14 +222,14 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
 				enums: new Map([['status', { name: 'status', values: ['a'] }]]),
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 			const config: FeatureBehaviorConfig = {
 				default: 'warning',
 				overrides: { enum: 'error' },
 			};
 
 			// Act & Assert
-			expect(() => negotiateFeatures(model, caps, config)).toThrow(
+			expect(() => negotiate(model, missing, config)).toThrow(
 				UnsupportedFeatureError,
 			);
 		});
@@ -266,14 +240,14 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				enums: new Map([['status', { name: 'status', values: ['a'] }]]),
 				extensions: [{ name: 'pgvector', schema: 'public' }],
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 			const config: FeatureBehaviorConfig = {
 				default: 'warning',
 				overrides: { enum: 'ignore' },
 			};
 
 			// Act
-			const result = negotiateFeatures(model, caps, config);
+			const result = negotiate(model, missing, config);
 
 			// Assert — only extension warning (enum ignored)
 			expect(result.warnings).toHaveLength(1);
@@ -286,14 +260,14 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				enums: new Map([['status', { name: 'status', values: ['a'] }]]),
 				sequences: new Map([['seq1', { name: 'seq1' } satisfies SequenceIR]]),
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 			const config: FeatureBehaviorConfig = {
 				default: 'warning',
 				overrides: { extension: 'ignore' }, // irrelevant — no extensions in model
 			};
 
 			// Act
-			const result = negotiateFeatures(model, caps, config);
+			const result = negotiate(model, missing, config);
 
 			// Assert — both enum and sequence should warn
 			expect(result.warnings).toHaveLength(2);
@@ -316,10 +290,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				indexes: [],
 			};
 			const model = makeModel(new Map([['users', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -343,10 +317,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				indexes: [],
 			};
 			const model = makeModel(new Map([['users', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -370,10 +344,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				indexes: [],
 			};
 			const model = makeModel(new Map([['users', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -392,10 +366,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				indexes: [{ columns: ['body'], method: 'gin' }],
 			};
 			const model = makeModel(new Map([['posts', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -411,10 +385,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				indexes: [{ columns: ['id'], method: 'btree' }],
 			};
 			const model = makeModel(new Map([['posts', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(0);
@@ -429,10 +403,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				indexes: [{ columns: ['id'], where: 'active = true' }],
 			};
 			const model = makeModel(new Map([['posts', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -448,10 +422,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				indexes: [{ columns: [], expressions: ['lower(email)'] }],
 			};
 			const model = makeModel(new Map([['posts', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -467,10 +441,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				indexes: [{ columns: ['id'], include: ['title', 'status'] }],
 			};
 			const model = makeModel(new Map([['posts', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -493,25 +467,17 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				],
 			};
 			const model = makeModel(new Map([['users', table]]));
-			const unsupportedCaps: DialectCapabilities = {
-				...POSTGRESQL_CAPABILITIES,
-				supportsDDLIndexNullsNotDistinct: false,
-			};
-			const supportedCaps: DialectCapabilities = {
-				...unsupportedCaps,
-				supportsDDLIndexNullsNotDistinct: true,
-			};
 
 			// Act + Assert
-			expect(() => negotiateFeatures(model, unsupportedCaps, 'error')).toThrow(
+			expect(() =>
+				negotiate(model, ['indexNullsNotDistinct'], 'error'),
+			).toThrow(
 				expect.objectContaining({
 					feature: 'indexNullsNotDistinct',
 					element: 'uk_users_email_nulls',
 				}),
 			);
-			expect(() =>
-				negotiateFeatures(model, supportedCaps, 'error'),
-			).not.toThrow();
+			expect(() => negotiate(model, [], 'error')).not.toThrow();
 		});
 
 		it('should detect opclass when unsupported', () => {
@@ -523,10 +489,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				indexes: [{ columns: ['title'], opclass: { title: 'gin_trgm_ops' } }],
 			};
 			const model = makeModel(new Map([['posts', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -553,10 +519,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				],
 			};
 			const model = makeModel(new Map([['users', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert — identity, collation, indexMethod, partialIndex = 4 warnings
 			expect(result.warnings).toHaveLength(4);
@@ -581,10 +547,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				],
 			};
 			const model = makeModel(new Map([['orders', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -620,10 +586,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 					['posts', postsTable],
 				]),
 			);
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -657,10 +623,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 					['posts', postsTable],
 				]),
 			);
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(0);
@@ -694,10 +660,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 						['posts', postsTable],
 					]),
 				);
-				const caps = noDDLCaps();
+				const missing = EVERY_FEATURE;
 
 				// Act
-				const result = negotiateFeatures(model, caps, 'warning');
+				const result = negotiate(model, missing, 'warning');
 
 				// Assert
 				expect(result.warnings).toHaveLength(1);
@@ -717,10 +683,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 				comment: 'User accounts',
 			};
 			const model = makeModel(new Map([['users', table]]));
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 
 			// Act
-			const result = negotiateFeatures(model, caps, 'warning');
+			const result = negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(result.warnings).toHaveLength(1);
@@ -735,119 +701,33 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
 				enums: new Map([['status', { name: 'status', values: ['a'] }]]),
 			});
-			const caps = noDDLCaps();
+			const missing = EVERY_FEATURE;
 			const enumsBefore = model.enums?.size;
 
 			// Act
-			negotiateFeatures(model, caps, 'warning');
+			negotiate(model, missing, 'warning');
 
 			// Assert
 			expect(model.enums?.size).toBe(enumsBefore);
 		});
 	});
 
-	// ============================================================================
-	// OCP-001: Registry extensibility — custom FeatureChecker integration
-	// ============================================================================
+	it('has one checker for each feature', () => {
+		expect(new Set(EVERY_FEATURE).size).toBe(16);
+		expect(EVERY_FEATURE).toHaveLength(16);
+	});
 
-	describe('OCP-001: custom FeatureChecker integrates via checkers param', () => {
-		it('should invoke a custom checker and emit a warning when detected', () => {
-			// Arrange: a custom checker that detects any table named "restricted"
-			const customChecker: FeatureChecker = {
-				capability: 'supportsDDLExtensions', // unsupported in noDDLCaps()
-				feature: 'extension', // reuse an existing DDLFeature for the test
-				detectUsage(model): readonly FeatureUsage[] {
-					if (!model.tables) return [];
-					const hits: FeatureUsage[] = [];
-					for (const [tableName] of model.tables) {
-						if (tableName === 'restricted') {
-							hits.push({ table: tableName, detail: 'restricted table' });
-						}
-					}
-					return hits;
-				},
-			};
-			const restrictedTable: TableIR = {
-				name: 'restricted',
-				columns: [{ name: 'id', type: 'number', nullable: false }],
-				foreignKeys: [],
-				indexes: [],
-			};
-			const model = makeModel(new Map([['restricted', restrictedTable]]));
-			const caps = noDDLCaps();
-
-			// Act — inject only the custom checker (replaces DEFAULT_FEATURE_CHECKERS)
-			const result = negotiateFeatures(model, caps, 'warning', [customChecker]);
-
-			// Assert
-			expect(result.warnings).toHaveLength(1);
-			expect(result.warnings[0]!.element).toBe('restricted table');
+	it('looks only for the features of the list, in the order of dbsp', () => {
+		const model = makeModel(new Map([['users', MINIMAL_TABLE]]), {
+			enums: new Map([['status', { name: 'status', values: ['a'] }]]),
+			sequences: new Map([['seq1', { name: 'seq1' } satisfies SequenceIR]]),
+			extensions: [{ name: 'pgcrypto', schema: 'public' }],
 		});
-
-		it('should produce zero warnings if custom checker finds no usages', () => {
-			// Arrange: same custom checker, but table name does not match
-			const customChecker: FeatureChecker = {
-				capability: 'supportsDDLExtensions',
-				feature: 'extension',
-				detectUsage(model): readonly FeatureUsage[] {
-					if (!model.tables) return [];
-					const hits: FeatureUsage[] = [];
-					for (const [tableName] of model.tables) {
-						if (tableName === 'restricted') {
-							hits.push({ table: tableName, detail: 'restricted table' });
-						}
-					}
-					return hits;
-				},
-			};
-			const model = makeModel(new Map([['users', MINIMAL_TABLE]]));
-			const caps = noDDLCaps();
-
-			// Act
-			const result = negotiateFeatures(model, caps, 'warning', [customChecker]);
-
-			// Assert
-			expect(result.warnings).toHaveLength(0);
-		});
-
-		it('should skip custom checker when capability is supported', () => {
-			// Arrange: caps says supportsDDLExtensions = true => checker is skipped entirely
-			const called: boolean[] = [];
-			const customChecker: FeatureChecker = {
-				capability: 'supportsDDLExtensions',
-				feature: 'extension',
-				detectUsage(_model): readonly FeatureUsage[] {
-					called.push(true);
-					return [{ detail: 'always-triggers' }];
-				},
-			};
-			const model = makeModel(new Map([['users', MINIMAL_TABLE]]));
-			const caps: DialectCapabilities = {
-				...noDDLCaps(),
-				supportsDDLExtensions: true,
-			};
-
-			// Act
-			const result = negotiateFeatures(model, caps, 'warning', [customChecker]);
-
-			// Assert: checker.detectUsage was never called
-			expect(called).toHaveLength(0);
-			expect(result.warnings).toHaveLength(0);
-		});
-
-		it('DEFAULT_FEATURE_CHECKERS should have exactly 16 entries (one per model-detectable DDLFeature)', () => {
-			expect(DEFAULT_FEATURE_CHECKERS).toHaveLength(16);
-		});
-
-		it('every DEFAULT_FEATURE_CHECKER entry should have unique capability + feature pair', () => {
-			const capabilitySet = new Set(
-				DEFAULT_FEATURE_CHECKERS.map((c) => c.capability),
-			);
-			const featureSet = new Set(
-				DEFAULT_FEATURE_CHECKERS.map((c) => c.feature),
-			);
-			expect(capabilitySet.size).toBe(16);
-			expect(featureSet.size).toBe(16);
-		});
+		expect([
+			...unsupportedSchemaFeatures(model, ['extension', 'enum']),
+		]).toEqual([
+			{ feature: 'enum', element: 'status' },
+			{ feature: 'extension', element: 'pgcrypto' },
+		]);
 	});
 });
