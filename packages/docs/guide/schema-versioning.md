@@ -386,7 +386,8 @@ DOWN does not restore everything:
   removed column. The line stands for a statement that DOWN would have written: what PostgreSQL removed
   with the column and the migration did not list, such as the UNIQUE constraint of that column, has no line.
 - An index or a foreign key that needs a column which a partition loses through its parent can still
-  make DOWN stop: DOWN looks for the removed column on the table that the migration names.
+  make DOWN stop, when the comparison does not list this loss: for example a foreign key to a partition
+  that the schema does not declare.
 - DOWN writes a removed foreign key again when its columns and the ones it refers to are there.
   PostgreSQL refuses it when the migration changed the key that it refers to, for example the columns
   of a UNIQUE constraint.
@@ -425,9 +426,10 @@ constraint on one column is not added again when another one of this column stay
 Run the migration in one transaction: between the two statements, the table accepts duplicates. When a foreign key uses the key,
 PostgreSQL refuses to remove the column: drop the foreign key first.
 
-On a partitioned table, PostgreSQL can give new names to the copies of the key on the partitions. When a partition also
-gets another key on the same columns, use two migrations: in one, PostgreSQL can refuse the second key. A key that only
-a partition has, when the schema does not declare this partition, goes with the column and is not added again.
+On a partitioned table, the migration adds the key of the parent again, and PostgreSQL makes the copies on the partitions,
+which can get new names. A key that only a partition has is not added again: when the schema declares it, the SQL has a
+`-- WARNING` line with the statement to run after the migration. When a partition also gets a new key on the columns of
+the parent's, use two migrations: in one, PostgreSQL can refuse the new key.
 
 `dbsp apply` and `migratePg` do not remove such a column. They refuse it and change nothing.
 

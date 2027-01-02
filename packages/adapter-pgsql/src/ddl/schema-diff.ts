@@ -826,7 +826,7 @@ export function compareSchemata(
 				].filter((column) => removedColumns.has(column));
 				if (lost.length === 0) return mismatch;
 				keysAddedAgain.push(constraintAddedAgain(declared, lost));
-				return declaredAgain(mismatch, lost);
+				return declaredAgain(mismatch, lost, dbTable);
 			}),
 			...uniqueConstraints.undeclared.map((removal) => {
 				const { uniqueConstraint } = removal.meta;
@@ -1429,6 +1429,8 @@ function keyAddition(
 function constraintAddedAgain(
 	constraint: PgObservedUniqueConstraint,
 	lost: readonly string[],
+	/** The index that stood for a constraint that the database did not have. */
+	formerIndex?: string,
 ): SchemaChange {
 	return keyAddition(
 		{
@@ -1436,10 +1438,16 @@ function constraintAddedAgain(
 			table: constraint.table,
 			details: `Add UNIQUE constraint ${quoteAny(constraint.name)} again`,
 		},
-		{ uniqueConstraint: constraint },
+		{ uniqueConstraint: constraint, formerIndex },
 		lost,
 	);
 }
+
+/** What the migration does for a key that goes with a column, for the details of a change. */
+const keyOutcome = (db: TableIR, done: string) =>
+	db.catalog?.ancestors.length
+		? 'the key of the parent gives it back, or the SQL of the migration has the statement to run'
+		: `the migration ${done}`;
 
 const quotedList = (columns: readonly string[]) =>
 	columns.map(quoteAny).join(', ');
@@ -1448,10 +1456,11 @@ const quotedList = (columns: readonly string[]) =>
 function declaredAgain(
 	mismatch: SchemaChange,
 	lost: readonly string[],
+	db: TableIR,
 ): SchemaChange {
 	return {
 		...mismatch,
-		details: `${mismatch.details}. The removal of ${quotedList(lost)} removes it too: the migration adds the declared constraint`,
+		details: `${mismatch.details}. The removal of ${quotedList(lost)} removes it too: ${keyOutcome(db, 'adds the declared constraint')}`,
 	};
 }
 
@@ -1527,10 +1536,30 @@ function keysLostWithColumns(
 	return again;
 }
 
+/** What a key guarantees, whatever its name and its `INCLUDE` are. */
+function guaranteeOf({ meta }: SchemaChange): string {
+	const unique = meta?.uniqueConstraint as
+		| PgObservedUniqueConstraint
+		| undefined;
+	const options = (meta?.keyOptions as PgObservedKeyOptions | undefined)
+		?.options;
+	return JSON.stringify(
+		unique === undefined
+			? [meta?.columns, options?.replace(/^INCLUDE(, )?/, '') ?? '']
+			: [
+					unique.columns,
+					unique.nullsNotDistinct,
+					unique.deferrable,
+					unique.initiallyDeferred,
+				],
+	);
+}
+
 /**
  * Gives each key to the planned change that removes the last of its lost columns: the
- * one of its table, or of the parent that a partition left it to. The keys of partitions
- * come first: PostgreSQL then makes them a part of the parent's.
+ * one of its table, or of the parent that a partition left it to. PostgreSQL makes the
+ * copies of a parent's key. Any other key of a partition is left to the user: the order
+ * between the keys of the two tables decides which of them PostgreSQL ties together.
  */
 function attachKeysAddedAgain(
 	changes: readonly SchemaChange[],
@@ -1538,28 +1567,36 @@ function attachKeysAddedAgain(
 	dbTables: ReadonlyMap<string, TableIR>,
 ): readonly SchemaChange[] {
 	if (keys.length === 0) return changes;
-	const ancestorsOf = (table: string) => {
-		const catalog = dbTables.get(table)?.catalog;
-		return (catalog?.ancestors ?? [])
-			.filter(({ schema }) => schema === catalog?.schema)
-			.map(({ name }) => name);
-	};
 	const removals = new Map<string, SchemaChange>();
 	for (const change of changes)
 		if (change.kind === 'drop_column')
 			removals.set(JSON.stringify([change.table, change.column]), change);
+	const given = new Set(
+		keys.map((key) => JSON.stringify([key.table, guaranteeOf(key)])),
+	);
 	const keysOf = new Map<SchemaChange, SchemaChange[]>();
-	for (const key of [...keys].sort(
-		(left, right) =>
-			ancestorsOf(right.table).length - ancestorsOf(left.table).length,
-	)) {
+	for (const key of keys) {
+		const catalog = dbTables.get(key.table)?.catalog;
+		const parents = (catalog?.ancestors ?? [])
+			.filter(({ schema }) => schema === catalog?.schema)
+			.map(({ name }) => name);
+		const guarantee = guaranteeOf(key);
+		if (parents.some((name) => given.has(JSON.stringify([name, guarantee]))))
+			continue;
 		const lost = key.meta?.lostNeeds as readonly NeededColumn[];
-		const column = lost.at(-1)?.column;
-		const removal = [key.table, ...ancestorsOf(key.table)]
-			.map((table) => removals.get(JSON.stringify([table, column])))
+		const removal = [key.table, ...parents]
+			.map((table) =>
+				removals.get(JSON.stringify([table, lost.at(-1)?.column])),
+			)
 			.find((change) => change !== undefined);
-		if (removal !== undefined)
-			keysOf.set(removal, [...(keysOf.get(removal) ?? []), key]);
+		if (removal === undefined) continue;
+		const planned = keysOf.get(removal) ?? [];
+		planned.push(
+			catalog?.ancestors.length
+				? { ...key, meta: { ...key.meta, leftToUser: true } }
+				: key,
+		);
+		keysOf.set(removal, planned);
 	}
 	return changes.map((change) => {
 		const keysAddedAgain = keysOf.get(change);
@@ -2686,7 +2723,7 @@ function compareKeyOptions(
 		)?.map(({ column }) => column!);
 		return columns === undefined
 			? text
-			: `${text}. The removal of ${quotedList(columns)} removes the key too: the migration adds it again without ${quotedList(columns)}`;
+			: `${text}. The removal of ${quotedList(columns)} removes the key too: ${keyOutcome(db, `adds it again without ${quotedList(columns)}`)}`;
 	});
 	report(
 		desired,
@@ -3586,23 +3623,32 @@ function compareIndexes(
 			changes.push(addUniqueConstraintChange(constraint));
 			continue;
 		}
-		// An index that stands for the constraint goes with its columns like a key. One that
-		// is partial, invalid or not ready does not keep duplicates out.
-		const lost = holding.flatMap((index) =>
-			index.where === undefined &&
-			index.valid !== false &&
-			index.ready !== false
-				? [
-						indexColumns(schema.name, index, namespace).filter((column) =>
-							removedColumns.has(column),
-						),
-					]
-				: [],
+		// An index that stands for the constraint goes with its columns like a key. A partial,
+		// invalid or not ready one does not prove a guarantee for the whole table.
+		const standing = holding.filter(
+			({ where, valid, ready }) =>
+				where === undefined && valid !== false && ready !== false,
 		);
+		const lostOf = (index: IndexIR) =>
+			indexColumns(schema.name, index, namespace).filter((column) =>
+				removedColumns.has(column),
+			);
+		const treatsNull = (index: IndexIR) =>
+			(index.nullsNotDistinct === true) === constraint.nullsNotDistinct;
+		const gone = standing.filter((index) => lostOf(index).length > 0);
+		const former = gone.find(treatsNull) ?? gone[0];
 		const mismatch = uniqueIndexMismatch(constraint, holding);
-		if (lost.length > 0 && lost.every((columns) => columns.length > 0)) {
-			keysAddedAgain.push(constraintAddedAgain(constraint, lost[0]!));
-			changes.push(declaredAgain(mismatch, lost[0]!));
+		if (
+			former !== undefined &&
+			!standing.some(
+				(index) =>
+					!gone.includes(index) &&
+					(treatsNull(index) || !gone.some(treatsNull)),
+			)
+		) {
+			const lost = lostOf(former);
+			keysAddedAgain.push(constraintAddedAgain(constraint, lost, former.name));
+			changes.push(declaredAgain(mismatch, lost, db));
 		} else changes.push(mismatch);
 	}
 

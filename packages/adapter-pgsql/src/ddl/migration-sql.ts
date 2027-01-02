@@ -606,16 +606,16 @@ function changesAppliedByUp(
 	const pairedDrops = new Set(
 		[...indexReplacementPairs(supportedChanges).values()].flat(),
 	);
-	return supportedChanges
-		.filter(
-			(change) =>
-				change.meta?.lookupReplacement === undefined || pairedDrops.has(change),
-		)
-		.flatMap((change) => [
-			change,
-			// A key that goes with a removed column and stays in the schema is added again.
-			...((change.meta?.keysAddedAgain ?? []) as readonly SchemaChange[]),
-		]);
+	const applied = supportedChanges.filter(
+		(change) =>
+			change.meta?.lookupReplacement === undefined || pairedDrops.has(change),
+	);
+	// The keys that go with a removed column and stay in the schema, before any new key:
+	// PostgreSQL then ties no new key of a partition to the one of its parent.
+	const keys = applied.flatMap(
+		({ meta }) => (meta?.keysAddedAgain ?? []) as readonly SchemaChange[],
+	);
+	return keys.length === 0 ? applied : [...keys, ...applied];
 }
 
 function assertNoRetainedLookupAddressReuse(
@@ -823,7 +823,9 @@ export function generateMigrationSQL(
 						? upAlterColumnDefault(change, schemaName, 'ONLY ')
 						: changeToUpSQL(change, schemaName, indexContext)
 					: replacementSQL(change, drops, schemaName, indexContext, 'up');
-			if (sql) {
+			if (sql && change.meta?.leftToUser === true)
+				statements.push(keyLeftToUser(change, sql));
+			else if (sql) {
 				const preconditions = options?.managedStep
 					? []
 					: (drops ?? [change]).flatMap((drop) => {
@@ -1346,14 +1348,22 @@ function lostList(table: string, lost: readonly NeededColumn[]): string {
 function irreversibleChange(change: SchemaChange): DownChangeSQL | undefined {
 	const lost = change.meta?.lostNeeds as readonly NeededColumn[] | undefined;
 	if (lost === undefined) return undefined;
+	const { formerIndex, addedAgain } = change.meta!;
 	const subject =
-		change.meta?.addedAgain === true
-			? 'restore the former definition of key'
-			: `reverse ${change.kind}`;
+		formerIndex !== undefined
+			? 'create again the index'
+			: addedAgain === true
+				? 'restore the former definition of key'
+				: `reverse ${change.kind}`;
 	return {
-		sql: `-- WARNING: Cannot ${subject} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(changedObjectName(change))}" -- ${lostList(change.table, lost)}`,
+		sql: `-- WARNING: Cannot ${subject} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(formerIndex ?? changedObjectName(change))}" -- ${lostList(change.table, lost)}`,
 		destructive: true,
 	};
+}
+
+/** UP says what to run for a key of a partition: it must not depend on the keys of the parent. */
+function keyLeftToUser(change: SchemaChange, sql: string): string {
+	return `-- WARNING: Key "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(changedObjectName(change))}" goes with a removed column and is not added again. Run after this migration: ${sanitizeCommentText(sql)}`;
 }
 
 function addColumnUniqueSQL(

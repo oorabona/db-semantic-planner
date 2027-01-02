@@ -7309,20 +7309,29 @@ describe('a migration that removes a column and what depends on it', () => {
 	});
 
 	it.each([
-		['INCLUDE, WITHOUT OVERLAPS', '("id" WITHOUT OVERLAPS)'],
+		['INCLUDE, WITHOUT OVERLAPS', '("room", "held" WITHOUT OVERLAPS)'],
 		[
 			'INCLUDE, DEFERRABLE INITIALLY DEFERRED',
-			'("id") DEFERRABLE INITIALLY DEFERRED',
+			'("room", "held") DEFERRABLE INITIALLY DEFERRED',
 		],
 	])('adds a primary key with %s again with its options', (options, clause) => {
-		const who = (...more: ColumnIR[]) =>
-			named(makeTable('employees', [id, ...more], 'id'), 'who');
-		const diff = diffOf([who()], [who(column('badge'))], {
-			keyOptions: [key('employees', 'who', { options })],
+		const range = (name: string, originalDbType: string) =>
+			column(name, { type: 'string', originalDbType, nullable: false });
+		const bookings = (...more: ColumnIR[]) =>
+			named(
+				makeTable(
+					'bookings',
+					[range('room', 'int4range'), range('held', 'daterange'), ...more],
+					['room', 'held'],
+				),
+				'booked',
+			);
+		const diff = diffOf([bookings()], [bookings(column('badge'))], {
+			keyOptions: [key('bookings', 'booked', { options })],
 		});
 		expect(sqlOf(diff).up).toEqual([
-			'ALTER TABLE "hr"."employees" DROP COLUMN "badge";',
-			`ALTER TABLE "hr"."employees" ADD CONSTRAINT "who" PRIMARY KEY ${clause};`,
+			'ALTER TABLE "hr"."bookings" DROP COLUMN "badge";',
+			`ALTER TABLE "hr"."bookings" ADD CONSTRAINT "booked" PRIMARY KEY ${clause};`,
 		]);
 	});
 
@@ -7402,6 +7411,7 @@ describe('a migration that removes a column and what depends on it', () => {
 	});
 
 	const covering = { columns: ['area', 'code'], include: ['badge'] };
+	const strict = { nullsNotDistinct: true };
 	it.each([
 		['the only one', [covering], true],
 		[
@@ -7426,15 +7436,29 @@ describe('a migration that removes a column and what depends on it', () => {
 			true,
 		],
 		['a partial one', [{ ...covering, where: 'area > 0' }], false],
+		[
+			'one beside another that lets NULL repeat',
+			[{ ...covering, ...strict }, { include: [] }],
+			true,
+			strict,
+		],
+		[
+			'one that lets NULL repeat, beside another that does',
+			[covering, { include: [] }],
+			false,
+			strict,
+		],
 	] as const)(
 		'looks at the unique index that stands for a constraint: %s',
-		(_, indexes, added) => {
+		(_, indexes, added, nulls?: typeof strict) => {
 			const employees = [id, column('area'), column('code')];
 			const diff = diffOf(
 				[
 					{
 						...makeTable('employees', employees, 'id'),
-						uniqueConstraints: [{ name: 'pair', columns: ['area', 'code'] }],
+						uniqueConstraints: [
+							{ name: 'pair', columns: ['area', 'code'], ...nulls },
+						],
 					},
 				],
 				[
@@ -7463,14 +7487,14 @@ describe('a migration that removes a column and what depends on it', () => {
 					'ALTER TABLE "hr"."employees" DROP COLUMN "badge";',
 					...(added
 						? [
-								'ALTER TABLE "hr"."employees" ADD CONSTRAINT "pair" UNIQUE ("area", "code");',
+								`ALTER TABLE "hr"."employees" ADD CONSTRAINT "pair" UNIQUE${nulls === strict ? ' NULLS NOT DISTINCT' : ''} ("area", "code");`,
 							]
 						: []),
 				],
 				down: [
 					...(added
 						? [
-								'-- WARNING: Cannot restore the former definition of key "employees"."pair" -- this migration also removes "badge"',
+								'-- WARNING: Cannot create again the index "employees"."by_pair_0" -- this migration also removes "badge"',
 							]
 						: []),
 					'-- WARNING: Cannot reverse drop_column "employees"."badge" -- column data was lost',

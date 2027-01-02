@@ -6948,6 +6948,10 @@ void dbSchema.tables.parents.child;
 				'ALTER TABLE "employees" DROP COLUMN "badge";',
 				'ALTER TABLE "employees" ADD CONSTRAINT "e_pair" UNIQUE ("area", "code");',
 			]);
+			expect(result.down).toEqual([
+				'-- WARNING: Cannot create again the index "employees"."by_pair" -- this migration also removes "badge"',
+				'-- WARNING: Cannot reverse drop_column "employees"."badge" -- column data was lost',
+			]);
 			const kept = ['e_id PRIMARY KEY (id)', 'e_pair UNIQUE (area, code)'];
 			expect(result.after).toEqual(kept);
 			expect(result.undone).toEqual(kept);
@@ -6978,42 +6982,74 @@ void dbSchema.tables.parents.child;
 			expect(rows).toEqual([{ key: 'PRIMARY KEY (id) INCLUDE (badge)' }]);
 		});
 
-		it('keeps the keys of a partitioned table and its partition when their INCLUDE loses a column (#2190)', async () => {
+		const withoutBadge =
+			(constraints: Record<string, { name: string; columns: string[] }[]>) =>
+			(live: ModelIR) =>
+				new ModelIRImpl(
+					new Map(
+						Object.entries(constraints).map(([name, uniqueConstraints]) => {
+							const table = live.tables.get(name)!;
+							const columns = table.columns.filter(
+								({ name }) => name !== 'badge',
+							);
+							return [name, { ...table, columns, uniqueConstraints }];
+						}),
+					),
+					new Map(),
+				);
+
+		it('adds the key of a partitioned table again and leaves the one of a partition to the user (#2190)', async () => {
 			const source = await database(`
-				CREATE TABLE $S.parent (id integer, badge integer, CONSTRAINT p_id PRIMARY KEY (id) INCLUDE (badge)) PARTITION BY RANGE (id);
-				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10)`);
+				CREATE TABLE $S.parent (id integer, code integer, badge integer, CONSTRAINT p_id PRIMARY KEY (id) INCLUDE (badge)) PARTITION BY RANGE (id);
+				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10);
+				ALTER TABLE $S.part ADD CONSTRAINT own_code UNIQUE (code) INCLUDE (badge)`);
 			const result = await upAndDown(
 				source,
-				(live) =>
-					new ModelIRImpl(
-						new Map(
-							[...live.tables].map(([name, table]) => [
-								name,
-								{
-									...table,
-									columns: table.columns.filter(({ name }) => name !== 'badge'),
-								},
-							]),
-						),
-						new Map(),
-					),
+				withoutBadge({ part: [], parent: [] }),
 			);
+			const statement =
+				'ALTER TABLE "part" ADD CONSTRAINT "own_code" UNIQUE ("code");';
 			expect(result.up).toEqual([
 				'ALTER TABLE "parent" DROP COLUMN "badge";',
-				'ALTER TABLE "part" ADD CONSTRAINT "part_pkey" PRIMARY KEY ("id");',
+				`-- WARNING: Key "part"."own_code" goes with a removed column and is not added again. Run after this migration: ${statement}`,
 				'ALTER TABLE "parent" ADD CONSTRAINT "p_id" PRIMARY KEY ("id");',
+			]);
+			expect(result.down).toEqual([
+				'-- WARNING: Cannot restore the former definition of key "part"."own_code" -- this migration also removes "badge"',
+				'-- WARNING: Cannot restore the former definition of key "parent"."p_id" -- this migration also removes "badge"',
+				'-- WARNING: Cannot reverse drop_column "parent"."badge" -- column data was lost',
 			]);
 			expect(result.after).toEqual([
 				'p_id PRIMARY KEY (id)',
 				'part_pkey PRIMARY KEY (id)',
 			]);
-			expect(result.down).toEqual([
-				'-- WARNING: Cannot restore the former definition of key "part"."part_pkey" -- this migration also removes "badge"',
-				'-- WARNING: Cannot restore the former definition of key "parent"."p_id" -- this migration also removes "badge"',
-				'-- WARNING: Cannot reverse drop_column "parent"."badge" -- column data was lost',
-			]);
 			expect(result.undone).toEqual(result.after);
+			expect(result.left).toEqual([
+				'Change unique of "code" from false to true',
+			]);
+			const pool = await getTestPool();
+			await pool.query(statement.replace('"part"', `"${source}"."part"`));
+		});
+
+		it('adds the key of the parent again before a new key of its partition', async () => {
+			const source = await database(`
+				CREATE TABLE $S.parent (id integer NOT NULL, area integer, badge integer, CONSTRAINT p_pair UNIQUE (id, area) INCLUDE (badge)) PARTITION BY RANGE (id);
+				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10)`);
+			const pair = (name: string) => [{ name, columns: ['id', 'area'] }];
+			const result = await upAndDown(
+				source,
+				withoutBadge({ part: pair('new_pair'), parent: pair('p_pair') }),
+			);
+			expect(result.up).toEqual([
+				'ALTER TABLE "parent" DROP COLUMN "badge";',
+				'ALTER TABLE "parent" ADD CONSTRAINT "p_pair" UNIQUE ("id", "area");',
+				'ALTER TABLE "part" ADD CONSTRAINT "new_pair" UNIQUE ("id", "area");',
+			]);
 			expect(result.left).toEqual([]);
+			expect(result.undone).toEqual([
+				'p_pair UNIQUE (id, area)',
+				'part_id_area_key UNIQUE (id, area)',
+			]);
 		});
 
 		it('runs the DOWN of a migration that removes a primary key and its column (#2191)', async () => {
