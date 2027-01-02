@@ -199,6 +199,85 @@ describe('the comparison with a live table', () => {
 		]);
 	});
 
+	const dropRows = 'DROP POLICY IF EXISTS "tenant_rows" ON "app"."employees";';
+	const createRows = `CREATE POLICY "tenant_rows" ON "app"."employees" AS PERMISSIVE FOR ALL USING (tenant_id = current_setting('app.tenant'));`;
+	const disable = 'ALTER TABLE "app"."employees" DISABLE ROW LEVEL SECURITY;';
+	const enable = 'ALTER TABLE "app"."employees" ENABLE ROW LEVEL SECURITY;';
+	const extra = { name: 'managers', using: 'true' };
+	const createExtra =
+		'CREATE POLICY "managers" ON "app"."employees" AS PERMISSIVE FOR ALL USING (true);';
+	const live = { policies: [tenantRows] };
+	it.each([
+		{
+			name: 'an undeclared policy and row-level security declared off',
+			declared: { enabled: false, policies: [] },
+			live,
+			destructive: [true, true],
+			all: [dropRows, disable],
+			kept: [],
+		},
+		{
+			name: 'row-level security declared off with the same policy',
+			declared: { enabled: false, policies: [tenantRows] },
+			live,
+			destructive: [true],
+			all: [disable],
+			kept: [],
+		},
+		{
+			name: 'a changed policy, whose two statements go together',
+			declared: { policies: [{ ...tenantRows, using: 'true' }] },
+			live,
+			destructive: [true, true],
+			all: [
+				dropRows,
+				'CREATE POLICY "tenant_rows" ON "app"."employees" AS PERMISSIVE FOR ALL USING (true);',
+			],
+			kept: [],
+		},
+		{
+			name: 'a new policy beside one that is not declared',
+			declared: { policies: [extra] },
+			live,
+			destructive: [false, true],
+			all: [dropRows, createExtra],
+			kept: [createExtra],
+		},
+		{
+			name: 'row-level security turned on with its policy',
+			declared: live,
+			live: { enabled: false, policies: [] },
+			destructive: [false, false],
+			all: [enable, createRows],
+			kept: [enable, createRows],
+		},
+	])(
+		'keeps what protects the rows when removals are excluded: $name',
+		({ declared, live, destructive, all, kept }) => {
+			const diff = changesOf(declared, live);
+			expect(diff.changes.map((change) => change.destructive)).toEqual(
+				destructive,
+			);
+			expect(diff.hasDestructive).toBe(destructive.includes(true));
+			expect(generateMigrationSQL(diff)).toEqual(all);
+			expect(generateMigrationSQL(diff, { includeDestructive: false })).toEqual(
+				kept,
+			);
+		},
+	);
+
+	it('takes back only the changes that it made when removals are excluded', () => {
+		const changed = changesOf(
+			{ policies: [{ ...tenantRows, using: 'true' }] },
+			live,
+		);
+		expect(generateDownSQL(changed, { includeDestructive: false })).toEqual([]);
+		expect(generateDownSQL(changed)).toEqual([
+			'DROP POLICY IF EXISTS "tenant_rows" ON "app"."employees";',
+			createRows,
+		]);
+	});
+
 	it('does not compare the schema that a policy was read from', () => {
 		const bound = {
 			...tenantRows,

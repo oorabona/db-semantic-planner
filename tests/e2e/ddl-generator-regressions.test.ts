@@ -1028,21 +1028,30 @@ export default withRowSecurity(
 			},
 		);
 
-		it.each([{}, { includeDestructive: false }])(
-			'creates a removed policy again with its role, with the options %o',
-			async (options) => {
+		describe('a removed policy', () => {
+			async function removed() {
 				await executeDdl([
 					`CREATE POLICY p ON ${namespace}.employees TO ${reader} USING (true)`,
 				]);
-				const diff = await compare([
-					table('employees', { rowSecurity: { policies: [] } }),
-				]);
-				await executeDdl(generatePhysicalMigrationSQL(diff, options));
+				return compare([table('employees', { rowSecurity: { policies: [] } })]);
+			}
+
+			it('is created again in DOWN with its role', async () => {
+				const diff = await removed();
+				await executeDdl(generatePhysicalMigrationSQL(diff));
 				expect(await liveRoles()).toEqual([]);
-				await executeDdl(generatePhysicalDownSQL(diff, options));
+				await executeDdl(generatePhysicalDownSQL(diff));
 				expect(await liveRoles()).toEqual([{ roles: [reader] }]);
-			},
-		);
+			});
+
+			it('stays when removals are excluded, and DOWN has nothing to create', async () => {
+				const diff = await removed();
+				const options = { includeDestructive: false };
+				expect(diff.hasDestructive).toBe(true);
+				expect(generatePhysicalMigrationSQL(diff, options)).toEqual([]);
+				expect(generatePhysicalDownSQL(diff, options)).toEqual([]);
+			});
+		});
 
 		it('does not touch a policy when another change is made and reversed', async () => {
 			await executeDdl([

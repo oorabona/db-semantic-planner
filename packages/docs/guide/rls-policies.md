@@ -98,7 +98,9 @@ On an existing database, write the change yourself, then check it with [`dbsp ve
 - RLS that is on or off in one side only: `ALTER TABLE … ENABLE` or `DISABLE ROW LEVEL SECURITY`.
 - A policy to add or to remove: `CREATE POLICY` or `DROP POLICY`.
 - A policy that changes: `DROP POLICY` then `CREATE POLICY`, never `ALTER POLICY`.
-- A policy that the database limits to roles and that the schema declares without `roles`: `policy_roles_undeclared`, for which dbsp writes no SQL. `generateMigrationSQL()` and `generateDownSQL()` throw `PolicyRolesUndeclaredError`, unless they refuse another change first, and `dbsp verify` reports an error. The message gives the roles of the database: write them in `roles` to keep them, or write `roles: ['public']` to open the policy to all roles. With `includeDestructive: false`, both functions leave the policy as it is, do not disable RLS on its table, and treat the other changes as they do without this policy.
+- A policy that the database limits to roles and that the schema declares without `roles`: `policy_roles_undeclared`, for which dbsp writes no SQL. `generateMigrationSQL()` and `generateDownSQL()` throw `PolicyRolesUndeclaredError`, unless they refuse another change first, and `dbsp verify` reports an error. The message gives the roles of the database: write them in `roles` to keep them, or write `roles: ['public']` to open the policy to all roles. With `includeDestructive: false`, both functions leave the policy as it is and treat the other changes as they do without this policy.
+
+`DROP POLICY` and `DISABLE ROW LEVEL SECURITY` are destructive, and so is the `CREATE POLICY` of a policy that changes, because PostgreSQL refuses it while the old policy is there. `includeDestructive: false` leaves them out of the SQL, and the changes of the comparison still list them with `destructive: true`. A new policy and `ENABLE ROW LEVEL SECURITY` stay.
 
 The migration SQL enables RLS before it creates the policies.
 

@@ -1704,6 +1704,9 @@ only one of them can show a difference in `dbsp verify`.
 | `introspect({ unsaid: true })` | facts of the kinds `rowSecurity` and `forcedRowSecurity` | one kind, `accessControl`; `inModel` is true for a fact that the model has | `forcedRowSecurity` |
 | `PolicyIR` of `@dbsp/types` | the type of a policy | `PgPolicy` of `@dbsp/adapter-pgsql`, with `PgRowSecurity` and `PgTableIR` | `PolicyIR` |
 | `supportsDDLRowLevelSecurity`, and the DDL feature `rowLevelSecurity` | flags of a dialect | removed: only the PostgreSQL adapter has row-level security | custom dialects |
+| `generateMigrationSQL()` with `includeDestructive: false`, and the migration SQL of the desktop app | removed a policy, changed it and turned row-level security off | leaves these changes out; the comparison lists them with `destructive: true` | `includeDestructive: false` |
+| `hasDestructive` of a comparison and of `dbsp verify --json` | `false` for these changes | `true` | scripts that read it |
+| `dbsp apply` for a table with `replace: true` whose row-level security is on in the database, which the schema does not declare with `enabled: false` | replaced the table when it had no policy, and the new one had row-level security off | refused | `replace: true` |
 | The refusal of a change of row-level security by `migratePg()`, `dbsp migrate` and `dbsp apply` | named the change | also says what to execute instead | tests on the message |
 
 ### `@dbsp/core` 13.0.0
