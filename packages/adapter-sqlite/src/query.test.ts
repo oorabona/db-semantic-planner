@@ -5595,6 +5595,16 @@ test('refuses a standalone expression whose value or name would differ', () => {
 			[cast(param('2024-02-30'), 'date').as('v'), 'Use a valid date value'],
 			[cast(param(5), 'int'), 'Name the cast with .as().'],
 			[fn('now').as('v'), 'not supported yet'],
+			[fn('nextval', literal('s')).as('v'), 'not supported yet'],
+			[
+				fn('generate_series', literal(1), literal(3)).as('v'),
+				'not supported yet',
+			],
+			[star(), "selectExpression() cannot read column '*'"],
+			[
+				cast(param('2024-01-31 12:34:56'), 'timestamptz').as('v'),
+				'Write the offset of a timestamp with a time zone',
+			],
 		] as const)
 			expect(() => orm.selectExpression(expression).sql, message).toThrow(
 				message,

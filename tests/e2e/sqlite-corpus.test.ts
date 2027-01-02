@@ -15325,6 +15325,27 @@ it('selects an expression without a table and pins a connection on both database
 		[literal(42).as('v'), '42 AS "v"', [], { v: 42 }],
 		[param('x').as('v'), '$1 AS "v"', ['x'], { v: 'x' }],
 		[param(null).as('v'), '$1 AS "v"', [null], { v: null }],
+		[param('x'), '$1', ['x'], { '?column?': 'x' }],
+		[cast(param(null), 'int').as('v'), '$1 AS "v"', [null], { v: null }],
+		[cast(param(true), 'boolean').as('v'), '$1 AS "v"', [1n], { v: true }],
+		[
+			cast(param('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'), 'uuid').as('v'),
+			'$1 AS "v"',
+			['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'],
+			{ v: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' },
+		],
+		[
+			cast(param('09:30'), 'time').as('v'),
+			'$1 AS "v"',
+			['09:30:00.000000'],
+			{ v: '09:30:00' },
+		],
+		[
+			cast(param('2024-01-31T12:34:56+02:00'), 'timestamptz').as('v'),
+			'$1 AS "v"',
+			['2024-01-31T10:34:56.000000Z'],
+			{ v: new Date('2024-01-31T10:34:56Z') },
+		],
 		[cast(param(5), 'int').as('v'), '$1 AS "v"', [5n], { v: 5 }],
 		[cast(param(5), 'bigint').as('v'), '$1 AS "v"', [5n], { v: 5n }],
 		[
@@ -15385,10 +15406,28 @@ it('selects an expression without a table and pins a connection on both database
 					cast(exprRef('id'), 'bigint').as('wide'),
 					cast(exprRef('id'), 'numeric').as('exact'),
 					cast(exprRef('price'), 'float8').as('double'),
+					cast(exprRef('price'), 'numeric').as('same'),
 				])
 				.where(eq('id', 1))
 				.all(),
-		).toStrictEqual([{ wide: 1n, exact: '1', double: 10.5 }]);
+		).toStrictEqual([{ wide: 1n, exact: '1', double: 10.5, same: '10.50' }]);
+		// As text, 10.50 comes before 9.00.
+		expect(
+			await orm
+				.select('books')
+				.columns(['id'])
+				.orderBy(cast(exprRef('price'), 'numeric'))
+				.limit(1)
+				.all(),
+		).toStrictEqual([{ id: 2 }]);
+		expect(
+			await orm
+				.update('books')
+				.set({ price: cast(exprRef('id'), 'numeric') })
+				.where(eq('id', 2))
+				.returning(['price'])
+				.execute(),
+		).toStrictEqual([{ price: '2.00' }]);
 		expect(() => orm.selectExpression(exprRef('title')).sql).toThrow(
 			"selectExpression() cannot read column 'title'",
 		);

@@ -108,8 +108,10 @@ export function prepareRawStatement(
 	if (
 		!sql.startsWith(source) ||
 		afterStatementTrivia(sql, source.length) !== sql.length
-	)
+	) {
+		(statement as { close?(): void }).close?.();
 		throw new Error(tailError);
+	}
 	statement.setReadBigInts(true);
 	return statement;
 }

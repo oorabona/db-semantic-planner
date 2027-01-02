@@ -686,6 +686,15 @@ export function sqliteComputedRead(
 		if ('TypeCast' in node && node.TypeCast.arg && !countCast(node)) {
 			const value = lower(node.TypeCast.arg);
 			const type = castType(node);
+			const text = value.type === 'unknown' && parameterOrLiteral(value.node);
+			if (
+				type === 'timestamptz' &&
+				typeof text === 'string' &&
+				!/(?:z|[+-]\d{2}(?::?\d{2}){0,2})$/i.test(text)
+			)
+				return refuse(
+					'Write the offset of a timestamp with a time zone, such as 2024-01-31T12:34:56Z or 2024-01-31T12:34:56+02:00.',
+				);
 			const keepsValue =
 				type &&
 				(value.type === 'unknown' ||

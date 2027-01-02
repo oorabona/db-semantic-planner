@@ -901,26 +901,37 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		});
 	}
 
-	async transaction<T>(
+	// Not async: the promise of the connection tells whether the callback awaits it.
+	transaction<T>(
 		fn: (adapter: Adapter<DB>) => Promise<T>,
 		options?: TransactionOptions,
 	): Promise<T> {
-		const connection = this.requireConnection();
+		let connection: SqliteConnection;
+		try {
+			connection = this.requireConnection();
+		} catch (error) {
+			return Promise.reject(error);
+		}
 		return connection.transaction(this.scope, options, (scope) =>
 			fn(this.inScope(connection, scope)),
 		);
 	}
 
-	async withPinnedConnection<T>(
+	withPinnedConnection<T>(
 		fn: (adapter: Adapter<DB>) => Promise<T>,
 		options?: PinnedConnectionOptions,
 	): Promise<T> {
-		const connection = this.requireConnection('withPinnedConnection');
-		if (options?.signal !== undefined)
-			throw new InvalidOperationError(
-				'withPinnedConnection',
-				'signal needs a connection that can be taken back from the callback. This adapter has one connection: check the signal in the callback.',
-			);
+		let connection: SqliteConnection;
+		try {
+			connection = this.requireConnection('withPinnedConnection');
+			if (options?.signal !== undefined)
+				throw new InvalidOperationError(
+					'withPinnedConnection',
+					'signal needs a connection that can be taken back from the callback. This adapter has one connection: check the signal in the callback.',
+				);
+		} catch (error) {
+			return Promise.reject(error);
+		}
 		return connection.pinned(this.scope, (scope) =>
 			fn(this.inScope(connection, scope)),
 		);
