@@ -15,7 +15,7 @@
 
 import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import type { DbCasing, DialectCapabilities } from '@dbsp/types';
+import type { DbCasing } from '@dbsp/types';
 import { Command } from 'commander';
 import { loadSchema, loadSchemaFromCwd } from '../utils/schema-loader.js';
 import { writeSqliteOutput } from '../utils/sqlite-database.js';
@@ -93,15 +93,12 @@ export const generateCommand = new Command('generate')
 						);
 				}
 
-				let targetDialectCapabilities: DialectCapabilities | undefined;
 				if (options.postgresqlVersion !== undefined) {
-					const { derivePgCapabilitiesForVersion } = await import(
+					const { assertPostgresqlTargetVersion } = await import(
 						'@dbsp/adapter-pgsql'
 					);
 					try {
-						targetDialectCapabilities = derivePgCapabilitiesForVersion(
-							options.postgresqlVersion,
-						);
+						assertPostgresqlTargetVersion(options.postgresqlVersion);
 					} catch (error) {
 						const reason = error instanceof Error ? ` ${error.message}` : '';
 						throw new Error(
@@ -169,9 +166,6 @@ export const generateCommand = new Command('generate')
 				const ddl = adapter.generateDDL(physical, {
 					...(options.drop !== undefined && {
 						includeDropStatements: options.drop,
-					}),
-					...(targetDialectCapabilities !== undefined && {
-						dialectCapabilities: targetDialectCapabilities,
 					}),
 				});
 				outputDdl(

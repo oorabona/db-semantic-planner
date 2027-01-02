@@ -3126,7 +3126,6 @@ async function createMissingDesiredEnumTypes(
 		schema: enumModel,
 		tables: [],
 		schemaName: options?.schemaName,
-		caps: undefined,
 		fkAutoIndex: false,
 		includeDropStatements: false,
 	};
@@ -3179,7 +3178,6 @@ async function createMissingDesiredSequences(
 		schema: sequenceModel,
 		tables: [],
 		schemaName: options?.schemaName,
-		caps: undefined,
 		fkAutoIndex: false,
 		includeDropStatements: false,
 	};

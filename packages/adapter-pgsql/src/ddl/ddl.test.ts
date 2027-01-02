@@ -2,13 +2,8 @@
  * DDL Generator Tests
  */
 
-import type {
-	DialectCapabilities,
-	IndexIR,
-	ModelIR,
-	TableIR,
-} from '@dbsp/core';
-import { ModelIRImpl, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import type { IndexIR, ModelIR, TableIR } from '@dbsp/core';
+import { ModelIRImpl } from '@dbsp/core';
 import type { ForeignKeyIR, PartitionIR } from '@dbsp/core/internal';
 import { EnumNameMapKeyMismatchError } from '@dbsp/core/internal';
 import type { SequenceIR } from '@dbsp/types';
@@ -2312,7 +2307,7 @@ describe('Partitioning in DDL', () => {
 	});
 });
 
-describe('DDL Generation with Capabilities (CAPS-003)', () => {
+describe('DDL generation of a whole model', () => {
 	/** Build a rich ModelIR with enums, extensions, sequences, check constraints */
 	function makeFullModel() {
 		const table: TableIR = {
@@ -2339,102 +2334,7 @@ describe('DDL Generation with Capabilities (CAPS-003)', () => {
 		);
 	}
 
-	const noEnumCaps: DialectCapabilities = {
-		...POSTGRESQL_CAPABILITIES,
-		supportsDDLEnumTypes: false,
-	};
-
-	const noCheckCaps: DialectCapabilities = {
-		...POSTGRESQL_CAPABILITIES,
-		supportsDDLCheckConstraints: false,
-	};
-
-	const noExtCaps: DialectCapabilities = {
-		...POSTGRESQL_CAPABILITIES,
-		supportsDDLExtensions: false,
-	};
-
-	const noSeqCaps: DialectCapabilities = {
-		...POSTGRESQL_CAPABILITIES,
-		supportsDDLSequences: false,
-	};
-
-	// SC-09: Skip unsupported ENUMs
-	it('should skip CREATE TYPE when supportsDDLEnumTypes is false', () => {
-		const model = makeFullModel();
-		const stmts = generateDDL(model, { dialectCapabilities: noEnumCaps });
-		expect(stmts.some((s) => s.includes('CREATE TYPE'))).toBe(false);
-		// CREATE TABLE must still be present
-		expect(stmts.some((s) => s.includes('CREATE TABLE'))).toBe(true);
-	});
-
-	it('skips a mismatched enum map when supportsDDLEnumTypes is false', () => {
-		const model = new ModelIRImpl(
-			new Map<string, TableIR>([
-				[
-					'orders',
-					{
-						name: 'orders',
-						columns: [{ name: 'id', type: 'integer', nullable: false }],
-						primaryKey: 'id',
-						foreignKeys: [],
-						indexes: [],
-						checkConstraints: [],
-					},
-				],
-			]),
-			new Map(),
-			new Map([['logical', { name: 'physical', values: ['active'] }]]),
-		);
-
-		const statements = generateDDL(model, { dialectCapabilities: noEnumCaps });
-
-		expect(statements).toHaveLength(1);
-		expect(statements[0]).toContain('CREATE TABLE');
-	});
-
-	// SC-10: PG generates everything
-	it('should include all DDL features with POSTGRESQL_CAPABILITIES', () => {
-		const model = makeFullModel();
-		const stmts = generateDDL(model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
-		});
-		expect(stmts.some((s) => s.includes('CREATE TYPE'))).toBe(true);
-		expect(stmts.some((s) => s.includes('CREATE SEQUENCE'))).toBe(true);
-		expect(stmts.some((s) => s.includes('CREATE EXTENSION'))).toBe(true);
-	});
-
-	// SC-12: Partial support — CHECK yes, ENUMs no
-	it('should generate CHECK but skip ENUMs when partially supported', () => {
-		const model = makeFullModel();
-		const stmts = generateDDL(model, { dialectCapabilities: noEnumCaps });
-		// No ENUM
-		expect(stmts.some((s) => s.includes('CREATE TYPE'))).toBe(false);
-		// CHECK still present
-		expect(stmts.some((s) => s.includes('CHECK'))).toBe(true);
-	});
-
-	it('should skip CHECK constraints when supportsDDLCheckConstraints is false', () => {
-		const model = makeFullModel();
-		const stmts = generateDDL(model, { dialectCapabilities: noCheckCaps });
-		expect(stmts.some((s) => s.includes('CHECK'))).toBe(false);
-		// Table still created
-		expect(stmts.some((s) => s.includes('CREATE TABLE'))).toBe(true);
-	});
-
-	it('should skip CREATE EXTENSION when supportsDDLExtensions is false', () => {
-		const model = makeFullModel();
-		const stmts = generateDDL(model, { dialectCapabilities: noExtCaps });
-		expect(stmts.some((s) => s.includes('CREATE EXTENSION'))).toBe(false);
-	});
-
-	it('should skip CREATE SEQUENCE when supportsDDLSequences is false', () => {
-		const model = makeFullModel();
-		const stmts = generateDDL(model, { dialectCapabilities: noSeqCaps });
-		expect(stmts.some((s) => s.includes('CREATE SEQUENCE'))).toBe(false);
-	});
-
-	it('should generate all features when no dialectCapabilities provided (backward compat)', () => {
+	it('should generate every feature of the model', () => {
 		const model = makeFullModel();
 		const stmts = generateDDL(model);
 		expect(stmts.some((s) => s.includes('CREATE TYPE'))).toBe(true);

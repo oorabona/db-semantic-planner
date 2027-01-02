@@ -1,5 +1,5 @@
-import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
-import type { DialectCapabilities, IndexIR, TableIR } from '@dbsp/types';
+import { InvalidOperationError, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import type { IndexIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
 	type EngineCanonicalExpression,
@@ -7,11 +7,12 @@ import {
 	markEngineCanonicalCheck,
 	markEngineCanonicalIndex,
 } from '../expression-provenance.js';
-import { derivePgCapabilitiesForVersion } from '../index.js';
+import { assertPostgresqlTargetVersion } from '../index.js';
 import { generateCreateIndex } from './ddl-generator.js';
 import { generateCreateIndexSQL } from './index-operations.js';
 import {
-	IndexFeatureUnsupportedError,
+	assertCreateIndexesSupported,
+	assertCreateIndexSupported,
 	renderCreateIndex,
 } from './index-render.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
@@ -56,15 +57,6 @@ const maximalPublicOptions = {
 		fastupdate: 'off',
 	},
 	where: "deleted_at IS NULL AND note = 'active'",
-};
-
-const withoutNullsNotDistinct: DialectCapabilities = {
-	...POSTGRESQL_CAPABILITIES,
-	supportsDDLIndexNullsNotDistinct: false,
-};
-const withoutIncludeOrNullsNotDistinct: DialectCapabilities = {
-	...withoutNullsNotDistinct,
-	supportsDDLIndexInclude: false,
 };
 
 describe('partial-index predicate literal validation', () => {
@@ -422,109 +414,101 @@ describe('CREATE INDEX pre-refactor goldens', () => {
 	});
 });
 
-describe('CREATE INDEX capability assertions', () => {
-	it('reports the explicit NULLS NOT DISTINCT opt-out with its target version', () => {
+describe('CREATE INDEX features', () => {
+	const unread = new Proxy(
+		{},
+		{
+			get(_target, key) {
+				throw new Error(`read ${String(key)}`);
+			},
+		},
+	) as never;
+	const entries: [string, (removed: never) => unknown][] = [
+		['renderCreateIndex', (removed) => renderCreateIndex(unread, removed)],
+		[
+			'assertCreateIndexSupported',
+			(removed) => assertCreateIndexSupported(unread, removed),
+		],
+		[
+			'assertCreateIndexesSupported',
+			(removed) => assertCreateIndexesSupported([unread], removed),
+		],
+		[
+			'generateCreateIndex',
+			(removed) => generateCreateIndex('users', unread, 'app', removed, true),
+		],
+	];
+
+	it.each(entries)(
+		'%s() refuses the removed capabilities, before it reads the index',
+		(operation, call) => {
+			for (const removed of [
+				{ caps: POSTGRESQL_CAPABILITIES, targetVersion: '15' },
+				{ caps: {} },
+				{},
+				null,
+				true,
+			])
+				expect(() => call(removed as never)).toThrow(
+					expect.toSatisfy(
+						(error) =>
+							error instanceof InvalidOperationError &&
+							error.message ===
+								`Invalid ${operation}: the argument with the capabilities of the target no longer exists. Remove it.`,
+					),
+				);
+			expect(() => call(undefined as never)).toThrow(/^read /);
+		},
+	);
+
+	it('checks every index of the list', () => {
+		const spec = (...columns: string[]) => ({
+			name: 'users_email',
+			table: 'users',
+			unique: false,
+			keys: columns.map((column) => ({ column })),
+		});
 		expect(() =>
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'uk_users_email_nulls',
-					columns: ['email'],
-					unique: true,
-					nullsNotDistinct: true,
-				},
-				{ caps: withoutNullsNotDistinct, targetVersion: '14' },
-			),
-		).toThrow(IndexFeatureUnsupportedError);
-		expect(() =>
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'uk_users_email_nulls',
-					columns: ['email'],
-					unique: true,
-					nullsNotDistinct: true,
-				},
-				{ caps: withoutNullsNotDistinct, targetVersion: '14' },
-			),
-		).toThrow(
-			'index `uk_users_email_nulls`: NULLS NOT DISTINCT requires PostgreSQL >= 15 (target 14)',
+			assertCreateIndexesSupported([spec('email'), spec('email')]),
+		).not.toThrow();
+		expect(() => assertCreateIndexesSupported([spec('email'), spec()])).toThrow(
+			'CREATE INDEX requires at least one key',
 		);
 	});
 
-	it('reports the explicit INCLUDE opt-out with its target version', () => {
-		expect(() =>
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'idx_users_email_cover',
-					columns: ['email'],
-					include: ['id'],
-				},
-				{ caps: withoutIncludeOrNullsNotDistinct, targetVersion: '10' },
-			),
-		).toThrow(
-			'index `idx_users_email_cover`: INCLUDE requires PostgreSQL >= 11 (target 10)',
+	it('keeps the place of ifNotExists', () => {
+		const index = { name: 'users_email', columns: ['email'] };
+		expect(generateCreateIndex('users', index, 'app', undefined, true)).toBe(
+			'CREATE INDEX IF NOT EXISTS "users_email" ON "app"."users" ("email");',
 		);
 	});
 
-	it('renders CONCURRENTLY for a PostgreSQL 15 target', () => {
+	it('renders CONCURRENTLY', () => {
 		expect(
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'uk_users_email_concurrent',
-					columns: ['email'],
-					unique: true,
-					concurrently: true,
-				},
-				{ caps: derivePgCapabilitiesForVersion('15'), targetVersion: '15' },
-			),
+			generateCreateIndexSQL('users', 'public', {
+				name: 'uk_users_email_concurrent',
+				columns: ['email'],
+				unique: true,
+				concurrently: true,
+			}),
 		).toEqual(
 			'CREATE UNIQUE INDEX CONCURRENTLY "uk_users_email_concurrent" ON "public"."users" ("email")',
 		);
 	});
 
-	it('emits supported NULLS NOT DISTINCT with PostgreSQL 15 capabilities', () => {
-		expect(
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'uk_users_email_nulls',
-					columns: ['email'],
-					unique: true,
-					nullsNotDistinct: true,
-				},
-				{ caps: derivePgCapabilitiesForVersion('15'), targetVersion: '15' },
-			),
-		).toEqual(
-			'CREATE UNIQUE INDEX "uk_users_email_nulls" ON "public"."users" ("email") NULLS NOT DISTINCT',
-		);
-	});
-
 	it('rejects NULLS NOT DISTINCT on a non-unique index as an input error', () => {
 		expect(() =>
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'idx_users_email_nulls',
-					columns: ['email'],
-					nullsNotDistinct: true,
-				},
-				{ caps: derivePgCapabilitiesForVersion('15'), targetVersion: '15' },
-			),
+			generateCreateIndexSQL('users', 'public', {
+				name: 'idx_users_email_nulls',
+				columns: ['email'],
+				nullsNotDistinct: true,
+			}),
 		).toThrow(
 			'index `idx_users_email_nulls`: NULLS NOT DISTINCT is only valid for UNIQUE indexes',
 		);
 	});
 
-	it('keeps the public API permissive without a context and gated with one', () => {
+	it('renders NULLS NOT DISTINCT for a unique index', () => {
 		expect(
 			generateCreateIndexSQL('users', 'public', {
 				name: 'uk_users_email_nulls',
@@ -534,93 +518,6 @@ describe('CREATE INDEX capability assertions', () => {
 			}),
 		).toEqual(
 			'CREATE UNIQUE INDEX "uk_users_email_nulls" ON "public"."users" ("email") NULLS NOT DISTINCT',
-		);
-
-		expect(() =>
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'uk_users_email_nulls',
-					columns: ['email'],
-					unique: true,
-					nullsNotDistinct: true,
-				},
-				{ caps: withoutNullsNotDistinct },
-			),
-		).toThrow(IndexFeatureUnsupportedError);
-	});
-
-	it('aggregates multiple unsupported features in declaration order', () => {
-		let error: unknown;
-		try {
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'uk_users_email_cover_nulls',
-					columns: ['email'],
-					unique: true,
-					include: ['id'],
-					nullsNotDistinct: true,
-				},
-				{ caps: withoutIncludeOrNullsNotDistinct, targetVersion: '10' },
-			);
-		} catch (caught) {
-			error = caught;
-		}
-
-		expect(error).toBeInstanceOf(IndexFeatureUnsupportedError);
-		expect((error as IndexFeatureUnsupportedError).unsupportedFeatures).toEqual(
-			['INCLUDE', 'NULLS NOT DISTINCT'],
-		);
-		expect((error as Error).message).toEqual(
-			'index `uk_users_email_cover_nulls`: INCLUDE requires PostgreSQL >= 11 (target 10); index `uk_users_email_cover_nulls`: NULLS NOT DISTINCT requires PostgreSQL >= 15 (target 10)',
-		);
-	});
-
-	it('reports input errors before version aggregate errors', () => {
-		let error: unknown;
-		try {
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'idx_users_email_cover_nulls',
-					columns: ['email'],
-					include: ['id'],
-					nullsNotDistinct: true,
-				},
-				{ caps: withoutIncludeOrNullsNotDistinct },
-			);
-		} catch (caught) {
-			error = caught;
-		}
-
-		expect(error).not.toBeInstanceOf(IndexFeatureUnsupportedError);
-		expect((error as Error).message).toEqual(
-			'index `idx_users_email_cover_nulls`: NULLS NOT DISTINCT is only valid for UNIQUE indexes',
-		);
-	});
-
-	it('gates expression indexes even though migration diff treats them as unmanaged', () => {
-		const noExpressionCaps: DialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLExpressionIndexes: false,
-		};
-
-		expect(() =>
-			generateCreateIndexSQL(
-				'users',
-				'public',
-				{
-					name: 'idx_users_lower_email',
-					columns: [{ expression: 'lower(email)' }],
-				},
-				{ caps: noExpressionCaps },
-			),
-		).toThrow(
-			'index `idx_users_lower_email`: EXPRESSION INDEX is not enabled in the supplied dialect capabilities',
 		);
 	});
 
@@ -732,11 +629,11 @@ describe('CREATE INDEX capability assertions', () => {
 	});
 });
 
-describe('PostgreSQL version-derived index capabilities', () => {
+describe('PostgreSQL target versions', () => {
 	it.each(['9', '10', '11', '12', '13', '14', '14.24'])(
 		'rejects PostgreSQL target %s below the minimum',
 		(version) => {
-			expect(() => derivePgCapabilitiesForVersion(version)).toThrow(
+			expect(() => assertPostgresqlTargetVersion(version)).toThrow(
 				new Error(
 					`Unsupported PostgreSQL version "${version}"; minimum supported major version is 15`,
 				),
@@ -745,31 +642,28 @@ describe('PostgreSQL version-derived index capabilities', () => {
 	);
 
 	it('validates version strings before comparing the target major', () => {
-		expect(() => derivePgCapabilitiesForVersion('garbage')).toThrow(
+		expect(() => assertPostgresqlTargetVersion('garbage')).toThrow(
 			'Invalid PostgreSQL version "garbage"',
 		);
 		for (const version of ['14junk', '14.evil', '', 'v14', '14.0.5.6']) {
-			expect(() => derivePgCapabilitiesForVersion(version)).toThrow(
+			expect(() => assertPostgresqlTargetVersion(version)).toThrow(
 				`Invalid PostgreSQL version "${version}"`,
 			);
 		}
-		expect(() => derivePgCapabilitiesForVersion('140005')).toThrow(
+		expect(() => assertPostgresqlTargetVersion('140005')).toThrow(
 			'PostgreSQL version "140005" must be a dotted or major version string, not server_version_num form',
 		);
 		for (const version of ['14.100', '14.0.100', '15.100', '15.0.100']) {
-			expect(() => derivePgCapabilitiesForVersion(version)).toThrow(
+			expect(() => assertPostgresqlTargetVersion(version)).toThrow(
 				'minor/patch segments must be below 100',
 			);
 		}
 	});
 
 	it.each(['15', '15.20', ' 15.20.1 ', '16', '16.99', '17', '18', '19.0'])(
-		'derives index capabilities for target %s',
+		'accepts PostgreSQL target %s',
 		(version) => {
-			expect(derivePgCapabilitiesForVersion(version)).toMatchObject({
-				supportsDDLIndexInclude: true,
-				supportsDDLIndexNullsNotDistinct: true,
-			});
+			expect(assertPostgresqlTargetVersion(version)).toBeUndefined();
 		},
 	);
 

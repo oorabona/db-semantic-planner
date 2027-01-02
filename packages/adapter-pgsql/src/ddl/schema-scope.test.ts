@@ -1,4 +1,3 @@
-import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import type { ColumnIR, EnumIR, ModelIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { generateDDL } from './ddl-generator.js';
@@ -73,11 +72,6 @@ function expectedDiffMessage(schemas: readonly string[]): string {
 		'(the source schema to re-emit it as-is, or another schema to retarget it).'
 	);
 }
-
-const NO_ENUM_CAPS = {
-	...POSTGRESQL_CAPABILITIES,
-	supportsDDLEnumTypes: false,
-};
 
 describe('schema-scoped DDL guard', () => {
 	it('throws when a target-scoped column lives in a non-default schema and schemaName is absent', () => {
@@ -241,28 +235,6 @@ describe('schema-scoped DDL guard', () => {
 				expect(() => generate(makeDiff(changes))).toThrowError(
 					expectedDiffMessage(['public']),
 				);
-	});
-
-	it('does not count scoped enum DDL when enum types are capability-filtered', () => {
-		const scopedEnum = {
-			name: 'status',
-			schema: 'tenant_1',
-			values: ['active'],
-		};
-
-		expect(
-			generateDDL(makeModel([], [scopedEnum]), {
-				dialectCapabilities: NO_ENUM_CAPS,
-			}),
-		).toEqual([]);
-		expect(() =>
-			generateDDL(
-				makeModel([makeTable([targetScopedColumn()])], [scopedEnum]),
-				{
-					dialectCapabilities: NO_ENUM_CAPS,
-				},
-			),
-		).toThrowError(expectedModelMessage(['tenant_1']));
 	});
 
 	it('detects scoped columns on create_table meta.table', () => {

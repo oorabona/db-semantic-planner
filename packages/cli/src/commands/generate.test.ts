@@ -290,19 +290,22 @@ describe('generate: the command options reach the generator', () => {
 		}
 	});
 
-	it('emits NULLS NOT DISTINCT for a PostgreSQL 15 target', async () => {
-		loadSchema.mockResolvedValue({
-			...nullsNotDistinctDdlSchema,
-			dbCasing: 'snake_case',
-		});
+	it.each(['15', '15.20'])(
+		'emits NULLS NOT DISTINCT for a PostgreSQL %s target',
+		async (version) => {
+			loadSchema.mockResolvedValue({
+				...nullsNotDistinctDdlSchema,
+				dbCasing: 'snake_case',
+			});
 
-		await generateCommand.parseAsync(
-			['ddl', '--schema', 'dbsp.schema.ts', '--postgresql-version', '15'],
-			{ from: 'user' },
-		);
+			await generateCommand.parseAsync(
+				['ddl', '--schema', 'dbsp.schema.ts', '--postgresql-version', version],
+				{ from: 'user' },
+			);
 
-		expect(capturedLog()).toBe(expectedIndexDdl);
-	});
+			expect(capturedLog()).toBe(expectedIndexDdl);
+		},
+	);
 
 	it('emits the same table and index without --postgresql-version', async () => {
 		loadSchema.mockResolvedValue({
@@ -316,9 +319,27 @@ describe('generate: the command options reach the generator', () => {
 		expect(capturedLog()).toBe(expectedIndexDdl);
 	});
 
-	it.each(['garbage', '140005', '14.100', '9'])(
+	it.each([
+		['garbage', 'Invalid PostgreSQL version "garbage"'],
+		[
+			'140005',
+			'PostgreSQL version "140005" must be a dotted or major version string, not server_version_num form',
+		],
+		[
+			'14.100',
+			'Invalid PostgreSQL version "14.100": minor/patch segments must be below 100',
+		],
+		[
+			'15.100',
+			'Invalid PostgreSQL version "15.100": minor/patch segments must be below 100',
+		],
+		[
+			'9',
+			'Unsupported PostgreSQL version "9"; minimum supported major version is 15',
+		],
+	])(
 		'rejects PostgreSQL version spelling %s as a usage error before loading the schema',
-		async (postgresqlVersion) => {
+		async (postgresqlVersion, reason) => {
 			const exit = vi
 				.spyOn(process, 'exit')
 				.mockImplementation((() => undefined) as never);
@@ -336,10 +357,27 @@ describe('generate: the command options reach the generator', () => {
 
 			expect(loadSchema).not.toHaveBeenCalled();
 			expect(console.error).toHaveBeenCalledWith(
-				expect.stringContaining(
-					`Invalid --postgresql-version "${postgresqlVersion}": expected a PostgreSQL major version or dotted release version`,
-				),
+				`❌ Invalid --postgresql-version "${postgresqlVersion}": expected a PostgreSQL major version or dotted release version such as 15 or 15.20. ${reason}`,
 			);
+			expect(exit).toHaveBeenCalledWith(1);
+		},
+	);
+
+	it.each([[['--drop']], [['--postgresql-version', '15']]])(
+		'SQLite refuses %s alone, before loading the schema',
+		async (flag) => {
+			const exit = vi
+				.spyOn(process, 'exit')
+				.mockImplementation((() => undefined) as never);
+			await generateCommand.parseAsync(
+				['ddl', '--dialect', 'sqlite', '--schema', 'dbsp.schema.ts', ...flag],
+				{ from: 'user' },
+			);
+			expect(console.error).toHaveBeenCalledWith(
+				'❌ SQLite DDL generation does not accept --drop or --postgresql-version.',
+			);
+			expect(loadSchema).not.toHaveBeenCalled();
+			expect(capturedLog()).toBe('');
 			expect(exit).toHaveBeenCalledWith(1);
 		},
 	);
