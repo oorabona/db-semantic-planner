@@ -12807,18 +12807,13 @@ it('reads a schema with its relations from PostgreSQL and from a SQLite file', a
 		}),
 	))
 		await pool.query(sql);
-	for (const [adapter, warnings] of [
-		[createPgAdapter(pool, { schemaName: 'read_back' }), undefined],
-		[
-			createSqliteAdapter(lite),
-			[
-				'"users": SQLite does not check the values of "name". A read stops on a value that is not of the declared type.',
-			],
-		],
-	] as const) {
+	for (const adapter of [
+		createPgAdapter(pool, { schemaName: 'read_back' }),
+		createSqliteAdapter(lite),
+	]) {
 		const read = await getSchemaFromDb(adapter);
-		// Nothing is left out. SQLite does not check the type of a text column.
-		expect(read.warnings).toEqual(warnings);
+		// Nothing of this schema is left out on either database.
+		expect(read.warnings).toBeUndefined();
 		expect(read.extras).toEqual({ enums: { phase: ['new', 'kept'] } });
 		expect(read.constraints).toMatchObject({
 			posts: {

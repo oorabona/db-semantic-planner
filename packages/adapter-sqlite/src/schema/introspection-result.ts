@@ -85,7 +85,7 @@ function declaredChecks(
 	});
 }
 
-/** The columns whose declared type SQLite does not enforce on the stored values. */
+/** The columns that should have a storage CHECK and have none in the file. */
 function uncheckedColumns(
 	{ name: table, columns }: TableIR,
 	source: SqliteIntrospectedModel,
@@ -100,7 +100,7 @@ function uncheckedColumns(
 		if (facts?.strict && classifySqliteColumn(column).kind !== 'integer')
 			return [];
 		const check = storageCheck(column);
-		return check !== undefined && checks.has(check) ? [] : [column.name];
+		return check === undefined || checks.has(check) ? [] : [column.name];
 	});
 }
 
