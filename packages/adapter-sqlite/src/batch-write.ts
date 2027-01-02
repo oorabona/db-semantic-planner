@@ -18,6 +18,7 @@ import type { ColumnIR } from '@dbsp/types';
 import { sqliteBatchAssignment, sqliteUniqueBatchKeys } from './dialect.js';
 import { foldSqliteIdentifier } from './names.js';
 import type { SqliteReadProjection } from './read.js';
+import { hasUnprovenDefault } from './schema/defaults.js';
 import {
 	classifySqliteColumn,
 	sqliteColumnDeclaration,
@@ -61,11 +62,12 @@ export function assignSqliteColumn(
 			(operation === 'batch' || !isDeepStrictEqual(from, to))) ||
 		(from.kind === 'vector' &&
 			to.kind === 'vector' &&
-			from.dimensions !== to.dimensions)
+			from.dimensions !== to.dimensions) ||
+		(from.kind === 'enum' && !isDeepStrictEqual(from, to))
 	) {
 		throw new InvalidOperationError(
 			operation === 'batch' ? 'SQLite batch assignment' : 'SQLite assignment',
-			`Column "${target.name}" expects ${sqliteColumnDeclaration(target)}. Select a value in that type.`,
+			`Column "${target.name}" expects ${to.kind === 'enum' ? `the enum "${to.definition.name}"` : sqliteColumnDeclaration(target)}. Select a value in that type.`,
 		);
 	}
 	const generated =
@@ -74,6 +76,7 @@ export function assignSqliteColumn(
 		generated || (operation === 'batch' && !target.nullable);
 	const needsAssignment =
 		from.kind !== to.kind ||
+		hasUnprovenDefault(source) ||
 		(from.kind === 'text' &&
 			to.kind === 'text' &&
 			to.maxLength !== undefined &&

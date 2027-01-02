@@ -8,6 +8,8 @@ import {
 	sqlColumnRefStar,
 	sqlResTarget,
 } from '@dbsp/adapter-pgsql/internal';
+import type { ColumnIR } from '@dbsp/types';
+import { sqliteKeyValue } from './aggregate-read.js';
 import { orderSqliteDecimal } from './decimal-read.js';
 import { foldSqliteIdentifier } from './names.js';
 import type { SqliteReadProjection } from './read.js';
@@ -34,7 +36,9 @@ export function materializeSqliteOrdering(
 		readonly root: string;
 		readonly projections: readonly (RankedColumnSlot | undefined)[];
 		readonly order: readonly (RankedColumnSlot | undefined)[];
-		readonly partition: readonly RankedColumnSlot[];
+		readonly partition: readonly (RankedColumnSlot & {
+			readonly column: ColumnIR;
+		})[];
 	},
 ): {
 	ordered: SelectStatement;
@@ -123,7 +127,9 @@ export function materializeSqliteOrdering(
 			: [{ SortBy: { ...node.SortBy, node: value } }];
 	});
 	const stagedPartition = rank
-		? rank.partition.map((column) => staged(column.value, column))
+		? rank.partition.map((slot) =>
+				sqliteKeyValue(staged(slot.value, slot), slot.column),
+			)
 		: partition?.map((node) => staged(node));
 	// Restore explicit output positions outside the candidate. Keep the candidate's
 	// private columns together so the wildcard expands them before the root fields.

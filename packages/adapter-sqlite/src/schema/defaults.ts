@@ -92,6 +92,14 @@ export function renderDefault(
 			throw new TypeError('Expected a SQLite enum label as default');
 		return quoteText(encoded);
 	}
+	if (explicitSql && typeof value.sql === 'string' && hasTextValue(type)) {
+		const literal = keyDefaultLiteral(value.sql);
+		if (literal !== undefined && literal !== null) {
+			const encoded = encodeSqliteValue(column, literal);
+			if (typeof encoded === 'string' && encoded !== literal)
+				return quoteText(encoded);
+		}
+	}
 	if (explicitSql || (typeof value === 'string' && value.endsWith('()'))) {
 		const sql = explicitSql ? value.sql : value;
 		if (typeof sql !== 'string')
@@ -131,6 +139,43 @@ export function renderDefault(
 			shortExactRealLiteral(String(encoded)) ?? `(${exactRealDefault(encoded)})`
 		);
 	return String(encoded);
+}
+
+/** Dates, times, timestamps and UUIDs: one value has several spellings in text. */
+function hasTextValue({ kind }: SqliteColumnType): boolean {
+	return (
+		kind === 'date' ||
+		kind === 'time' ||
+		kind === 'timestamp' ||
+		kind === 'timestamptz' ||
+		kind === 'uuid'
+	);
+}
+
+/** The default that a table can hold: a literal as it was written, or what the DDL writes. */
+export function storedDefault(column: ColumnIR): string {
+	const value = column.default;
+	return typeof value === 'object' &&
+		value !== null &&
+		'sql' in value &&
+		typeof value.sql === 'string' &&
+		hasTextValue(classifySqliteColumn(column)) &&
+		keyDefaultLiteral(value.sql) !== undefined
+		? value.sql
+		: renderDefault(column);
+}
+
+/** Whether the SQL default of the column can store a text that a typed write does not. */
+export function hasUnprovenDefault(column: ColumnIR): boolean {
+	const value = column.default;
+	if (typeof value !== 'object' || value === null || !('sql' in value))
+		return false;
+	if (!hasTextValue(classifySqliteColumn(column))) return false;
+	try {
+		return canonicalKeyDefault(column, storedDefault(column)) === undefined;
+	} catch {
+		return true;
+	}
 }
 
 /** Prove the stored default without running the authored SQL. */
