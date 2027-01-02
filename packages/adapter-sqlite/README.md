@@ -266,13 +266,25 @@ or `INT` column is read as a 32-bit integer. A table with another type, such as 
 out with the foreign keys that refer to it, because the file does not say how its values are
 stored. Declare such a table with `schema()` if you know it.
 
-`warnings` names what is left out: these tables, views, indexes on expressions or with another
-collation, CHECK constraints without a name. It also names the columns whose values SQLite does
-not check: a read stops on a value of another type, such as an integer above 32 bits. It names what
-a schema does not declare, such as `STRICT`. Triggers are not named. The model that
-`adapter.introspect()` gives has the same tables without relations. `tables` and `exclude` take the names and patterns that the
-[guide](../docs/guide/schema.md#reading-a-schema-from-postgresql) describes, and `schema` can only be
-`main`. The table of migration receipts is never read.
+An `INTEGER PRIMARY KEY` is read as `autoIncrement: true`, because SQLite gives the key of a row that
+has none. A comparison of this schema with the file finds no difference in that key, and a migration keeps it
+as it is. A file that the schema creates has `AUTOINCREMENT`. One thing differs: without `AUTOINCREMENT`, SQLite
+can give the number of a deleted row again.
+
+`warnings` has at most one line for each fact of a table. It names:
+
+- what is left out: these tables, views, indexes on expressions or with another collation, and CHECK constraints
+  without a name or with the name that the DDL gives to its own CHECK;
+- the columns whose values SQLite does not check, text columns included. A read stops on a value of another type,
+  such as an integer above 32 bits or bytes in a text column;
+- a primary key that accepts NULL in the file, as SQLite allows outside `INTEGER PRIMARY KEY`. A table that the schema
+  creates declares it NOT NULL;
+- what a schema does not declare, such as `STRICT`.
+
+Triggers are not named. The model that `adapter.introspect()` gives has the same tables without relations. `tables` and
+`exclude` take the names and patterns that the [guide](../docs/guide/schema.md#reading-a-schema-from-postgresql)
+describes, and `schema` can only be `main`. The enums are those of the tables that you ask for. The table of migration
+receipts is never read.
 
 For primary keys, unique constraints, unique indexes and foreign keys, DBSP
 encodes bound assignments and verifies that defaults use the same encoding.

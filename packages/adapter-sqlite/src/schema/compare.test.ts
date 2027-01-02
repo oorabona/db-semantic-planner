@@ -986,7 +986,13 @@ describe('SQLite schema comparison', () => {
 				advisory: true,
 			},
 		]);
-		const diff = compareSchemata(generated, snapshot);
+		// SQLite fills this key by itself and ignores its default.
+		expect(changes(compareSchemata(generated, snapshot))).toStrictEqual([]);
+		const plain = open(test);
+		plain.exec(
+			`CREATE TABLE items (id INT NOT NULL PRIMARY KEY, ${intGuard('id')})`,
+		);
+		const diff = compareSchemata(generated, introspect(plain));
 		expect(changes(diff)).toStrictEqual([
 			'alter_column_auto_increment items.id',
 		]);
@@ -1003,7 +1009,6 @@ describe('SQLite schema comparison', () => {
 				type: 'integer',
 				originalDbType: 'integer',
 				nullable: false,
-				default: { sql: '8' },
 			},
 			autoIncrement: true,
 			previousAutoIncrement: false,

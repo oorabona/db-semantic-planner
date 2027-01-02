@@ -1656,10 +1656,27 @@ test.each(['direct', 'worker'] as const)(
 					details: { type: 'jsonb', nullable: true },
 				},
 				audit: { id, profileId: 'integer' },
+				places: {
+					zone: { type: 'integer', primaryKey: true },
+					code: { type: 'integer', primaryKey: true },
+					raw: { type: 'json', dbType: 'json', nullable: true },
+				},
+				desks: { id, zone: 'integer', code: 'integer' },
 				tags: { id },
 				employeeTags: { employeeId: ref('employees'), tagId: ref('tags') },
 			},
-			undefined,
+			{
+				desks: {
+					foreignKeys: [
+						ref('places', {
+							columns: ['zone', 'code'],
+							references: ['zone', 'code'],
+							as: 'place',
+							inverse: 'desks',
+						}),
+					],
+				},
+			},
 			{
 				relations: {
 					employees: {
@@ -1811,6 +1828,38 @@ test.each(['direct', 'worker'] as const)(
 				},
 			],
 			[
+				// The column with the name of the key is one of the joined table.
+				orm
+					.select('employees')
+					.join('audit', { on: eq('employees.id', exprRef('audit.id')) })
+					.columns([exprRef('audit.profileId')])
+					.distinct()
+					.include('profile'),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2341,
+					construct: 'DISTINCT on document "details" of include "profile"',
+				},
+			],
+			[
+				// One of the two columns of the key.
+				orm.select('desks').columns(['zone']).distinct().include('place'),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2341,
+					construct: 'DISTINCT on document "raw" of include "place"',
+				},
+			],
+			[
+				root.distinct().include('profile', { join: 'left' }),
+				{
+					constructor: InvalidOperationError,
+					message: expect.stringContaining(
+						"cannot use 'join' with aggregation, groupBy or DISTINCT",
+					),
+				},
+			],
+			[
 				orm
 					.select('profiles')
 					.columns(['note'])
@@ -1937,6 +1986,16 @@ test.each(['direct', 'worker'] as const)(
 		).toStrictEqual([
 			{ id: 1, 'profile.note': 'example' },
 			{ id: 1, 'profile.note': 'example' },
+		]);
+		// All columns of the root hold the key of the relation.
+		expect(
+			await orm.select('employees').distinct().include('profile').all(),
+		).toStrictEqual([
+			{
+				id: 1,
+				profileId: 9,
+				profile: { id: 9, note: 'example', details: null },
+			},
 		]);
 		if (prepare) expect(prepare).toHaveBeenCalled();
 		if (worker)
@@ -9092,11 +9151,17 @@ test.each(['direct', 'worker'] as const)(
 				);
 				CREATE INDEX books_author ON books (author_id);
 				CREATE INDEX authors_lower ON authors (lower(name));
-				CREATE TABLE orders (id BIGINT NOT NULL PRIMARY KEY, made DATETIME, kind TEXT,
-					CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('s', 'm')));
-				CREATE TABLE lines (orderId BIGINT REFERENCES orders, kind TEXT,
-					CONSTRAINT "dbsp_orderId_type" CHECK ("orderId" IS NULL OR (typeof("orderId") = 'integer')),
-					CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('m', 's')));
+				CREATE TABLE orders (id BIGINT NOT NULL PRIMARY KEY, made DATETIME, mood TEXT,
+					CONSTRAINT "dbsp_enum:mood:mood" CHECK ("mood" IN ('bad', 'ok')));
+				CREATE TABLE lines (orderId BIGINT REFERENCES orders);
+				CREATE TABLE small (kind TEXT, CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('s', 'm')));
+				CREATE TABLE large (kind TEXT, CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('m', 's')));
+				CREATE TABLE native (id INTEGER PRIMARY KEY DEFAULT 8, n INT, body TEXT,
+					CONSTRAINT dbsp_n_type CHECK (n >= 0));
+				CREATE TABLE loose (code INT PRIMARY KEY, body BLOB);
+				CREATE TABLE firm (code INT PRIMARY KEY, body TEXT) STRICT;
+				CREATE TRIGGER logged AFTER INSERT ON native BEGIN SELECT 1; END;
+				INSERT INTO native (n) VALUES (2147483648);
 				CREATE TABLE "audit.2026" (note TEXT);
 				CREATE TABLE audit_2026 (note TEXT);
 				CREATE VIEW names AS SELECT name FROM authors;
@@ -9138,6 +9203,22 @@ test.each(['direct', 'worker'] as const)(
 						options: { dbType: 'integer', nullable: true, onDelete: 'CASCADE' },
 					},
 				},
+				lines: {
+					orderId: { type: 'bigint', dbType: 'bigint', nullable: true },
+				},
+				native: {
+					id: { ...id, primaryKey: true, autoIncrement: true },
+					n: { ...id, nullable: true },
+					body: { type: 'text', dbType: 'text', nullable: true },
+				},
+				loose: {
+					code: { ...id, primaryKey: true, nullable: true },
+					body: { type: 'string', dbType: 'bytea', nullable: true },
+				},
+				firm: {
+					code: { ...id, primaryKey: true },
+					body: { type: 'text', dbType: 'text', nullable: true },
+				},
 				'audit.2026': {
 					note: { type: 'text', dbType: 'text', nullable: true },
 				},
@@ -9156,15 +9237,59 @@ test.each(['direct', 'worker'] as const)(
 			extras: { enums: { mood: ['ok', 'bad'] } },
 			warnings: [
 				'"authors"."authors_lower": Only ascending BINARY column index keys are supported',
-				'Table "orders" is left out of the schema, with the foreign keys that refer to it: "made": Unsupported declared SQLite type "DATETIME"; "size": SQLite enum CHECKs disagree on the ordered label list',
-				'Table "lines" is left out of the schema, with the foreign keys that refer to it: "size": SQLite enum CHECKs disagree on the ordered label list',
+				'"firm": This table is STRICT.',
+				'"native"."id": This INTEGER PRIMARY KEY uses native rowid generation.',
+				'Table "orders" is left out of the schema, with the foreign keys that refer to it: "made": Unsupported declared SQLite type "DATETIME"',
+				'Table "large" is left out of the schema, with the foreign keys that refer to it: "size": SQLite enum CHECKs disagree on the ordered label list',
+				'Table "small" is left out of the schema, with the foreign keys that refer to it: "size": SQLite enum CHECKs disagree on the ordered label list',
 				'View "names" is left out of the schema.',
+				'"audit.2026": SQLite does not check the values of "note". A read stops on a value that is not of the declared type.',
+				'"audit_2026": SQLite does not check the values of "note". A read stops on a value that is not of the declared type.',
 				`"authors": CHECK (rate <> '0.00') has no name, so the schema does not declare it.`,
-				'"authors": SQLite does not check the values of "id", "rate". A read stops on a value that is not of the declared type.',
-				'"books": SQLite does not check the values of "copy", "author_id". A read stops on a value that is not of the declared type.',
+				'"authors": SQLite does not check the values of "id", "name", "rate". A read stops on a value that is not of the declared type.',
+				'"books": SQLite does not check the values of "isbn", "copy", "author_id". A read stops on a value that is not of the declared type.',
+				'"firm": SQLite does not check the values of "code". A read stops on a value that is not of the declared type.',
+				'"lines": SQLite does not check the values of "orderId". A read stops on a value that is not of the declared type.',
+				'"loose": the primary key accepts NULL in "code". The table that this schema creates declares NOT NULL.',
+				'"loose": SQLite does not check the values of "code", "body". A read stops on a value that is not of the declared type.',
+				'"native": CHECK (n >= 0) has the name "dbsp_n_type", which the DDL gives to its own CHECK, so the schema does not declare it.',
+				'"native": SQLite does not check the values of "id", "n", "body". A read stops on a value that is not of the declared type.',
 			],
 		});
 		const orm = createOrm({ schema: read, adapter });
+		// The value of the file is outside 32 bits.
+		await expect(orm.select('native').all()).rejects.toThrow(
+			'Invalid SQLite integer storage for "native.n"',
+		);
+		await orm.insert('native').values({ n: 1, body: 'x' }).execute();
+		expect(await orm.select('native').where(eq('n', 1)).all()).toStrictEqual([
+			{ id: 2, n: 1, body: 'x' },
+		]);
+		// The schema creates a file where the same insert works.
+		const copied = openSqliteDatabase();
+		try {
+			for (const statement of generateDDL(read.model)) copied.exec(statement);
+			const copy = createOrm({
+				schema: read,
+				adapter: createSqliteAdapter(copied),
+			});
+			await copy.insert('native').values({ n: 1, body: 'x' }).execute();
+			expect(await copy.select('native').all()).toStrictEqual([
+				{ id: 1, n: 1, body: 'x' },
+			]);
+		} finally {
+			copied.close();
+		}
+		const raw = await adapter.introspect?.({ include: ['books', 'authors'] });
+		expect(raw?.getTable('books')?.foreignKeys).toEqual([
+			{
+				columns: ['author_id'],
+				references: { table: 'authors', columns: ['id'] },
+				onDelete: 'CASCADE',
+				onUpdate: 'NO ACTION',
+			},
+		]);
+		expect([...(raw?.relations.keys() ?? [])]).toEqual([]);
 		await orm
 			.insert('authors')
 			.values({ name: 'Cid', born: null, rate: '2', mood: 'bad' })
@@ -9197,10 +9322,22 @@ test.each(['direct', 'worker'] as const)(
 				author_books: [],
 			},
 		]);
+		const unchecked = (table: string, ...columns: string[]) =>
+			`"${table}": SQLite does not check the values of ${columns.map((name) => `"${name}"`).join(', ')}. A read stops on a value that is not of the declared type.`;
 		for (const [options, names, warnings] of [
-			[{ tables: ['audit?*'] }, ['audit.2026', 'audit_2026'], undefined],
-			[{ tables: ['audit.*'] }, ['audit.2026'], undefined],
+			[
+				{ tables: ['audit?*'] },
+				['audit.2026', 'audit_2026'],
+				[unchecked('audit.2026', 'note'), unchecked('audit_2026', 'note')],
+			],
+			[
+				{ tables: ['audit.*'] },
+				['audit.2026'],
+				[unchecked('audit.2026', 'note')],
+			],
 			[{ tables: ['audit?2026'] }, [], undefined],
+			// Another table has the same enum with another order of labels.
+			[{ tables: ['small'] }, ['small'], undefined],
 			[
 				{
 					schema: 'MAIN',
@@ -9210,7 +9347,8 @@ test.each(['direct', 'worker'] as const)(
 				['audit_2026', 'books'],
 				[
 					'View "names" is left out of the schema.',
-					'"books": SQLite does not check the values of "copy", "author_id". A read stops on a value that is not of the declared type.',
+					unchecked('audit_2026', 'note'),
+					unchecked('books', 'isbn', 'copy', 'author_id'),
 				],
 			],
 		] as const) {
