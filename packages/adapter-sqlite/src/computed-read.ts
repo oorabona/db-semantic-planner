@@ -15,6 +15,7 @@ import {
 	outputName,
 	referenceFields,
 	sqliteAggregate,
+	sqliteAggregateName,
 } from './aggregate-read.js';
 import {
 	sqliteDecimalArithmetic,
@@ -112,6 +113,43 @@ export function isInt32CountCast(expression: ExpressionIntent): boolean {
 	);
 }
 
+/** Whether a projected expression calculates from aggregates, such as a ratio of two sums. */
+export function calculatesFromAggregates(
+	expression: ExpressionIntent,
+): boolean {
+	const operands = (): readonly ExpressionIntent[] => {
+		switch (expression.kind) {
+			case 'customOp':
+			case 'arithmetic':
+				return [expression.left, expression.right] as ExpressionIntent[];
+			case 'customFn':
+			case 'function':
+				return isComputedReadFunction(expression.name)
+					? (expression.args as ExpressionIntent[])
+					: [];
+			case 'case':
+				return [
+					...expression.when.map(({ result }) => result as ExpressionIntent),
+					...(expression.else ? [expression.else as ExpressionIntent] : []),
+				];
+			default:
+				return [];
+		}
+	};
+	return operands().some(
+		(operand) =>
+			isAggregateIntent(operand) || calculatesFromAggregates(operand),
+	);
+}
+
+export function isAggregateIntent(expression: ExpressionIntent): boolean {
+	return (
+		expression.kind === 'aggregate' ||
+		((expression.kind === 'customFn' || expression.kind === 'function') &&
+			sqliteAggregateName(expression.name) !== undefined)
+	);
+}
+
 export function isComputedReadIntent(expression: ExpressionIntent): boolean {
 	switch (expression.kind) {
 		case 'case':
@@ -121,6 +159,7 @@ export function isComputedReadIntent(expression: ExpressionIntent): boolean {
 		case 'arithmetic':
 			return arithmetic.has(expression.operator);
 		case 'customFn':
+		case 'function':
 			return isComputedReadFunction(expression.name);
 		case 'cast':
 			return isInt32CountCast(expression);
@@ -173,6 +212,55 @@ function compareDecimals(
 	);
 }
 
+/** Write a number as the wider type in which PostgreSQL compares or calculates it. */
+function widen(node: SqlNode, from: ScalarType, to: ScalarType): SqlNode {
+	if (from === to) return node;
+	if (to === 'decimal') return typeCast(node, 'text');
+	return to === 'float' ? funcCall(sqliteFloatValue, [node]) : node;
+}
+
+/** The two types of a comparison between numbers that SQLite stores differently. */
+function mixedNumbers(
+	left: ColumnIR,
+	right: ColumnIR,
+): { left: ScalarType; right: ScalarType; common: ScalarType } | undefined {
+	const a = scalarType(left);
+	const b = scalarType(right);
+	if (!a || !b || a === b || (integerBits[a] && integerBits[b])) return;
+	if (!numericTypes.includes(a) || !numericTypes.includes(b)) return;
+	const common = numericTypes.find((type) => type === a || type === b);
+	return common && { left: a, right: b, common };
+}
+
+export function hasMixedNumbers(left: ColumnIR, right: ColumnIR): boolean {
+	return mixedNumbers(left, right) !== undefined;
+}
+
+export function compareMixedNumbers({
+	operator,
+	left,
+	right,
+	leftColumn,
+	rightColumn,
+}: {
+	readonly operator: string;
+	readonly left: SqlNode;
+	readonly right: SqlNode;
+	readonly leftColumn?: ColumnIR | undefined;
+	readonly rightColumn?: ColumnIR | undefined;
+}): SqlNode | undefined {
+	const types =
+		leftColumn && rightColumn && mixedNumbers(leftColumn, rightColumn);
+	if (!types) return;
+	const operands = [
+		widen(left, types.left, types.common),
+		widen(right, types.right, types.common),
+	] as const;
+	return types.common === 'decimal'
+		? compareDecimals(operator, ...operands)
+		: binaryExpr(operator, ...operands);
+}
+
 /** One type for these values, or nothing when PostgreSQL would need a cast. */
 function commonType(values: readonly Scalar[]): ScalarType | undefined {
 	const types = new Set(
@@ -217,6 +305,9 @@ function hasComputedNode(node: SqlNode | undefined): boolean {
 		countCast(node)
 	)
 		return true;
+	// An aggregate needs these types when its own input is calculated.
+	if ('FuncCall' in node && sqliteAggregateName(callName(node)))
+		return node.FuncCall.args?.some(hasComputedNode) === true;
 	const name = operator(node);
 	return (
 		'A_Expr' in node &&
@@ -297,6 +388,18 @@ export function sqliteComputedRead(
 	} = {},
 ) {
 	const encoded = new Map<number, SqliteValue>();
+	let insideAggregate = false;
+
+	/** An aggregate reads rows, so its input can use columns outside the groups. */
+	function calculate(input: SqlNode) {
+		const outer = insideAggregate;
+		insideAggregate = true;
+		try {
+			return output(input);
+		} finally {
+			insideAggregate = outer;
+		}
+	}
 
 	function readReference(node: SqlNode | undefined) {
 		const fields = referenceFields(node);
@@ -384,12 +487,9 @@ export function sqliteComputedRead(
 	}
 
 	function convert(value: Scalar, type: ScalarType): SqlNode {
-		if (value.type === 'null' || value.type === type) return value.node;
+		if (value.type === 'null') return value.node;
 		if (value.type === 'unknown') return typed(value, type);
-		if (type === 'decimal') return typeCast(value.node, 'text');
-		return type === 'float'
-			? funcCall(sqliteFloatValue, [value.node])
-			: value.node;
+		return widen(value.node, value.type, type);
 	}
 
 	/** Values without a type are text when they are all strings, as in PostgreSQL. */
@@ -416,7 +516,7 @@ export function sqliteComputedRead(
 		);
 	}
 
-	function calculate(name: string, left: Scalar, right: Scalar): Scalar {
+	function arithmeticResult(name: string, left: Scalar, right: Scalar): Scalar {
 		const type = commonType([left, right]);
 		if (!type || !numericTypes.includes(type))
 			return refuse(
@@ -505,7 +605,7 @@ export function sqliteComputedRead(
 		const source = readReference(node);
 		if (source) {
 			const { name, qualifier, declaration } = source;
-			checkGrouped?.(name, qualifier);
+			if (!insideAggregate) checkGrouped?.(name, qualifier);
 			const type = scalarType(declaration);
 			if (!type)
 				return refuse(
@@ -593,7 +693,7 @@ export function sqliteComputedRead(
 			// A known nonzero divisor leaves nothing to check.
 			return left.type === 'int32' && int32(division) && division !== 0
 				? { node: binaryExpr('%', left.node, divisor), type: 'int32' }
-				: calculate('%', left, lower(divisor));
+				: arithmeticResult('%', left, lower(divisor));
 		}
 		const name = 'CoalesceExpr' in node ? 'coalesce' : callName(node);
 		if (
@@ -669,15 +769,11 @@ export function sqliteComputedRead(
 			};
 		}
 		if (options.allowAggregateOperands) {
-			const aggregate = sqliteAggregate(node, column);
-			if (aggregate) {
-				const type = scalarType(aggregate.result);
-				if (type === 'text' || (type && integerBits[type]))
-					return { node: aggregate.node, type };
-				return refuse(
-					'Compare a computed value with an aggregate of the same supported type.',
-				);
-			}
+			const aggregate = sqliteAggregate(node, column, calculate);
+			const type = aggregate && scalarType(aggregate.result);
+			if (aggregate && insideAggregate)
+				return refuse('Give an aggregate a calculation without an aggregate.');
+			if (aggregate && type) return { node: aggregate.node, type };
 		}
 		if ('A_Expr' in node && node.A_Expr.lexpr && node.A_Expr.rexpr) {
 			const { kind, lexpr, rexpr } = node.A_Expr;
@@ -689,7 +785,7 @@ export function sqliteComputedRead(
 				return refuse('Use a scalar comparison or a calculation.');
 			const left = lower(lexpr);
 			const right = lower(rexpr);
-			if (arithmetic.has(name)) return calculate(name, left, right);
+			if (arithmetic.has(name)) return arithmeticResult(name, left, right);
 			if (!comparisons.has(name))
 				return refuse('Use a scalar comparison or a calculation.');
 			const type = resultType([left, right], 'a comparison') ?? 'text';
@@ -784,6 +880,7 @@ export function sqliteComputedRead(
 			return assignable ? convert(value, type) : undefined;
 		},
 		predicate: lowerPredicate,
+		calculate,
 		bind() {
 			for (const [index, value] of encoded) parameters[index] = value;
 		},

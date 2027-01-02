@@ -1214,10 +1214,6 @@ describe('SQLite NQL reference guide reads', () => {
 				'PostgreSQL numeric domain',
 			],
 			[
-				() => sqlite.nql`employees | where salary > stock | select id`.all(),
-				'Comparison or ordering of decimal column',
-			],
-			[
 				() => employees.where(isDistinctFrom('salary', computed)).all(),
 				'Compare decimals with =, <>, <, <=, > or >=.',
 			],

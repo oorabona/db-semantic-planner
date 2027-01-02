@@ -97,9 +97,21 @@ export function requireSqliteGrouping(column: ColumnIR): void {
 	);
 }
 
+/** Whether an aggregate reads rows or one column, and no calculation. */
+export function hasDirectAggregateInput(call: SqlNode): boolean {
+	const [input] = ('FuncCall' in call && call.FuncCall.args) || [];
+	return input === undefined || referenceFields(input) !== undefined;
+}
+
+/** A calculated aggregate input with the column type of its result. */
+export type CalculateInput = (
+	input: SqlNode,
+) => { node: SqlNode; column: Pick<ColumnIR, 'type'> } | undefined;
+
 export function sqliteAggregate(
 	node: SqlNode | undefined,
 	lookup: ColumnLookup,
+	calculate?: CalculateInput,
 ): { result: ColumnIR; node: SqlNode } | undefined {
 	if (!node || !('FuncCall' in node)) return;
 	const call = node.FuncCall;
@@ -107,8 +119,13 @@ export function sqliteAggregate(
 		call.funcname?.length === 1 &&
 		sqliteAggregateName(outputName(call.funcname[0]));
 	if (!name) return;
-	const args = call.args ?? [];
-	const fields = referenceFields(args[0]);
+	let args = call.args ?? [];
+	const [input] = args;
+	const calculated =
+		args.length === 1 && input && !referenceFields(input)
+			? calculate?.(input)
+			: undefined;
+	const fields = referenceFields(input);
 	const field = fields?.at(-1);
 	const star =
 		call.agg_star || (fields?.length === 1 && field && 'A_Star' in field);
@@ -120,13 +137,18 @@ export function sqliteAggregate(
 			? name !== 'count' ||
 				call.agg_distinct ||
 				args.length !== (call.agg_star ? 0 : 1)
-			: args.length !== 1 || columnName === undefined)
+			: args.length !== 1 || (columnName === undefined && !calculated))
 	)
 		throw new InvalidOperationError(
 			'SQLite aggregate',
 			'Use one declared column, or COUNT(*) for a row count.',
 		);
-	const column = star ? undefined : referencedColumn(args[0], lookup);
+	const column: ColumnIR | undefined = calculated
+		? { name, nullable: true, ...calculated.column }
+		: star
+			? undefined
+			: referencedColumn(input, lookup);
+	if (calculated) args = [calculated.node];
 	if (call.agg_distinct && column) requireSqliteGrouping(column);
 	let resultType: ColumnIR['type'] = 'bigint';
 	let originalDbType: string | undefined;
@@ -184,9 +206,10 @@ export function lowerSqliteAggregateCondition(
 	node: SqlNode,
 	lookup: ColumnLookup,
 	decimalReads: boolean,
+	calculate?: CalculateInput,
 ): SqlNode {
 	const admit = (value: SqlNode | undefined) => {
-		const aggregate = sqliteAggregate(value, lookup);
+		const aggregate = sqliteAggregate(value, lookup, calculate);
 		if (
 			!decimalReads &&
 			aggregate &&
@@ -253,7 +276,7 @@ export function lowerSqliteAggregateCondition(
 			BoolExpr: {
 				...node.BoolExpr,
 				args: node.BoolExpr.args.map((arg) =>
-					lowerSqliteAggregateCondition(arg, lookup, decimalReads),
+					lowerSqliteAggregateCondition(arg, lookup, decimalReads, calculate),
 				),
 			},
 		};

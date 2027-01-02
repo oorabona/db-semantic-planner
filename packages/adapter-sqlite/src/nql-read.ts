@@ -147,9 +147,8 @@ export function prepareSqliteNqlBundle(
 					original.runtimeBindings?.size)) ||
 			original.nqlProgramSequence?.length ||
 			(sourceWrite
-				? !step ||
-					mutation.sourceKind === undefined ||
-					mutation.sourceKind === 'declared'
+				? mutation.sourceKind !== 'declared' &&
+					(!step || mutation.sourceKind === undefined)
 				: mutation.type !== 'insert' &&
 					mutation.type !== 'update' &&
 					mutation.type !== 'delete' &&
@@ -212,9 +211,8 @@ export function validateSqliteNqlProgram(
 		if (step.kind === 'mutation') {
 			const { type } = step.mutation;
 			if (isNqlBindingWrite(step.mutation)) {
-				const { sourceKind } = step.mutation;
-				if (sourceKind === undefined || sourceKind === 'declared')
-					deferredWrite('NQL write from a declared table');
+				if (step.mutation.sourceKind === undefined)
+					deferredWrite('NQL write from a source without its kind');
 			} else if (
 				type !== 'insert' &&
 				type !== 'update' &&

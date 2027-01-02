@@ -3924,6 +3924,72 @@ test('calculates in the declared types and stops on a result outside them', asyn
 		).rejects.toThrow(message);
 });
 
+test('reports from calculated aggregates and copies a table without a named read', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const line = {
+		id: { type: 'integer', primaryKey: true },
+		team: 'text',
+		price: 'decimal',
+		units: 'integer',
+	} as const;
+	const definition = schema({ lines: line, copies: line });
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	await orm
+		.insert('lines')
+		.values([
+			{ id: 1, team: 'A', price: '10.50', units: 2 },
+			{ id: 2, team: 'A', price: '0.10', units: 3 },
+			{ id: 3, team: 'B', price: '9', units: 9 },
+		])
+		.execute();
+	const product = op('*', exprRef('price'), exprRef('units'));
+	const report = orm
+		.select('lines')
+		.columns([
+			'team',
+			fn('sum', product).as('total'),
+			op('/', sum('units'), count()).as('mean'),
+		])
+		.groupBy(['team'])
+		.having(fn('sum', product).gt(param('9.5')))
+		.orderBy('total');
+	const productSql = `"dbsp_decimal_arithmetic"("lines"."price", '*', CAST("lines"."units" AS text))`;
+	const total = `"dbsp_decimal_sum"(${productSql})`;
+	const nonnegative = `"substr"(${total}, 1, 1) <> '-'`;
+	const digits = `"printf"('%06d', "instr"("ltrim"(${total}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${total}, '-'), '.', ''), '0')`;
+	expect(report.dump()).toMatchObject({
+		sql: `SELECT "lines"."team", ${total} AS "total", "dbsp_integer_arithmetic"("sum"("lines"."units"), '/', "count"(*), 64) AS "mean" FROM "main"."lines" GROUP BY "lines"."team" HAVING "dbsp_decimal_compare"(${total}, $1) > 0 ORDER BY ${nonnegative} ASC NULLS LAST, "iif"(NOT (${nonnegative}), ${digits}, NULL) DESC NULLS FIRST, "iif"(${nonnegative}, ${digits}, NULL) ASC NULLS LAST`,
+		params: ['9.5'],
+	});
+	// As text, 21.30 is smaller than 9.5.
+	expect(await report.all()).toStrictEqual([
+		{ team: 'A', total: '21.30', mean: 2n },
+		{ team: 'B', total: '81', mean: 9n },
+	]);
+	expect(
+		await orm
+			.select('lines')
+			.columns(['id'])
+			.where(gt('price', exprRef('units')))
+			.all(),
+	).toStrictEqual([{ id: 1 }]);
+	const copy = orm.nql`insert into copies from lines where units > ${2} limit 5 | select id, price`;
+	expect(copy.dump()).toMatchObject({
+		sql: 'INSERT INTO "main"."copies" ("id", "team", "price", "units") WITH "__dbsp_source" AS (SELECT "lines"."id", "lines"."team", "lines"."price", "lines"."units" FROM "main"."lines" WHERE "lines"."units" > $1 LIMIT 5) SELECT "__dbsp_source"."id", "__dbsp_source"."team", "__dbsp_source"."price", "__dbsp_source"."units" FROM "__dbsp_source" RETURNING "copies"."id" AS "id", "copies"."price" AS "price"',
+		params: [2n],
+	});
+	expect(await copy.all()).toStrictEqual([
+		{ id: 2, price: '0.10' },
+		{ id: 3, price: '9' },
+	]);
+});
+
 test.each(['bound Boolean key', 'CTE document'] as const)(
 	'refuses a scalar JSONB extraction from a %s before preparing SQL',
 	async (input) => {
@@ -4311,9 +4377,17 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 				orm
 					.withCte('input')
 					.fromUnnest({ id: [1] }, { id: 'int4' })
-					.withIndex('position')
+					.withIndex('ID')
 					.query((db) => db.select('input')),
-				'withIndex() on a typed named source',
+				'Index column "ID" collides with another output of "input".',
+			],
+			[
+				orm
+					.withCte('input')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.withIndex('true')
+					.query((db) => db.select('input')),
+				'Boolean keyword "true" as a named output',
 			],
 			[
 				orm
@@ -5024,13 +5098,19 @@ test('refuses recursive includes with unsupported keys or a sibling JOIN before 
 			id: { type: 'uuid', primaryKey: true },
 			parentId: ref('tags', { nullable: true, roles }),
 		},
+		codes: {
+			id: { type: 'string', dbType: 'bytea', primaryKey: true },
+			parentId: ref('codes', { nullable: true, roles }),
+		},
 	});
 	database.exec(`CREATE TABLE employees (id INTEGER PRIMARY KEY, "parentId" INTEGER, "teamId" INTEGER);
 		CREATE TABLE teams (id INTEGER PRIMARY KEY);
 		CREATE TABLE tags (id TEXT PRIMARY KEY, "parentId" TEXT);
 		INSERT INTO teams VALUES (1);
 		INSERT INTO employees VALUES (1,NULL,1),(2,1,1);
-		INSERT INTO tags VALUES ('00000000-0000-0000-0000-000000000001',NULL);`);
+		INSERT INTO tags VALUES ('00000000-0000-0000-0000-00000000000f',NULL),
+			('00000000-0000-0000-0000-00000000000b','00000000-0000-0000-0000-00000000000f'),
+			('00000000-0000-0000-0000-00000000000a','00000000-0000-0000-0000-00000000000f');`);
 	const orm = createOrm({
 		schema: definition,
 		adapter: createSqliteAdapter(database),
@@ -5053,13 +5133,32 @@ test('refuses recursive includes with unsupported keys or a sibling JOIN before 
 	expect(await root.include('children', recursive).all()).toStrictEqual([
 		{ id: 1, children: [{ id: 2, depth: 1 }] },
 	]);
+	const tag = (end: string) => `00000000-0000-0000-0000-00000000000${end}`;
+	expect(
+		await orm
+			.select('tags')
+			.columns(['id'])
+			.where(isNull('parentId'))
+			.include('children', recursive)
+			.all(),
+	).toStrictEqual([
+		{
+			id: tag('f'),
+			children: [
+				{ id: tag('a'), depth: 1 },
+				{ id: tag('b'), depth: 1 },
+			],
+		},
+	]);
 	const prepare = vi.spyOn(database, 'prepare');
 	await expect(
 		root.include('children', recursive).include('team', join).all(),
 	).rejects.toThrow('Read the JOIN include in a separate typed SELECT.');
 	await expect(
-		orm.select('tags').include('children', recursive).all(),
-	).rejects.toThrow('Use matching signed integer keys or binary text keys.');
+		orm.select('codes').include('children', recursive).all(),
+	).rejects.toThrow(
+		'Use matching signed integer keys, UUID keys or binary text keys.',
+	);
 	expect(prepare).not.toHaveBeenCalled();
 });
 
@@ -5159,8 +5258,37 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 					] as const,
 			),
 			[
-				read.columns([fn('avg', 'units').as('n')]),
-				'Computed projection in a SQLite read is not supported yet',
+				read.columns([
+					fn('sum', op('*', sum('units'), literal(2))).as('value'),
+				]),
+				'Give an aggregate a calculation without an aggregate.',
+			],
+			[
+				read.columns([
+					fn(
+						'sum',
+						op('*', fn('sum', op('*', exprRef('units'), 2)), literal(2)),
+					).as('value'),
+				]),
+				'Give an aggregate a calculation without an aggregate.',
+			],
+			[
+				read.columns([fn('sum', op('*', exprRef('rate'), 2)).as('value')]),
+				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
+			],
+			[
+				read.columns([
+					fn('sum', op('*', exprRef('units'), 2))
+						.filter(op('*', exprRef('units'), 2).gt(4))
+						.as('value'),
+				]),
+				'Computed predicate in this filter',
+			],
+			[
+				read
+					.columns(['team', op('/', sum('units'), exprRef('id')).as('value')])
+					.groupBy(['team']),
+				'Include "id" in groupBy() or select it through an aggregate.',
 			],
 			[grouped.having(count().gt(literal(1.5))), /integer/i],
 			[grouped.having(literal(1.5).lt(count())), /integer/i],
@@ -5228,7 +5356,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			[grouped.forUpdate(), 'FOR UPDATE/SHARE is incompatible with GROUP BY'],
 		] as const;
 		for (const [query, message] of cases) {
-			expect(() => query.dump()).toThrow(message);
+			expect(() => query.dump(), String(message)).toThrow(message);
 			await expect(query.all()).rejects.toThrow(message);
 		}
 		expect(prepare).not.toHaveBeenCalled();
@@ -5676,6 +5804,7 @@ test('refuses unsupported NQL program shapes and used read filters before openin
 		const tables = {
 			employees: { id: 'integer' },
 			records: { id: 'integer' },
+			badges: { id: 'integer', label: 'text' },
 		} as const;
 		const orm = createOrm({
 			schema: schema(tables),
@@ -5701,8 +5830,8 @@ test('refuses unsupported NQL program shapes and used read filters before openin
 		const programs = [
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select id | bind written
-				insert into records from employees | select id`,
-				'NQL write from a declared table',
+				insert into records from badges | select id`,
+				'"badges" and "records" do not both have "label". Use a binding with an explicit projection.',
 			],
 			[
 				orm.nql`employees | select * | bind everything

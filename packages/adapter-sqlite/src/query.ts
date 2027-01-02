@@ -31,6 +31,7 @@ import {
 	type CompiledQuery,
 	type CompileOptions,
 	type CteQueryIntent,
+	type ExpressionIntent,
 	type IncludePayloadShape,
 	isParamIntent,
 	type ModelIR,
@@ -61,6 +62,7 @@ import {
 } from '@dbsp/types/internal';
 import {
 	type ColumnLookup,
+	hasDirectAggregateInput,
 	lowerSqliteAggregateCondition,
 	outputName,
 	qualifySqliteAggregateArgument,
@@ -76,8 +78,12 @@ import {
 	sqliteBatchFields,
 } from './batch.js';
 import {
+	calculatesFromAggregates,
+	compareMixedNumbers,
 	computedColumn,
+	hasMixedNumbers,
 	hasResolvedComputedValue,
+	isAggregateIntent,
 	isComputedReadFunction,
 	isComputedReadIntent,
 	isInt32CountCast,
@@ -178,6 +184,7 @@ const sqlitePredicateComparison = {
 	...sqliteDecimalReadComparison,
 	predicate: ((comparison) =>
 		compareSqliteEnum(comparison) ??
+		compareMixedNumbers(comparison) ??
 		sqliteDecimalReadComparison.predicate?.(comparison)) satisfies NonNullable<
 		NonNullable<CompilerDialect['encodeComparison']>['predicate']
 	>,
@@ -241,7 +248,11 @@ function compilerDeps(
 	};
 }
 
-type ResolveColumn = (operand: ResolvedColumnOperand) => ColumnIR;
+type ResolveColumn = {
+	(operand: ResolvedColumnOperand): ColumnIR;
+	/** In a grouped read, resolves the columns that an aggregate reads. */
+	readonly ungrouped?: ResolveColumn;
+};
 
 function resolvedColumnOrigins() {
 	const columns = new WeakMap<SqlNode, ResolvedColumnOperand>();
@@ -857,15 +868,18 @@ function checkCondition(
 						'Computed predicate',
 						'Compare the computed value with a scalar value.',
 					);
-				const checkWhen = (predicate: ResolvedCondition) =>
+				const checkWhen = (
+					predicate: ResolvedCondition,
+					place: ConditionPlace,
+				) =>
 					checkCondition(
 						predicate,
-						resolveColumn,
+						resolveInPlace(resolveColumn, place),
 						ranges,
 						rootId,
 						false,
 						undefined,
-						true,
+						place !== 'aggregateFilter',
 						decimalWhere,
 					);
 				checkComputedWhen(expression, checkWhen);
@@ -1112,6 +1126,16 @@ function checkCondition(
 					checkDecimalCollation(other);
 					return;
 				}
+				if (
+					decimalWhere &&
+					operator !== 'isDistinctFrom' &&
+					hasMixedNumbers(declaration, other)
+				) {
+					for (const column of [declaration, other])
+						if (classifySqliteColumn(column).kind === 'decimal')
+							checkDecimalCollation(column);
+					return;
+				}
 				checkColumnComparison(declaration, other, ordered);
 				return;
 			}
@@ -1275,24 +1299,56 @@ function checkDecimalCollation(column: ColumnIR): void {
 		);
 }
 
+type ConditionPlace = 'group' | 'aggregateInput' | 'aggregateFilter';
+
+function resolveInPlace(
+	resolveColumn: ResolveColumn,
+	place: ConditionPlace,
+): ResolveColumn {
+	return place === 'group'
+		? resolveColumn
+		: (resolveColumn.ungrouped ?? resolveColumn);
+}
+
+/** Whether a path of the intent, such as `columns[0].args[0].when[0]`, goes through an aggregate. */
+function insideAggregate(intent: QueryIntent, path: string): boolean {
+	let node: unknown = intent;
+	for (const key of path.match(/[^.[\]]+/g) ?? []) {
+		if (node === null || typeof node !== 'object') return false;
+		if ('kind' in node && isAggregateIntent(node as ExpressionIntent))
+			return true;
+		node = Object.getOwnPropertyDescriptor(node, key)?.value;
+	}
+	return false;
+}
+
 function checkComputedWhen(
 	expression: ResolvedRhs | undefined,
-	check: (condition: ResolvedCondition) => void,
+	check: (condition: ResolvedCondition, place: ConditionPlace) => void,
+	place: ConditionPlace = 'group',
 ): void {
 	if (expression?.kind === 'case') {
 		for (const { condition, result } of expression.branches) {
-			check(condition);
-			checkComputedWhen(result, check);
+			check(condition, place);
+			checkComputedWhen(result, check, place);
 		}
-		checkComputedWhen(expression.fallback, check);
+		checkComputedWhen(expression.fallback, check, place);
 	} else if (expression?.kind === 'operator') {
 		for (const operand of expression.operands)
-			checkComputedWhen(operand, check);
+			checkComputedWhen(operand, check, place);
 	} else if (
 		expression?.kind === 'call' &&
 		isComputedReadFunction(expression.name)
 	) {
-		for (const argument of expression.args) checkComputedWhen(argument, check);
+		for (const argument of expression.args)
+			checkComputedWhen(argument, check, place);
+	} else if (
+		expression?.kind === 'call' &&
+		sqliteAggregateName(expression.name) !== undefined
+	) {
+		if (expression.filter) check(expression.filter, 'aggregateFilter');
+		for (const argument of expression.args)
+			checkComputedWhen(argument, check, 'aggregateInput');
 	}
 }
 
@@ -1433,6 +1489,8 @@ function checkRecursiveIncludeKey(
 		(leftStorage.kind === 'integer' &&
 			rightStorage.kind === 'integer' &&
 			leftStorage.bits === rightStorage.bits) ||
+		// UUIDs are stored in one canonical spelling, whose text order is theirs.
+		(leftStorage.kind === 'uuid' && rightStorage.kind === 'uuid') ||
 		(leftStorage.kind === 'text' &&
 			rightStorage.kind === 'text' &&
 			!unsupportedCollation(left.collation) &&
@@ -1441,7 +1499,7 @@ function checkRecursiveIncludeKey(
 		return;
 	deferredRead(
 		`Recursive include "${relation}" with these relation keys`,
-		'Use matching signed integer keys or binary text keys.',
+		'Use matching signed integer keys, UUID keys or binary text keys.',
 	);
 }
 
@@ -1708,10 +1766,24 @@ function checkHaving(
 				: condition.kind === 'expression'
 					? [condition.expression, condition.comparison?.right]
 					: [];
-	const resolveGroupedColumn: ResolveColumn = (operand) => {
-		checkGrouped(operand.column, operand.range.alias);
-		return resolveColumn(operand);
-	};
+	const resolveGroupedColumn: ResolveColumn = Object.assign(
+		(operand: ResolvedColumnOperand) => {
+			checkGrouped(operand.column, operand.range.alias);
+			return resolveColumn(operand);
+		},
+		{ ungrouped: resolveColumn },
+	);
+	const checkWhen = (predicate: ResolvedCondition, place: ConditionPlace) =>
+		checkCondition(
+			predicate,
+			resolveInPlace(resolveGroupedColumn, place),
+			ranges,
+			rootId,
+			false,
+			undefined,
+			place !== 'aggregateFilter',
+			decimalReads,
+		);
 	if (
 		operands.some(
 			(operand) =>
@@ -1733,17 +1805,17 @@ function checkHaving(
 				operand.kind !== 'aggregate' &&
 				computedPredicateValue(operand, resolveColumn)
 			) {
-				checkComputedWhen(operand, (predicate) =>
-					checkCondition(
-						predicate,
-						resolveGroupedColumn,
-						ranges,
-						rootId,
-						false,
-						undefined,
-						true,
-					),
-				);
+				checkComputedWhen(operand, checkWhen);
+				continue;
+			}
+			if (
+				operand.kind === 'call' &&
+				sqliteAggregateName(operand.name) &&
+				operand.args.some((input) =>
+					computedPredicateValue(input, resolveColumn),
+				)
+			) {
+				checkComputedWhen(operand, checkWhen);
 				continue;
 			}
 			if (operand.kind === 'call' || operand.kind === 'aggregate') {
@@ -1783,6 +1855,7 @@ function checkHaving(
 		false,
 		undefined,
 		true,
+		decimalReads,
 	);
 }
 
@@ -1946,7 +2019,8 @@ function prepareReadTargets(
 				return target;
 			}
 		}
-		const aggregate = checkGrouped && sqliteAggregate(item.val, column);
+		const aggregate =
+			checkGrouped && sqliteAggregate(item.val, column, computed.calculate);
 		if (
 			aggregate &&
 			!decimalReads &&
@@ -2261,7 +2335,7 @@ function lowerReadOrdering(
 			const aggregate =
 				output?.kind === 'value' && output.computed === 'aggregate'
 					? { result: output.column, node: sourceNode }
-					: sqliteAggregate(sourceNode, column);
+					: sqliteAggregate(sourceNode, column, computed.calculate);
 			if (aggregate) {
 				if (
 					distinct &&
@@ -2556,11 +2630,7 @@ function requireSqliteNamedColumn(name: string, operation = 'withCte'): void {
 }
 
 function sqliteUnnestBatch(cte: UnnestCteIntent): BatchValuesJoinPayload {
-	if (cte.indexColumn !== undefined)
-		deferredRead(
-			'withIndex() on a typed named source',
-			'Supply a typed ordinal column.',
-		);
+	if (cte.indexColumn !== undefined) requireSqliteNamedColumn(cte.indexColumn);
 	const columns = Object.keys(cte.columns);
 	if (columns.length === 0)
 		throw new InvalidOperationError(
@@ -2731,11 +2801,11 @@ function prepareSqliteRead(
 		(intent.select?.type === 'expressions' &&
 			intent.select.columns.some(
 				(expression) =>
-					expression.kind === 'aggregate' ||
+					isAggregateIntent(expression) ||
+					calculatesFromAggregates(expression) ||
 					isInt32CountCast(expression) ||
 					(expression.kind === 'customFn' &&
-						(sqliteAggregateName(expression.name) !== undefined ||
-							jsonAssembly(expression.name)?.aggregate)),
+						jsonAssembly(expression.name)?.aggregate),
 			));
 	if (recursiveArm === 'step' && (aggregateRead || windows.size))
 		refuseRecursiveRead(
@@ -2980,7 +3050,6 @@ function prepareSqliteRead(
 				expression.kind !== 'columnAlias' &&
 				expression.kind !== 'ref' &&
 				expression.kind !== 'relationColumn' &&
-				expression.kind !== 'aggregate' &&
 				expression.kind !== 'window' &&
 				!(closedReceiverStar && expression.kind === 'star') &&
 				!(
@@ -2995,11 +3064,10 @@ function prepareSqliteRead(
 				) &&
 				!isComputedReadIntent(expression) &&
 				expression.kind !== 'subquery' &&
+				!isAggregateIntent(expression) &&
 				!(
 					expression.kind === 'customFn' &&
-					((expression.name !== 'avg' &&
-						sqliteAggregateName(expression.name)) ||
-						jsonAssembly(expression.name) ||
+					(jsonAssembly(expression.name) ||
 						(fts5Read && expression.name === fts5ScoreFunction) ||
 						(vectorRead && isVectorDistanceFunction(expression.name)))
 				) &&
@@ -3177,6 +3245,8 @@ function prepareSqliteRead(
 				);
 			},
 			encodeAggregateComparison(call, value, { literal, operator }) {
+				// A calculated input types the comparison with the calculation.
+				if (!hasDirectAggregateInput(call)) return;
 				const aggregate = sqliteAggregate(call, outputColumn);
 				if (!aggregate) return;
 				if (value === null && operator === 'isDistinctFrom') return null;
@@ -3358,7 +3428,8 @@ function prepareSqliteRead(
 						)
 							checkCondition(
 								condition,
-								intentPath.endsWith('.filter')
+								intentPath.endsWith('.filter') ||
+									insideAggregate(targetIntent, intentPath)
 									? resolveColumn
 									: (operand) => {
 											checkGrouped?.(operand.column, operand.range.alias);
@@ -3378,7 +3449,7 @@ function prepareSqliteRead(
 					rootQualifier,
 					parameters,
 					checkGrouped,
-					aggregateRead ? undefined : jsonTextOperand,
+					aggregateRead ? { allowAggregateOperands: true } : jsonTextOperand,
 				);
 				// A scalar body was checked with its enclosing ranges. Its WHERE
 				// uses ordinary predicates, whose compiled references are already scoped.
@@ -3518,6 +3589,7 @@ function prepareSqliteRead(
 										havingComputed.predicate(statement.havingClause),
 										outputColumn,
 										decimalReads,
+										havingComputed.calculate,
 									),
 								}),
 						},
@@ -4078,7 +4150,11 @@ export function prepareSqliteNamedReads(
 				try {
 					const source =
 						compileSqliteNqlRuntimeCte(cte, parameter) ??
-						compileSqliteBatchSelect(sqliteUnnestBatch(cte), parameter);
+						compileSqliteBatchSelect(
+							sqliteUnnestBatch(cte),
+							parameter,
+							cte.indexColumn,
+						);
 					const { statement, params } = source;
 					const columns =
 						'columns' in source

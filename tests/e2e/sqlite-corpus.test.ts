@@ -3184,7 +3184,7 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			'Expected a finite SQLite decimal comparison value.',
 		],
 		[
-			gt('amount', exprRef('id')),
+			isDistinctFrom('amount', exprRef('id')),
 			'Comparison or ordering of decimal column "amount"',
 		],
 	] as const)
@@ -11255,8 +11255,8 @@ it('runs the portable frontier reads and a single insert through both public ORM
 		try {
 			await expect(
 				lite.nql`update employees set id = 4 where id = 3 | select id | bind written
-					insert into employees from employees | select id`.all(),
-			).rejects.toMatchObject({ issue: 2223 });
+					insert into employees from ghosts | select id`.all(),
+			).rejects.toThrow('ghosts');
 			expect(prepare).not.toHaveBeenCalled();
 		} finally {
 			prepare.mockRestore();
@@ -14892,6 +14892,483 @@ it('calculates with every numeric type and chooses between typed values on both 
 				)
 				.all(),
 		).toStrictEqual([{ id: 1 }]);
+	}
+});
+
+it('numbers a named source, names a conflict key, copies a table and walks UUID keys on both databases', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const person = {
+		id: { type: 'integer', primaryKey: true },
+		email: { type: 'text', unique: true },
+		team: 'text',
+		badge: 'integer',
+		note: { type: 'text', nullable: true },
+	} as const;
+	const definition = schema(
+		{
+			people: person,
+			archive: person,
+			nodes: {
+				id: { type: 'uuid', primaryKey: true },
+				parentId: ref('nodes', {
+					nullable: true,
+					roles: { parent: 'parent', children: 'children' },
+				}),
+			},
+		},
+		{
+			people: {
+				primaryKey: { columns: ['id'], name: 'people_key' },
+				uniqueConstraints: [
+					{ columns: ['team', 'badge'], name: 'people_badge' },
+				],
+			},
+		},
+		{ defaultFilters: { people: neq('team', 'hidden') } },
+	);
+	for (const statement of generatePgDDL(
+		createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'pg_temp',
+			model: definition.model,
+		}),
+	))
+		await client.query(statement);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			managedTransactions: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+
+	const numbered = (orm: typeof sqlite) =>
+		orm
+			.withCte('wanted')
+			.fromUnnest({ id: [2, 1, 2] }, { id: 'int4' })
+			.withIndex('position')
+			.query((db) =>
+				db
+					.select('wanted')
+					.join('people', { as: 'p', on: eq('p.id', exprRef('wanted.id')) })
+					.columns([
+						exprRef('wanted.position').as('position'),
+						exprRef('p.email').as('email'),
+					])
+					.orderBy('position'),
+			);
+	expect(numbered(sqlite).dump()).toMatchObject({
+		sql: 'WITH "wanted" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."key" AS "position" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") SELECT "wanted"."position" AS "position", "p"."email" AS "email" FROM "wanted" JOIN "main"."people" AS "p" ON "p"."id" = "wanted"."id" AND "p"."team" <> $2 ORDER BY "wanted"."position" ASC NULLS LAST',
+		params: ['[["2"],["1"],["2"]]', 'hidden'],
+	});
+	const named = (orm: typeof sqlite, constraint: string, team: string) =>
+		orm
+			.upsert('people')
+			.values({ id: 1, email: 'ada@x', team: 'sales', badge: 7 })
+			.onConflictConstraint(constraint)
+			.doUpdate({ team })
+			.returning(['id', 'team']);
+	for (const [constraint, columns] of [
+		['people_key', '"id"'],
+		['people_email_key', '"email"'],
+		['people_badge', '"team", "badge"'],
+	] as const)
+		expect(named(sqlite, constraint, 'x').dump().sql).toBe(
+			`INSERT INTO "main"."people" ("id", "email", "team", "badge") VALUES ($1, $2, $3, $4) ON CONFLICT (${columns}) DO UPDATE SET "team" = $5 RETURNING "people"."id" AS "id", "people"."team" AS "team"`,
+		);
+
+	const ids = {
+		root: '00000000-0000-0000-0000-00000000000f',
+		first: '00000000-0000-0000-0000-00000000000a',
+		second: 'f0000000-0000-0000-0000-00000000000b',
+		leaf: '00000000-0000-0000-0000-00000000000c',
+	};
+	for (const orm of [postgres, sqlite]) {
+		await orm
+			.insert('people')
+			.values([
+				{ id: 1, email: 'ada@x', team: 'sales', badge: 7, note: null },
+				{ id: 2, email: 'bea@x', team: 'sales', badge: 8, note: 'b' },
+				{ id: 3, email: 'cid@x', team: 'hidden', badge: 7, note: 'c' },
+			])
+			.execute();
+		expect(await numbered(orm).all()).toStrictEqual([
+			{ position: 0n, email: 'bea@x' },
+			{ position: 1n, email: 'ada@x' },
+			{ position: 2n, email: 'bea@x' },
+		]);
+		// Each name is the only key in conflict, so another key would insert or fail.
+		expect(await named(orm, 'people_key', 'first').execute()).toStrictEqual([
+			{ id: 1, team: 'first' },
+		]);
+		expect(
+			await orm
+				.upsert('people')
+				.values({ id: 9, email: 'ada@x', team: 'sales', badge: 9 })
+				.onConflictConstraint('people_email_key')
+				.doUpdate({ team: 'second' })
+				.returning(['id', 'team'])
+				.execute(),
+		).toStrictEqual([{ id: 1, team: 'second' }]);
+		expect(
+			await orm
+				.upsert('people')
+				.values({ id: 9, email: 'new@x', team: 'sales', badge: 8 })
+				.onConflictConstraint('people_badge')
+				.doNothing()
+				.returning(['id'])
+				.execute(),
+		).toStrictEqual([]);
+		await expect(
+			(async () => named(orm, 'people_absent', 'x').execute())(),
+		).rejects.toThrow('people_absent');
+
+		// The copy reads the table as a read does, with its default filter.
+		expect(
+			await orm.nql`insert into archive from people where id = ${2} | select id, email, note`.all(),
+		).toStrictEqual([{ id: 2, email: 'bea@x', note: 'b' }]);
+		await orm
+			.update('people')
+			.set({ note: 'changed' })
+			.where(eq('id', 2))
+			.execute();
+		const copied = await orm.nql`upsert into archive on id from people
+			| select id, team, note`.all();
+		expect(
+			[...(copied as { id: number }[])].sort((a, b) => a.id - b.id),
+		).toStrictEqual([
+			{ id: 1, team: 'second', note: null },
+			{ id: 2, team: 'sales', note: 'changed' },
+		]);
+		const [program] =
+			await orm.nql`update people set note = 'last' where id = 1 | select id | bind written
+			delete from archive where id in (written) | select id | bind removed
+			insert into archive from people where id in (written) | select id, note`.all();
+		expect(program).toStrictEqual({ id: 1, note: 'last' });
+		await expect(
+			orm.nql`insert into nodes from people | select id`.all(),
+		).rejects.toThrow('Use a binding with an explicit projection.');
+
+		await orm
+			.insert('nodes')
+			.values([
+				{ id: ids.root, parentId: null },
+				{ id: ids.second, parentId: ids.root },
+				{ id: ids.first, parentId: ids.root },
+				{ id: ids.leaf, parentId: ids.second.toUpperCase() },
+			])
+			.execute();
+		const walk = {
+			recursive: true,
+			flat: true,
+			omitSelf: true,
+			select: { type: 'fields', fields: ['id'] },
+		} as const;
+		expect(
+			await orm
+				.select('nodes')
+				.columns(['id'])
+				.where(eq('id', ids.root))
+				.include('children', { ...walk, direction: 'descendants' })
+				.all(),
+		).toStrictEqual([
+			{
+				id: ids.root,
+				children: [
+					{ id: ids.first, depth: 1 },
+					{ id: ids.second, depth: 1 },
+					{ id: ids.leaf, depth: 2 },
+				],
+			},
+		]);
+		expect(
+			await orm
+				.select('nodes')
+				.columns(['id'])
+				.where(eq('id', ids.leaf))
+				.include('parent', { ...walk, direction: 'ancestors' })
+				.all(),
+		).toStrictEqual([
+			{
+				id: ids.leaf,
+				parent: [
+					{ id: ids.second, depth: 1 },
+					{ id: ids.root, depth: 2 },
+				],
+			},
+		]);
+	}
+});
+
+it('aggregates calculations, calculates from aggregates and compares mixed numbers on both databases', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const definition = schema({
+		sales: {
+			id: { type: 'integer', primaryKey: true },
+			team: { type: 'text', nullable: true },
+			small: { type: 'integer', dbType: 'smallint', nullable: true },
+			units: { type: 'integer', nullable: true },
+			wide: { type: 'bigint', nullable: true },
+			price: { type: 'decimal', dbType: 'numeric(10,2)', nullable: true },
+			weight: {
+				type: 'number',
+				dbType: 'double precision',
+				nullable: true,
+			},
+			day: { type: 'date', nullable: true },
+		},
+	});
+	for (const statement of generatePgDDL(
+		createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'pg_temp',
+			model: definition.model,
+		}),
+	))
+		await client.query(statement);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const sale = (
+		id: number,
+		team: string | null,
+		small: number | null,
+		units: number | null,
+		wide: bigint | null,
+		price: string | null,
+		weight: number | null,
+		day: string | null,
+	) => ({ id, team, small, units, wide, price, weight, day });
+	for (const orm of [postgres, sqlite])
+		await orm
+			.insert('sales')
+			.values([
+				sale(1, 'A', 2, 7, 9007199254740993n, '10.50', 10.5, '2024-01-31'),
+				sale(2, 'A', -3, 3, 4n, '3.00', 3, null),
+				sale(3, 'A', null, -2, -9n, '9.99', 1e300, '2023-05-01'),
+				sale(4, 'B', 5, 0, 9223372036854775807n, '0.10', 0.1, null),
+				sale(5, 'B', 6, null, null, null, null, null),
+			])
+			.execute();
+
+	const product = op('*', exprRef('price'), exprRef('units'));
+	const productSql = `"dbsp_decimal_arithmetic"("sales"."price", '*', CAST("sales"."units" AS text))`;
+	const earned = caseWhen(gt('units', 0), exprRef('price')).else(literal(0));
+	const folds = [
+		// The input keeps its exact type, and a NULL input is left out.
+		[
+			fn('sum', product),
+			`"dbsp_decimal_sum"(${productSql})`,
+			['62.52', '0.00'],
+		],
+		[
+			fn('avg', product),
+			`"dbsp_decimal_avg"(${productSql})`,
+			['20.8400000000000000', '0.00000000000000000000'],
+		],
+		[
+			fn('min', product),
+			`"dbsp_decimal_min"(${productSql})`,
+			['-19.98', '0.00'],
+		],
+		[
+			fn('max', product),
+			`"dbsp_decimal_max"(${productSql})`,
+			['73.50', '0.00'],
+		],
+		[fn('count', product), `"count"(${productSql})`, [3n, 1n]],
+		[
+			fn('sum', op('/', exprRef('units'), literal(2))),
+			`"sum"("dbsp_integer_arithmetic"("sales"."units", '/', 2, 32))`,
+			[3n, 0n],
+		],
+		[
+			fn('avg', op('/', exprRef('units'), literal(2))),
+			`"dbsp_integer_avg"("dbsp_integer_arithmetic"("sales"."units", '/', 2, 32))`,
+			['1.00000000000000000000', '0.00000000000000000000'],
+		],
+		[
+			fn('sum', op('-', exprRef('wide'), literal(1))),
+			`"dbsp_integer_sum"("dbsp_integer_arithmetic"("sales"."wide", '-', 1, 64))`,
+			['9007199254740985', '9223372036854775806'],
+		],
+		[
+			fn('max', fn('coalesce', exprRef('day'), param('2020-02-29'))),
+			`"max"(COALESCE("sales"."day", $1))`,
+			[new Date('2024-01-31'), new Date('2020-02-29')],
+			['2020-02-29'],
+		],
+		[
+			fn('sum', earned),
+			`"dbsp_decimal_sum"(CASE WHEN "sales"."units" > $1 THEN "sales"."price" ELSE CAST(0 AS text) END)`,
+			['13.50', '0'],
+			[0n],
+		],
+		[
+			fn('sum', product).filter(gt('units', 2)),
+			`"dbsp_decimal_sum"(${productSql}) FILTER (WHERE "sales"."units" > $1)`,
+			['82.50', null],
+			[2n],
+		],
+		// An aggregate is an operand like a column.
+		[
+			op('/', sum('units'), count()),
+			`"dbsp_integer_arithmetic"("sum"("sales"."units"), '/', "count"(*), 64)`,
+			[2n, 0n],
+		],
+		[
+			op('/', sum('price'), count('units')),
+			`"dbsp_decimal_arithmetic"("dbsp_decimal_sum"("sales"."price"), '/', CAST("count"("sales"."units") AS text))`,
+			['7.8300000000000000', '0.10000000000000000000'],
+		],
+		[
+			op('/', fn('sum', product), fn('nullif', sum('units'), literal(0))),
+			`"dbsp_decimal_arithmetic"("dbsp_decimal_sum"(${productSql}), '/', CAST("nullif"("sum"("sales"."units"), 0) AS text))`,
+			['7.8150000000000000', null],
+		],
+		[
+			fn('coalesce', sum('units').filter(gt('units', 5)), literal(0)),
+			`COALESCE("sum"("sales"."units") FILTER (WHERE "sales"."units" > $1), 0)`,
+			[7n, 0n],
+			[5n],
+		],
+		[
+			caseWhen(eq('team', 'A'), sum('price')).else(literal(0)),
+			`CASE WHEN "sales"."team" = $1 THEN "dbsp_decimal_sum"("sales"."price") ELSE CAST(0 AS text) END`,
+			['23.49', '0'],
+			['A'],
+		],
+	] as const;
+	for (const [fold, sql, expected, params = []] of folds) {
+		const query = (orm: typeof sqlite) =>
+			orm
+				.select('sales')
+				.columns(['team', fold.as('value')])
+				.groupBy(['team'])
+				.orderBy('team');
+		const dump = query(sqlite).dump();
+		expect([dump.sql, dump.params]).toStrictEqual([
+			`SELECT "sales"."team", ${sql} AS "value" FROM "main"."sales" GROUP BY "sales"."team" ORDER BY "sales"."team" ASC NULLS LAST`,
+			params,
+		]);
+		const rows = expected.map((value, index) => ({
+			team: index === 0 ? 'A' : 'B',
+			value,
+		}));
+		expect(await query(postgres).all(), sql).toStrictEqual(rows);
+		expect(await query(sqlite).all(), sql).toStrictEqual(rows);
+	}
+
+	// Each comparison takes the wider type, so text or a rounded number would differ.
+	const comparisons = [
+		[
+			gt('price', exprRef('units')),
+			`"dbsp_decimal_compare"("sales"."price", CAST("sales"."units" AS text)) > 0`,
+			[1, 3, 4],
+		],
+		[
+			lte('small', exprRef('price')),
+			`"dbsp_decimal_compare"(CAST("sales"."small" AS text), "sales"."price") <= 0`,
+			[1, 2],
+		],
+		[
+			eq('units', exprRef('price')),
+			`"dbsp_decimal_compare"(CAST("sales"."units" AS text), "sales"."price") = 0`,
+			[2],
+		],
+		[
+			neq('price', exprRef('weight')),
+			`"dbsp_float_value"("sales"."price") != "sales"."weight"`,
+			[3],
+		],
+		[
+			lt('units', exprRef('weight')),
+			`"dbsp_float_value"("sales"."units") < "sales"."weight"`,
+			[1, 3, 4],
+		],
+	] as const;
+	for (const [condition, sql, expected] of comparisons) {
+		const query = (orm: typeof sqlite) =>
+			orm.select('sales').columns(['id']).where(condition).orderBy('id');
+		expect(query(sqlite).dump().sql).toBe(
+			`SELECT "sales"."id" FROM "main"."sales" WHERE ${sql} ORDER BY "sales"."id" ASC NULLS LAST`,
+		);
+		for (const orm of [postgres, sqlite])
+			expect(await query(orm).all(), sql).toStrictEqual(
+				expected.map((id) => ({ id })),
+			);
+	}
+
+	for (const orm of [postgres, sqlite]) {
+		const teams = orm.select('sales').columns(['team']).groupBy(['team']);
+		expect(
+			await teams.having(fn('sum', product).gt(param('9.5'))).all(),
+		).toStrictEqual([{ team: 'A' }]);
+		expect(
+			await teams
+				.having(op('/', fn('sum', earned), count()).gt(literal(4.4)))
+				.all(),
+		).toStrictEqual([{ team: 'A' }]);
+		expect(
+			await orm
+				.select('sales')
+				.columns(['team', op('*', fn('sum', product), literal(-1)).as('loss')])
+				.groupBy(['team'])
+				.orderBy('loss')
+				.all(),
+		).toStrictEqual([
+			{ team: 'A', loss: '-62.52' },
+			{ team: 'B', loss: '0.00' },
+		]);
+		expect(
+			await orm
+				.select('sales')
+				.columns([
+					fn('coalesce', fn('sum', product), literal(0)).as('total', {
+						js: 'number',
+					}),
+				])
+				.where(eq('id', 99))
+				.all(),
+		).toStrictEqual([{ total: 0 }]);
+		expect(
+			await orm.nql`sales | where price > units | group by team
+				| select team, sum(price * units) as total, sum(price) / count(*) as mean | order by team`.all(),
+		).toStrictEqual([
+			{ team: 'A', total: '53.52', mean: '10.2450000000000000' },
+			{ team: 'B', total: '0.00', mean: '0.10000000000000000000' },
+		]);
+		await expect(
+			orm
+				.select('sales')
+				.columns([
+					op('/', sum('price'), sum('units').filter(eq('id', 4))).as('v'),
+				])
+				.all(),
+		).rejects.toThrow('division by zero');
 	}
 });
 
