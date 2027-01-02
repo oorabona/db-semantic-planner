@@ -15924,6 +15924,30 @@ it('selects an expression without a table and pins a connection on both database
 		[param('x'), '$1', ['x'], { '?column?': 'x' }],
 		[cast(param(null), 'int').as('v'), '$1 AS "v"', [null], { v: null }],
 		[cast(param(true), 'boolean').as('v'), '$1 AS "v"', [1n], { v: true }],
+		[cast(param(5), 'smallint').as('v'), '$1 AS "v"', [5n], { v: 5 }],
+		[cast(param(1.5), 'float8').as('v'), '$1 AS "v"', [1.5], { v: 1.5 }],
+		[cast(param('abc'), 'text').as('v'), '$1 AS "v"', ['abc'], { v: 'abc' }],
+		[cast(param(null), 'TEXT').as('v'), '$1 AS "v"', [null], { v: null }],
+		// The nearest double, as on PostgreSQL.
+		[
+			cast(cast(param(9007199254740993n), 'bigint'), 'float8').as('v'),
+			'"dbsp_float_value"($1) AS "v"',
+			[9007199254740993n],
+			{ v: 9007199254740992 },
+		],
+		// A timestamp without a time zone leaves the offset out.
+		[
+			cast(param('2024-01-31T12:34:56+02:00'), 'timestamp').as('v'),
+			'$1 AS "v"',
+			['2024-01-31T12:34:56.000000'],
+			{ v: new Date('2024-01-31T12:34:56Z') },
+		],
+		[
+			books.where(eq('id', 99)).max('price').asExpr('v'),
+			'(SELECT "dbsp_decimal_max"("books"."price") FROM "main"."books" WHERE "books"."title" <> $1 AND "books"."id" = $2) AS "v"',
+			['hidden', 99n],
+			{ v: null },
+		],
 		[
 			cast(param('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'), 'uuid').as('v'),
 			'$1 AS "v"',
@@ -16003,10 +16027,13 @@ it('selects an expression without a table and pins a connection on both database
 					cast(exprRef('id'), 'numeric').as('exact'),
 					cast(exprRef('price'), 'float8').as('double'),
 					cast(exprRef('price'), 'numeric').as('same'),
+					cast(exprRef('title'), 'text').as('title'),
 				])
 				.where(eq('id', 1))
 				.all(),
-		).toStrictEqual([{ wide: 1n, exact: '1', double: 10.5, same: '10.50' }]);
+		).toStrictEqual([
+			{ wide: 1n, exact: '1', double: 10.5, same: '10.50', title: 'a' },
+		]);
 		// As text, 10.50 comes before 9.00.
 		expect(
 			await orm

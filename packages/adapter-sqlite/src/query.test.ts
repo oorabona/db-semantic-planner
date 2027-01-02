@@ -5905,6 +5905,12 @@ test('refuses a standalone expression whose value or name would differ', () => {
 			'Cast a value to its own type, or a number to a wider one.';
 		for (const [expression, message] of [
 			[param(5).as('v'), 'Cast a bound value to its type to select it.'],
+			[param(true).as('v'), 'Cast a bound value to its type to select it.'],
+			[cast(param('true'), 'boolean').as('v'), 'Use a valid boolean value'],
+			[
+				cast(param('1.5'), 'float8').as('v'),
+				'Use a valid double precision value',
+			],
 			[cast(literal(1.5), 'int').as('v'), otherCast],
 			[
 				cast(literal(1), 'text').as('v'),
@@ -5928,6 +5934,16 @@ test('refuses a standalone expression whose value or name would differ', () => {
 			expect(() => orm.selectExpression(expression).sql, message).toThrow(
 				message,
 			);
+		expect(() => cast(param('1.25'), 'numeric(3,1)')).toThrow(
+			'Invalid type name: numeric(3,1)',
+		);
+		// A filter compares with the value itself.
+		const read = orm.select('employees').columns(['id']);
+		for (const filtered of [
+			read.where(gt('id', cast(param(1), 'int'))),
+			read.groupBy(['id']).having(gt('id', cast(param(1), 'int'))),
+		])
+			expect(() => filtered.dump()).toThrow('Expression in a comparison');
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {
 		database.close();

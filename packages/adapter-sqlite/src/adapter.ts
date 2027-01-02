@@ -847,7 +847,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return imported;
 	}
 
-	private checkedTableWrite(action: SqliteTableWrite): Promise<void> {
+	private async checkedTableWrite(action: SqliteTableWrite): Promise<void> {
 		const connection = this.requireNativeSql();
 		return connection.atomically(this.scope, undefined, (scope) =>
 			connection.execute(scope, () =>
