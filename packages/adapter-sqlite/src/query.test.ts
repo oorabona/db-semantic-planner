@@ -3446,24 +3446,30 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 		const adapter = createSqliteAdapter(database);
 		const prepare = vi.spyOn(database, 'prepare');
 		const orm = createOrm({
-			schema: schema({
-				employees: {
-					id: 'integer',
-					team: 'text',
-					units: 'integer',
-					detail: 'jsonb',
-					bytes: { type: 'string', dbType: 'bytea' },
-					active: 'boolean',
-					wide: 'bigint',
-					tags: { type: 'string', dbType: 'text[]' },
-					pay: 'decimal',
-					rate: { type: 'number', dbType: 'double precision' },
-					hired: 'date',
-					joinedAt: { type: 'date', dbType: 'timestamp' },
-					departmentId: ref('departments', { as: 'department' }),
+			schema: schema(
+				{
+					employees: {
+						id: 'integer',
+						phase: { type: 'text', dbType: { enum: 'status' } },
+						team: 'text',
+						units: 'integer',
+						detail: 'jsonb',
+						bytes: { type: 'string', dbType: 'bytea' },
+						active: 'boolean',
+						wide: 'bigint',
+						tags: { type: 'string', dbType: 'text[]' },
+						pay: 'decimal',
+						rate: { type: 'number', dbType: 'double precision' },
+						hired: 'date',
+						joinedAt: { type: 'date', dbType: 'timestamp' },
+						departmentId: ref('departments', { as: 'department' }),
+					},
+					departments: { id: 'integer', units: 'integer' },
 				},
-				departments: { id: 'integer', units: 'integer' },
-			}),
+				undefined,
+				undefined,
+				{ enums: { status: ['queued', 'done'] } },
+			),
 			adapter,
 		});
 		const read = orm.select('employees');
@@ -3492,8 +3498,19 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Use a valid signed 32-bit integer value in this expression.',
 			],
 			[
-				read.columns([caseWhen(eq('id', 0), null).as('value')]),
-				'Give at least one CASE branch a result.',
+				read.columns([
+					caseWhen(eq('id', 0), exprRef('phase'))
+						.else(literal('queued'))
+						.as('value'),
+				]),
+				'Use a declared number, text, Boolean, UUID, date or time column in this expression.',
+			],
+			[
+				orm
+					.update('employees')
+					.set({ units: op('/', exprRef('pay'), literal(2)) })
+					.where(eq('id', 1)),
+				'Use an expression that gives a integer value.',
 			],
 			[
 				read.columns([
@@ -3793,7 +3810,10 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 		] as const;
 		for (const [query, message] of cases) {
 			expect(() => query.dump(), String(message)).toThrow(message);
-			await expect(query.all(), String(message)).rejects.toThrow(message);
+			await expect(
+				'set' in query ? query.execute() : query.all(),
+				String(message),
+			).rejects.toThrow(message);
 		}
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {
@@ -3849,7 +3869,7 @@ test('calculates in the declared types and stops on a result outside them', asyn
 		],
 		[
 			fn('nullif', exprRef('pay'), literal(1.5)),
-			`CASE WHEN "dbsp_decimal_compare"(${source}."pay", '1.5') = 0 THEN NULL ELSE ${source}."pay" END`,
+			`"dbsp_decimal_nullif"(${source}."pay", '1.5')`,
 			[null, '10.00'],
 		],
 		[
@@ -3886,6 +3906,48 @@ test('calculates in the declared types and stops on a result outside them', asyn
 		{ id: 2, total: '20.00' },
 		{ id: 1, total: '1.50' },
 	]);
+	// A total that is not selected is kept once per row too, in a private column.
+	const direct = orm
+		.select('employees')
+		.columns(['id'])
+		.orderBy(op('*', exprRef('pay'), exprRef('id')), 'desc');
+	expect(direct.dump().sql).toBe(
+		`WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "dbsp_decimal_arithmetic"("employees"."pay", '*', CAST("employees"."id" AS text)) AS "__dbsp_order_value_1", "employees"."id" AS "__dbsp_order_value_0" FROM "main"."employees") SELECT "__dbsp_order_values"."__dbsp_order_value_0" AS "id" FROM "__dbsp_order_values" ORDER BY ${nonnegative} DESC NULLS FIRST, "iif"(NOT (${nonnegative}), ${digits}, NULL) ASC NULLS LAST, "iif"(${nonnegative}, ${digits}, NULL) DESC NULLS FIRST`,
+	);
+	expect(await direct.all()).toStrictEqual([{ id: 2 }, { id: 1 }]);
+	expect(
+		await orm
+			.select('employees')
+			.orderBy(op('*', exprRef('pay'), exprRef('id')), 'desc')
+			.limit(1)
+			.all(),
+	).toStrictEqual([
+		{
+			id: 2,
+			grade: -7,
+			wide: 9223372036854775807n,
+			pay: '10.00',
+			rate: 1e300,
+			hired: new Date('2024-01-31'),
+		},
+	]);
+	// SQLite stores a zero without its sign.
+	expect(
+		await orm
+			.update('employees')
+			.set({ rate: op('*', exprRef('rate'), literal(-0.5)) })
+			.where(eq('id', 1))
+			.returning(['rate'])
+			.execute(),
+	).toStrictEqual([{ rate: -0.05 }]);
+	expect(
+		await orm
+			.update('employees')
+			.set({ rate: op('*', exprRef('rate'), literal(0)) })
+			.where(eq('id', 1))
+			.returning(['rate'])
+			.execute(),
+	).toStrictEqual([{ rate: 0 }]);
 	// Text order would keep only the pay of 1.50.
 	expect(
 		await read

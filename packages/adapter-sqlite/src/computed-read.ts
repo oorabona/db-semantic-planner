@@ -20,6 +20,7 @@ import {
 import {
 	sqliteDecimalArithmetic,
 	sqliteDecimalCompare,
+	sqliteDecimalNullif,
 	sqliteFloatArithmetic,
 	sqliteFloatValue,
 	sqliteInt32Result,
@@ -655,14 +656,14 @@ export function sqliteComputedRead(
 			});
 			const fallback =
 				node.CaseExpr.defresult && lower(node.CaseExpr.defresult);
-			const type = resultType(
-				[
-					...branches.map(({ result }) => result),
-					...(fallback ? [fallback] : []),
-				],
-				'CASE',
-			);
-			if (!type) return refuse('Give at least one CASE branch a result.');
+			const type =
+				resultType(
+					[
+						...branches.map(({ result }) => result),
+						...(fallback ? [fallback] : []),
+					],
+					'CASE',
+				) ?? 'text';
 			return {
 				node: {
 					CaseExpr: {
@@ -739,23 +740,10 @@ export function sqliteComputedRead(
 			if (name === 'nullif' && first && second) {
 				const written = values[0]?.type;
 				return {
-					// Equal decimals can have different digits, such as 1.0 and 1.00.
-					node:
-						type === 'decimal'
-							? {
-									CaseExpr: {
-										args: [
-											{
-												CaseWhen: {
-													expr: compareDecimals('=', first, second),
-													result: { A_Const: { isnull: true } },
-												},
-											},
-										],
-										defresult: first,
-									},
-								}
-							: funcCall(name, nodes),
+					node: funcCall(
+						type === 'decimal' ? sqliteDecimalNullif : name,
+						nodes,
+					),
 					// Integers of two widths compare as they are, so the first keeps its type.
 					type:
 						written && integerBits[written] && integerBits[type]

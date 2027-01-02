@@ -86,18 +86,27 @@ export function sameDecimalValue(left: string, right: string): boolean {
 	return trimFraction(left) === trimFraction(right);
 }
 
-/** Read a value already in the canonical text format. */
-export function readDecimalCoefficient(
-	text: string,
-): { coefficient: bigint; scale: number } | undefined {
+function canonicalParts(text: string) {
 	const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?$/.exec(text);
 	if (!match || match[0] !== text) return;
 	const [, sign = '', whole = '', fraction = ''] = match;
 	if (whole.length > maxIntegerDigits || fraction.length > maxFractionDigits)
 		return;
-	const coefficient = BigInt(sign + whole + fraction);
-	if (coefficient === 0n && sign) return;
-	return { coefficient, scale: fraction.length };
+	if (sign && whole === '0' && !/[1-9]/.test(fraction)) return;
+	return { sign, whole, fraction };
+}
+
+/** Read a value already in the canonical text format. */
+export function readDecimalCoefficient(
+	text: string,
+): { coefficient: bigint; scale: number } | undefined {
+	const parts = canonicalParts(text);
+	if (!parts) return;
+	const { sign, whole, fraction } = parts;
+	return {
+		coefficient: BigInt(sign + whole + fraction),
+		scale: fraction.length,
+	};
 }
 
 export function formatDecimalCoefficient(
@@ -117,12 +126,29 @@ function exactDecimal(value: unknown): Coefficient {
 	return exact;
 }
 
-/** The sign of the difference between two exact decimals. */
+function exactParts(value: unknown) {
+	const parts = typeof value === 'string' && canonicalParts(value);
+	if (!parts) throw new TypeError('Decimal comparison requires exact text.');
+	return { ...parts, fraction: parts.fraction.replace(/0+$/, '') };
+}
+
+/** Order two exact decimals by their digits, as -1, 0 or 1. Their difference can be out of range. */
 export function compareDecimal(left: unknown, right: unknown): number | null {
-	const difference = calculateDecimal(left, '-', right);
-	if (difference === null) return null;
-	if (difference.startsWith('-')) return -1;
-	return /[1-9]/.test(difference) ? 1 : 0;
+	if (left === null || right === null) return null;
+	const a = exactParts(left);
+	const b = exactParts(right);
+	if (a.sign !== b.sign) return a.sign ? -1 : 1;
+	const larger = a.sign ? -1 : 1;
+	if (a.whole.length !== b.whole.length)
+		return a.whole.length > b.whole.length ? larger : -larger;
+	if (a.whole !== b.whole) return a.whole > b.whole ? larger : -larger;
+	if (a.fraction === b.fraction) return 0;
+	return a.fraction > b.fraction ? larger : -larger;
+}
+
+/** NULL for two equal decimals, whatever their digits, such as 1.0 and 1.00. */
+export function decimalNullif(left: unknown, right: unknown): string | null {
+	return compareDecimal(left, right) === 0 ? null : (left as string | null);
 }
 
 export function calculateDecimal(

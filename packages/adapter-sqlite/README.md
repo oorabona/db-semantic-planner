@@ -1290,12 +1290,18 @@ matching WHEN. Use `coalesce()` or `fn('coalesce', …)` for the first non-NULL
 input, and `fn('nullif', a, b)` for NULL when two inputs compare equal. Their
 values can be numbers, text, Booleans, UUIDs, dates, times or timestamps of one
 type, with NULL allowed. Integers, decimals and double precision values can be
-mixed, and the result has the widest of their types, as in PostgreSQL. Lists,
-JSON documents, bytes and enums are refused.
+mixed. As in PostgreSQL, the result of CASE and COALESCE has the widest of their
+types. NULLIF compares in the widest type and returns its first input: two
+integers of different widths leave it its own type, and any other mix gives the
+widest type. Lists, JSON documents, bytes and enums are refused.
 
-A bound value or a quoted literal takes its type from the other values, so give
-each expression at least one column or SQL literal. An integer literal keeps
-its own width. Use CASE to read a comparison as a Boolean output. A single `->>`
+A bound value takes its type from the other values, so give each expression at
+least one column or SQL literal. Pass a JavaScript number next to double precision
+values, and a boolean next to Booleans. A quoted literal, such as
+`literal('2024-01-31')`, also takes the type of the other values when they are
+text, integers, decimals, UUIDs, dates, times or timestamps. Next to double precision values
+or Booleans it is refused: write `literal(1.5)` or `literal(true)`. An integer
+literal keeps its own width. Use CASE to read a comparison as a Boolean output. A single `->>`
 extraction from a declared root JSONB column can supply a text input.
 For a DISTINCT read with a computed sort, sort the selected
 rows in your application before applying pagination. For DISTINCT ON, sort
@@ -1351,7 +1357,9 @@ A result outside its type raises `smallint out of range`, `integer out of range`
 `bigint out of range` or `value out of range`, also in an intermediate step. A
 zero divisor raises `division by zero`. Divide by `fn('nullif', divisor, literal(0))`
 to get NULL instead. NULL passes through every operation. A failed operation
-leaves the statement's writes unapplied.
+leaves the statement's writes unapplied. A calculation can give a negative zero, as
+in PostgreSQL. A stored double precision value has no negative zero on SQLite, so an
+UPDATE stores `0`, which is equal to it.
 
 To total a calculation, give it to an aggregate, as in
 `fn('sum', op('*', exprRef('price'), exprRef('units')))`. See
@@ -2074,7 +2082,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Joined, windowed or grouped `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the complete candidate input before paging | Available in ordinary SELECTs with declared keys and supported operands. When a name denotes both a source column and a different output, qualify the key and use `orderBy(exprRef('table.column'))` to select the source column. PostgreSQL may require a qualified name when SQLite accepts the shorter form. |
 | `caseWhen()` over numbers, text, Booleans, UUIDs, dates, times and timestamps | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available by type |
 | CASE over lists, JSON documents, bytes and enums | CASE with PostgreSQL common-type resolution | Project the column and choose in the application | Refused |
-| `op('+')`, `op('-')`, `op('*')`, `op('/')`, `op('%')`, `fn('mod')` | Numeric operators of the common type of the operands | The same result type, with exact decimals and a check of the range and of a zero divisor at each step | Available for integer, decimal and double precision operands |
+| `op('+')`, `op('-')`, `op('*')`, `op('/')`, `op('%')`, `fn('mod')` | Numeric operators of the common type of the operands | The same result type, with exact decimals and a check of the range and of a zero divisor at each step | Available for integer, decimal and double precision operands. `%` and `fn('mod')` are refused for double precision, as in PostgreSQL |
 | `cast(count(), 'int')` | `CAST(count(*) AS int)` | `CAST("count"(*) AS int)` | Available |
 | `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | Native forms with the common type of the values. A single COALESCE argument is its value | Available by type |
 | `fn('lower', …)`, `fn('upper', …)` | `lower(text)`, `upper(text)` under selected collation | Native ASCII case folding, with the same folding as PostgreSQL under the `C` collation | Available for text |

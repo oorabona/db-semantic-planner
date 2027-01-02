@@ -33,7 +33,11 @@ import {
 	floatValue,
 } from './values/arithmetic.js';
 import { classifySqliteColumn } from './values/column-type.js';
-import { calculateDecimal, compareDecimal } from './values/decimal.js';
+import {
+	calculateDecimal,
+	compareDecimal,
+	decimalNullif,
+} from './values/decimal.js';
 import {
 	registerSqliteDecimalAggregates,
 	sqliteDecimalAggregates,
@@ -59,6 +63,7 @@ const scalarCardinalityError = 'dbsp_many_rows';
 export const sqliteDecimalAtScale = 'dbsp_decimal_at_scale';
 export const sqliteDecimalArithmetic = 'dbsp_decimal_arithmetic';
 export const sqliteDecimalCompare = 'dbsp_decimal_compare';
+export const sqliteDecimalNullif = 'dbsp_decimal_nullif';
 export const sqliteInt32Result = 'dbsp_int32_result';
 export const sqliteIntegerArithmetic = 'dbsp_integer_arithmetic';
 export const sqliteFloatArithmetic = 'dbsp_float_arithmetic';
@@ -165,6 +170,7 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 		},
 		[sqliteDecimalArithmetic]: calculateDecimal,
 		[sqliteDecimalCompare]: compareDecimal,
+		[sqliteDecimalNullif]: decimalNullif,
 		[sqliteIntegerArithmetic]: calculateInteger,
 		[sqliteFloatArithmetic]: calculateFloat,
 		[sqliteFloatValue]: floatValue,
