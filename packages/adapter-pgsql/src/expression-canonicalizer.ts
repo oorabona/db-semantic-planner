@@ -688,7 +688,7 @@ export async function canonicalizeCheckConstraints(
 	refuseDialectCapabilities(
 		options,
 		'canonicalizeCheckConstraints',
-		'Delete it. Pass canonicalizeCheckConstraints: false to skip the work.',
+		'Remove the option. Pass canonicalizeCheckConstraints: false to skip the work.',
 	);
 	if (options?.canonicalizeCheckConstraints === false) return desired;
 	return (

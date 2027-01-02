@@ -17,11 +17,11 @@ import type {
 	PgMigrateResult,
 } from '@dbsp/adapter-pgsql';
 import {
-	canonicalizeCheckConstraints,
-	compareSchemata,
-	generateDownSQL,
-	generateMigrationSQL,
-	comparePgDatabaseSchema as publicComparePgDatabaseSchema,
+	type canonicalizeCheckConstraints,
+	type compareSchemata,
+	type generateDownSQL,
+	type generateMigrationSQL,
+	type comparePgDatabaseSchema as publicComparePgDatabaseSchema,
 	readPgObservationContextFromClient,
 	readPgObservationContextFromLessor,
 } from '@dbsp/adapter-pgsql';
@@ -118,30 +118,16 @@ function readWithoutTarget(
 }
 void readWithoutTarget;
 
-function withoutCapabilities(
-	adapter: Parameters<typeof publicComparePgDatabaseSchema>[0],
-	physical: PgMigrateProgram['physical'],
-	diff: Parameters<typeof generateMigrationSQL>[0],
-	scope: Parameters<typeof canonicalizeCheckConstraints>[0],
-) {
-	const removed = { name: 'postgresql' };
-	// @ts-expect-error a comparison takes no capabilities
-	void compareSchemata(physical, physical, { dialectCapabilities: removed });
-	void publicComparePgDatabaseSchema(adapter, physical, {
-		// @ts-expect-error a live comparison takes no capabilities
-		dialectCapabilities: removed,
-	});
-	// @ts-expect-error a migration takes no capabilities
-	void generateMigrationSQL(diff, { dialectCapabilities: removed });
-	// @ts-expect-error a reverse takes no capabilities
-	void generateDownSQL(diff, { dialectCapabilities: removed });
-	const { model } = physical;
-	void canonicalizeCheckConstraints(scope, model, model, {
-		// @ts-expect-error the rewrite of the CHECK constraints takes no capabilities
-		dialectCapabilities: removed,
-	});
-}
-void withoutCapabilities;
+type HasCapabilities<Options> =
+	'dialectCapabilities' extends keyof NonNullable<Options> ? true : false;
+const comparisonsWithoutCapabilities: [
+	HasCapabilities<Parameters<typeof compareSchemata>[2]>,
+	HasCapabilities<Parameters<typeof publicComparePgDatabaseSchema>[2]>,
+	HasCapabilities<Parameters<typeof generateMigrationSQL>[1]>,
+	HasCapabilities<Parameters<typeof generateDownSQL>[1]>,
+	HasCapabilities<Parameters<typeof canonicalizeCheckConstraints>[3]>,
+] = [false, false, false, false, false];
+void comparisonsWithoutCapabilities;
 
 const compileOnlyOptions: PgCompileOnlyAdapterOptions = {};
 void compileOnlyOptions;

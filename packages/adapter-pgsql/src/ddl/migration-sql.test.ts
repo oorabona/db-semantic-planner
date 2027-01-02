@@ -4660,7 +4660,7 @@ describe('Column enhancements — migration SQL', () => {
 
 	it.each([
 		[
-			'restores an identity that was dropped',
+			'adds an identity again, as a new sequence',
 			'alter_column_identity',
 			{
 				column: makeCol({ name: 'id', type: 'integer' }),

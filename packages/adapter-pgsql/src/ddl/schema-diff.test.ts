@@ -5891,10 +5891,8 @@ describe('the removed option dialectCapabilities', () => {
 			},
 		},
 	) as never;
-	const result =
-		'Delete it. To leave out a comment, a CHECK constraint or an index, filter the changes of the result by their kind.';
-	const diff =
-		'Delete it. To leave out a comment, a CHECK constraint or an index, give a diff without its changes.';
+	const everyChange =
+		'Remove the option: every change is compared and written. generateMigrationSQL() and generateDownSQL() return a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.';
 	const empty = physicalOf([]);
 	const noChange = expect.objectContaining({ changes: [] });
 	const live = {
@@ -5910,14 +5908,14 @@ describe('the removed option dialectCapabilities', () => {
 	][] = [
 		[
 			'compareSchemata',
-			result,
+			everyChange,
 			(options) => comparePhysicalSchemata(unread, unread, options),
 			(options) => comparePhysicalSchemata(empty, empty, options),
 			noChange,
 		],
 		[
 			'comparePgDatabaseSchema',
-			result,
+			everyChange,
 			(options) => comparePgDatabaseSchema(unread, unread, options),
 			(options) =>
 				comparePgDatabaseSchema(
@@ -5929,7 +5927,7 @@ describe('the removed option dialectCapabilities', () => {
 		],
 		[
 			'generateMigrationSQL',
-			diff,
+			everyChange,
 			(options) => generatePublicMigrationSQL(unread, options),
 			(options) =>
 				generatePublicMigrationSQL(
@@ -5940,7 +5938,7 @@ describe('the removed option dialectCapabilities', () => {
 		],
 		[
 			'generateDownSQL',
-			diff,
+			everyChange,
 			(options) => generatePublicDownSQL(unread, options),
 			(options) =>
 				generatePublicDownSQL(comparePhysicalSchemata(empty, empty), options),
@@ -5948,7 +5946,7 @@ describe('the removed option dialectCapabilities', () => {
 		],
 		[
 			'canonicalizeCheckConstraints',
-			'Delete it. Pass canonicalizeCheckConstraints: false to skip the work.',
+			'Remove the option. Pass canonicalizeCheckConstraints: false to skip the work.',
 			(options) =>
 				canonicalizeCheckConstraints(unread, unread, unread, options),
 			(options) =>
@@ -5973,11 +5971,9 @@ describe('the removed option dialectCapabilities', () => {
 				Object.create({ dialectCapabilities: {} }),
 				Object.assign(() => {}, { dialectCapabilities: {} }),
 			]) {
-				const refusal = await (async () => call(options as never))().catch(
-					(error: unknown) => error,
-				);
-				expect(refusal).toBeInstanceOf(InvalidOperationError);
-				expect(refusal).toHaveProperty(
+				const refused = (async () => call(options as never))();
+				await expect(refused).rejects.toBeInstanceOf(InvalidOperationError);
+				await expect(refused).rejects.toHaveProperty(
 					'message',
 					`Invalid ${operation}: the option dialectCapabilities no longer exists. ${instead}`,
 				);
@@ -5989,60 +5985,6 @@ describe('the removed option dialectCapabilities', () => {
 				expect(await valid(options)).toEqual(result);
 		},
 	);
-
-	it('a filter of the changes leaves them out of the SQL, both ways', () => {
-		const table = (more: Partial<TableIR>) =>
-			makeTable({
-				name: 'employees',
-				columns: [makeCol({ name: 'id' })],
-				...more,
-			});
-		const full = comparePhysicalSchemata(
-			physicalOf(
-				[
-					table({
-						comment: 'People',
-						checkConstraints: [
-							{ name: 'id_positive', expression: 'CHECK ((id > 0))' },
-						],
-					}),
-				],
-				{
-					enums: new Map([['mood', { name: 'mood', values: ['calm'] }]]),
-					sequences: new Map([['badge', { name: 'badge' }]]),
-				},
-			),
-			physicalOf([table({})]),
-		);
-		const sqlWithout = (...kinds: SchemaChange['kind'][]) => {
-			const kept = {
-				...full,
-				changes: full.changes.filter(({ kind }) => !kinds.includes(kind)),
-			};
-			return [generatePublicMigrationSQL(kept), generatePublicDownSQL(kept)];
-		};
-		const comment = [
-			`COMMENT ON TABLE "public"."employees" IS 'People';`,
-			'COMMENT ON TABLE "public"."employees" IS NULL;',
-		];
-		expect(
-			sqlWithout('create_enum', 'create_sequence', 'add_check_constraint'),
-		).toEqual(comment.map((statement) => [statement]));
-		expect(
-			sqlWithout(
-				'create_enum',
-				'create_sequence',
-				'add_check_constraint',
-				'add_comment',
-			),
-		).toEqual([[], []]);
-		expect(full.changes.map(({ kind }) => kind)).toEqual([
-			'create_enum',
-			'create_sequence',
-			'add_check_constraint',
-			'add_comment',
-		]);
-	});
 });
 
 describe('compareSchemata: enums and CHECK constraints', () => {

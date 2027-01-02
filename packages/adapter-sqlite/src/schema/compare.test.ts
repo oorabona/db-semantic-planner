@@ -2415,28 +2415,41 @@ it('compares the labels of an enum, and refuses what SQLite does not have', (tes
 		return Object.assign(model, more) as ModelIR;
 	};
 	const database = open(test);
-	provision(database, model(['active', 'left']));
-	const compare = (desired: ModelIR) =>
-		compareSchemata(desired, introspect(database));
-	const added = compare(model(['active', 'left', 'retired']));
-	expect([changes(added), added.refusals]).toStrictEqual([
-		['drop_check_constraint employees', 'add_check_constraint employees'],
+	const labels = ['active', 'left', 'retired'];
+	provision(database, model(labels));
+	const observed = introspect(database);
+	const compare = (desired: ModelIR) => compareSchemata(desired, observed);
+	const added = compare(model([...labels, 'late']));
+	const check = (values: string) => ({
+		check: {
+			name: 'dbsp_enum:status:status',
+			expression: `CHECK ("status" IN (${values}))`,
+		},
+	});
+	expect([
+		added.changes.map(({ kind, meta }) => [kind, meta]),
+		added.refusals,
+	]).toStrictEqual([
+		[
+			['drop_check_constraint', check("'active', 'left', 'retired'")],
+			['add_check_constraint', check("'active', 'left', 'retired', 'late'")],
+		],
 		[],
 	]);
-	for (const labels of [['active'], ['left', 'active']]) {
-		const refused = compare(model(labels));
+	for (const others of [['active'], ['left', 'active', 'retired']]) {
+		const refused = compare(model(others));
 		expect([changes(refused), refused.refusals]).toStrictEqual([
 			[],
 			[
 				{
 					table: 'employees',
 					object: 'status',
-					reason: 'SQLite can only add one enum label after an existing label',
+					reason:
+						'SQLite can only add one enum label after an existing label, or remove one label',
 				},
 			],
 		]);
 	}
-	const labels = ['active', 'left'];
 	for (const [more, message] of [
 		[
 			{ extensions: [{ name: 'hstore', schema: 'public' }] },
