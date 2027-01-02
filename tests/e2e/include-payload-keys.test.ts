@@ -3,12 +3,12 @@ import {
 	createHookManager,
 	createOrm,
 	eq,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ResultHydrator,
 	ref,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { IncludeIntent } from '@dbsp/types';
 import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -359,7 +359,7 @@ for (const strategy of ['json_agg', 'lateral', 'join'] as const)
 							},
 							model,
 							{
-								dialectCapabilities: POSTGRESQL_CAPABILITIES,
+								adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 								defaultIncludeStrategy: strategy,
 							},
 						);

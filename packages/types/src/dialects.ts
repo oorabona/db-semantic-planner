@@ -9,31 +9,6 @@ export interface DialectCapabilities {
 	readonly name: string;
 
 	// =========================================================================
-	// Feature Support
-	// =========================================================================
-
-	/** Supports recursive CTEs (WITH RECURSIVE) */
-	readonly supportsRecursiveCTE: boolean;
-
-	// =========================================================================
-	// Include Strategy Capabilities (CORE-006)
-	// =========================================================================
-
-	/**
-	 * Supports LATERAL JOIN (PostgreSQL) or CROSS APPLY (MSSQL).
-	 * Enables per-row subqueries with LIMIT for hasMany relations.
-	 */
-	readonly supportsLateralJoin: boolean;
-
-	/**
-	 * Supports JSON aggregation functions.
-	 * - PostgreSQL: json_agg(), jsonb_agg()
-	 * - MySQL: JSON_ARRAYAGG()
-	 * - DuckDB: json_group_array()
-	 */
-	readonly supportsJsonAgg: boolean;
-
-	// =========================================================================
 	// DDL Feature Support (CAPS-001)
 	// =========================================================================
 

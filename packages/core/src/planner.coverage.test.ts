@@ -11,7 +11,7 @@ import {
 	plan,
 	planRecursive,
 	RecursiveShapeMismatchError,
-	UnsupportedStrategyError,
+	selectIncludeStrategy,
 	validateRecursiveShape,
 } from './planner.js';
 
@@ -32,6 +32,12 @@ const testSchema = schema({
 	},
 }).model;
 
+/** The author asks for joins, and an adapter that prefers JSON answers. */
+const joins = {
+	defaultIncludeStrategy: 'join',
+	adapter: { resolveIncludeStrategy: selectIncludeStrategy },
+} as const;
+
 describe('planner coverage', () => {
 	it('should select json_agg for hasMany when supported', () => {
 		const intent: QueryIntent = {
@@ -41,12 +47,7 @@ describe('planner coverage', () => {
 		};
 
 		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'PostgreSQL',
-				supportsJsonAgg: true,
-				supportsLateralJoin: true,
-				supportsRecursiveCTE: true,
-			},
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		const includeDecision = report.decisions.find(
@@ -62,14 +63,7 @@ describe('planner coverage', () => {
 			include: [{ strategy: 'flat', relation: 'posts' }],
 		};
 
-		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'MySQL',
-				supportsJsonAgg: false,
-				supportsLateralJoin: false,
-				supportsRecursiveCTE: false,
-			},
-		});
+		const report = plan(intent, testSchema, {});
 
 		const includeDecision = report.decisions.find(
 			(d) => d.type === 'include-strategy',
@@ -85,12 +79,7 @@ describe('planner coverage', () => {
 		};
 
 		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'PostgreSQL',
-				supportsJsonAgg: true,
-				supportsLateralJoin: true,
-				supportsRecursiveCTE: true,
-			},
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		const includeDecision = report.decisions.find(
@@ -340,14 +329,7 @@ describe('planner coverage', () => {
 			],
 		};
 
-		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'MySQL',
-				supportsJsonAgg: false,
-				supportsLateralJoin: false,
-				supportsRecursiveCTE: false,
-			},
-		});
+		const report = plan(intent, testSchema, {});
 
 		// Should use join and generate a join-type decision
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
@@ -426,12 +408,7 @@ describe('planner coverage', () => {
 		};
 
 		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'PostgreSQL',
-				supportsJsonAgg: true,
-				supportsLateralJoin: true,
-				supportsRecursiveCTE: true,
-			},
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		const includeDecision = report.decisions.find(
@@ -448,12 +425,7 @@ describe('planner coverage', () => {
 		};
 
 		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'PostgreSQL',
-				supportsJsonAgg: true,
-				supportsLateralJoin: true,
-				supportsRecursiveCTE: true,
-			},
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		const includeDecision = report.decisions.find(
@@ -476,12 +448,7 @@ describe('planner coverage', () => {
 		};
 
 		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'PostgreSQL',
-				supportsJsonAgg: true,
-				supportsLateralJoin: true,
-				supportsRecursiveCTE: true,
-			},
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		const includeDecision = report.decisions.find(
@@ -566,13 +533,8 @@ describe('planner coverage', () => {
 		};
 
 		const report = plan(intent, testSchema, {
+			...joins,
 			forceJoinType: 'inner',
-			dialectCapabilities: {
-				name: 'MySQL',
-				supportsJsonAgg: false,
-				supportsLateralJoin: false,
-				supportsRecursiveCTE: false,
-			},
 		});
 
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
@@ -590,29 +552,6 @@ describe('planner coverage', () => {
 		expect(report.metadata.isAmbiguous).toBe(false);
 	});
 
-	it('should handle UnsupportedStrategyError for lateral on MySQL', () => {
-		// We need a relation with explicit includeStrategy set to lateral
-		// In practice this would come from model IR. Let's test via plan options.
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'users',
-			include: [{ relation: 'posts' }],
-		};
-
-		// defaultIncludeStrategy='lateral' on a dialect that doesn't support it
-		expect(() =>
-			plan(intent, testSchema, {
-				defaultIncludeStrategy: 'lateral',
-				dialectCapabilities: {
-					name: 'MySQL',
-					supportsJsonAgg: false,
-					supportsLateralJoin: false,
-					supportsRecursiveCTE: false,
-				},
-			}),
-		).toThrow(UnsupportedStrategyError);
-	});
-
 	it.each([
 		['nested', { relation: 'posts' }, 'json_agg', []],
 		['nested with a limit', { relation: 'posts', limit: 2 }, 'json_agg', []],
@@ -627,12 +566,7 @@ describe('planner coverage', () => {
 			};
 
 			const report = plan(intent, testSchema, {
-				dialectCapabilities: {
-					name: 'PostgreSQL',
-					supportsJsonAgg: true,
-					supportsLateralJoin: true,
-					supportsRecursiveCTE: true,
-				},
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
 
 			const includeDecision = report.decisions.find(
@@ -1124,14 +1058,7 @@ describe('planner coverage', () => {
 			include: [{ strategy: 'flat', relation: 'posts' }],
 		};
 
-		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'MySQL',
-				supportsJsonAgg: false,
-				supportsLateralJoin: false,
-				supportsRecursiveCTE: false,
-			},
-		});
+		const report = plan(intent, testSchema, joins);
 
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('left');
@@ -1155,14 +1082,7 @@ describe('planner coverage', () => {
 			],
 		};
 
-		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'MySQL',
-				supportsJsonAgg: false,
-				supportsLateralJoin: false,
-				supportsRecursiveCTE: false,
-			},
-		});
+		const report = plan(intent, testSchema, joins);
 
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
@@ -1172,54 +1092,11 @@ describe('planner coverage', () => {
 	// NEW: UnsupportedStrategyError for json_agg and cte
 	// ==================================================================
 
-	it('should throw UnsupportedStrategyError for json_agg on unsupported dialect', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'users',
-			include: [{ relation: 'posts' }],
-		};
-
-		expect(() =>
-			plan(intent, testSchema, {
-				defaultIncludeStrategy: 'json_agg',
-				dialectCapabilities: {
-					name: 'MySQL',
-					supportsJsonAgg: false,
-					supportsLateralJoin: false,
-					supportsRecursiveCTE: false,
-				},
-			}),
-		).toThrow(UnsupportedStrategyError);
-	});
-
-	it('should throw UnsupportedStrategyError for cte on unsupported dialect', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'users',
-			include: [{ relation: 'posts' }],
-		};
-
-		expect(() =>
-			plan(intent, testSchema, {
-				defaultIncludeStrategy: 'cte',
-				dialectCapabilities: {
-					name: 'MySQL',
-					supportsJsonAgg: false,
-					supportsLateralJoin: false,
-					supportsRecursiveCTE: false,
-				},
-			}),
-		).toThrow(UnsupportedStrategyError);
-	});
-
 	// ==================================================================
-	// NEW: recursive resolution without CTE support
+	// NEW: recursive resolution without an adapter
 	// ==================================================================
 
-	it('should throw UnsupportedStrategyError for recursive relation on dialect without CTE support', () => {
-		// FIND-013: Previously this silently produced a CTE plan even when the
-		// dialect declared supportsRecursiveCTE=false (wrong behaviour).
-		// Now it throws UnsupportedStrategyError to alert the caller.
+	it('should throw UnsupportedStrategyError for a recursive relation without an adapter', () => {
 		const treeSchema = schema({
 			categories: {
 				id: { type: 'integer', primaryKey: true },
@@ -1237,16 +1114,7 @@ describe('planner coverage', () => {
 			include: [{ relation: 'children', recursive: true }],
 		};
 
-		expect(() =>
-			plan(intent, treeSchema, {
-				dialectCapabilities: {
-					name: 'MySQL',
-					supportsJsonAgg: false,
-					supportsLateralJoin: false,
-					supportsRecursiveCTE: false,
-				},
-			}),
-		).toThrow(/recursive/i);
+		expect(() => plan(intent, treeSchema, {})).toThrow(/recursive/i);
 	});
 
 	// ==================================================================
@@ -1272,7 +1140,7 @@ describe('planner coverage', () => {
 		};
 
 		const report = plan(intent, treeSchema, {
-			dialectCapabilities: { name: 'PostgreSQL', supportsRecursiveCTE: true },
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const includeDecision = report.decisions.find(
 			(d) => d.type === 'include-strategy',
@@ -1299,7 +1167,7 @@ describe('planner coverage', () => {
 		};
 
 		const report = plan(intent, treeSchema, {
-			dialectCapabilities: { name: 'PostgreSQL', supportsRecursiveCTE: true },
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const includeDecision = report.decisions.find(
 			(d) => d.type === 'include-strategy',

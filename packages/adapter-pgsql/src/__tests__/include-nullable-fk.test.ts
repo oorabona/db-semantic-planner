@@ -12,14 +12,8 @@
  *   relation: variable_uses.def → variable_defs (belongsTo, FK: variable_def_id)
  */
 
-import {
-	createOrm,
-	eq,
-	POSTGRESQL_CAPABILITIES,
-	plan,
-	ref,
-	schema,
-} from '@dbsp/core';
+import { createOrm, eq, plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { PlanReport } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { normalizeSQL } from '../ast-helpers.js';
@@ -81,7 +75,7 @@ function buildPlanWithNullableFkWhere(symbolId: number): PlanReport {
 			],
 		},
 		compileModel,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 }
 

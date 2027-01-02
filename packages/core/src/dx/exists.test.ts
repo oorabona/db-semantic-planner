@@ -117,26 +117,11 @@ function createHookProbeAdapter(executeResult: unknown[] = []) {
 	};
 }
 
-/**
- * A real pgsql compile-only adapter with `dialectCapabilities` monkey-patched
- * to declare `supportsRecursiveCTE: false` — used to prove the planner's
- * #230 recursive-include skip fires BEFORE the `supportsRecursiveCTE`
- * capability throw (planner.ts), through the FULL public `.exists()` /
- * `.existsDump()` entry point rather than a hand-built PlanReport that
- * bypasses the planner entirely (the gap a compiler-only test cannot close).
- *
- * The real pgsql adapter's `dialectCapabilities` is a class getter (always
- * `supportsRecursiveCTE: true` — PostgreSQL natively supports `WITH
- * RECURSIVE`), so `Object.defineProperty` shadows it with an own property on
- * the SAME instance — every other adapter method (compile, createDump, …)
- * stays the real implementation; only capability negotiation is overridden.
- */
-function createRecursiveCapabilityGuardAdapter() {
+/** An adapter that does not say how it reads a relation. */
+function createAdapterWithoutStrategies() {
 	const adapter = createPgCompileOnlyAdapter();
-	const original = adapter.dialectCapabilities;
-	Object.defineProperty(adapter, 'dialectCapabilities', {
-		get: () => ({ ...original, supportsRecursiveCTE: false }),
-		configurable: true,
+	Object.defineProperty(adapter, 'resolveIncludeStrategy', {
+		value: undefined,
 	});
 	return adapter;
 }
@@ -436,7 +421,7 @@ describe('DX-CATA-1: .exists() and .existsDump()', () => {
 			expect(dump.params).toEqual([true, 'flagged']);
 		});
 
-		it('keeps recursive capability validation under exists; the scalar target vanishes without changing root rows', () => {
+		it('keeps a recursive include under exists; the scalar target vanishes without changing root rows', () => {
 			const adapter = createPgCompileOnlyAdapter();
 			const orm = createOrm({ adapter, schema: categorySchema });
 
@@ -452,21 +437,20 @@ describe('DX-CATA-1: .exists() and .existsDump()', () => {
 			expect(dump.params).toEqual([]);
 		});
 
-		it('a recursive self-referential include under exists throws on a dialect without recursive-CTE support — identical to the non-exists path (existsWrap keeps the include, it never special-cases recursion)', () => {
-			const adapter = createRecursiveCapabilityGuardAdapter();
+		it('a recursive self-referential include under exists throws on an adapter that gives no strategy — identical to the non-exists path (existsWrap keeps the include, it never special-cases recursion)', () => {
+			const adapter = createAdapterWithoutStrategies();
 			const orm = createOrm({ adapter, schema: categorySchema });
 
-			// Non-exists throws (the capability override is live)...
+			// Non-exists throws ...
 			expect(() =>
 				orm
 					.select('categories')
 					.include('children', { recursive: true, direction: 'descendants' })
 					.dump(),
-			).toThrow(/supportsRecursiveCTE/);
+			).toThrow(/needs an adapter with resolveIncludeStrategy/);
 
 			// ...and exists throws identically. Because D keeps the include, the
-			// planner resolves it to the recursive-CTE strategy and hits the same
-			// supportsRecursiveCTE capability guard — exists no longer suppresses
+			// planner refuses it in the same way — exists no longer suppresses
 			// a query that the full SELECT would reject. Consistent behavior beats
 			// exists silently succeeding where the real query fails.
 			expect(() =>
@@ -474,7 +458,7 @@ describe('DX-CATA-1: .exists() and .existsDump()', () => {
 					.select('categories')
 					.include('children', { recursive: true, direction: 'descendants' })
 					.existsDump(),
-			).toThrow(/supportsRecursiveCTE/);
+			).toThrow(/needs an adapter with resolveIncludeStrategy/);
 		});
 
 		it('keeps relation-level recursive validation under exists while omitting scalar payload targets', () => {

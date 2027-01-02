@@ -20,7 +20,6 @@ import {
 	isInsertIntent,
 	isUpdateIntent,
 	isUpsertIntent,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
@@ -298,12 +297,10 @@ async function main() {
 								`Parse failed: ${compiled.errors.map((e: { message: string }) => e.message).join(', ')}`,
 							);
 						}
-						const planReport = plan(
-							compiled.ast.query,
-							schemaObj.model,
-							{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
-						);
 						const adapter = createPgCompileOnlyAdapter();
+						const planReport = plan(compiled.ast.query, schemaObj.model, {
+							adapter,
+						});
 						const result = adapter.compile(planReport, {
 							model: schemaObj.model,
 						});

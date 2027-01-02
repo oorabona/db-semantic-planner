@@ -11,7 +11,6 @@ import {
 	literal,
 	manyToMany,
 	nqlRaw,
-	POSTGRESQL_CAPABILITIES,
 	planRecursive,
 	ref,
 	schema,
@@ -3558,16 +3557,6 @@ ${before}b | select id, dept.*`,
 			);
 			expect(sql).toBe(
 				`WITH b(id, "deptId") AS (SELECT NULL::integer AS id, NULL::integer AS "deptId" WHERE false), v(id) AS (SELECT NULL::integer AS id WHERE false), w(id) AS (SELECT NULL::integer AS id WHERE false)${beforeSql} SELECT b.id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = b."deptId"), '[]'::json) AS dept_json FROM b`,
-			);
-		});
-
-		it('names the binding when the adapter has no JSON aggregation', () => {
-			const without = createPgCompileOnlyAdapter({ model });
-			Object.defineProperty(without, 'dialectCapabilities', {
-				value: { ...POSTGRESQL_CAPABILITIES, supportsJsonAgg: false },
-			});
-			expect(() => without.compile(program(), { model })).toThrow(
-				"NQL binding-final query 'b' cannot use relation include 'dept' (ref-#192): JSON aggregation for binding includes is not supported by this adapter.",
 			);
 		});
 	});

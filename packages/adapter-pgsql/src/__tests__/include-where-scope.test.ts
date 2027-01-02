@@ -13,13 +13,13 @@ import {
 	plan as nativePlan,
 	op,
 	outerRef,
-	POSTGRESQL_CAPABILITIES,
 	type PredicateExpressionRef,
 	param,
 	ref,
 	SubqueryExpression,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 /**
  * INCLUDE-WHERE-SCOPE regression tests.
@@ -1741,7 +1741,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				],
 			},
 			compileModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const result = compile(plan);
@@ -1778,7 +1778,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				],
 			},
 			compileModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const result = compile(plan);
@@ -1805,7 +1805,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				],
 			},
 			compileModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const result = compile(plan);
@@ -1843,7 +1843,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				],
 			},
 			compileModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const result = compile(plan);

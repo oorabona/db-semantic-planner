@@ -18,13 +18,13 @@ import {
 	eq,
 	inSubquery,
 	not,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	type QueryIntent,
 	ref,
 	schema,
 	subquery,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { NotYetSupportedError } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { normalizeSQL } from '../ast-helpers.js';
@@ -89,7 +89,7 @@ function compileIntent(
 	model: ReturnType<typeof schema>['model'],
 ): { sql: string; params: readonly unknown[] } {
 	const planReport = plan(intent, model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const result = adapter.compile(planReport, { model });
@@ -124,7 +124,7 @@ describe('IN→EXISTS: plan and SQL both use EXISTS for optimizable IN subquery'
 		};
 
 		const planReport = plan(intent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// plan.decisions must claim EXISTS
@@ -225,7 +225,7 @@ describe('NOT IN→NOT EXISTS: SQL uses NOT EXISTS for non-nullable FK', () => {
 		};
 
 		const planReport = plan(queryIntent, schemaWithNonNullableFK.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// plan must claim a filter-strategy (notExists rewrite applied)
@@ -373,7 +373,7 @@ describe('NOT IN preserved: SQL keeps NOT IN when FK is nullable', () => {
 		};
 
 		const planReport = plan(queryIntent, schemaWithNullableFK.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// plan must NOT have a filter-strategy (NOT IN preserved, not rewritten)
@@ -423,7 +423,7 @@ describe('Non-simple subquery: compilation throws for modifiers that would be si
 
 		expect(() =>
 			plan(queryIntent, testSchema.model, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			}),
 		).toThrow(new NotYetSupportedError('GROUP BY', 'IN subquery body', 1087));
 	});
@@ -494,7 +494,7 @@ describe('IN→EXISTS inside OR: EXISTS compiled inline, OR semantics preserved'
 		};
 
 		const planReport = plan(queryIntent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Filter-strategy decision is emitted (IN inside OR is now optimized)
@@ -576,7 +576,7 @@ describe('NOT(AND(inSubquery, eq)): EXISTS compiled inline inside NOT/AND', () =
 		};
 
 		const planReport = plan(queryIntent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Filter-strategy decision is emitted (IN inside NOT/AND is optimized)
@@ -645,7 +645,7 @@ describe('NOT IN under OR (non-nullable FK): NOT EXISTS inline under OR', () => 
 		};
 
 		const planReport = plan(queryIntent, schemaWithNonNullableFK.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Filter-strategy decision is emitted
@@ -736,7 +736,7 @@ describe('NULL-safety under negation: not(and(inSubquery(nullable FK), eq)) keep
 		};
 
 		const planReport = plan(queryIntent, schemaWithNullableFK.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Planner must NOT emit a filter-strategy (nullable IN under negation is kept as-is)
@@ -776,7 +776,7 @@ describe('NULL-safety under negation: not(and(inSubquery(non-nullable FK), eq)) 
 		};
 
 		const planReport = plan(queryIntent, schemaWithNonNullableFK.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Planner emits filter-strategy (safe to rewrite)
@@ -817,7 +817,7 @@ describe('NULL-safety: positive inSubquery on nullable FK still rewrites to EXIS
 		};
 
 		const planReport = plan(queryIntent, schemaWithNullableFK.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Planner emits a filter-strategy — positive IN is rewritten to EXISTS
@@ -866,7 +866,7 @@ describe('resolved execution.where: constructor model used when compile options 
 		};
 
 		const planReport = plan(queryIntent, belongsToSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Verify the plan has a filter-strategy decision (choice may be 'join' or 'exists'
@@ -933,7 +933,7 @@ describe('NOT-IN-via-flag: {kind:"in", not:true} on non-nullable FK → NOT EXIS
 		};
 
 		const planReport = plan(queryIntent, schemaWithNonNullableFK.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Planner emits a filter-strategy (notExists rewrite applied)
@@ -975,7 +975,7 @@ describe('NOT-IN-via-flag: {kind:"in", not:true} on nullable FK → keeps NOT IN
 		};
 
 		const planReport = plan(queryIntent, schemaWithNullableFK.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Planner must NOT emit a filter-strategy (nullable FK blocks rewrite)
@@ -1019,7 +1019,7 @@ describe('double-negation: not({kind:"in", not:true}) on non-nullable FK → NOT
 		};
 
 		const planReport = plan(queryIntent, schemaWithNonNullableFK.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 
 		// Planner emits a filter-strategy (notExists — the inner not-flag leaf rewrites to notExists)

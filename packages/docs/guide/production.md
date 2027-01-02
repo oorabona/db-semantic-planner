@@ -878,16 +878,16 @@ The byte charge covers retained SQL, shape keys, read metadata and parameter pos
 
 ### Include Strategy Selection
 
-For non-recursive includes, the planner resolves explicit `include.join`, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then query shape. Explicit join refuses conflicting `json_agg`, `lateral`, or `cte` hints; a default only fills the gap. A non-recursive include refuses `cte` when it is the strategy selected, from a relation hint or a default, except that an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node) refuses a `cte` hint and does not apply a `cte` default. An NQL include read from a bound source (`p | select *, author.posts.*`) is the exception: each of its relation steps is planned as `json_agg`, whatever the hint.
+For non-recursive includes, the planner resolves explicit `include.join`, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then the choice of the adapter. Explicit join refuses conflicting `json_agg`, `lateral`, or `cte` hints; a default only fills the gap. A non-recursive include refuses `cte` when it is the strategy selected, from a relation hint or a default, except that an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node) refuses a `cte` hint and does not apply a `cte` default. On PostgreSQL, an NQL include read from a bound source (`p | select *, author.posts.*`) is the exception: each of its relation steps is planned as `json_agg`, whatever the hint. SQLite honours the hint there, and refuses a to-many relation ([#2341](https://github.com/oorabona/db-semantic-planner/issues/2341)).
 
-| Output shape | Automatic strategy | When |
+| Output shape | Automatic choice on PostgreSQL | When |
 |--------------|--------------------|------|
-| Nested, any cardinality | `json_agg` | Dialect supports JSON aggregation; otherwise `join` |
-| Flat | `lateral` | Direct or nested per-parent limit; requires lateral support |
+| Nested, any cardinality | `json_agg` | You chose no strategy |
+| Flat | `lateral` | Direct or nested per-parent limit |
 | Flat | `join` | No per-parent limit |
-| Recursive | `cte` | Requires recursive CTE support; default ignored and explicit join refused |
+| Recursive | `cte` | Default ignored and explicit join refused |
 
-Flat output accepts only `join` or `lateral`; incompatible hints fail planning and defaults of `json_agg`, `cte`, or `auto` are skipped. Selected strategies remain subject to dialect capabilities and operation constraints. See [result hydration](./result-hydration.md) for the full contract.
+Flat output accepts only `join` or `lateral`; incompatible hints fail planning and defaults of `json_agg`, `cte`, or `auto` are skipped. Selected strategies remain subject to what the adapter can write and to operation constraints. See [result hydration](./result-hydration.md) for the full contract.
 
 ### Query Batching
 

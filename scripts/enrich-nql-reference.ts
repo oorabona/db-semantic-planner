@@ -22,7 +22,6 @@ import {
 	isInsertIntent,
 	isUpdateIntent,
 	isUpsertIntent,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
@@ -137,11 +136,8 @@ function compileQuery(
 		);
 	}
 
-	const planReport = plan(compiled.ast.query, schemaObj.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
-	});
-
 	const adapter = createPgCompileOnlyAdapter();
+	const planReport = plan(compiled.ast.query, schemaObj.model, { adapter });
 	const result = adapter.compile(planReport, { model: schemaObj.model });
 
 	return {

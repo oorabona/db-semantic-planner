@@ -54,9 +54,6 @@ function makeModel(
 function noDDLCaps(): DialectCapabilities {
 	return {
 		name: 'test-adapter',
-		supportsRecursiveCTE: false,
-		supportsLateralJoin: false,
-		supportsJsonAgg: false,
 	};
 }
 

@@ -13,13 +13,13 @@ import {
 	eq,
 	exists,
 	inSubquery,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	type QueryIntent,
 	ref,
 	schema,
 	subquery,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -56,7 +56,7 @@ function compileIntent(intent: QueryIntent): {
 	params: readonly unknown[];
 } {
 	const planReport = plan(intent, testSchema.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const result = adapter.compile(planReport, { model: testSchema.model });

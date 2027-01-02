@@ -1,13 +1,13 @@
 import {
 	createOrm,
 	nqlRaw,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ResultHydrator,
 	ref,
 	relationColumn,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -307,7 +307,7 @@ function compileNqlIncludes(
 	const intent = nqlOrm.nql`${nqlRaw(query)}`.toIntentIR();
 	if (intent.type !== 'select') throw new Error('Expected a select query');
 	const report = plan(intent, model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		defaultIncludeStrategy: strategy,
 	});
 	return createPgCompileOnlyAdapter({ model, dbCasing }).compile(report, {

@@ -16,7 +16,6 @@ import type {
 	PinnedConnectionOptions,
 } from '@dbsp/types';
 import type { Adapter, TransactionOptions } from '../adapter.js';
-import type { DialectCapabilities } from '../dialects/index.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
 import type { BatchValuesOptions, BatchValuesRef } from './batch-values.js';
@@ -113,15 +112,6 @@ interface OrmOptionsBase<DB = unknown> {
 	 * @default 10
 	 */
 	readonly maxNestedCase?: number;
-	/**
-	 * Dialect capabilities for strategy selection.
-	 * When provided, the planner uses these to select optimal strategies:
-	 * - supportsJsonAgg: Enables json_agg for to-many relations
-	 * - supportsLateralJoin: Enables LATERAL for per-row limits
-	 * - supportsRecursiveCTE: Enables WITH RECURSIVE for tree traversal
-	 */
-	readonly dialectCapabilities?: DialectCapabilities;
-
 	/**
 	 * Plan options passed to the semantic planner.
 	 * Per-query options via `.withPlanOptions()` take precedence over global options.

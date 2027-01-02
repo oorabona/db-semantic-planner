@@ -32,8 +32,8 @@
  * regression case. Keeping everything sidesteps the whole class.
  *
  * Consequences of keeping every include (intentional — the price of soundness):
- *   - `.exists()` on a recursive include builds its CTE, and throws on a dialect
- *     without `supportsRecursiveCTE`, just like the full query — not a cheaper
+ *   - `.exists()` on a recursive include builds its CTE, and throws where
+ *     the adapter refuses it, just like the full query — not a cheaper
  *     shortcut.
  *   - `.exists()` PLANS every include, so an invalid include (a strict-mode
  *     ambiguous relation, an unsupported forced strategy, an invalid recursive

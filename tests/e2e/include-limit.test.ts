@@ -1,4 +1,5 @@
-import { createOrm, POSTGRESQL_CAPABILITIES, plan, schema } from '@dbsp/core';
+import { createOrm, plan, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	blogModel,
@@ -149,7 +150,7 @@ it('lateral orders the top row independently per parent in flat output', async (
 				orderBy: [{ field: 'id', direction: 'asc' }],
 			},
 			rankModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		),
 		{ model: rankModel, schemaName: SCHEMA },
 	);

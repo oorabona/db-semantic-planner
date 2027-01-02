@@ -31,7 +31,6 @@ import type {
 	CompilingAdapter,
 	CTEDefinition,
 	DecisionType,
-	DialectCapabilities,
 	IncludeStrategyDecision,
 	IncludeStrategyRequest,
 	PlanDecision,
@@ -68,6 +67,7 @@ import {
 	type WhereOrIntent,
 } from './intent-ast.js';
 import type { ModelIR, RelationIR } from './model-ir.js';
+import { refuseDialectCapabilities } from './removed-options.js';
 
 // Re-export all planner types from @dbsp/types for backward compatibility
 export type {
@@ -250,7 +250,6 @@ interface PlannerState {
 	visitedIncludes: Set<string>; // For circular detection
 	readonly includesAs?: PlanScope['includesAs'];
 	readonly resolveIncludeStrategy?: PlanScope['resolveIncludeStrategy'];
-	readonly dialectCapabilitiesOverride?: DialectCapabilities | undefined;
 	readonly joinDropsData?: boolean;
 	readonly includeLimits?: WeakMap<IncludeIntent, boolean>;
 }
@@ -265,9 +264,19 @@ interface PlannerState {
 export function plan(
 	intent: QueryIntent,
 	model: ModelIR,
-	options: PlanOptions = {},
+	options: PlanOptions & {
+		/** The adapter that will compile the plan: it chooses how to read an ordinary include. */
+		readonly adapter?: Pick<CompilingAdapter, 'resolveIncludeStrategy'>;
+	} = {},
 ): PlanReport {
-	return planInScope(intent, model, options, {});
+	refuseDialectCapabilities(
+		options,
+		'plan',
+		'Pass { adapter }: it chooses how to read the includes.',
+	);
+	return planInScope(intent, model, options, {
+		resolveIncludeStrategy: includeStrategyOf(options.adapter),
+	});
 }
 
 /** Where a query is planned: the local sources it can see, and for a nested body its enclosing query. */
@@ -279,9 +288,9 @@ export interface PlanScope {
 	/** The one strategy that the caller compiles nested includes with, whatever a hint or a default asks for. */
 	readonly includesAs?: 'json_agg';
 	/** The compiler that will emit ordinary includes in this scope. */
-	readonly resolveIncludeStrategy?: CompilingAdapter['resolveIncludeStrategy'];
-	/** The author's capability override for that compiler's policy. */
-	readonly dialectCapabilitiesOverride?: DialectCapabilities | undefined;
+	readonly resolveIncludeStrategy?:
+		| CompilingAdapter['resolveIncludeStrategy']
+		| undefined;
 	/** A scalar subquery body: ranges are allocated by the enclosing query's allocator. */
 	readonly nested?: {
 		readonly allocator: RangeAllocator;
@@ -362,7 +371,6 @@ export function planInScope(
 		visitedIncludes: new Set(),
 		...(scope.includesAs && { includesAs: scope.includesAs }),
 		resolveIncludeStrategy: scope.resolveIncludeStrategy,
-		dialectCapabilitiesOverride: scope.dialectCapabilitiesOverride,
 		...(intent.include?.length && {
 			joinDropsData: dropsJoinIncludeData(intent),
 			includeLimits: new WeakMap<IncludeIntent, boolean>(),
@@ -377,14 +385,9 @@ export function planInScope(
 		forceJoinType: options.forceJoinType as 'left' | 'inner',
 		maxIncludeDepth: options.maxIncludeDepth ?? 5,
 		defaultIncludeStrategy: options.defaultIncludeStrategy ?? 'auto',
-		dialectCapabilities: options.dialectCapabilities as DialectCapabilities,
 	};
 
-	validateIncludeStrategy(
-		opts.defaultIncludeStrategy,
-		opts.dialectCapabilities,
-		false,
-	);
+	validateIncludeStrategy(opts.defaultIncludeStrategy);
 
 	// Validate root table — skip when the FROM is a BatchValues unnest() source
 	// (the alias is not a real table; schema validation would incorrectly fail)
@@ -1409,7 +1412,6 @@ function processInclude(
 		relation,
 		intentPath,
 		fullPath,
-		opts.dialectCapabilities,
 		undefined,
 		queryIntent,
 		false,
@@ -1417,10 +1419,10 @@ function processInclude(
 		model,
 	);
 	if (!isRecursiveInclude) {
-		validateIncludeStrategy(
-			relation.includeStrategy,
-			opts.dialectCapabilities,
-			false,
+		validateIncludeStrategy(relation.includeStrategy);
+	} else if (!state.resolveIncludeStrategy && !state.includesAs) {
+		throw new UnsupportedStrategyError(
+			`Recursive include at ${intentPath}(${fullPath}) needs an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.`,
 		);
 	}
 	// Validate runtime strategy inputs before recursive/join shortcuts can discard them.
@@ -1429,7 +1431,7 @@ function processInclude(
 		include.strategy !== 'flat' &&
 		include.strategy !== 'auto'
 	) {
-		validateIncludeStrategy(include.strategy, opts.dialectCapabilities);
+		validateIncludeStrategy(include.strategy);
 	}
 	const output =
 		parent?.output === 'flat' || include.strategy === 'flat'
@@ -1681,55 +1683,19 @@ function processInclude(
  * 2. Concrete relation hint, then applicable planner default
  * 3. Shape selection based on:
  *    - Query shape (flat output and per-parent limits)
- *    - Dialect capabilities (json_agg, lateral support)
+ *    - The compiler's choice
  *    - Recursive relations → cte
  *
- * @throws {UnsupportedStrategyError} if requested strategy not supported by dialect
+ * @throws {UnsupportedStrategyError} if the compiler cannot honour the requested strategy
  */
-/** Validate planner-facing inputs, including the unresolved 'auto' choice. */
-export function validateIncludeStrategy(
-	strategy: string,
-	capabilities: DialectCapabilities | undefined,
-	validateCapabilities = true,
-): ResolvedIncludeStrategy {
-	return validateStrategy(strategy, capabilities, validateCapabilities, true);
-}
+const INCLUDE_STRATEGIES = ['join', 'json_agg', 'lateral', 'cte', 'auto'];
 
-/** Validate adapter-facing decisions: only resolved strategies are accepted. */
-export function validateResolvedIncludeStrategy(
-	strategy: string,
-	capabilities: DialectCapabilities | undefined,
-): ResolvedIncludeStrategy {
-	return validateStrategy(strategy, capabilities, true, false);
-}
-
-function validateStrategy(
-	strategy: string,
-	capabilities: DialectCapabilities | undefined,
-	validateCapabilities: boolean,
-	allowAuto: boolean,
-): ResolvedIncludeStrategy {
-	const checkCapabilities = validateCapabilities && capabilities !== undefined;
-	const supported = [
-		'join',
-		...(!checkCapabilities || capabilities.supportsJsonAgg ? ['json_agg'] : []),
-		...(!checkCapabilities || capabilities.supportsLateralJoin
-			? ['lateral']
-			: []),
-		...(!checkCapabilities || capabilities.supportsRecursiveCTE ? ['cte'] : []),
-		...(allowAuto ? ['auto'] : []),
-	];
-	if (!supported.includes(strategy)) {
-		if (!validateCapabilities) {
-			throw new UnsupportedStrategyError(
-				`Unknown strategy '${strategy}'. Valid strategies: ${supported.map((s) => `'${s}'`).join(', ')}.`,
-			);
-		}
+/** Refuse a name that is no include strategy; the adapter decides on the others. */
+export function validateIncludeStrategy(strategy: string): void {
+	if (!INCLUDE_STRATEGIES.includes(strategy))
 		throw new UnsupportedStrategyError(
-			`Strategy '${strategy}' is not supported by ${capabilities?.name ?? 'a dialect without capabilities'}. Supported strategies: ${supported.map((s) => `'${s}'`).join(', ')}.`,
+			`Unknown strategy '${strategy}'. Valid strategies: ${INCLUDE_STRATEGIES.map((s) => `'${s}'`).join(', ')}.`,
 		);
-	}
-	return strategy === 'auto' ? 'join' : (strategy as ResolvedIncludeStrategy);
 }
 
 type IncludeStrategyChoice = Pick<
@@ -1742,14 +1708,16 @@ type PlannedIncludeStrategy = IncludeStrategyDecision & {
 
 /** Use the same compiler instance for planning and emission. */
 export function includeStrategyOf(
-	compiler: Pick<CompilingAdapter, 'resolveIncludeStrategy'> | undefined,
-): CompilingAdapter['resolveIncludeStrategy'] {
+	compiler:
+		| {
+				readonly resolveIncludeStrategy?:
+					| CompilingAdapter['resolveIncludeStrategy']
+					| undefined;
+		  }
+		| undefined,
+): CompilingAdapter['resolveIncludeStrategy'] | undefined {
 	const choose = compiler?.resolveIncludeStrategy;
-	return (
-		choose &&
-		((request, override) =>
-			Reflect.apply(choose, compiler, [request, override]))
-	);
+	return choose && ((request) => Reflect.apply(choose, compiler, [request]));
 }
 
 /** Shared precedence for non-recursive includes, before branch selection. */
@@ -1819,19 +1787,15 @@ function planOrdinaryInclude(
 				),
 	};
 	let decision: IncludeStrategyDecision;
-	let preserveParent = false;
 	if (forced) {
 		// NQL compiles includes on a binding as JSON regardless of ordinary preferences.
 		decision = {
 			strategy: forced,
 			reason: 'nested output',
-			alternatives: declaredIncludeAlternatives(opts.dialectCapabilities),
+			alternatives: COMPILER_STRATEGIES,
 		};
 	} else if (state.resolveIncludeStrategy) {
-		decision = state.resolveIncludeStrategy(
-			request,
-			state.dialectCapabilitiesOverride,
-		);
+		decision = state.resolveIncludeStrategy(request);
 		const requestedStrategy = decision.equivalentTo ?? decision.strategy;
 		if (request.requested && requestedStrategy !== request.requested.strategy) {
 			throw new UnsupportedStrategyError(
@@ -1840,62 +1804,83 @@ function planOrdinaryInclude(
 		}
 		if (request.requested) {
 			decision = { ...decision, reason: request.requested.reason };
-		} else if (output === 'nested') {
-			if (requestedStrategy === 'lateral' && isToManyInclude(relation)) {
-				throw new InvalidOperationError(
-					'include',
-					`Include ${intentPath}(${relationPath}) cannot use 'lateral' for a nested to-many relation. Use NQL | flat or choose a strategy that returns one array per parent.`,
-				);
-			}
-			preserveParent =
-				decision.strategy === 'join' &&
-				decision.equivalentTo === undefined &&
-				request.defaultFilter !== undefined &&
-				include.where === undefined &&
-				relation.joinDefault === 'auto' &&
-				opts.forceJoinType === undefined &&
-				!(
-					state.dialectCapabilitiesOverride &&
-					decision.chosenByCapabilityOverride
-				);
+		} else if (
+			output === 'nested' &&
+			requestedStrategy === 'lateral' &&
+			isToManyInclude(relation)
+		) {
+			throw new InvalidOperationError(
+				'include',
+				`Include ${intentPath}(${relationPath}) cannot use 'lateral' for a nested to-many relation. Use NQL | flat or choose a strategy that returns one array per parent.`,
+			);
 		}
 		if (include.strategy === 'flat') checkFlatStrategy(request, decision);
 	} else {
-		decision = selectDeclaredIncludeStrategy(request, opts.dialectCapabilities);
+		decision = selectWithoutCompiler(request);
 	}
 	return {
 		...decision,
-		preserveParent,
+		// A join that nobody asked for keeps the parent of a filtered-out row.
+		preserveParent:
+			!forced &&
+			!request.requested &&
+			output === 'nested' &&
+			decision.strategy === 'join' &&
+			decision.equivalentTo === undefined &&
+			request.defaultFilter !== undefined &&
+			include.where === undefined &&
+			relation.joinDefault === 'auto' &&
+			opts.forceJoinType === undefined,
 		alternatives: filterIncludeAlternatives(request, decision),
 	};
 }
 
-/** Compatibility policy for standalone plans and adapters that still use the published declarations. */
-export function selectDeclaredIncludeStrategy(
+const COMPILER_STRATEGIES: readonly ResolvedIncludeStrategy[] = Object.freeze([
+	'join',
+	'lateral',
+	'json_agg',
+]);
+
+/** The choice of a compiler that can write a join, LATERAL and a JSON aggregate. */
+export function selectIncludeStrategy(
 	request: IncludeStrategyRequest,
-	capabilities: DialectCapabilities | undefined,
 ): IncludeStrategyDecision {
 	const flat = request.include.strategy === 'flat';
 	const choice: IncludeStrategyChoice =
 		request.requested ??
 		(flat
-			? request.hasPerParentLimit
-				? { strategy: 'lateral', reason: 'per-parent limit' }
-				: { strategy: 'join', reason: 'flat output' }
-			: {
-					strategy: capabilities?.supportsJsonAgg ? 'json_agg' : 'join',
-					reason: 'nested output',
-				});
+			? flatChoice(request)
+			: { strategy: 'json_agg', reason: 'nested output' });
+	if (flat) checkFlatStrategy(request, choice);
+	return { ...choice, alternatives: COMPILER_STRATEGIES };
+}
+
+/** A plan that no compiler answers for: only a join is sure to exist. */
+function selectWithoutCompiler(
+	request: IncludeStrategyRequest,
+): IncludeStrategyDecision {
+	const flat = request.include.strategy === 'flat';
+	const choice: IncludeStrategyChoice =
+		request.requested ??
+		(flat
+			? flatChoice(request)
+			: { strategy: 'join', reason: 'nested output' });
 	if (flat) {
 		checkFlatStrategy(request, choice);
-		if (choice.strategy === 'lateral' && !capabilities?.supportsLateralJoin) {
+		if (choice.strategy === 'lateral')
 			throw new UnsupportedStrategyError(
-				`Flat output for relation '${request.relationPath}' requires a dialect with supportsLateralJoin; current dialect (${capabilities?.name ?? 'no capabilities'}) does not support it. Accepted strategies for flat output: 'join', 'lateral'.`,
+				`Flat output for relation '${request.relationPath}' needs a lateral join, and so an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.`,
 			);
-		}
 	}
-	validateIncludeStrategy(choice.strategy, capabilities);
-	return { ...choice, alternatives: declaredIncludeAlternatives(capabilities) };
+	return { ...choice, alternatives: ['join'] };
+}
+
+function flatChoice({
+	hasPerParentLimit,
+}: IncludeStrategyRequest): IncludeStrategyChoice {
+	return hasPerParentLimit
+		? { strategy: 'lateral', reason: 'per-parent limit' }
+		: { strategy: 'join', reason: 'flat output' };
 }
 
 function checkFlatStrategy(
@@ -2050,15 +2035,6 @@ function selectsWholeIncludeRow(include: IncludeIntent): boolean {
 
 function isToManyInclude(relation: RelationIR): boolean {
 	return relation.type === 'hasMany' || relation.type === 'belongsToMany';
-}
-
-function declaredIncludeAlternatives(
-	capabilities: DialectCapabilities | undefined,
-): ResolvedIncludeStrategy[] {
-	const strategies: ResolvedIncludeStrategy[] = ['join'];
-	if (capabilities?.supportsLateralJoin) strategies.push('lateral');
-	if (capabilities?.supportsJsonAgg) strategies.push('json_agg');
-	return strategies;
 }
 
 /** An adapter's alternatives still have to honor the authored result shape. */
@@ -2241,7 +2217,6 @@ export function validateRecursiveIncludeStrategy(
 	relation: RelationIR,
 	intentPath: string,
 	fullPath: string,
-	capabilities: DialectCapabilities | undefined,
 	strategy?: string,
 	rootIntent?: QueryIntent,
 	inSetOperation = false,
@@ -2338,10 +2313,6 @@ export function validateRecursiveIncludeStrategy(
 		throw new UnsupportedStrategyError(
 			`Recursive include at ${intentPath}(${fullPath}) requires strategy 'cte', but decision declares '${strategy}'.`,
 		);
-	if (!capabilities?.supportsRecursiveCTE)
-		throw new UnsupportedStrategyError(
-			`Recursive include at ${intentPath}(${fullPath}) requires a dialect with supportsRecursiveCTE; current dialect (${capabilities?.name ?? 'no capabilities'}) does not support it.`,
-		);
 	return true;
 }
 
@@ -2426,7 +2397,6 @@ export function validateIncludeOrdering(
 export function validateRecursiveSetOperation(
 	intent: import('@dbsp/types').SetOperationIntent,
 	model: ModelIR,
-	capabilities: DialectCapabilities | undefined,
 ): void {
 	const visit = (
 		node: import('@dbsp/types').SetOperationIntent | QueryIntent,
@@ -2455,7 +2425,6 @@ export function validateRecursiveSetOperation(
 					relation,
 					`${parent}include[${index}]`,
 					include.relation,
-					capabilities,
 					undefined,
 					query,
 					true,

@@ -38,11 +38,11 @@ import {
 	ModelIRImpl,
 	nqlRaw,
 	op,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ref,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { compile } from '@dbsp/nql';
 import { afterAll, describe, expect, it, type TestContext, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
@@ -461,7 +461,7 @@ function compileQuery(
 	}
 
 	const planReport = plan(compiled.ast.query, schemaObj.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 
 	const adapter = createPgCompileOnlyAdapter();
@@ -1559,7 +1559,6 @@ describe('SQLite NQL reference guide reads', () => {
 				output: 'nested',
 				intentPath: 'include[0]',
 			}),
-			undefined,
 		);
 		const dump = liteRead.dump();
 		expect(liteRead.plan()).toMatchObject({
@@ -1648,7 +1647,6 @@ describe('SQLite NQL reference guide reads', () => {
 			expect.objectContaining({
 				requested: { strategy: 'join', reason: 'relation hint' },
 			}),
-			undefined,
 		);
 		expect(withDump).toMatchObject({
 			plan: {
@@ -1775,10 +1773,21 @@ describe('SQLite NQL reference guide reads', () => {
 			employees | select id, departmentId | bind staff
 			staff | select id, department.*, department.division.* | order by id
 		`;
+		const choose = vi.spyOn(adapter, 'resolveIncludeStrategy');
 		expect(nestedJoin.dump()).toMatchObject({
 			sql: 'WITH "staff" AS (SELECT "employees"."id", "employees"."departmentId" FROM "main"."employees") SELECT "staff"."id", "department"."id" AS "department.id", "department"."name" AS "department.name", "department"."divisionId" AS "department.divisionId", "department"."id" AS "__dbsp_presence_department", "division"."id" AS "department.division.id", "division"."name" AS "department.division.name", "division"."id" AS "__dbsp_presence_department.division" FROM "staff" LEFT JOIN "main"."departments" AS "department" ON "staff"."departmentId" = "department"."id" LEFT JOIN "main"."divisions" AS "division" ON "department"."divisionId" = "division"."id" ORDER BY "staff"."id" ASC NULLS LAST',
 			params: [],
 		});
+		expect(
+			choose.mock.calls.map(([{ relationPath, parent }]) => [
+				relationPath,
+				parent?.strategy,
+			]),
+		).toEqual([
+			['department', undefined],
+			['division', 'join'],
+		]);
+		choose.mockRestore();
 		const department = {
 			id: 1,
 			name: 'Sales',

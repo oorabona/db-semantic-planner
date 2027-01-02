@@ -26,7 +26,6 @@ import {
 	planInScope,
 	resolveFromlessExpression,
 	resolveReadWhereColumn,
-	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import {
 	type Adapter,
@@ -257,7 +256,6 @@ function compilerDeps(
 		dbCasing: 'preserve',
 		defaultPk: 'id',
 		deriveFk: defaultFkDerivation,
-		dialectCapabilities: SQLITE_CAPABILITIES,
 		compilerDialect: sqliteCompilerDialect,
 	};
 }
@@ -3922,7 +3920,7 @@ export function compileSqliteExpression<T>(
 			select: { type: 'expressions', columns: [expression] },
 		},
 		model,
-		{ dialectCapabilities: SQLITE_CAPABILITIES, ...filters },
+		{ ...filters },
 		{},
 	);
 	const { query, projection, ast } = compileSqliteRead<T>(plan, options, true);

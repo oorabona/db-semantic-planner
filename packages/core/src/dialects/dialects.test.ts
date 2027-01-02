@@ -20,7 +20,10 @@ describe('Dialect Capabilities', () => {
 			'supportsJsonOperators',
 			'supportsRowLevelLocks',
 			'supportsLockWaitPolicies',
-		])('no profile declares %s, which the compilers decide', (name) => {
+			'supportsRecursiveCTE',
+			'supportsLateralJoin',
+			'supportsJsonAgg',
+		])('no profile declares %s, which the adapters decide', (name) => {
 			expect(POSTGRESQL_CAPABILITIES).not.toHaveProperty(name);
 			expect(SQLITE_CAPABILITIES).not.toHaveProperty(name);
 		});
@@ -84,9 +87,6 @@ describe('DDL Feature Capabilities (CAPS-001)', () => {
 			// Arrange — create capabilities with only required fields
 			const oldCaps: DialectCapabilities = {
 				name: 'old-adapter',
-				supportsRecursiveCTE: false,
-				supportsLateralJoin: false,
-				supportsJsonAgg: false,
 			};
 
 			// Act & Assert — should have a valid name and no DDL flags

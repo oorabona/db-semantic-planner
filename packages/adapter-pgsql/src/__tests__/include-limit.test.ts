@@ -1,10 +1,5 @@
-import {
-	createOrm,
-	POSTGRESQL_CAPABILITIES,
-	plan,
-	ref,
-	schema,
-} from '@dbsp/core';
+import { createOrm, plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -132,7 +127,7 @@ describe('limited json_agg includes', () => {
 				],
 			},
 			model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const compiled = createPgCompileOnlyAdapter({ model }).compile(report, {
 			model,

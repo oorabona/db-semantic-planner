@@ -1,3 +1,4 @@
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { getResolvedIncludeNode } from '@dbsp/types/internal';
 /**
  * E2E: NQL v2.1 Grammar Simplification - ORM Strategy Tests
@@ -245,7 +246,9 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			};
 
 			// Plan and compile (with dialectCapabilities for proper strategy selection)
-			const planReport = plan(intent, blogModel, { dialectCapabilities });
+			const planReport = plan(intent, blogModel, {
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
+			});
 			const compiled = adapter.compile(planReport, {
 				model: blogModel,
 				schemaName: SCHEMA,
@@ -286,7 +289,9 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			};
 
 			// Plan and compile (with dialectCapabilities for proper strategy selection)
-			const planReport = plan(intent, blogModel, { dialectCapabilities });
+			const planReport = plan(intent, blogModel, {
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
+			});
 			const compiled = adapter.compile(planReport, {
 				model: blogModel,
 				schemaName: SCHEMA,
@@ -329,7 +334,9 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			};
 
 			// Plan and compile to get SQL (with dialectCapabilities for json_agg strategy)
-			const planReport = plan(intent, blogModel, { dialectCapabilities });
+			const planReport = plan(intent, blogModel, {
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
+			});
 			const compiled = adapter.compile(planReport, {
 				model: blogModel,
 				schemaName: SCHEMA,
@@ -387,7 +394,9 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 			};
 
 			// Plan and compile (with dialectCapabilities for proper strategy selection)
-			const planReport = plan(intent, blogModel, { dialectCapabilities });
+			const planReport = plan(intent, blogModel, {
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
+			});
 			const compiled = adapter.compile(planReport, {
 				model: blogModel,
 				schemaName: SCHEMA,

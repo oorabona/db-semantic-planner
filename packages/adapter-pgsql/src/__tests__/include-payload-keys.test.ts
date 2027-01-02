@@ -11,7 +11,6 @@ import {
 	literal,
 	ModelIRImpl,
 	op,
-	POSTGRESQL_CAPABILITIES,
 	param,
 	plan,
 	ResultHydrator,
@@ -22,6 +21,7 @@ import {
 	star,
 	unary,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { IncludeIntent, IncludePayloadShape } from '@dbsp/types';
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
@@ -200,7 +200,7 @@ it('refuses a wildcard include compiled without a model before SQL', () => {
 	const report = plan(
 		{ type: 'select', from: 'roots', include: [{ relation: 'authors' }] },
 		model,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 	expect(() => createPgCompileOnlyAdapter().compile(report)).toThrow(
 		new Error(
@@ -254,7 +254,7 @@ it('deduplicates a root scalar source/key request', () => {
 			},
 		},
 		model,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 	expect(adapter.compile(report, { model }).sql).toBe(
 		'SELECT roots.id AS value FROM roots',

@@ -1,11 +1,8 @@
+import { createOrm, plan, ref, schema } from '@dbsp/core';
 import {
-	createOrm,
-	POSTGRESQL_CAPABILITIES,
-	plan,
-	ref,
-	schema,
-} from '@dbsp/core';
-import { validateIncludeOrdering } from '@dbsp/core/internal';
+	selectIncludeStrategy,
+	validateIncludeOrdering,
+} from '@dbsp/core/internal';
 import type { PlanReport } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -74,7 +71,7 @@ describe('#915 include validation', () => {
 			plan(
 				{ type: 'select', from: 'users', include: [{ relation: 'posts' }] },
 				keyless,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			),
 		);
 		const external = {
@@ -113,7 +110,7 @@ describe('#915 include validation', () => {
 			plan(
 				{ type: 'select', from: 'posts', include: [{ relation: 'author' }] },
 				model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			),
 		);
 		const external = {
@@ -146,7 +143,7 @@ describe('#915 include validation', () => {
 					include: [{ relation: 'ancestors' }],
 				},
 				model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			),
 		);
 		expect(() => adapter.compile(original)).toThrow(
