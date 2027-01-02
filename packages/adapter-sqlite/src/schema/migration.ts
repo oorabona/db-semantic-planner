@@ -25,6 +25,7 @@ import {
 	publicDdlStep,
 	RECEIPT_TABLE,
 } from './migration-plan.js';
+import { migrationReversal } from './migration-reversal.js';
 import {
 	applyApplicationSteps,
 	planApplicationSteps,
@@ -47,7 +48,7 @@ const OPTION_KEYS = new Set([
 	'allowDropTables',
 	'allowDropColumns',
 ]);
-const PROGRAM_KEYS = new Set(['schema', 'steps']);
+const PROGRAM_KEYS = new Set(['schema', 'reverses', 'steps']);
 
 function invalid(message: string): never {
 	throw new SqliteMigrateRefusalError('invalid-options', message);
@@ -189,6 +190,7 @@ function planDigest<T extends SchemaDefinition>(
 	ddl: ReturnType<typeof schemaStatements>,
 	plan: Pick<NativePlan, 'ordinary' | 'removals'>,
 	steps: readonly SqliteMigrateApplicationStep<T>[],
+	warnings: readonly string[],
 ): string {
 	const target = [...ddl.tables.values(), ...ddl.indexes.values()].sort();
 	const operations = [...plan.ordinary, ...plan.removals].map(publicDdlStep);
@@ -199,7 +201,15 @@ function planDigest<T extends SchemaDefinition>(
 		digest,
 	]);
 	return createHash('sha256')
-		.update(JSON.stringify([1, target, operations, declarations]))
+		.update(
+			JSON.stringify([
+				1,
+				target,
+				operations,
+				declarations,
+				...(warnings.length ? [warnings] : []),
+			]),
+		)
 		.digest('hex');
 }
 
@@ -259,6 +269,22 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 		invalid('SQLite migration program requires a schema() definition.');
 	const modelData = captureModelData(program.schema.model);
 	const model: ModelIR = restoreModelData(modelData);
+	const { reverses } = program;
+	if (
+		reverses !== undefined &&
+		(!(reverses?.model?.tables instanceof Map) || 'sqlite' in reverses.model)
+	)
+		invalid('SQLite migration reverses requires a schema() definition.');
+	const reversal =
+		reverses &&
+		migrationReversal(
+			model,
+			restoreModelData(captureModelData(reverses.model)),
+			admitted,
+		);
+	const nativeOptions = reversal
+		? { ...admitted, reverseRemovals: reversal.removals }
+		: admitted;
 	if (
 		[...model.tables.values()].some(
 			({ name }) => sqliteName(name) === RECEIPT_TABLE,
@@ -329,7 +355,7 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 						'migrationPlan',
 						modelData,
 						ddl,
-						admitted,
+						nativeOptions,
 						rebuilding,
 						steps.length > 0,
 					),
@@ -338,6 +364,9 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 				const plan = await readPlan();
 				if (!check && plan.needsRebuild !== rebuilding) return switchMode;
 				const { unmanagedTables, ordinary, removals } = plan;
+				const warnings = reversal?.warnings([...ordinary, ...removals]) ?? [];
+				const digest = () =>
+					planDigest(ddl, plan, [...before, ...after], warnings);
 				const receipts = new Set(
 					await execute(() =>
 						port.call('startMigrationReceipts', declarations),
@@ -370,7 +399,8 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 								kind: 'would-apply',
 								unmanagedTables,
 								steps: pending,
-								planDigest: planDigest(ddl, plan, [...before, ...after]),
+								...(warnings.length > 0 && { warnings }),
+								planDigest: digest(),
 							};
 				}
 				const rounded = [...ordinary, ...removals].flatMap(({ losses = [] }) =>
@@ -382,14 +412,16 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 						),
 				);
 				if (
-					(removals.length || rounded.length) &&
-					admitted.acceptedPlanDigest !==
-						planDigest(ddl, plan, [...before, ...after])
+					(removals.length || rounded.length || warnings.length) &&
+					admitted.acceptedPlanDigest !== digest()
 				) {
 					const effects = [
 						...(removals.length ? ['removes data'] : []),
 						...(rounded.length
 							? [`rounds the decimals of ${rounded.join(', ')}`]
+							: []),
+						...(warnings.length
+							? ['has rollback warnings about unrecoverable data']
 							: []),
 					];
 					throw new SqliteMigrateRefusalError(

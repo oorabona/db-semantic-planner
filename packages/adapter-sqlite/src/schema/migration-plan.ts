@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type {
 	CheckConstraintIR,
+	ColumnIR,
 	ForeignKeyIR,
 	IndexIR,
 	ModelIR,
@@ -84,6 +85,16 @@ export interface NativePlan {
 	readonly needsRebuild: boolean;
 }
 
+export type NativeMigrationOptions = SqliteMigrateOptions & {
+	readonly reverseRemovals?: {
+		readonly tables: readonly {
+			readonly name: string;
+			readonly columns: readonly string[];
+		}[];
+		readonly columns: NonNullable<SqliteMigrateOptions['allowDropColumns']>;
+	};
+};
+
 function mainAddress(name: string): string {
 	return `"main".${quoteIdentifier(name)}`;
 }
@@ -148,14 +159,20 @@ function refuseRowidChange(table: string, column: string): void {
 }
 
 function tableRemovals(
-	options: SqliteMigrateOptions,
+	options: NativeMigrationOptions,
 	wanted: ReadonlyMap<string, TableIR>,
 	external: ReadonlySet<string>,
 	live: ReadonlyMap<string, CatalogObject>,
 	observed: SqliteIntrospectedModel,
 ): ReadonlySet<string> {
 	const result = new Set<string>();
-	for (const name of options.allowDropTables ?? []) {
+	const implicit = new Map(
+		(options.reverseRemovals?.tables ?? []).map(({ name, columns }) => [
+			live.get(sqliteName(name))?.name ?? name,
+			new Set(columns),
+		]),
+	);
+	for (const name of [...(options.allowDropTables ?? []), ...implicit.keys()]) {
 		const key = sqliteName(name);
 		if (
 			wanted.has(key) ||
@@ -181,19 +198,46 @@ function tableRemovals(
 				name,
 				`Cannot establish the definition of SQLite table ${quoteIdentifier(name)} for removal.`,
 			);
+		const authorized = implicit.get(name);
+		if (authorized) {
+			const extra = [
+				...(observed.sqlite.get(found.name)?.columns.keys() ?? []),
+			].find((column) => !authorized.has(sqliteName(column)));
+			if (extra !== undefined)
+				unsupported(
+					name,
+					`SQLite table ${quoteIdentifier(name)} has column ${quoteIdentifier(extra)} outside the reversed schema. To remove the whole table, name it in allowDropTables.`,
+					extra,
+				);
+		}
 		result.add(key);
 	}
 	return result;
 }
 
 function columnRemovals(
-	options: SqliteMigrateOptions,
+	options: NativeMigrationOptions,
 	wanted: ReadonlyMap<string, TableIR>,
 	live: ReadonlyMap<string, CatalogObject>,
 	observed: SqliteIntrospectedModel,
 ): ColumnRemoval[] {
 	const result: ColumnRemoval[] = [];
-	for (const { table, column } of options.allowDropColumns ?? []) {
+	const implicit = (options.reverseRemovals?.columns ?? []).map(
+		({ table, column }) => {
+			const physical = live.get(sqliteName(table))?.name ?? table;
+			const facts = observed.sqlite.get(physical);
+			const field =
+				facts &&
+				[...facts.columns.keys()].find(
+					(name) => sqliteName(name) === sqliteName(column),
+				);
+			return { table: physical, column: field ?? column };
+		},
+	);
+	for (const { table, column } of [
+		...(options.allowDropColumns ?? []),
+		...implicit,
+	]) {
 		const key = sqliteName(table);
 		const columnKey = sqliteName(column);
 		const declared = wanted.get(key);
@@ -584,7 +628,7 @@ export function planNativeMigration(
 	database: DatabaseSync,
 	model: ModelIR,
 	ddl: ReturnType<typeof schemaStatements>,
-	options: SqliteMigrateOptions,
+	options: NativeMigrationOptions,
 	hasSteps: boolean,
 ): NativePlan {
 	const observed = introspect(database);
@@ -1051,23 +1095,26 @@ export function planNativeMigration(
 	};
 }
 
+export function decimalScale(column: ColumnIR | undefined): number | undefined {
+	if (!column || column.originalDbTypeSchemaScope === 'target') return;
+	const type = classifySqliteColumn(column);
+	return type.kind === 'decimal' ? (type.scale ?? Infinity) : undefined;
+}
+
 /** The decimal columns whose stored values are rounded to a smaller scale. */
 function roundedDecimals(
 	current: TableIR,
 	declared: TableIR,
 	changes: readonly Change[],
 ): string[] {
-	const scale = (table: TableIR, name: string) => {
-		const column = table.columns.find(
-			(field) => sqliteName(field.name) === sqliteName(name),
+	const field = (table: TableIR, name: string) =>
+		table.columns.find(
+			(column) => sqliteName(column.name) === sqliteName(name),
 		);
-		const type = column && classifySqliteColumn(column);
-		return type?.kind === 'decimal' ? (type.scale ?? Infinity) : undefined;
-	};
 	return changes.flatMap(({ kind, column }) => {
 		if (kind !== 'alter_column_type' || column === undefined) return [];
-		const before = scale(current, column);
-		const after = scale(declared, column);
+		const before = decimalScale(field(current, column));
+		const after = decimalScale(field(declared, column));
 		return before !== undefined && after !== undefined && after < before
 			? [column]
 			: [];

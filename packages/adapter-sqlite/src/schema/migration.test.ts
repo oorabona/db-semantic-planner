@@ -4037,8 +4037,460 @@ describe('SQLite table replacement', () => {
 		},
 	);
 
+	it('warns and asks for the digest before restoring a table and columns', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({
+			employees: {
+				id,
+				grade: { type: 'text', default: 'd' },
+				note: { type: 'text', nullable: true },
+			},
+			badges: { id },
+		});
+		const current = schema({ employees: { id } });
+		await migrateSqlite(database, { schema: previous });
+		database.exec(
+			"INSERT INTO employees VALUES (1, 'a', 'former'); INSERT INTO badges VALUES (7)",
+		);
+		await acceptAndApply(
+			database,
+			{ schema: current },
+			{
+				allowDropTables: ['badges'],
+				allowDropColumns: [
+					{ table: 'employees', column: 'grade' },
+					{ table: 'employees', column: 'note' },
+				],
+			},
+		);
+
+		const program = { schema: previous, reverses: current };
+		const check = await migrateSqlite(database, program, { mode: 'check' });
+		const ordinary = await migrateSqlite(
+			database,
+			{ schema: previous },
+			{ mode: 'check' },
+		);
+		if (check.kind !== 'would-apply' || ordinary.kind !== 'would-apply')
+			throw new Error(
+				'Expected the plans to restore the missing declarations.',
+			);
+		expect(check.steps).toStrictEqual([
+			{
+				kind: 'create_table',
+				table: 'badges',
+				sql: `CREATE TABLE "main"."badges" (
+  "id" INT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+);`,
+			},
+			{
+				kind: 'add_column',
+				table: 'employees',
+				column: 'grade',
+				sql: `ALTER TABLE "main"."employees" ADD COLUMN "grade" TEXT NOT NULL DEFAULT 'd';`,
+			},
+			{
+				kind: 'add_column',
+				table: 'employees',
+				column: 'note',
+				sql: 'ALTER TABLE "main"."employees" ADD COLUMN "note" TEXT;',
+			},
+		]);
+		expect(check.warnings).toStrictEqual([
+			'Cannot reverse drop_column "employees"."grade": SQLite uses the default or NULL where permitted and cannot restore earlier values.',
+			'Cannot reverse drop_column "employees"."note": SQLite uses the default or NULL where permitted and cannot restore earlier values.',
+			'Cannot reverse drop_table "badges": SQLite creates an empty table and cannot restore earlier rows.',
+		]);
+		expect(ordinary.steps).toStrictEqual(check.steps);
+		const missingGrade = {
+			schema: previous,
+			reverses: schema({
+				employees: { id, note: { type: 'text', nullable: true } },
+				badges: { id },
+			}),
+		};
+		const missingNote = {
+			schema: previous,
+			reverses: schema({
+				employees: { id, grade: { type: 'text', default: 'd' } },
+				badges: { id },
+			}),
+		};
+		const gradePlan = await migrateSqlite(database, missingGrade, {
+			mode: 'check',
+		});
+		const notePlan = await migrateSqlite(database, missingNote, {
+			mode: 'check',
+		});
+		if (gradePlan.kind !== 'would-apply' || notePlan.kind !== 'would-apply')
+			throw new Error('Expected plans with different historical losses.');
+		expect(gradePlan.steps).toStrictEqual(notePlan.steps);
+		expect(gradePlan.warnings).toStrictEqual([
+			'Cannot reverse drop_column "employees"."grade": SQLite uses the default or NULL where permitted and cannot restore earlier values.',
+		]);
+		expect(notePlan.warnings).toStrictEqual([
+			'Cannot reverse drop_column "employees"."note": SQLite uses the default or NULL where permitted and cannot restore earlier values.',
+		]);
+		await expect(
+			migrateSqlite(database, missingNote, {
+				acceptedPlanDigest: gradePlan.planDigest,
+			}),
+		).rejects.toMatchObject({
+			code: 'destructive-plan-not-accepted',
+		});
+		for (const options of [
+			{},
+			{ acceptedPlanDigest: ordinary.planDigest },
+			{ acceptedPlanDigest: gradePlan.planDigest },
+		]) {
+			await expect(
+				migrateSqlite(database, program, options),
+			).rejects.toMatchObject({
+				code: 'destructive-plan-not-accepted',
+				message:
+					'This SQLite migration has rollback warnings about unrecoverable data. Run in check mode and pass its current planDigest as acceptedPlanDigest.',
+			});
+			expect(rows(database)).toStrictEqual([{ id: 1 }]);
+		}
+		await migrateSqlite(database, program, {
+			acceptedPlanDigest: check.planDigest,
+		});
+		expect(rows(database)).toStrictEqual([{ id: 1, grade: 'd', note: null }]);
+		expect(rows(database, 'badges')).toStrictEqual([]);
+		expect(
+			await migrateSqlite(database, program, { mode: 'check' }),
+		).toStrictEqual({
+			kind: 'no-drift',
+			unmanagedTables: [],
+		});
+	});
+
+	it('warns only about the removed column when one rebuild restores and removes columns', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({
+			employees: {
+				id,
+				restored: { type: 'text', unique: true, nullable: true },
+				shared: { type: 'text', nullable: true },
+			},
+		});
+		const current = schema({
+			employees: {
+				id,
+				added: { type: 'text', unique: true, nullable: true },
+				shared: { type: 'text', nullable: true },
+			},
+		});
+		await migrateSqlite(database, { schema: previous });
+		database.exec("INSERT INTO employees VALUES (1, 'former', NULL)");
+		await acceptAndApply(
+			database,
+			{ schema: current },
+			{
+				allowDropColumns: [{ table: 'employees', column: 'restored' }],
+			},
+		);
+		database.exec(
+			"UPDATE employees SET added = 'forward'; ALTER TABLE employees DROP COLUMN shared;",
+		);
+		const program = { schema: previous, reverses: current };
+		const check = await migrateSqlite(database, program, { mode: 'check' });
+		if (check.kind !== 'would-apply') throw new Error('Expected a rebuild.');
+		expect(check.steps.map((step) => step.kind)).toStrictEqual([
+			'rebuild_table',
+		]);
+		expect(check.warnings).toStrictEqual([
+			'Cannot reverse drop_column "employees"."restored": SQLite uses the default or NULL where permitted and cannot restore earlier values.',
+		]);
+		const ordinary = await migrateSqlite(
+			database,
+			{ schema: previous },
+			{
+				mode: 'check',
+				allowDropColumns: [{ table: 'employees', column: 'added' }],
+			},
+		);
+		if (ordinary.kind !== 'would-apply')
+			throw new Error('Expected the same rebuild.');
+		expect(ordinary.steps).toStrictEqual(check.steps);
+		await expect(
+			migrateSqlite(database, program, {
+				acceptedPlanDigest: ordinary.planDigest,
+			}),
+		).rejects.toMatchObject({
+			code: 'destructive-plan-not-accepted',
+		});
+		expect(rows(database)).toStrictEqual([{ id: 1, added: 'forward' }]);
+		await migrateSqlite(database, program, {
+			acceptedPlanDigest: check.planDigest,
+		});
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, restored: null, shared: null },
+		]);
+	});
+
+	it('resolves implicit removals to physical SQLite names and keeps explicit names exact', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({ employees: { id } });
+		const current = schema({
+			employees: { id, note: { type: 'text', nullable: true } },
+		});
+		await migrateSqlite(database, { schema: schema({ Employees: { id } }) });
+		database.exec('INSERT INTO Employees VALUES (1)');
+		await migrateSqlite(database, { schema: current });
+		database.exec("UPDATE Employees SET note = 'seen'");
+		const program = { schema: previous, reverses: current };
+		await expect(
+			migrateSqlite(database, program, {
+				mode: 'check',
+				allowDropColumns: [{ table: 'employees', column: 'note' }],
+			}),
+		).rejects.toMatchObject({
+			code: 'unsupported-change',
+			message: 'Use the exact physical SQLite name "Employees" for removal.',
+		});
+		const { steps } = await acceptAndApply(database, program);
+		expect(steps).toStrictEqual([
+			{
+				kind: 'drop_column',
+				table: 'Employees',
+				column: 'note',
+				sql: 'ALTER TABLE "main"."Employees" DROP COLUMN "note";',
+				losses: [
+					{
+						type: 'column',
+						table: 'Employees',
+						name: 'note',
+						definition: '"note" TEXT',
+					},
+				],
+			},
+		]);
+		expect(rows(database, 'Employees')).toStrictEqual([{ id: 1 }]);
+	});
+
+	it.each([
+		{ live: 'numeric(10,2)', value: '1.23' },
+		{ live: 'numeric(9,4)', value: '1.2300' },
+	])(
+		'warns about earlier rounding when going back from $live',
+		async ({ live, value }) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const previous = schema({
+				employees: { id, pay: { type: 'decimal', dbType: 'numeric(10,4)' } },
+			});
+			const current = schema({
+				employees: { id, pay: { type: 'decimal', dbType: 'numeric(10,2)' } },
+			});
+			await migrateSqlite(database, { schema: previous });
+			database.exec("INSERT INTO employees VALUES (1, '1.2345')");
+			await acceptAndApply(database, { schema: current }, {});
+			if (live === 'numeric(9,4)') {
+				await migrateSqlite(database, {
+					schema: schema({
+						employees: { id, pay: { type: 'decimal', dbType: live } },
+					}),
+				});
+			}
+			const program = { schema: previous, reverses: current };
+			const check = await migrateSqlite(database, program, { mode: 'check' });
+			if (check.kind !== 'would-apply')
+				throw new Error('Expected a decimal type change.');
+			expect(check.warnings).toStrictEqual([
+				'Cannot reverse alter_column_type "employees"."pay": any digits rounded at scale 2 during the reversed migration cannot be recovered.',
+			]);
+			await expect(migrateSqlite(database, program)).rejects.toMatchObject({
+				code: 'destructive-plan-not-accepted',
+			});
+			expect(rows(database)).toStrictEqual([{ id: 1, pay: value }]);
+			await migrateSqlite(database, program, {
+				acceptedPlanDigest: check.planDigest,
+			});
+			expect(rows(database)).toStrictEqual([{ id: 1, pay: '1.2300' }]);
+		},
+	);
+
+	it('warns about the former columns and scale when the entire table must be recreated', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({
+			employees: {
+				id,
+				pay: { type: 'decimal', dbType: 'numeric(10,4)' },
+				grade: { type: 'text', default: 'd' },
+			},
+		});
+		const current = schema({
+			employees: { id, pay: { type: 'decimal', dbType: 'numeric(10,2)' } },
+		});
+		await migrateSqlite(database, { schema: previous });
+		database.exec("INSERT INTO employees VALUES (1, '1.2345', 'a')");
+		await acceptAndApply(
+			database,
+			{ schema: current },
+			{
+				allowDropColumns: [{ table: 'employees', column: 'grade' }],
+			},
+		);
+		database.exec('DROP TABLE employees');
+		const program = { schema: previous, reverses: current };
+		const check = await migrateSqlite(database, program, { mode: 'check' });
+		if (check.kind !== 'would-apply')
+			throw new Error('Expected to recreate the table.');
+		expect(check.warnings).toStrictEqual([
+			'Cannot reverse alter_column_type "employees"."pay": any digits rounded at scale 2 during the reversed migration cannot be recovered.',
+			'Cannot reverse drop_column "employees"."grade": SQLite recreates the table empty and cannot restore earlier values.',
+		]);
+		await expect(migrateSqlite(database, program)).rejects.toMatchObject({
+			code: 'destructive-plan-not-accepted',
+		});
+		await migrateSqlite(database, program, {
+			acceptedPlanDigest: check.planDigest,
+		});
+		expect(rows(database)).toStrictEqual([]);
+	});
+
+	it('undoes table creation when a required column cannot be restored', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({
+			employees: { id, grade: 'text' },
+			badges: { id },
+		});
+		const current = schema({ employees: { id } });
+		await migrateSqlite(database, { schema: current });
+		database.exec('INSERT INTO employees VALUES (1)');
+		const before = catalogue(database);
+		const program = { schema: previous, reverses: current };
+		const check = await migrateSqlite(database, program, { mode: 'check' });
+		if (check.kind !== 'would-apply')
+			throw new Error('Expected to recreate the missing declarations.');
+		expect(check.steps.map(({ kind }) => kind)).toStrictEqual([
+			'create_table',
+			'rebuild_table',
+		]);
+		await expect(
+			migrateSqlite(database, program, {
+				acceptedPlanDigest: check.planDigest,
+			}),
+		).rejects.toMatchObject({
+			code: 'migration-failed',
+			message:
+				'SQLite rebuild of "employees" failed during copy and verify rows: NOT NULL constraint failed: __dbsp_rebuild_1.grade',
+		});
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(rows(database)).toStrictEqual([{ id: 1 }]);
+	});
+
+	it('requires an explicit table allowance when the table gained a later column', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({ employees: { id } });
+		const current = schema({ employees: { id }, teams: { id } });
+		await migrateSqlite(database, { schema: previous });
+		await migrateSqlite(database, { schema: current });
+		database.exec(
+			"ALTER TABLE teams ADD COLUMN audit TEXT; INSERT INTO teams VALUES (7, 'keep'); CREATE TABLE journal(id INT); INSERT INTO journal VALUES (9)",
+		);
+		const program = { schema: previous, reverses: current };
+		const options = { allowDropTables: ['teams'] };
+		const check = await migrateSqlite(database, program, {
+			...options,
+			mode: 'check',
+		});
+		if (check.kind !== 'would-apply')
+			throw new Error('Expected to drop teams.');
+		expect(check.unmanagedTables).toStrictEqual(['journal']);
+		expect(check.warnings).toBeUndefined();
+		const refusal = {
+			code: 'unsupported-change',
+			message:
+				'SQLite table "teams" has column "audit" outside the reversed schema. To remove the whole table, name it in allowDropTables.',
+			address: { table: 'teams', object: 'audit' },
+		};
+		await expect(
+			migrateSqlite(database, program, { mode: 'check' }),
+		).rejects.toMatchObject(refusal);
+		await expect(
+			migrateSqlite(database, program, {
+				acceptedPlanDigest: check.planDigest,
+			}),
+		).rejects.toMatchObject(refusal);
+		expect(rows(database, 'teams')).toStrictEqual([{ id: 7, audit: 'keep' }]);
+		await migrateSqlite(database, program, {
+			...options,
+			acceptedPlanDigest: check.planDigest,
+		});
+		expect(rows(database, 'journal')).toStrictEqual([{ id: 9 }]);
+		expect(
+			await migrateSqlite(database, program, { mode: 'check' }),
+		).toStrictEqual({ kind: 'no-drift', unmanagedTables: ['journal'] });
+	});
+
+	it('keeps unmanaged tables and refuses to drop a column absent from both schemas', async (test) => {
+		const database = fixture(test, { empty: true });
+		const current = schema({
+			employees: { id, added: { type: 'text', nullable: true } },
+		});
+		const program = {
+			schema: schema({ employees: { id } }),
+			reverses: current,
+		};
+		await migrateSqlite(database, { schema: current });
+		database.exec(
+			"ALTER TABLE employees ADD COLUMN later TEXT; INSERT INTO employees VALUES (1, 'added', 'later'); CREATE TABLE journal(id INT); INSERT INTO journal VALUES (7)",
+		);
+		await expect(
+			migrateSqlite(database, program, { mode: 'check' }),
+		).rejects.toMatchObject({
+			message:
+				'To remove SQLite column "later", name it in allowDropColumns. To keep it, declare it in the target schema.',
+		});
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, added: 'added', later: 'later' },
+		]);
+		const options = {
+			allowDropColumns: [{ table: 'employees', column: 'later' }],
+		};
+		const plan = await migrateSqlite(database, program, {
+			...options,
+			mode: 'check',
+		});
+		if (plan.kind !== 'would-apply')
+			throw new Error('Expected to drop both columns.');
+		await expect(
+			migrateSqlite(database, program, { acceptedPlanDigest: plan.planDigest }),
+		).rejects.toMatchObject({
+			message:
+				'To remove SQLite column "later", name it in allowDropColumns. To keep it, declare it in the target schema.',
+		});
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, added: 'added', later: 'later' },
+		]);
+		await migrateSqlite(database, program, {
+			...options,
+			acceptedPlanDigest: plan.planDigest,
+		});
+		expect(
+			plan.steps
+				.flatMap((step) =>
+					'losses' in step
+						? (step.losses ?? []).map(({ type, name }) => `${type} ${name}`)
+						: [],
+				)
+				.sort(),
+		).toStrictEqual(['column added', 'column later']);
+		expect(rows(database)).toStrictEqual([{ id: 1 }]);
+		expect(rows(database, 'journal')).toStrictEqual([{ id: 7 }]);
+		expect(
+			await migrateSqlite(database, program, { mode: 'check' }),
+		).toStrictEqual({
+			kind: 'no-drift',
+			unmanagedTables: ['journal'],
+		});
+	});
+
 	it.each(['direct', 'worker'] as const)(
-		'goes back from new tables and the references to them in one call on %s',
+		'goes back from new tables and the references to them with reverses on %s',
 		async (mode) => {
 			const { database, target, migrate } = await migrationFixture(
 				{ onTestFinished },
@@ -4072,16 +4524,17 @@ describe('SQLite table replacement', () => {
 			await migrate(target, next);
 			database.exec(`INSERT INTO areas VALUES (7); INSERT INTO desks VALUES (8, 7);
 				INSERT INTO employees VALUES (2, 'Bob', 7, 8); INSERT INTO badges VALUES (6, 2)`);
+			await expect(
+				migrate(target, { ...former, reverses: next.schema }),
+			).rejects.toMatchObject({
+				code: 'destructive-plan-not-accepted',
+				message:
+					'This SQLite migration removes data. Run in check mode and pass its current planDigest as acceptedPlanDigest.',
+			});
 			const { steps, applied } = await acceptAndApply(
 				target,
-				former,
-				{
-					allowDropTables: ['areas', 'desks'],
-					allowDropColumns: [
-						{ table: 'employees', column: 'area_id' },
-						{ table: 'employees', column: 'desk_id' },
-					],
-				},
+				{ ...former, reverses: next.schema },
+				{},
 				migrate,
 			);
 			expect(
