@@ -4373,7 +4373,7 @@ test('refuses Boolean keywords before a named output can capture another label',
 		],
 	] as const) {
 		await expect(query.all()).rejects.toThrow(
-			`Boolean keyword "${label}" as a named output in a SQLite read is not supported yet (#2222). Choose another name for the output.`,
+			`Invalid SQLite read: Boolean keyword "${label}" as a named output is not supported. Choose another name for the output.`,
 		);
 	}
 	expect(prepares).not.toHaveBeenCalled();
@@ -6221,7 +6221,7 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 			.select('departments')
 			.where(existsSubquery(foreign.select('employees')));
 		await expect(otherModel.all()).rejects.toThrow(
-			'Predicate subquery from a different declaring model in a SQLite read is not supported yet (#2222). Build the body with the same ORM or use a detached subquery().',
+			'Predicate subquery from a different declaring model in a SQLite read is not supported yet (#2341). Build the body with the same ORM or use a detached subquery().',
 		);
 		const folded = orm
 			.select('departments')
@@ -6254,7 +6254,7 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 			.select('departments')
 			.columns(['id', subquery('labels').select('*').asExpr('label')]);
 		const scalarRefusal =
-			'Scalar subquery without one known output in a SQLite read is not supported yet (#2222). Select one field explicitly.';
+			'Scalar subquery without one known output in a SQLite read is not supported yet (#2341). Select one field explicitly.';
 		expect(() => projection.dump()).toThrow(scalarRefusal);
 		const membership = inSubquery(
 			'id',
@@ -6297,7 +6297,7 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 			}),
 		);
 		await expect(explicit.all()).rejects.toThrow(
-			'Predicate subquery in this filter in a SQLite read is not supported yet (#2222). Use the root WHERE, an IN or EXISTS body, or a separate read.',
+			'Predicate subquery in this filter in a SQLite read is not supported yet (#2341). Use the root WHERE, an IN or EXISTS body, or a separate read.',
 		);
 		expect(execute).not.toHaveBeenCalled();
 		expect(prepare).not.toHaveBeenCalled();

@@ -183,13 +183,13 @@ const sqlitePredicateComparison = {
 };
 
 export function deferredRead(construct: string, rewrite?: string): never {
-	const error = new NotYetSupportedError(construct, 'SQLite read', 2222);
+	const error = new NotYetSupportedError(construct, 'SQLite read', 2341);
 	if (rewrite) error.message += ` ${rewrite}`;
 	throw error;
 }
 
 export function deferredWrite(construct: string): never {
-	throw new NotYetSupportedError(construct, 'SQLite operation', 2223);
+	throw new NotYetSupportedError(construct, 'SQLite operation', 2341);
 }
 
 function columnFromTable(

@@ -9777,7 +9777,7 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 			const prepare = vi.spyOn(database, 'prepare');
 			try {
 				await expect(mutation.execute()).rejects.toThrow(
-					'Scalar field subquery in this comparison in a SQLite read is not supported yet (#2222). Use an equality or greater-than comparison in a read’s root WHERE, or read the scalar separately.',
+					'Scalar field subquery in this comparison in a SQLite read is not supported yet (#2341). Use an equality or greater-than comparison in a read’s root WHERE, or read the scalar separately.',
 				);
 				expect(prepare).not.toHaveBeenCalled();
 			} finally {
@@ -11255,7 +11255,7 @@ it('runs the portable frontier reads and a single insert through both public ORM
 			await expect(
 				lite.nql`update employees set id = 4 where id = 3 | select id | bind written
 					insert into employees from employees | select id`.all(),
-			).rejects.toMatchObject({ issue: 2223 });
+			).rejects.toMatchObject({ issue: 2341 });
 			expect(prepare).not.toHaveBeenCalled();
 		} finally {
 			prepare.mockRestore();

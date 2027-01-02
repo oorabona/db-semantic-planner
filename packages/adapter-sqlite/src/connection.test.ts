@@ -1801,7 +1801,7 @@ test.each(['direct', 'worker'] as const)(
 				root.distinctOn('id').include('profile'),
 				{
 					constructor: NotYetSupportedError,
-					issue: 2222,
+					issue: 2341,
 					construct: 'DISTINCT with an include',
 				},
 			],
@@ -1809,7 +1809,7 @@ test.each(['direct', 'worker'] as const)(
 				root.distinct().include('profile'),
 				{
 					constructor: NotYetSupportedError,
-					issue: 2222,
+					issue: 2341,
 					construct: 'DISTINCT with an include',
 				},
 			],
@@ -1821,7 +1821,7 @@ test.each(['direct', 'worker'] as const)(
 		for (const query of [typed.unionAll(root), root.unionAll(typed)])
 			await expect(query.all()).rejects.toMatchObject({
 				construct: 'Include in a set-operation arm',
-				issue: 2222,
+				issue: 2341,
 			});
 		await expect(
 			orm
@@ -1831,7 +1831,7 @@ test.each(['direct', 'worker'] as const)(
 				.all(),
 		).rejects.toMatchObject({
 			construct: 'Include in a named read',
-			issue: 2222,
+			issue: 2341,
 		});
 		await expect(
 			orm
@@ -1843,7 +1843,7 @@ test.each(['direct', 'worker'] as const)(
 				.all(),
 		).rejects.toMatchObject({
 			construct: 'Include in a named read',
-			issue: 2222,
+			issue: 2341,
 		});
 		const lateral = root.withPlanOptions({ defaultIncludeStrategy: 'lateral' });
 		await expect(

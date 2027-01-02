@@ -1,5 +1,6 @@
 import type { DeclaredNameResolver } from '@dbsp/adapter-pgsql/internal';
-import { type ModelIR, NotYetSupportedError } from '@dbsp/types';
+import { InvalidOperationError } from '@dbsp/core';
+import type { ModelIR } from '@dbsp/types';
 
 const resolvers = new WeakMap<ModelIR, DeclaredNameResolver>();
 
@@ -14,13 +15,10 @@ export function isSqliteBooleanIdentifier(name: string): boolean {
 
 export function requireSqliteNestedOutputName(name: string): void {
 	if (!isSqliteBooleanIdentifier(name)) return;
-	const error = new NotYetSupportedError(
-		`Boolean keyword "${name}" as a named output`,
+	throw new InvalidOperationError(
 		'SQLite read',
-		2222,
+		`Boolean keyword "${name}" as a named output is not supported. Choose another name for the output.`,
 	);
-	error.message += ' Choose another name for the output.';
-	throw error;
 }
 
 function namesByPhysicalIdentity(
