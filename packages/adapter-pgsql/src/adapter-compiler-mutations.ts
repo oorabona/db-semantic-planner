@@ -16,12 +16,7 @@ import {
  * @internal
  */
 
-import {
-	Errors,
-	InvalidOperationError,
-	isSqlRaw,
-	POSTGRESQL_CAPABILITIES,
-} from '@dbsp/core';
+import { Errors, InvalidOperationError, isSqlRaw } from '@dbsp/core';
 import {
 	assertCompatibleValue,
 	coerceValue,
@@ -326,8 +321,6 @@ function compileSourceQueryCte(
 					sourceQuery,
 					readDeps.model,
 					{
-						dialectCapabilities:
-							deps.dialectCapabilities ?? POSTGRESQL_CAPABILITIES,
 						...(issued.filters !== undefined && {
 							defaultFilters: issued.filters,
 						}),

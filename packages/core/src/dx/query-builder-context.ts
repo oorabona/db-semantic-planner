@@ -1,5 +1,4 @@
 import type { Adapter } from '../adapter.js';
-import type { DialectCapabilities } from '../dialects/index.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
 import type { OrmCompilation } from './compile-cache.js';
@@ -19,7 +18,6 @@ export interface QueryBuilderContext {
 	readonly model: ModelIR;
 	readonly adapter?: Adapter | undefined;
 	readonly schemaName?: string | undefined;
-	readonly dialectCapabilities?: DialectCapabilities | undefined;
 	readonly planOptionsOverride?: PlanOptions | undefined;
 	readonly defaultFilters?: DefaultFilters | undefined;
 	readonly hookStore?: HookStore | undefined;

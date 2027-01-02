@@ -244,9 +244,6 @@ export function stream<TResult>(
 					const intentWithHints =
 						builder.applyRelationHints(intentAfterDefaults);
 					const planOptions: PlanOptions = {
-						...(builder.ctx.dialectCapabilities && {
-							dialectCapabilities: builder.ctx.dialectCapabilities,
-						}),
 						...builder.ctx.planOptionsOverride,
 					};
 					const planReport = builder.planBuiltIntent(

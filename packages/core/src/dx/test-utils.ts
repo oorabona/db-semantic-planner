@@ -11,6 +11,7 @@ import {
 	type DialectCapabilities,
 	POSTGRESQL_CAPABILITIES,
 } from '../dialects/index.js';
+import { selectIncludeStrategy } from '../planner.js';
 
 // ============================================================================
 // MockAdapter Options
@@ -27,7 +28,7 @@ import {
  * @example Custom capabilities
  * ```typescript
  * const adapter = createMockAdapter({
- *   dialectCapabilities: { ...POSTGRESQL_CAPABILITIES, supportsLateralJoin: false },
+ *   dialectCapabilities: { ...POSTGRESQL_CAPABILITIES, supportsDDLExtensions: false },
  * });
  * ```
  */
@@ -48,8 +49,7 @@ export interface MockAdapterOptions {
  * All execution methods throw "Not implemented" — use adapter-pgsql for SQL execution tests.
  * Compile methods also throw — use createPgCompileOnlyAdapter() for SQL generation tests.
  *
- * The mock adapter's primary purpose is to provide `dialectCapabilities` and
- * `capabilities` for planner strategy selection in core tests.
+ * It chooses the include strategies of the PostgreSQL adapter.
  */
 export function createMockAdapter(options?: MockAdapterOptions): Adapter {
 	const dialectCaps = options?.dialectCapabilities ?? POSTGRESQL_CAPABILITIES;
@@ -67,6 +67,7 @@ export function createMockAdapter(options?: MockAdapterOptions): Adapter {
 			supportsTransactions: false,
 		} satisfies AdapterCapabilities,
 		dialectCapabilities: dialectCaps,
+		resolveIncludeStrategy: selectIncludeStrategy,
 		dbCasing,
 		inTransaction: false,
 		compile: notImplemented,

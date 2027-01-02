@@ -1,9 +1,7 @@
 // @ts-nocheck — coverage test: runtime assertions on AST nodes
-import {
-	plan as nativePlan,
-	POSTGRESQL_CAPABILITIES,
-	SubqueryExpression,
-} from '@dbsp/core';
+
+import { plan as nativePlan, SubqueryExpression } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 /**
  * Coverage tests for pgsql-adapter.ts.
  *
@@ -194,7 +192,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -213,7 +211,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					select: { type: 'fields', fields: ['id', 'name'] },
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -232,7 +230,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -245,7 +243,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan, { schemaName: 'custom_schema' });
@@ -261,7 +259,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan, { schemaName: 'override_schema' });
@@ -280,7 +278,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan, { schemaName: '' });
@@ -297,7 +295,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			expect(() =>
@@ -310,7 +308,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			expect(() => adapter.compile(plan, { schemaName: 'bad;schema' })).toThrow(
@@ -323,7 +321,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan, { schemaName: 'tenant_42' });
@@ -342,7 +340,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					select: { type: 'fields', fields: ['email'] },
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -361,7 +359,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					orderBy: [{ field: 'name', direction: 'asc' }],
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -378,7 +376,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					orderBy: [{ field: 'name', direction: 'desc' }],
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -394,7 +392,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users', limit: 10 },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -407,7 +405,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users', offset: 20 },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -420,7 +418,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users', limit: 10, offset: 20 },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -445,7 +443,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					},
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -474,7 +472,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					},
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -494,7 +492,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					select: { type: 'fields', fields: ['user_id'] },
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -519,7 +517,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = scopedAdapter.compile(plan);
@@ -575,7 +573,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan, { model: mockModel as any });
@@ -590,7 +588,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -608,7 +606,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					select: { type: 'all' },
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -639,7 +637,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			expect(() => adapter.compile(plan)).toThrow(
@@ -1666,7 +1664,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					lock: { strength: 'forUpdate', waitPolicy: 'block' },
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 			const result = adapter.compile(plan);
 			const sql = result.sql.toLowerCase();
@@ -1683,7 +1681,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					lock: { strength: 'forShare', waitPolicy: 'skipLocked' },
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 			const result = adapter.compile(plan);
 			const sql = result.sql.toLowerCase();
@@ -1701,7 +1699,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					lock: { strength: 'forNoKeyUpdate', waitPolicy: 'noWait' },
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 			const result = adapter.compile(plan);
 			const sql = result.sql.toLowerCase();
@@ -1719,7 +1717,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					lock: { strength: 'forKeyShare', waitPolicy: 'block' },
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 			const result = adapter.compile(plan);
 			const sql = result.sql.toLowerCase();
@@ -1738,7 +1736,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					existsWrap: true,
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 			const result = adapter.compile(plan);
 			const sql = result.sql.toLowerCase();
@@ -1754,7 +1752,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 			expect(() => adapter.compile(plan)).toThrow(new Error(MODEL_REQUIRED));
 		});
@@ -1766,7 +1764,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const plan = nativePlan(
 				{ type: 'select', from: 'users' },
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 			expect(() => adapter.compile(plan)).toThrow(new Error(MODEL_REQUIRED));
 		});
@@ -1942,7 +1940,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					},
 				},
 				adapter.model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			expect(() => adapter.compile(plan, { model })).toThrow('Unknown column');
@@ -1986,7 +1984,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					},
 				},
 				model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			// Should not throw — enrichment adds dataType to the decision
@@ -2017,7 +2015,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					include: [{ relation: 'author' }],
 				},
 				adapter.model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -2038,7 +2036,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					},
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -2061,7 +2059,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					include: [{ relation: 'author' }],
 				},
 				adapter.model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -2270,7 +2268,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					lock: { strength: 'forUpdate', waitPolicy: 'block' },
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -2293,7 +2291,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					},
 				},
 				coverageModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -2407,7 +2405,7 @@ describe('synthetic binding includes', () => {
 				include: [{ relation: 'author_posts' }],
 			},
 			adapter.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const result = adapter.compile(plan);
@@ -2458,7 +2456,7 @@ describe('synthetic binding includes', () => {
 				],
 			},
 			adapter.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const result = adapter.compile(plan);
@@ -2559,7 +2557,7 @@ describe('compile without a model', () => {
 			(a, o) =>
 				a.compile(
 					nativePlan({ type: 'select', from: 'users' }, model, {
-						dialectCapabilities: POSTGRESQL_CAPABILITIES,
+						adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 					}),
 					o,
 				),

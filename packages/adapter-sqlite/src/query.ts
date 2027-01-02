@@ -22,7 +22,6 @@ import {
 	includeStrategyOf,
 	isRewrittenSubqueryPredicate,
 	resolveReadWhereColumn,
-	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import {
 	type Adapter,
@@ -241,7 +240,6 @@ function compilerDeps(
 		dbCasing: 'preserve',
 		defaultPk: 'id',
 		deriveFk: defaultFkDerivation,
-		dialectCapabilities: SQLITE_CAPABILITIES,
 		compilerDialect: sqliteCompilerDialect,
 	};
 }

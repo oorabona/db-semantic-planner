@@ -180,8 +180,8 @@ const internalAdditions = [
 	'isRewrittenSubqueryPredicate',
 	'planInScope',
 	'includeStrategyOf',
-	'selectDeclaredIncludeStrategy',
-	// The refusal of a removed option, shared by the adapters (#2236).
+	// The choice of the PostgreSQL adapter, and the refusal of a removed option (#2236).
+	'selectIncludeStrategy',
 	'refuseDialectCapabilities',
 	// Adapter compilation visits syntax without entering bound values (#2236).
 	'forEachIntentNode',
@@ -256,6 +256,9 @@ const includeValidationExports = [
 	'normalizeRecursiveIncludeOptions',
 	'validateRecursiveSetOperation',
 ];
+// Nothing reads it: the adapter answers with a strategy it can write (#2236).
+const withoutResolvedValidator = (values: readonly string[]) =>
+	values.filter((name) => name !== 'validateResolvedIncludeStrategy');
 const internalNames = [
 	'resolveReportIncludes',
 	'resolveSelectWhere',
@@ -263,7 +266,7 @@ const internalNames = [
 	'resolveFromlessExpression',
 	'observeIncludeDecisions',
 	...includeValidationExports,
-	...names(before.internal.declarations),
+	...withoutResolvedValidator(names(before.internal.declarations)),
 	...names(moved).filter((name) => !unusedProfiles.includes(name)),
 	...internalAdditions,
 	...internalTypeAdditions,
@@ -278,7 +281,7 @@ const internalRuntime = [
 	'resolveFromlessExpression',
 	'observeIncludeDecisions',
 	...includeValidationExports,
-	...before.internal.runtime,
+	...withoutResolvedValidator(before.internal.runtime),
 	...movedRuntime,
 	...internalAdditions,
 ];

@@ -1,9 +1,5 @@
-import {
-	plan as nativePlan,
-	POSTGRESQL_CAPABILITIES,
-	ref,
-	schema,
-} from '@dbsp/core';
+import { plan as nativePlan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 /**
  * INCLUDE-2HOP-COLS regression tests.
@@ -102,7 +98,7 @@ function buildPlan(overrides?: {
 			],
 		},
 		compileModel,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 }
 
@@ -178,7 +174,7 @@ describe('INCLUDE-2HOP-COLS: 2nd-hop relation columns resolve to correct include
 				],
 			},
 			compileModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		expect(() => compile(plan)).not.toThrow();
@@ -212,7 +208,7 @@ describe('INCLUDE-2HOP-COLS: 2nd-hop relation columns resolve to correct include
 				],
 			},
 			compileModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		expect(() => compile(plan)).not.toThrow();

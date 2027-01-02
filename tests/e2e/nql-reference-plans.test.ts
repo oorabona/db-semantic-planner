@@ -38,11 +38,11 @@ import {
 	ModelIRImpl,
 	nqlRaw,
 	op,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ref,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { compile } from '@dbsp/nql';
 import { afterAll, describe, expect, it, type TestContext, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
@@ -461,7 +461,7 @@ function compileQuery(
 	}
 
 	const planReport = plan(compiled.ast.query, schemaObj.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 
 	const adapter = createPgCompileOnlyAdapter();

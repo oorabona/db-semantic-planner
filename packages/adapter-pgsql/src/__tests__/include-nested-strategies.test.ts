@@ -1,6 +1,7 @@
 const plan = nativePlan;
 
 import { createOrm, eq, plan as nativePlan, or, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { PlanReport, ResolvedIncludeStrategy } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
@@ -485,7 +486,7 @@ describe('#900 flat strategy precedence', () => {
 			db.model,
 			{
 				defaultIncludeStrategy: 'lateral',
-				dialectCapabilities: adapter.dialectCapabilities,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			},
 		);
 		const result = adapter.compile(p);
@@ -505,7 +506,7 @@ describe('#900 flat strategy precedence', () => {
 				db.model,
 				{
 					defaultIncludeStrategy: 'lateral',
-					dialectCapabilities: adapter.dialectCapabilities,
+					adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 				},
 			),
 		).toThrow(

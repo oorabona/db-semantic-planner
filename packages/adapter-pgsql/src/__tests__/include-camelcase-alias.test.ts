@@ -1,4 +1,5 @@
-import { plan as nativePlan, POSTGRESQL_CAPABILITIES, ref } from '@dbsp/core';
+import { plan as nativePlan, ref } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 /**
  * Join includes of a relation named in snake_case (Issue 15), and the columns
  * they hydrate when the query lists its columns (Issue 16).
@@ -59,7 +60,7 @@ function buildExplicitColumnsPlan(overrides?: {
 			],
 		},
 		mockModel,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 }
 
@@ -85,7 +86,7 @@ describe('Issue 15: join include of a snake_case relation', () => {
 				],
 			},
 			mockModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const { sql } = compile(plan);
@@ -109,7 +110,7 @@ describe('Issue 15: join include of a snake_case relation', () => {
 				],
 			},
 			mockModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const { sql } = compile(plan);
@@ -132,7 +133,7 @@ describe('Issue 15: join include of a snake_case relation', () => {
 				],
 			},
 			mockModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		expect(() => compile({ ...plan, decisions: [] })).toThrow(
@@ -197,7 +198,7 @@ describe('Issue 16: include with explicit .columns() — hydration suppression',
 				include: [{ relation: 'enclosing_symbol', join: 'left' as const }],
 			},
 			mockModel,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql } = compile(plan);
 		// The normal case should still emit the JOIN

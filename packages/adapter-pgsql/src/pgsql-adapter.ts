@@ -9,7 +9,7 @@ import {
 	refuseDialectCapabilities,
 	requireServerBoolean,
 	resolveFromlessExpression,
-	selectDeclaredIncludeStrategy,
+	selectIncludeStrategy,
 	unsupportedSchemaFeatures,
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
@@ -5147,23 +5147,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 	resolveIncludeStrategy(
 		request: IncludeStrategyRequest,
-		dialectCapabilitiesOverride?: DialectCapabilities,
 	): IncludeStrategyDecision {
-		const decision = selectDeclaredIncludeStrategy(
-			request,
-			dialectCapabilitiesOverride ?? this.dialectCapabilities,
-		);
-		if (
-			dialectCapabilitiesOverride !== undefined &&
-			request.requested === undefined &&
-			request.output === 'nested' &&
-			decision.strategy === 'join' &&
-			selectDeclaredIncludeStrategy(request, this.dialectCapabilities)
-				.strategy !== 'join'
-		) {
-			return { ...decision, chosenByCapabilityOverride: true };
-		}
-		return decision;
+		return selectIncludeStrategy(request);
 	}
 
 	private buildCompileDeps(
@@ -5211,7 +5196,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			model,
 			physicalModel,
 			declaredNames,
-			dialectCapabilities: this.dialectCapabilities,
 			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
 			defaultPk: this.defaultPk,
 			deriveFk: this.deriveFk,
@@ -5434,7 +5418,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 										...(issued.filters && {
 											defaultFilters: issued.filters,
 										}),
-										dialectCapabilities: this.dialectCapabilities,
 									},
 									{
 										classifySource,
@@ -6542,7 +6525,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		bindingNames?: BindingNameRegistry,
 		bindingProjections?: NqlBindingProjectionRegistry,
 	): CompiledQuery<T> {
-		validateRecursiveSetOperation(intent, model, this.dialectCapabilities);
+		validateRecursiveSetOperation(intent, model);
 		const compileFn: SetOperationLeafCompiler = (query) => {
 			const deps = withIssuedReadDeps(
 				query,
@@ -6569,7 +6552,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									...(issued.filters && {
 										defaultFilters: issued.filters,
 									}),
-									dialectCapabilities: this.dialectCapabilities,
 								},
 								{
 									classifySource,

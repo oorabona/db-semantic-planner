@@ -1,4 +1,5 @@
-import { POSTGRESQL_CAPABILITIES, plan, ref, schema } from '@dbsp/core';
+import { plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { PlanReport } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
 // Spy on the binding production calls; the /internal facade re-exports it.
@@ -98,7 +99,7 @@ for (const strategy of ['json_agg', 'lateral'] as const) {
 			model,
 			{
 				defaultIncludeStrategy: strategy,
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			},
 		);
 		expect(adapter.compile(report).sql).toContain('id ASC');

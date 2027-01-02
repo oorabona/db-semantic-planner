@@ -203,13 +203,7 @@ describe('orm-instance coverage', () => {
 
 		it('should create ORM with dialectCapabilities', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, {}, adapter, undefined, {
-				supportsRecursiveCTE: true,
-				supportsLateralJoin: true,
-				supportsJsonAgg: true,
-				supportsForUpdate: true,
-				supportsForUpdateSkipLocked: true,
-			});
+			const orm = createOrmInstance(model, {}, adapter, undefined);
 			expect(orm).toBeDefined();
 		});
 
@@ -221,7 +215,6 @@ describe('orm-instance coverage', () => {
 				{},
 				adapter,
 				undefined,
-				undefined,
 				schemaDefinition,
 			);
 			expect(orm).toBeDefined();
@@ -229,15 +222,9 @@ describe('orm-instance coverage', () => {
 
 		it('should create ORM with globalPlanOptions', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(
-				model,
-				{},
-				adapter,
-				undefined,
-				undefined,
-				undefined,
-				{ maxDepth: 5 },
-			);
+			const orm = createOrmInstance(model, {}, adapter, undefined, undefined, {
+				maxDepth: 5,
+			});
 			expect(orm).toBeDefined();
 		});
 
@@ -247,7 +234,6 @@ describe('orm-instance coverage', () => {
 				model,
 				{},
 				adapter,
-				undefined,
 				undefined,
 				undefined,
 				undefined,
@@ -263,7 +249,6 @@ describe('orm-instance coverage', () => {
 				model,
 				{},
 				adapter,
-				undefined,
 				undefined,
 				undefined,
 				undefined,
@@ -285,7 +270,6 @@ describe('orm-instance coverage', () => {
 				undefined,
 				undefined,
 				undefined,
-				undefined,
 				onHookError,
 			);
 			expect(orm).toBeDefined();
@@ -297,7 +281,6 @@ describe('orm-instance coverage', () => {
 				model,
 				{},
 				adapter,
-				undefined,
 				undefined,
 				undefined,
 				undefined,
@@ -342,7 +325,6 @@ describe('orm-instance coverage', () => {
 				model,
 				{},
 				adapter,
-				undefined,
 				undefined,
 				{ users: { id: 'uuid' } },
 				{ maxDepth: 5 },
@@ -569,14 +551,9 @@ describe('orm-instance coverage', () => {
 			adapter.transaction = vi.fn().mockImplementation(async (fn) => {
 				return fn(adapter);
 			});
-			const orm = createOrmInstance(
-				model,
-				{},
-				adapter,
-				'tenant_123',
-				undefined,
-				{ users: { id: 'uuid' } },
-			);
+			const orm = createOrmInstance(model, {}, adapter, 'tenant_123', {
+				users: { id: 'uuid' },
+			});
 			let txOrm: unknown;
 			await orm.transaction(async (tx) => {
 				txOrm = tx;
@@ -898,13 +875,6 @@ describe('orm-instance coverage', () => {
 				{},
 				adapter,
 				'tenant_123',
-				{
-					supportsRecursiveCTE: true,
-					supportsLateralJoin: true,
-					supportsJsonAgg: true,
-					supportsForUpdate: true,
-					supportsForUpdateSkipLocked: true,
-				},
 				{ maxDepth: 5 },
 				{ users: { field: 'deletedAt', op: 'isNull' } },
 			);

@@ -87,7 +87,6 @@ import {
 	type NqlRuntimeBinding,
 	supportsTransactions,
 } from '../adapter.js';
-import type { DialectCapabilities } from '../dialects/index.js';
 import type {
 	IncludeIntent,
 	MutationIntent,
@@ -739,12 +738,11 @@ function createBindingTailIncludeDecisions(
 		resolveStrategy && defaultFilters ? { defaultFilters } : {},
 		resolveStrategy
 			? {
-					resolveIncludeStrategy: (request, override) =>
+					resolveIncludeStrategy: (request) =>
 						resolveStrategy(
 							firstHopUsesJoin && request.parent === undefined
 								? { ...request, parent: { strategy: 'join', output: 'nested' } }
 								: request,
-							override,
 						),
 				}
 			: { includesAs: 'json_agg' },
@@ -837,20 +835,12 @@ export function createBindingIncludeDecisions(
 	intent: QueryIntent,
 	relations: NqlBindingRelationFilterMetadata | undefined,
 	model: ModelIR,
-	dialectCapabilities?: DialectCapabilities,
 	resolveStrategy?: CompileOnlyAdapter['resolveIncludeStrategy'],
 	defaultFilters?: CompileOptions['defaultFilters'],
 ): PlanDecision[] {
 	if (!intent.include?.length) return [];
 	const provenIncludes = getProvenBindingIncludes(intent, relations);
 	return intent.include.flatMap((include, index) => {
-		if (!resolveStrategy && dialectCapabilities?.supportsJsonAgg === false) {
-			throw bindingFinalIncludeError(
-				intent.from,
-				include.relation,
-				'JSON aggregation for binding includes is not supported by this adapter',
-			);
-		}
 		const proven = provenIncludes.get(include.relation);
 		if (!proven) {
 			throw bindingFinalIncludeError(
@@ -888,7 +878,6 @@ export function createBindingFinalPlan(
 	intent: QueryIntent,
 	programBundle: CompiledNqlQuery,
 	model: ModelIR,
-	dialectCapabilities?: DialectCapabilities,
 	defaultFilters?: import('./schema.js').DefaultFilters,
 	/** The bindings the statement depends on; the plan sees what it emits. */
 	bindingDependencies?: readonly string[],
@@ -899,7 +888,6 @@ export function createBindingFinalPlan(
 		intent,
 		getBindingRelationMetadata(bundle, intent.from),
 		model,
-		dialectCapabilities,
 	);
 	const resolution = resolveReportIncludes(intent, decisions, model, {
 		...(defaultFilters && {
@@ -1029,7 +1017,6 @@ export function assertNqlDefaultFilters(
 	bundle: CompiledNqlQuery,
 	model: ModelIR,
 	defaultFilters: CompileOptions['defaultFilters'],
-	dialectCapabilities: DialectCapabilities | undefined,
 ): void {
 	assertUnsupportedNqlDefaultFilters(bundle, model, defaultFilters, 'NQL');
 	const { query } = bundle;
@@ -1046,7 +1033,6 @@ export function assertNqlDefaultFilters(
 					relation,
 					'include',
 					include.relation,
-					dialectCapabilities,
 					undefined,
 					query,
 					false,
@@ -1085,7 +1071,6 @@ export function compileNqlRead<T = unknown>(
 			bundle.query,
 			bundle,
 			model,
-			adapter?.dialectCapabilities,
 			options?.defaultFilters,
 			finalStep?.bindingDependencies,
 		);
@@ -1100,13 +1085,10 @@ export function compileNqlRead<T = unknown>(
 					...(options?.defaultFilters && {
 						defaultFilters: options.defaultFilters,
 					}),
-					...(adapter && { dialectCapabilities: adapter.dialectCapabilities }),
 				},
 				{
 					classifySource: localSources(bundle),
-					...(!hasNqlBindings(bundle) && {
-						resolveIncludeStrategy: includeStrategyOf(adapter),
-					}),
+					resolveIncludeStrategy: includeStrategyOf(adapter),
 				},
 			);
 	const finalBundle = createNqlStatementBundle(
@@ -1987,12 +1969,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				original,
 				this.nqlBundleCompileOptions(),
 			) ?? original;
-		assertNqlDefaultFilters(
-			bundle,
-			this.model,
-			this.defaultFilters,
-			this.adapter?.dialectCapabilities,
-		);
+		assertNqlDefaultFilters(bundle, this.model, this.defaultFilters);
 		if (bundle.query) {
 			// Type assertion: NQL imports QueryIntent from @dbsp/types (ARCH-007),
 			// structurally identical to core's re-export.
@@ -2016,11 +1993,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			return this._compiled;
 		}
 		if (bundle.setOperation !== undefined) {
-			validateRecursiveSetOperation(
-				bundle.setOperation,
-				this.model,
-				this.adapter?.dialectCapabilities,
-			);
+			validateRecursiveSetOperation(bundle.setOperation, this.model);
 			this._compiled = unplannedNqlRead(bundle, bundle.setOperation);
 			return this._compiled;
 		}
@@ -2051,15 +2024,10 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				...(this.defaultFilters && {
 					defaultFilters: this.defaultFilters,
 				}),
-				...(this.adapter && {
-					dialectCapabilities: this.adapter.dialectCapabilities,
-				}),
 			},
 			{
 				classifySource: localSources(compiled.bundle),
-				...(!hasNqlBindings(compiled.bundle) && {
-					resolveIncludeStrategy: includeStrategyOf(this.adapter),
-				}),
+				resolveIncludeStrategy: includeStrategyOf(this.adapter),
 			},
 		);
 	}
@@ -2095,7 +2063,6 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					compiled.intent,
 					compiled.bundle,
 					this.model,
-					this.adapter?.dialectCapabilities,
 					this.defaultFilters,
 					createNqlProgramSteps(compiled).at(-1)?.bindingDependencies,
 				)
@@ -2516,7 +2483,6 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 											intent,
 											sourceBundle,
 											this.model,
-											txAdapter.dialectCapabilities,
 											this.defaultFilters,
 											step.bindingDependencies,
 										)
@@ -2635,7 +2601,6 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 								step.intent,
 								sourceBundle,
 								this.model,
-								adapter.dialectCapabilities,
 								this.defaultFilters,
 								step.bindingDependencies,
 							)

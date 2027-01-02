@@ -7,6 +7,7 @@ import type { Adapter } from '../adapter.js';
 import { copyDefaultFilters } from '../default-filter-map.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
+import { refuseDialectCapabilities } from '../removed-options.js';
 import {
 	type CompileCacheLimits,
 	compileCacheLimits,
@@ -37,8 +38,15 @@ import type {
 import { createTablesProxy } from './table-ref-factory.js';
 import type { OrmInstance } from './types.js';
 
-type OptionalProfile<Operations> = Omit<Operations, 'dialectCapabilities'> & {
+type OptionalProfile<Operations> = Omit<
+	Operations,
+	'dialectCapabilities' | 'resolveIncludeStrategy'
+> & {
 	readonly dialectCapabilities?: DialectCapabilities | undefined;
+	/** Without it, includes are planned as by `plan()` without an adapter. */
+	readonly resolveIncludeStrategy?:
+		| Adapter['resolveIncludeStrategy']
+		| undefined;
 };
 
 type AdapterCompiler = NonNullable<
@@ -270,6 +278,11 @@ export function createOrm<T extends SchemaDefinition>(
 	// The ORM already treats an absent live or captured profile as unavailable.
 	const adapter = options.adapter as Adapter<unknown>;
 	const cacheLimits = compileCacheLimits(compileCache);
+	refuseDialectCapabilities(
+		globalPlanOptions,
+		'createOrm planOptions',
+		'Use defaultIncludeStrategy to choose how to read the includes.',
+	);
 
 	// ARCH-006: Either schema or model is required
 	// Schema provides full type inference; model is simpler for introspection/tests
@@ -358,7 +371,6 @@ export function createOrm<T extends SchemaDefinition>(
 			{}, // relationHints removed in ARCH-006
 			executionAdapter,
 			undefined, // schemaName
-			profile,
 			schemaDefinition,
 			globalPlanOptions,
 			defaultFilters,

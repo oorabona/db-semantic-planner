@@ -31,7 +31,6 @@ import {
 	nqlRaw,
 	op,
 	outerRef,
-	POSTGRESQL_CAPABILITIES,
 	param,
 	plan,
 	type QueryIntent,
@@ -44,6 +43,7 @@ import {
 	subquery,
 	UnsafeOperationError,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { compile, isNqlInsertFromTableMissing } from '@dbsp/nql';
 import type {
 	CompiledNqlQuery,
@@ -566,7 +566,7 @@ function nqlToSQL(nql: string): string {
 	}
 
 	const planReport = plan(compiled.ast.query, testSchema.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 
 	const adapter = createPgCompileOnlyAdapter();
@@ -592,7 +592,7 @@ function nqlToSQLWithParams(nql: string): {
 	}
 
 	const planReport = plan(compiled.ast.query, testSchema.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 
 	const adapter = createPgCompileOnlyAdapter();
@@ -621,7 +621,7 @@ function nqlToSQLWithNamedParams(
 	}
 
 	const planReport = plan(compiled.ast.query, testSchema.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 
 	const adapter = createPgCompileOnlyAdapter();
@@ -885,7 +885,7 @@ describe('NQL → SQL compile-only pipeline', () => {
 			},
 		};
 		const planReport = plan(directIntent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const adapter = createPgCompileOnlyAdapter();
 		let emittedSql: string | undefined;
@@ -920,7 +920,7 @@ describe('NQL → SQL compile-only pipeline', () => {
 			},
 		};
 		const planReport = plan(directIntent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const adapter = createPgCompileOnlyAdapter();
 		let emittedSql: string | undefined;
@@ -955,7 +955,7 @@ describe('NQL → SQL compile-only pipeline', () => {
 			},
 		};
 		const planReport = plan(directIntent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const adapter = createPgCompileOnlyAdapter();
 		let emittedSql: string | undefined;
@@ -1678,7 +1678,7 @@ u | select postTitle`.dump();
 describe('Intent → SQL compile-only pipeline', () => {
 	function intentToSQL(intent: QueryIntent): string {
 		const planReport = plan(intent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const adapter = createPgCompileOnlyAdapter();
 		const result = adapter.compile(planReport, { model: testSchema.model });
@@ -1807,7 +1807,7 @@ function threeLevelSQL(nql: string): string {
 	}
 
 	const planReport = plan(compiled.ast.query, threeLevel.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 
 	const adapter = createPgCompileOnlyAdapter();
@@ -1973,7 +1973,7 @@ function blogToSQL(nql: string): { sql: string; params: readonly unknown[] } {
 		);
 	}
 	const planReport = plan(compiled.ast.query, blogSchema.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const result = adapter.compile(planReport, { model: blogSchema.model });
@@ -2430,7 +2430,7 @@ describe('Bug regressions', () => {
 				);
 			}
 			const planReport = plan(compiled.ast.query, categorySchema.model, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
 			const adapter = createPgCompileOnlyAdapter();
 			const result = adapter.compile(planReport, {
@@ -3027,7 +3027,7 @@ function bindToSQL(
 				continue;
 			}
 			const planReport = plan(queryIntent, model, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
 			const result = adapter.compile(planReport, opts);
 			ctes.push(`"${name}" as (${normalizeSQL(result.sql)})`);
@@ -3059,7 +3059,7 @@ function bindToSQL(
 		allParams.push(...result.parameters);
 	} else if (ast.query) {
 		const planReport = plan(ast.query, model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const result = adapter.compile(planReport, opts);
 		finalSql = normalizeSQL(result.sql);
@@ -3750,7 +3750,7 @@ describe('existsWrap → SELECT EXISTS SQL', () => {
 			limit: 1,
 		};
 		const planReport = plan(intent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const adapter = createPgCompileOnlyAdapter();
 		const result = adapter.compile(planReport, { model: testSchema.model });
@@ -3775,7 +3775,7 @@ describe('existsWrap → SELECT EXISTS SQL', () => {
 			limit: 1,
 		};
 		const planReport = plan(intent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const adapter = createPgCompileOnlyAdapter();
 		const result = adapter.compile(planReport, { model: testSchema.model });
@@ -3796,7 +3796,7 @@ describe('existsWrap → SELECT EXISTS SQL', () => {
 			limit: 1,
 		};
 		const planReport = plan(intent, testSchema.model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const adapter = createPgCompileOnlyAdapter();
 		const result = adapter.compile(planReport, {
@@ -3972,7 +3972,7 @@ function jsonNqlToSQL(nql: string): string {
 		);
 	}
 	const planReport = plan(compiled.ast.query, jsonSchema.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const result = adapter.compile(planReport, { model: jsonSchema.model });
@@ -3998,7 +3998,7 @@ function jsonNqlToSQLWithParams(
 		);
 	}
 	const planReport = plan(compiled.ast.query, jsonSchema.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const result = adapter.compile(planReport, {
@@ -4189,7 +4189,7 @@ function compileIntentToSQL(
 	}
 	// Regular QueryIntent — plan and compile
 	const planReport = plan(intent as QueryIntent, model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const result = adapter.compile(planReport, { model });
@@ -4436,7 +4436,7 @@ for (const suffix of ['flat', 'limit posts 5']) {
 		if (!nql.ast?.query) throw new Error('Missing query');
 		expect(nql.ast.query.include?.[0]?.select).toBeUndefined();
 		const report = plan(nql.ast.query, include899Model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const result = createPgCompileOnlyAdapter({
 			model: include899Model,

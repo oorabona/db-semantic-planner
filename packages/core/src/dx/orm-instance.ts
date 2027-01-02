@@ -12,7 +12,6 @@ import {
 	validateAdapterIdentifier,
 } from '../adapter.js';
 import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
-import type { DialectCapabilities } from '../dialects/index.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
 import type { BatchValuesOptions, BatchValuesRef } from './batch-values.js';
@@ -545,7 +544,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 	relationHints: RelationHints,
 	adapter?: Adapter<DB>,
 	schemaName?: string,
-	dialectCapabilities?: DialectCapabilities,
 	schemaDefinition?: unknown,
 	globalPlanOptions?: PlanOptions,
 	defaultFilters?: DefaultFilters,
@@ -621,7 +619,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		model,
 		...(adapter !== undefined ? { adapter: adapter as Adapter<unknown> } : {}),
 		...(schemaName !== undefined ? { schemaName } : {}),
-		...(dialectCapabilities !== undefined ? { dialectCapabilities } : {}),
 		...(globalPlanOptions !== undefined
 			? { planOptionsOverride: globalPlanOptions }
 			: {}),
@@ -649,7 +646,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				relationHints,
 				adapter,
 				schemaName,
-				dialectCapabilities,
 				schemaDefinition,
 				globalPlanOptions,
 				undefined,
@@ -740,7 +736,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				relationHints,
 				scopedAdapter as Adapter<DB> | undefined,
 				schemaName,
-				dialectCapabilities,
 				schemaDefinition,
 				globalPlanOptions,
 				defaultFilters,
@@ -1092,7 +1087,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 						relationHints,
 						txAdapter as Adapter<DB>,
 						schemaName,
-						dialectCapabilities,
 						schemaDefinition,
 						globalPlanOptions,
 						defaultFilters,
@@ -1140,7 +1134,6 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 						relationHints,
 						pinnedAdapter as Adapter<DB>,
 						schemaName,
-						dialectCapabilities,
 						schemaDefinition,
 						globalPlanOptions,
 						defaultFilters,

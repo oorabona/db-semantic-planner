@@ -14,7 +14,12 @@ import type { Adapter } from './adapter.js';
 /** Classify the name a FROM writes in the scope a query is compiled in. */
 export type SourceClassifier = (name: string) => ResolvedRange['source'];
 
-type IncludeCompiler = Pick<Adapter, 'resolveIncludeStrategy'>;
+/** A compiler that may choose how to read an include. */
+export type IncludeCompiler = {
+	readonly resolveIncludeStrategy?:
+		| Adapter['resolveIncludeStrategy']
+		| undefined;
+};
 
 interface IssuingReadContext {
 	readonly model: ModelIR;

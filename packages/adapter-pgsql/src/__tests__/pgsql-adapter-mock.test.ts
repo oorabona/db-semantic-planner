@@ -1,6 +1,6 @@
 import { EventEmitter, getEventListeners } from 'node:events';
 import { type AddressInfo, createServer } from 'node:net';
-import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 /**
  * Strict branch-coverage tests for pgsql-adapter.ts using pg.Pool mocks.
  *
@@ -4539,7 +4539,7 @@ describe('PgAdapter.execute — row transformation', () => {
 					},
 				},
 				model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			),
 			{ model },
 		);
@@ -4688,7 +4688,7 @@ describe('PgAdapter.execute — row transformation', () => {
 					},
 				},
 				model,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			),
 			{ model },
 		);

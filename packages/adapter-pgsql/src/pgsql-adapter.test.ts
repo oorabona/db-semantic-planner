@@ -447,7 +447,7 @@ describe('owned compiled reads', () => {
 		const options = { model: cacheSchema.model };
 		const plan = (intent: PlanReport['intent']) =>
 			nativePlan(intent, options.model, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
 		const compile = (report: PlanReport) => compiler.compile(report, options);
 		const builder = orm.select('files').columns(['id']).where(eq('id', 7));
@@ -3139,7 +3139,7 @@ describe('PgAdapter', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				mutationTestModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const compiled = adapter.compile(plan);
@@ -3160,7 +3160,7 @@ describe('PgAdapter', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				mutationTestModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const compiled = adapter.compile(plan);
@@ -3176,7 +3176,7 @@ describe('PgAdapter', () => {
 			const plan: PlanReport = nativePlan(
 				{ type: 'select', from: 'users' },
 				mutationTestModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const compiled = adapter.compile(plan, { schemaName: 'custom_schema' });
@@ -5651,7 +5651,7 @@ describe('PgAdapter', () => {
 					select: { type: 'fields', fields: ['id'] },
 				},
 				mutationTestModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 
 			const result = adapter.compile(plan);
@@ -5757,7 +5757,7 @@ describe('PgAdapter', () => {
 					select: { type: 'fields', fields: ['id'] },
 				},
 				mutationTestModel,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			);
 			const query = adapter.compile(plan);
 			const dump = adapter.createDump(plan, query);
@@ -5815,7 +5815,7 @@ describe('PgAdapter', () => {
 				propagationModel,
 				{
 					defaultIncludeStrategy: 'lateral',
-					dialectCapabilities: POSTGRESQL_CAPABILITIES,
+					adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 				},
 			);
 		}

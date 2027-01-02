@@ -7,6 +7,7 @@ import {
 	ref,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { ModelIR, QueryIntent } from '@dbsp/types';
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
@@ -328,7 +329,7 @@ describe('#877 shared plan/compile refusals', () => {
 			const intent = { ...report.intent!, ...patch };
 			expect(() =>
 				plan(intent as QueryIntent, db.model, {
-					dialectCapabilities: adapter.dialectCapabilities,
+					adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 				}),
 			).toThrow(`Recursive include option ${name} is not supported`);
 			expect(() =>
@@ -355,7 +356,7 @@ describe('#877 shared plan/compile refusals', () => {
 			const intent = { ...report.intent!, include: [include] } as QueryIntent;
 			expect(() =>
 				plan(intent, db.model, {
-					dialectCapabilities: adapter.dialectCapabilities,
+					adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 				}),
 			).toThrow(`Recursive include option ${name} is not supported`);
 			expect(() => adapter.compile({ ...report, intent })).toThrow(
@@ -372,7 +373,7 @@ describe('#877 shared plan/compile refusals', () => {
 		} as QueryIntent;
 		expect(() =>
 			plan(intent, db.model, {
-				dialectCapabilities: adapter.dialectCapabilities,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			}),
 		).toThrow(
 			'Recursive include option include does not support nested recursive includes is not supported',
@@ -483,7 +484,7 @@ describe('#877 shared plan/compile refusals', () => {
 		const report = asExternalReport(valid());
 		expect(() =>
 			plan(report.intent!, model, {
-				dialectCapabilities: adapter.dialectCapabilities,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			}),
 		).toThrow("Relation 'categories.children' has mismatched key arity.");
 		expect(() => createPgCompileOnlyAdapter({ model }).compile(report)).toThrow(
@@ -510,7 +511,7 @@ describe('#877 shared plan/compile refusals', () => {
 		const report = asExternalReport(valid());
 		expect(() =>
 			plan(report.intent!, model, {
-				dialectCapabilities: adapter.dialectCapabilities,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			}),
 		).toThrow('Recursive include requires a single parentKey and foreignKey');
 		expect(() => createPgCompileOnlyAdapter({ model }).compile(report)).toThrow(

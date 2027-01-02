@@ -8,7 +8,8 @@
  *   SC-11 — NQL ANY syntax: WHERE id = ANY(:ids)
  */
 
-import { any, POSTGRESQL_CAPABILITIES, plan, schema } from '@dbsp/core';
+import { any, plan, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { compile } from '@dbsp/nql';
 import { describe, expect, it } from 'vitest';
 import { normalizeSQL } from '../ast-helpers.js';
@@ -38,7 +39,7 @@ function intentToSQL(
 		where: whereIntent,
 	};
 	const planReport = plan(queryIntent, testSchema.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const result = adapter.compile(planReport, { model: testSchema.model });
@@ -64,7 +65,7 @@ function nqlToSQLWithParams(
 		);
 	}
 	const planReport = plan(compiled.ast.query, testSchema.model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const result = adapter.compile(planReport, { model: testSchema.model });

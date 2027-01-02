@@ -15,27 +15,11 @@
 
 import type { RelationIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
-import {
-	POSTGRESQL_CAPABILITIES,
-	SQLITE_CAPABILITIES,
-} from '../../dialects/index.js';
 import type { QueryIntent } from '../../index.js';
 import { ModelIRImpl } from '../../model-impl.js';
-import { plan } from '../../planner.js';
+import { plan, selectIncludeStrategy } from '../../planner.js';
 import { InvalidOperationError } from '../errors.js';
 import { ref, schema } from '../schema.js';
-
-/**
- * Minimal dialect with NO include strategy support.
- * Forces UnsupportedStrategyError for lateral / json_agg / cte.
- */
-const NO_STRATEGY_CAPS = {
-	...POSTGRESQL_CAPABILITIES,
-	name: 'test-no-strategy',
-	supportsLateralJoin: false,
-	supportsJsonAgg: false,
-	supportsRecursiveCTE: false,
-};
 
 // ============================================================================
 // Schemas
@@ -120,7 +104,6 @@ describe('planner: determineJoinType branches', () => {
 		};
 		const report = plan(intent, simpleSchema, {
 			forceJoinType: 'left',
-			dialectCapabilities: SQLITE_CAPABILITIES,
 		});
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('left');
@@ -134,7 +117,6 @@ describe('planner: determineJoinType branches', () => {
 		};
 		const report = plan(intent, simpleSchema, {
 			forceJoinType: 'inner',
-			dialectCapabilities: SQLITE_CAPABILITIES,
 		});
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
@@ -146,9 +128,7 @@ describe('planner: determineJoinType branches', () => {
 			from: 'posts',
 			include: [{ relation: 'author' }],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
+		const report = plan(intent, simpleSchema, {});
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
 	});
@@ -159,9 +139,7 @@ describe('planner: determineJoinType branches', () => {
 			from: 'posts',
 			include: [{ relation: 'editor' }],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
+		const report = plan(intent, simpleSchema, {});
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('left');
 	});
@@ -182,9 +160,7 @@ describe('planner: determineJoinType branches', () => {
 				},
 			],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
+		const report = plan(intent, simpleSchema, {});
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
 	});
@@ -195,9 +171,7 @@ describe('planner: determineJoinType branches', () => {
 			from: 'posts',
 			include: [{ relation: 'editor', join: 'inner' }],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
+		const report = plan(intent, simpleSchema, {});
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
 	});
@@ -309,9 +283,7 @@ describe('planner: processInclude via hint', () => {
 			from: 'tasks',
 			include: [{ relation: 'users', via: 'createdBy' }],
 		};
-		const report = plan(intent, ambiguousSchema, {
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
+		const report = plan(intent, ambiguousSchema, {});
 		expect(report.warnings).toEqual([]);
 		const includeDecision = report.decisions.find(
 			(d) =>
@@ -333,7 +305,7 @@ describe('planner: virtual ancestors/descendants relations', () => {
 			include: [{ relation: 'ancestors' }],
 		};
 		const report = plan(intent, selfRefSchema, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		expect(report.warnings).toEqual([]);
 		expect(
@@ -348,7 +320,7 @@ describe('planner: virtual ancestors/descendants relations', () => {
 			include: [{ relation: 'descendants' }],
 		};
 		const report = plan(intent, selfRefSchema, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		expect(report.warnings).toEqual([]);
 		expect(
@@ -379,9 +351,9 @@ describe('planner: recursive flag on non-self-referential relation', () => {
 			from: 'posts',
 			include: [{ relation: 'author', recursive: {} }],
 		};
-		expect(() =>
-			plan(intent, simpleSchema, { dialectCapabilities: SQLITE_CAPABILITIES }),
-		).toThrow('self-referential relation');
+		expect(() => plan(intent, simpleSchema, {})).toThrow(
+			'self-referential relation',
+		);
 	});
 
 	it('no INVALID_RECURSIVE_INCLUDE on actual self-referential relation', () => {
@@ -391,7 +363,7 @@ describe('planner: recursive flag on non-self-referential relation', () => {
 			include: [{ relation: 'children', recursive: {} }],
 		};
 		const report = plan(intent, selfRefSchema, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		expect(
 			report.warnings.find((w) => w.code === 'INVALID_RECURSIVE_INCLUDE'),
@@ -418,7 +390,7 @@ describe('planner: CTE deduplication', () => {
 			include: [{ relation: 'children', recursive: {} }],
 		};
 		const report = plan(intent, selfRefSchema, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		expect(report.ctes.map(({ name }) => name)).toEqual([
 			'cte_categories_children',
@@ -444,7 +416,7 @@ describe('planner: flat strategy with nested limit', () => {
 			],
 		};
 		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const includeDecision = report.decisions.find(
 			(d) =>
@@ -459,9 +431,7 @@ describe('planner: flat strategy with nested limit', () => {
 			from: 'users',
 			include: [{ relation: 'posts', strategy: 'flat' }],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
+		const report = plan(intent, simpleSchema, {});
 		const includeDecision = report.decisions.find(
 			(d) =>
 				d.type === 'include-strategy' && d.context.intentPath === 'include[0]',
@@ -478,7 +448,7 @@ describe('planner: flat strategy with nested limit', () => {
 			include: [{ relation: 'posts', strategy: 'flat' }],
 		};
 		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		const includeDecision = report.decisions.find(
 			(d) =>
@@ -505,9 +475,7 @@ describe('planner: LEFT JOIN ancestor cascade', () => {
 				},
 			],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
+		const report = plan(intent, simpleSchema, {});
 		const joinDecisions = report.decisions.filter(
 			(d) => d.type === 'join-type',
 		);
@@ -529,9 +497,7 @@ describe('planner: LEFT JOIN ancestor cascade', () => {
 				},
 			],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
+		const report = plan(intent, simpleSchema, {});
 		const joinDecisions = report.decisions.filter(
 			(d) => d.type === 'join-type',
 		);
@@ -543,58 +509,14 @@ describe('planner: LEFT JOIN ancestor cascade', () => {
 // UnsupportedStrategyError branches
 // ============================================================================
 
-describe('planner: UnsupportedStrategyError branches', () => {
-	it('throws when lateral requested via defaultIncludeStrategy on dialect without lateral support', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'users',
-			include: [{ relation: 'posts' }],
-		};
-		expect(() =>
-			plan(intent, simpleSchema, {
-				dialectCapabilities: NO_STRATEGY_CAPS,
-				defaultIncludeStrategy: 'lateral',
-			}),
-		).toThrow(/lateral.*not supported/i);
-	});
-
-	it('throws when json_agg requested via defaultIncludeStrategy on dialect without json_agg support', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'users',
-			include: [{ relation: 'posts' }],
-		};
-		expect(() =>
-			plan(intent, simpleSchema, {
-				dialectCapabilities: NO_STRATEGY_CAPS,
-				defaultIncludeStrategy: 'json_agg',
-			}),
-		).toThrow(/json_agg.*not supported/i);
-	});
-
-	it('throws when cte requested via defaultIncludeStrategy on dialect without recursive CTE support', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'users',
-			include: [{ relation: 'posts' }],
-		};
-		expect(() =>
-			plan(intent, simpleSchema, {
-				dialectCapabilities: NO_STRATEGY_CAPS,
-				defaultIncludeStrategy: 'cte',
-			}),
-		).toThrow(/cte.*not supported/i);
-	});
-
+describe('planner: a to-many include without an adapter', () => {
 	it('strategy=auto refuses a to-many join fallback', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'users',
 			include: [{ relation: 'posts', strategy: 'auto' }],
 		};
-		expect(() =>
-			plan(intent, simpleSchema, { dialectCapabilities: SQLITE_CAPABILITIES }),
-		).toThrow(
+		expect(() => plan(intent, simpleSchema, {})).toThrow(
 			"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.",
 		);
 	});
@@ -653,9 +575,7 @@ describe('planner: plan() top-level edge cases', () => {
 			from: 'posts',
 			include: [{ relation: 'author' }, { relation: 'editor' }],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
+		const report = plan(intent, simpleSchema, {});
 		expect(report.metadata.relationsAnalyzed).toBe(2);
 	});
 });
@@ -712,7 +632,7 @@ describe('planner: determineJoinType — relation.joinDefault hint (L1392)', () 
 			include: [{ relation: 'author', strategy: 'flat' }],
 		};
 		const report = plan(intent, modelWithJoinHint, {
-			dialectCapabilities: NO_STRATEGY_CAPS, // no json_agg/lateral → 'join'
+			// no json_agg/lateral → 'join'
 		});
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision).toBeDefined();
@@ -728,7 +648,7 @@ describe('planner: lateral on a to-many include (#1987)', () => {
 		defaultIncludeStrategy: 'lateral' | 'auto' = 'lateral',
 	) =>
 		plan({ type: 'select', from, include: [include] }, model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			defaultIncludeStrategy,
 		});
 	const posts = { relation: 'posts' } as const;
@@ -930,7 +850,7 @@ describe('planner: cte default on an ordinary include', () => {
 		};
 		expect(() =>
 			plan(intent, simpleSchema, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 				defaultIncludeStrategy: 'cte',
 			}),
 		).toThrow(
@@ -959,7 +879,7 @@ describe('planner: cte default on an ordinary include', () => {
 			refusal(
 				() =>
 					plan(nested, simpleSchema, {
-						dialectCapabilities: POSTGRESQL_CAPABILITIES,
+						adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 						defaultIncludeStrategy: 'cte',
 					}),
 				"Include include[0].include[0](post.author) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.",
@@ -985,7 +905,7 @@ describe('planner: cte default on an ordinary include', () => {
 				refusal(
 					() =>
 						plan(nested, hinted.model, {
-							dialectCapabilities: POSTGRESQL_CAPABILITIES,
+							adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 							...(defaultIncludeStrategy && { defaultIncludeStrategy }),
 						}),
 					"Include include[0].include[0](post.author) cannot use 'cte', the includeStrategy hint of relation 'author': only a recursive include reads its relation through a CTE. Change that hint.",

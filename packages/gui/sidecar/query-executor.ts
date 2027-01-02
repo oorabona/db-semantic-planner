@@ -365,9 +365,7 @@ export async function handleExecuteNQL(
 		planReport = 'plan' in dump ? dump.plan : undefined;
 		isQuery = compiled.mutation === undefined;
 	} else if (compiled.query) {
-		const report = plan(compiled.query, model, {
-			dialectCapabilities: adapter.dialectCapabilities,
-		});
+		const report = plan(compiled.query, model, { adapter });
 		const compiledQuery = adapter.compile(report, { model });
 		sql = compiledQuery.sql;
 		sqlParams = compiledQuery.parameters;

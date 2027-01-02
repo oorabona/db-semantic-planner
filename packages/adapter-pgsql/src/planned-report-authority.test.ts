@@ -1,11 +1,5 @@
-import {
-	createOrm,
-	eq,
-	POSTGRESQL_CAPABILITIES,
-	plan,
-	ref,
-	schema,
-} from '@dbsp/core';
+import { createOrm, eq, plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { PlanReport, QueryIntent } from '@dbsp/types';
 import { isPlannedReport, markPlannedReport } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
@@ -36,7 +30,7 @@ const intent: QueryIntent = {
 const adapter = createPgCompileOnlyAdapter({ model });
 function planned() {
 	return plan(structuredClone(intent), model, {
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
+		adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 	});
 }
 function external() {
@@ -90,7 +84,7 @@ describe('planned report compilation authority', () => {
 			],
 		};
 		const report = plan(input, model, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 		});
 		expect(reads).toBe(0);
 		const published = adapter.compile(report).parameters;

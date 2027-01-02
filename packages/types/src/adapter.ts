@@ -583,8 +583,6 @@ export interface IncludeStrategyDecision {
 	readonly alternatives: readonly ResolvedIncludeStrategy[];
 	/** The requested strategy whose validation and result shape this decision preserves. */
 	readonly equivalentTo?: ResolvedIncludeStrategy;
-	/** The author's capability override changed which strategy the compiler chose. */
-	readonly chosenByCapabilityOverride?: true;
 }
 
 /**
@@ -608,9 +606,8 @@ export interface CompilingAdapter extends BaseAdapter {
 	 * strategy. A free choice for nested output must preserve root cardinality.
 	 * An explicit author choice retains its semantics.
 	 */
-	resolveIncludeStrategy?(
+	resolveIncludeStrategy(
 		request: IncludeStrategyRequest,
-		dialectCapabilitiesOverride?: DialectCapabilities,
 	): IncludeStrategyDecision;
 
 	/** Compile a plan to executable SQL. */

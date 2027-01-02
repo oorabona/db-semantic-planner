@@ -3,12 +3,12 @@ import {
 	exists,
 	exprRef,
 	fn,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ref,
 	relationColumn,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { compile } from '@dbsp/nql';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -372,7 +372,7 @@ describe('issue 763: relation qualifiers require an emitted SQL alias', () => {
 		const planReport = plan(
 			{ type: 'select', from: 'posts' },
 			e2eBlogSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		expect(() =>
 			createPgCompileOnlyAdapter().compile(
