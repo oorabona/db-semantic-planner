@@ -27,6 +27,7 @@ import {
 	existsSubquery,
 	exprRef,
 	fn,
+	getSchemaFromDb,
 	gt,
 	gte,
 	InvalidOperationError,
@@ -8666,6 +8667,171 @@ describe('reports the unknown outcome', () => {
 	);
 });
 
+test.each(['direct', 'worker'] as const)(
+	'reads the schema of a file on a %s connection and says what it leaves out',
+	async (mode) => {
+		const { adapter, dispose } = await connectionFixture(mode, (database) => {
+			database.exec(`
+				CREATE TABLE authors (
+					id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, born date_text,
+					rate decimal_text(6,2) NOT NULL DEFAULT '1.50', mood TEXT NOT NULL DEFAULT 'ok',
+					CONSTRAINT "dbsp_born_type" CHECK ("born" IS NULL OR (typeof("born") = 'text')),
+					CONSTRAINT "dbsp_enum:mood:mood" CHECK ("mood" IN ('ok', 'bad')),
+					CONSTRAINT named CHECK (name <> ''), CHECK (rate <> '0.00')
+				);
+				CREATE TABLE books (
+					isbn TEXT NOT NULL, copy BIGINT NOT NULL, author_id INTEGER REFERENCES authors ON DELETE CASCADE,
+					PRIMARY KEY (isbn, copy)
+				);
+				CREATE INDEX books_author ON books (author_id);
+				CREATE INDEX authors_lower ON authors (lower(name));
+				CREATE TABLE orders (id BIGINT NOT NULL PRIMARY KEY, made DATETIME, kind TEXT,
+					CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('s', 'm')));
+				CREATE TABLE lines (orderId BIGINT REFERENCES orders, kind TEXT,
+					CONSTRAINT "dbsp_orderId_type" CHECK ("orderId" IS NULL OR (typeof("orderId") = 'integer')),
+					CONSTRAINT "dbsp_enum:size:kind" CHECK ("kind" IN ('m', 's')));
+				CREATE TABLE "audit.2026" (note TEXT);
+				CREATE TABLE audit_2026 (note TEXT);
+				CREATE VIEW names AS SELECT name FROM authors;
+				CREATE TABLE "__dbsp_migration_steps" (id TEXT NOT NULL, digest TEXT NOT NULL, CONSTRAINT dbsp_sqlite_migrate_v1 PRIMARY KEY (id));
+				INSERT INTO authors (name, born) VALUES ('Ada', '1815-12-10'), ('Bea', NULL);
+				INSERT INTO books VALUES ('x', 9007199254740993, 1), ('y', 1, NULL);
+			`);
+		});
+		onTestFinished(() => dispose());
+		const read = await getSchemaFromDb(adapter);
+		const id = { type: 'integer', dbType: 'integer' };
+		expect({
+			definition: read.definition,
+			constraints: read.constraints,
+			extras: read.extras,
+			warnings: read.warnings,
+		}).toEqual({
+			definition: {
+				authors: {
+					id: { ...id, primaryKey: true, autoIncrement: true },
+					name: { type: 'text', dbType: 'text', unique: true },
+					born: { type: 'date', dbType: 'date', nullable: true },
+					rate: {
+						type: 'decimal',
+						dbType: 'numeric(6,2)',
+						default: { sql: "'1.50'" },
+					},
+					mood: {
+						type: 'text',
+						dbType: { enum: 'mood' },
+						default: { sql: "'ok'" },
+					},
+				},
+				books: {
+					isbn: { type: 'text', dbType: 'text', primaryKey: true },
+					copy: { type: 'bigint', dbType: 'bigint', primaryKey: true },
+					author_id: {
+						target: 'authors',
+						options: { dbType: 'integer', nullable: true, onDelete: 'CASCADE' },
+					},
+				},
+				'audit.2026': {
+					note: { type: 'text', dbType: 'text', nullable: true },
+				},
+				audit_2026: { note: { type: 'text', dbType: 'text', nullable: true } },
+			},
+			constraints: {
+				authors: {
+					checkConstraints: [{ name: 'named', expression: "name <> ''" }],
+				},
+				books: {
+					indexes: [
+						{ name: 'books_author', columns: ['author_id'], unique: false },
+					],
+				},
+			},
+			extras: { enums: { mood: ['ok', 'bad'] } },
+			warnings: [
+				'"authors"."authors_lower": Only ascending BINARY column index keys are supported',
+				'Table "orders" is left out of the schema, with the foreign keys that refer to it: "made": Unsupported declared SQLite type "DATETIME"; "size": SQLite enum CHECKs disagree on the ordered label list',
+				'Table "lines" is left out of the schema, with the foreign keys that refer to it: "size": SQLite enum CHECKs disagree on the ordered label list',
+				'View "names" is left out of the schema.',
+				`"authors": CHECK (rate <> '0.00') has no name, so the schema does not declare it.`,
+				'"authors": SQLite does not check the values of "id", "rate". A read stops on a value that is not of the declared type.',
+				'"books": SQLite does not check the values of "copy", "author_id". A read stops on a value that is not of the declared type.',
+			],
+		});
+		const orm = createOrm({ schema: read, adapter });
+		await orm
+			.insert('authors')
+			.values({ name: 'Cid', born: null, rate: '2', mood: 'bad' })
+			.execute();
+		expect(
+			await orm.select('authors').orderBy('id').include('author_books').all(),
+		).toStrictEqual([
+			{
+				id: 1,
+				name: 'Ada',
+				born: new Date(1815, 11, 10),
+				rate: '1.50',
+				mood: 'ok',
+				author_books: [{ isbn: 'x', copy: 9007199254740993n, author_id: 1 }],
+			},
+			{
+				id: 2,
+				name: 'Bea',
+				born: null,
+				rate: '1.50',
+				mood: 'ok',
+				author_books: [],
+			},
+			{
+				id: 3,
+				name: 'Cid',
+				born: null,
+				rate: '2.00',
+				mood: 'bad',
+				author_books: [],
+			},
+		]);
+		for (const [options, names, warnings] of [
+			[{ tables: ['audit?*'] }, ['audit.2026', 'audit_2026'], undefined],
+			[{ tables: ['audit.*'] }, ['audit.2026'], undefined],
+			[{ tables: ['audit?2026'] }, [], undefined],
+			[
+				{
+					schema: 'MAIN',
+					tables: ['books', 'names', 'audit*'],
+					exclude: ['*.*'],
+				},
+				['audit_2026', 'books'],
+				[
+					'View "names" is left out of the schema.',
+					'"books": SQLite does not check the values of "copy", "author_id". A read stops on a value that is not of the declared type.',
+				],
+			],
+		] as const) {
+			const part = await getSchemaFromDb(adapter, options);
+			expect([part.tableNames, part.warnings]).toEqual([names, warnings]);
+			expect([...part.model.relations.keys()]).toEqual([]);
+		}
+		// A transaction reads the tables that it has created itself.
+		await adapter.transaction(async (tx) => {
+			await tx.executeRaw?.(
+				'CREATE TABLE fresh (id TEXT NOT NULL PRIMARY KEY)',
+			);
+			expect(
+				(await getSchemaFromDb(tx, { tables: ['fresh'] })).definition,
+			).toEqual({
+				fresh: { id: { type: 'text', dbType: 'text', primaryKey: true } },
+			});
+		});
+		await expect(getSchemaFromDb(adapter, { schema: 'temp' })).rejects.toThrow(
+			'SQLite schema "temp" is unsupported. Use main',
+		);
+		const { createSqliteCompileOnlyAdapter } = await import('./index.js');
+		await expect(
+			getSchemaFromDb(createSqliteCompileOnlyAdapter()),
+		).rejects.toThrow('this SQLite adapter was created without a connection');
+	},
+);
+
 test.each([
 	[
 		'Transfer a table as CSV',
@@ -8674,6 +8840,10 @@ test.each([
 	[
 		'Calculate with numbers',
 		'[{"id":1,"total":"31.50","share":"3.5000000000000000"},{"id":2,"total":"0.00","share":null}]\n{"total":"31.50","quotient":1,"mean":1.5}\n',
+	],
+	[
+		'Read the schema of an existing file',
+		'[{"id":7,"department_id":1,"department":{"id":1,"name":"Sales"}}]\nTable "visits" is left out of the schema, with the foreign keys that refer to it: "made": Unsupported declared SQLite type "DATETIME"\n',
 	],
 ])('runs the README example of "%s"', (heading, expected) => {
 	const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');

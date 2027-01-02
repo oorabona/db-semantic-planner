@@ -30,6 +30,7 @@ import {
 	existsSubquery,
 	exprRef,
 	fn,
+	getSchemaFromDb,
 	gt,
 	gte,
 	inArray,
@@ -74,8 +75,10 @@ import {
 import type { Adapter, WhereIntent } from '@dbsp/types';
 import { afterAll, expect, it, onTestFinished, vi } from 'vitest';
 import {
+	compareSchemata,
 	createSqliteAdapter,
 	generateDDL,
+	introspect,
 	openSqliteDatabase,
 } from '../../packages/adapter-sqlite/src/index.js';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -12614,6 +12617,175 @@ it('returns related records beside a named source, DISTINCT and a set operation 
 			expect(compared(await read.all()), form).toStrictEqual(compared(rows));
 		}
 	}
+});
+
+it('reads a schema with its relations from PostgreSQL and from a SQLite file', async () => {
+	const definition = schema(
+		{
+			users: {
+				id: { type: 'integer', primaryKey: true },
+				name: { type: 'text', unique: true },
+				phase: { type: 'text', dbType: { enum: 'phase' } },
+				manager_id: ref('users', {
+					nullable: true,
+					roles: { parent: 'boss', children: 'team' },
+				}),
+			},
+			posts: {
+				id: { type: 'bigint', primaryKey: true },
+				author_id: ref('users', { as: 'author', inverse: 'authored' }),
+				editor_id: ref('users', {
+					as: 'editor',
+					inverse: 'edited',
+					nullable: true,
+				}),
+				price: { type: 'decimal', dbType: 'numeric(8,2)' },
+				posted: { type: 'timestamp', nullable: true },
+			},
+		},
+		{
+			posts: {
+				checkConstraints: [{ name: 'priced', expression: 'id <> 0' }],
+				uniqueConstraints: [
+					{ name: 'posts_pair', columns: ['author_id', 'posted'] },
+				],
+			},
+		},
+		undefined,
+		{ enums: { phase: ['new', 'kept'] } },
+	);
+	const lite = openSqliteDatabase();
+	onTestFinished(() => lite.close());
+	for (const sql of generateDDL(definition.model)) lite.exec(sql);
+	const pool = await getTestPool();
+	await pool.query('CREATE SCHEMA read_back');
+	onTestFinished(async () => {
+		await pool.query('DROP SCHEMA read_back CASCADE');
+	});
+	for (const sql of generatePgDDL(
+		createPgPhysicalModel({
+			mode: 'logical',
+			model: definition.model,
+			schema: 'read_back',
+		}),
+	))
+		await pool.query(sql);
+	const seen: unknown[] = [];
+	for (const adapter of [
+		createPgAdapter(pool, { schemaName: 'read_back' }),
+		createSqliteAdapter(lite),
+	]) {
+		const read = await getSchemaFromDb(adapter);
+		// Nothing of this schema is left out on either database.
+		expect(read.warnings).toBeUndefined();
+		expect(read.extras).toEqual({ enums: { phase: ['new', 'kept'] } });
+		expect(read.constraints).toMatchObject({
+			posts: {
+				checkConstraints: [{ name: 'priced' }],
+				uniqueConstraints: [{ columns: ['author_id', 'posted'] }],
+			},
+		});
+		expect([...read.model.relations.keys()].sort()).toEqual([
+			'posts.author',
+			'posts.editor',
+			'users.ancestors',
+			'users.author_posts',
+			'users.descendants',
+			'users.editor_posts',
+			'users.manager',
+			'users.managers',
+		]);
+		const orm = createOrm({ schema: read, adapter });
+		await orm
+			.insert('users')
+			.values([
+				{ id: 1, name: 'Ada', phase: 'kept', manager_id: null },
+				{ id: 2, name: 'Bea', phase: 'new', manager_id: 1 },
+			])
+			.execute();
+		await orm
+			.insert('posts')
+			.values({
+				id: 9007199254740993n,
+				author_id: 2,
+				editor_id: 1,
+				price: '1.5',
+				posted: param('2024-01-01T00:30:00+01:00'),
+			})
+			.execute();
+		// An enum sorts in its declared order.
+		const rows = await orm
+			.select('users')
+			.orderBy('phase')
+			.include('manager')
+			.include('author_posts')
+			.include('editor_posts', { select: { type: 'fields', fields: ['id'] } })
+			.all();
+		expect(rows).toStrictEqual([
+			{
+				id: 2,
+				name: 'Bea',
+				phase: 'new',
+				manager_id: 1,
+				manager: { id: 1, name: 'Ada', phase: 'kept', manager_id: null },
+				author_posts: [
+					{
+						id: 9007199254740993n,
+						author_id: 2,
+						editor_id: 1,
+						price: '1.50',
+						posted: new Date('2023-12-31T23:30:00.000Z'),
+					},
+				],
+				editor_posts: [],
+			},
+			{
+				id: 1,
+				name: 'Ada',
+				phase: 'kept',
+				manager_id: null,
+				manager: null,
+				author_posts: [],
+				editor_posts: [{ id: 9007199254740993n }],
+			},
+		]);
+		await expect(
+			orm
+				.insert('posts')
+				.values({ id: 0n, author_id: 1, price: '1' })
+				.execute(),
+		).rejects.toThrow('priced');
+		seen.push(
+			Object.fromEntries(
+				Object.entries(read.definition).map(([table, columns]) => [
+					table,
+					Object.keys(columns),
+				]),
+			),
+		);
+		const users = await getSchemaFromDb(adapter, { exclude: ['p*'] });
+		expect(users.tableNames).toEqual(['users']);
+		expect([...users.model.relations.keys()].sort()).toEqual([
+			'users.ancestors',
+			'users.descendants',
+			'users.manager',
+			'users.managers',
+		]);
+	}
+	expect(seen[1]).toEqual(seen[0]);
+	// The schema that was read creates the same file again.
+	const read = await getSchemaFromDb(createSqliteAdapter(lite));
+	const declared = schema(
+		read.definition,
+		read.constraints,
+		undefined,
+		read.extras,
+	);
+	const { changes, refusals } = compareSchemata(
+		declared.model,
+		introspect(lite),
+	);
+	expect({ changes, refusals }).toEqual({ changes: [], refusals: [] });
 });
 
 it('refuses a nullable component of a SQLite flat include key before preparing SQL', async () => {

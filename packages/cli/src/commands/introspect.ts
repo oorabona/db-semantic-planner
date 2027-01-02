@@ -77,6 +77,7 @@ async function introspectSqlite(
 	const generated = generateSchemaFileWithDiagnostics(exportable, {
 		sqlite: {
 			tables: observed.sqlite,
+			translation: driver.createSqliteCompileOnlyAdapter().schemaTranslation,
 			validateModel(model) {
 				driver.generateDDL(model, { schema: 'main' });
 			},

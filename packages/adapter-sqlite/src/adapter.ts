@@ -34,6 +34,7 @@ import type {
 	IndexInfo,
 	InsertIntent,
 	InsertSelectIntent,
+	IntrospectionResult,
 	ModelIR,
 	PinnedConnectionOptions,
 	PlanReport,
@@ -47,6 +48,7 @@ import type {
 import {
 	enableCountReads,
 	enableCursorReads,
+	type IntrospectionOptions,
 	issuedValueMark,
 	issueValue,
 	NQL_BINDING_PRODUCER,
@@ -82,6 +84,11 @@ import {
 import { refuseSqliteSchema } from './refusals.js';
 import { generateTableIndex } from './schema/ddl.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
+import {
+	sqliteIntrospectionResult,
+	sqliteSchemaTranslation,
+} from './schema/introspection-result.js';
+import { restoreCatalogueData } from './schema/model-transfer.js';
 import { requireMain } from './schema/sql.js';
 import type { SqliteTableWrite } from './schema/table-operations.js';
 import { compileSqliteSetOperation } from './set-operations.js';
@@ -162,6 +169,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	readonly dbCasing = 'preserve';
 	readonly capabilities = capabilities;
 	readonly dialectCapabilities = SQLITE_CAPABILITIES;
+	readonly schemaTranslation = sqliteSchemaTranslation;
 	private readonly issuer = Symbol();
 
 	schemaFeatureAdmission(model: ModelIR, profile?: DialectCapabilities) {
@@ -750,8 +758,15 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			: rows.map(({ detail }) => detail).join('\n');
 	}
 
-	async introspect(): Promise<never> {
-		throw new Error('Use the separate SQLite schema introspection interface.');
+	async introspect(
+		options: IntrospectionOptions = {},
+	): Promise<IntrospectionResult> {
+		requireMain(options);
+		const connection = this.requireConnection();
+		const catalogue = await connection.execute(this.scope, () =>
+			connection.port.call('catalogue', { omitMigrationReceipts: true }),
+		);
+		return sqliteIntrospectionResult(restoreCatalogueData(catalogue), options);
 	}
 
 	generateCreateIndex(

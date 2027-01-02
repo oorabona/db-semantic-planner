@@ -697,6 +697,10 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 `include` instead of `tables`, tables and columns keep their database names, and the relations have
 [other names](#keeping-the-names-of-the-adapter-s-introspect).
 
+**SQLite.** `getSchemaFromDb()` also takes an adapter of the private SQLite package. It reads the `main` schema. A column type that
+the file does not explain, such as `DATETIME`, leaves its table out, and `warnings` names it. See
+[Read the schema of an existing file](https://github.com/oorabona/db-semantic-planner/blob/main/packages/adapter-sqlite/README.md#read-the-schema-of-an-existing-file).
+
 ### Names in an introspected schema
 
 `getSchemaFromDb()` uses the names of the file that `dbsp introspect` writes for the same database and the same `dbCasing`.
