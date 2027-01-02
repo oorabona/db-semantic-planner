@@ -1,4 +1,6 @@
+import { refuseDialectCapabilities } from '../removed-options.js';
 import type { AllNames, BareNames, RangeMap, Reads } from './column-names.js';
+import { demandsOf, requireAnswers } from './compiled-answers.js';
 import type { CheckedCondition } from './query-builder-types.js';
 /**
  * @module mutation-builders
@@ -347,15 +349,18 @@ export function compileMutationIntent(
 	intent: MutationIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
-	if (
-		(intent.type === 'insert' || intent.type === 'upsert') &&
-		intent.matchInput === true &&
-		adapter.capabilities.supportsInsertMatchInput !== true
-	)
-		throw new InvalidOperationError(
-			intent.type,
-			'returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput',
-		);
+	const demands = demandsOf(intent);
+	return requireAnswers(
+		demands,
+		compileMutationByType(adapter, intent, options),
+	);
+}
+
+function compileMutationByType(
+	adapter: Adapter,
+	intent: MutationIntent,
+	options: CompileOptions | undefined,
+): CompiledQuery {
 	switch (intent.type) {
 		case 'insert':
 			return adapter.compileInsert(intent, options);
@@ -364,14 +369,6 @@ export function compileMutationIntent(
 		case 'update':
 			return adapter.compileUpdate(intent, options);
 		case 'batchUpdate':
-			if (
-				intent.duplicateMatchCheck === true &&
-				adapter.capabilities.supportsBatchDuplicateMatchCheck !== true
-			)
-				throw new InvalidOperationError(
-					'update',
-					'batchSet duplicateMatchCheck is not supported by this adapter; it does not declare supportsBatchDuplicateMatchCheck',
-				);
 			return adapter.compileBatchUpdate(intent, options);
 		case 'delete':
 			return adapter.compileDelete(intent, options);
@@ -1484,6 +1481,7 @@ abstract class MutationBuilderBase<
 	}
 
 	dump(extraOptions?: CompileOptions): MutationDump {
+		refuseDialectCapabilities(extraOptions);
 		const adapter = this.requireAdapter('dump');
 		const intent = this.executionIntent();
 		const compileOptions: CompileOptions = {

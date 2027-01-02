@@ -6,6 +6,7 @@ import {
 	includeStrategyOf,
 	planInScope,
 	readCsvHeader,
+	refuseDialectCapabilities,
 	requireServerBoolean,
 	resolveFromlessExpression,
 	selectDeclaredIncludeStrategy,
@@ -4915,10 +4916,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		)
 			return;
 		const dialectCapabilities = captureDialectCapabilities();
-		const compileCapabilities = capturePgCompileCapabilities(
-			ownData(this, '_capabilities')?.value,
-		);
-		if (!dialectCapabilities || !compileCapabilities) return;
+		if (!dialectCapabilities) return;
 		let model: ModelIR | undefined;
 		if (source.value !== undefined) {
 			if (source.value === null || typeof source.value !== 'object') return;
@@ -4930,12 +4928,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				schemaName: schemaName.value,
 				dbCasing: dbCasing.value,
 				_dbCasing: dbCasing.value,
-				_capabilities: compileCapabilities,
 				defaultPk: defaultPk.value,
 				deriveFk: deriveFk.value,
 				model,
 				dialectCapabilities,
-				compileCapabilities,
 				scope(
 					this: CapturedCompiler,
 					options: Pick<CompileOptions, 'schemaName'>,
@@ -4951,6 +4947,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					options: CompileOptions,
 					slots: readonly object[],
 				) {
+					refuseDialectCapabilities(options);
 					return compileReadTemplate(slots, () => this.compile(plan, options));
 				},
 				bind(
@@ -5083,9 +5080,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			supportsTransactions: supportsManagedTransactions,
 			supportsTransactionOptions: supportsManagedTransactions,
 			supportsPinnedConnections: supportsManagedTransactions,
-			supportsBatchDuplicateMatchCheck: true,
-			supportsInsertMatchInput: true,
-			supportsSetOperationTail: true,
 		};
 	}
 
@@ -5208,7 +5202,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				pendingNames,
 			);
 		const resolveIncludeStrategy = includeStrategyOf(this);
-		const dialectCapabilitiesOverride = options?.dialectCapabilities;
 		return {
 			...(options?.defaultFilters && {
 				defaultFilters: options.defaultFilters,
@@ -5219,11 +5212,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			model,
 			physicalModel,
 			declaredNames,
-			dialectCapabilities:
-				dialectCapabilitiesOverride ?? this.dialectCapabilities,
-			...(dialectCapabilitiesOverride !== undefined && {
-				dialectCapabilitiesOverride,
-			}),
+			dialectCapabilities: this.dialectCapabilities,
 			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
 			defaultPk: this.defaultPk,
 			deriveFk: this.deriveFk,
@@ -5262,6 +5251,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		if (mutation === undefined) {
 			throw new Error('NQL bundle did not contain a mutation intent.');
 		}
+		// The rows of this demand are put back in order by the query object, which
+		// a bundle replaces.
+		if ('matchInput' in mutation && mutation.matchInput)
+			throw new InvalidOperationError(
+				mutation.type,
+				'returning({ matchInput }) cannot be compiled in an NQL bundle. Use compileInsert() or compileUpsert().',
+			);
 		const deps = this.buildCompileDeps(
 			options,
 			model,
@@ -5446,8 +5442,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 										...(issued.filters && {
 											defaultFilters: issued.filters,
 										}),
-										dialectCapabilities:
-											options?.dialectCapabilities ?? this.dialectCapabilities,
+										dialectCapabilities: this.dialectCapabilities,
 									},
 									{
 										classifySource,
@@ -6081,6 +6076,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		plan: PlanReport | CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		if (isCompiledNqlQuery(plan)) {
@@ -6097,6 +6093,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 	/** Refuse a program before its first statement runs. */
 	validateNqlBundle(bundle: CompiledNqlQuery, options?: CompileOptions): void {
+		refuseDialectCapabilities(options);
 		const model = options?.model ?? this.model;
 		if (model !== undefined) this.assertNqlQueryNames(bundle, options, model);
 	}
@@ -6131,6 +6128,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		expr: ExpressionIntent,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const deps = this.buildCompileDeps(options, model);
@@ -6203,6 +6201,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 *   (binary cells only in bytea); VALUES otherwise.
 	 */
 	compileInsert(intent: InsertIntent, options?: CompileOptions): CompiledQuery {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const rowShape = inspectMutationRows(intent.values ?? [], {
@@ -6239,6 +6238,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: InsertFromIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
@@ -6274,6 +6274,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Compile an update intent to executable SQL.
 	 */
 	compileUpdate(intent: UpdateIntent, options?: CompileOptions): CompiledQuery {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
@@ -6304,12 +6305,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 *   [RETURNING ...]
 	 *
 	 * With `duplicateMatchCheck: true` on the intent the statement carries the
-	 * duplicate match check (`capabilities.supportsBatchDuplicateMatchCheck`).
+	 * duplicate match check, and the compiled query says so in `answers`.
 	 */
 	compileBatchUpdate(
 		intent: BatchUpdateIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		return guardCompiledQuery(
@@ -6326,6 +6328,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Compile a delete intent to executable SQL.
 	 */
 	compileDelete(intent: DeleteIntent, options?: CompileOptions): CompiledQuery {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
@@ -6346,6 +6349,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Compile an upsert intent to executable SQL (DX-026).
 	 */
 	compileUpsert(intent: UpsertIntent, options?: CompileOptions): CompiledQuery {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const rowShape = inspectMutationRows(intent.values ?? [], {
@@ -6391,6 +6395,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: UpsertFromIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
@@ -6434,6 +6439,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: InsertSelectIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const deps = this.buildCompileDeps(options, model);
@@ -6463,6 +6469,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: UpsertSelectIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const deps = this.buildCompileDeps(options, model);
@@ -6497,6 +6504,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const compileOptions: CompileOptions = { ...options, model };
 		return guardCompiledQuery(
@@ -6521,6 +6529,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: CteQueryIntent,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		return guardCompiledQuery(
@@ -6541,6 +6550,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
 		beginGuardCapture();
 		return guardCompiledQuery(
 			this.compileSetOperationWithBindings<T>(intent, model, options),
@@ -6582,8 +6592,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									...(issued.filters && {
 										defaultFilters: issued.filters,
 									}),
-									dialectCapabilities:
-										options?.dialectCapabilities ?? this.dialectCapabilities,
+									dialectCapabilities: this.dialectCapabilities,
 								},
 								{
 									classifySource,
@@ -6594,7 +6603,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			return compiled;
 		};
 		const envelope = compileSetOperationEnvelopeImpl(intent, compileFn);
-		return guardCompiledQuery(finalizeEnvelope<T>(envelope), 'set operation');
+		return guardCompiledQuery(
+			finalizeEnvelope<T>(envelope, 'read', ['setOperationTail']),
+			'set operation',
+		);
 	}
 
 	/**
@@ -11667,11 +11679,6 @@ const pgCompilerPrototype: object = Object.freeze(
 	),
 );
 const pgDialectCapabilityNames = Object.keys(POSTGRESQL_CAPABILITIES);
-const pgCompileCapabilityNames = [
-	'supportsBatchDuplicateMatchCheck',
-	'supportsInsertMatchInput',
-	'supportsSetOperationTail',
-] as const;
 
 function ownData(object: object, key: string): { value: unknown } | undefined {
 	const descriptor = Object.getOwnPropertyDescriptor(object, key);
@@ -11713,25 +11720,6 @@ function captureDialectCapabilities(): DialectCapabilities | undefined {
 	if (changed)
 		lastDialectCapture = Object.freeze(changed) as typeof lastDialectCapture;
 	return lastDialectCapture;
-}
-
-function capturePgCompileCapabilities(
-	source: unknown,
-): CapturedCompiler['compileCapabilities'] | undefined {
-	if (
-		!source ||
-		typeof source !== 'object' ||
-		isProxy(source) ||
-		Object.getPrototypeOf(source) !== Object.prototype
-	)
-		return;
-	const captured = Object.create(null);
-	for (const name of pgCompileCapabilityNames) {
-		const field = ownData(source, name);
-		if (typeof field?.value !== 'boolean') return;
-		captured[name] = field.value;
-	}
-	return Object.freeze(captured);
 }
 
 /**

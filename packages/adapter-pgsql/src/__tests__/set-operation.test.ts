@@ -1206,8 +1206,24 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		);
 	});
 
-	it('declares supportsSetOperationTail on the PostgreSQL adapter (AC-18)', () => {
-		expect(adapter.capabilities.supportsSetOperationTail).toBe(true);
+	it('keeps the answer of a set operation inside an NQL bundle', () => {
+		const ids = () => marks(['id']);
+		const tailed = ids().limit(1).unionAll(ids()) as unknown as {
+			intent: SetOperationIntent;
+		};
+		const bundle = { setOperation: tailed.intent };
+		const alone = adapter.compile(bundle, { model: db.model });
+		expect(alone.answers).toEqual(['setOperationTail']);
+		expect(alone.sql).toBe(
+			adapter.compileSetOperation(tailed.intent, db.model).sql,
+		);
+		// With the CTE of a bound read.
+		const program = orm.nql`marks | select id | bind picked
+marks | where id in (picked | select id) | select id | union all (marks | select id | limit 1)`;
+		expect(program.dump()).toMatchObject({
+			sql: 'WITH picked AS (SELECT marks.id FROM marks) SELECT marks.id FROM marks WHERE marks.id = ANY (SELECT picked_subq_0.id FROM picked AS picked_subq_0) UNION ALL (SELECT marks.id FROM marks LIMIT 1)',
+			params: [],
+		});
 	});
 
 	it('refuses a key the first query does not write (RF-1)', () => {

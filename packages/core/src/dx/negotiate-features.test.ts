@@ -55,9 +55,6 @@ function noDDLCaps(): DialectCapabilities {
 	return {
 		name: 'test-adapter',
 		supportsRecursiveCTE: false,
-		supportsArrayType: false,
-		supportsRangeTypes: false,
-		supportsJsonOperators: false,
 		supportsLateralJoin: false,
 		supportsJsonAgg: false,
 	};
@@ -760,7 +757,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 		it('should invoke a custom checker and emit a warning when detected', () => {
 			// Arrange: a custom checker that detects any table named "restricted"
 			const customChecker: FeatureChecker = {
-				capability: 'supportsArrayType', // unsupported in noDDLCaps()
+				capability: 'supportsDDLExtensions', // unsupported in noDDLCaps()
 				feature: 'extension', // reuse an existing DDLFeature for the test
 				detectUsage(model): readonly FeatureUsage[] {
 					if (!model.tables) return [];
@@ -793,7 +790,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 		it('should produce zero warnings if custom checker finds no usages', () => {
 			// Arrange: same custom checker, but table name does not match
 			const customChecker: FeatureChecker = {
-				capability: 'supportsArrayType',
+				capability: 'supportsDDLExtensions',
 				feature: 'extension',
 				detectUsage(model): readonly FeatureUsage[] {
 					if (!model.tables) return [];
@@ -817,10 +814,10 @@ describe('negotiateFeatures (CAPS-003)', () => {
 		});
 
 		it('should skip custom checker when capability is supported', () => {
-			// Arrange: caps says supportsArrayType = true => checker is skipped entirely
+			// Arrange: caps says supportsDDLExtensions = true => checker is skipped entirely
 			const called: boolean[] = [];
 			const customChecker: FeatureChecker = {
-				capability: 'supportsArrayType',
+				capability: 'supportsDDLExtensions',
 				feature: 'extension',
 				detectUsage(_model): readonly FeatureUsage[] {
 					called.push(true);
@@ -830,7 +827,7 @@ describe('negotiateFeatures (CAPS-003)', () => {
 			const model = makeModel(new Map([['users', MINIMAL_TABLE]]));
 			const caps: DialectCapabilities = {
 				...noDDLCaps(),
-				supportsArrayType: true,
+				supportsDDLExtensions: true,
 			};
 
 			// Act

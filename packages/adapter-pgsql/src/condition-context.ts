@@ -1,9 +1,4 @@
-import type {
-	DbCasing,
-	DialectCapabilities,
-	ExpressionIntent,
-	ModelIR,
-} from '@dbsp/types';
+import type { DbCasing, ExpressionIntent, ModelIR } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import type { FkColumnDerivation } from './assert-field.js';
 import type { QueryScope, RelationBinding } from './binding-registry.js';
@@ -20,8 +15,6 @@ export type WhereCompilerCtx = {
 	readonly paramState: CompilerState;
 	/** Schema model for FK resolution and type-aware casting */
 	readonly model?: ModelIR;
-	/** Dialect capabilities for adapter-layer SQL surface gates */
-	readonly dialectCapabilities?: DialectCapabilities;
 	readonly compilerDialect?: CompilerContext['compilerDialect'];
 	/** Schema name for table qualification */
 	readonly schemaName?: string;

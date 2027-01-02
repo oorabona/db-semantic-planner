@@ -3799,8 +3799,12 @@ describe('Statement read hooks', () => {
 		const base = statementAdapter('A', log, () => [{ id: 1 }, { id: 2 }]);
 		const adapter = {
 			...base,
-			capabilities: { ...base.capabilities, supportsSetOperationTail: true },
-		} as Adapter;
+			compileSetOperation: () => ({
+				sql: 'A:setop',
+				parameters: [],
+				answers: ['setOperationTail'],
+			}),
+		} as unknown as Adapter;
 		const orm = ormOf(adapter, hooks);
 		const ordered = orm
 			.select('users')

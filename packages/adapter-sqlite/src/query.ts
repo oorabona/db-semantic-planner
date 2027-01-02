@@ -3994,7 +3994,7 @@ export function prepareSqliteNqlSetSources<T>(
 		composedRank: boolean,
 	) => ReturnType<typeof compileSqliteRead<T>>;
 } {
-	checkSqliteCompileSchema(options.schemaName);
+	checkSqliteCompileSchema(options?.schemaName);
 	const prepared = prepareSqliteNamedReads(compilerDeps(options), ctes, {
 		nql: true,
 	});

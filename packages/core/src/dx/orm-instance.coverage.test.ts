@@ -207,7 +207,6 @@ describe('orm-instance coverage', () => {
 				supportsRecursiveCTE: true,
 				supportsLateralJoin: true,
 				supportsJsonAgg: true,
-				supportsArrayType: true,
 				supportsForUpdate: true,
 				supportsForUpdateSkipLocked: true,
 			});
@@ -903,7 +902,6 @@ describe('orm-instance coverage', () => {
 					supportsRecursiveCTE: true,
 					supportsLateralJoin: true,
 					supportsJsonAgg: true,
-					supportsArrayType: true,
 					supportsForUpdate: true,
 					supportsForUpdateSkipLocked: true,
 				},

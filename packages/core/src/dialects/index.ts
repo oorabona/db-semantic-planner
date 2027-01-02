@@ -12,11 +12,6 @@ export const POSTGRESQL_CAPABILITIES: DialectCapabilities = {
 
 	// Features
 	supportsRecursiveCTE: true,
-	supportsArrayType: true,
-	supportsRangeTypes: true, // PostgreSQL has native range types (daterange, int4range, etc.)
-	supportsJsonOperators: true, // PG: ->, ->>, @>, <@, ?, #>, #>>
-	supportsRowLevelLocks: true,
-	supportsLockWaitPolicies: true,
 
 	// Include Strategy Capabilities (CORE-006)
 	supportsLateralJoin: true,
@@ -49,11 +44,6 @@ export const SQLITE_CAPABILITIES: DialectCapabilities = {
 
 	// Features
 	supportsRecursiveCTE: true,
-	supportsArrayType: false,
-	supportsRangeTypes: false, // SQLite has no native range types
-	supportsJsonOperators: false, // SQLite uses json_extract() functions
-	supportsRowLevelLocks: false,
-	supportsLockWaitPolicies: false,
 
 	// Include Strategy Capabilities (CORE-006)
 	supportsLateralJoin: false, // Not supported

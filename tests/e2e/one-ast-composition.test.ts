@@ -473,12 +473,9 @@ describe('compiler choices for ordinary relation reads', () => {
 			...issuer.dialectCapabilities,
 			supportsJsonAgg: false,
 		};
-		expect(() =>
-			receiver.compile(plan, { model: model.model, dialectCapabilities }),
-		).toThrow(
-			new Error(
-				'JSON aggregation for relation includes not supported by this adapter',
-			),
+		const removed = { model: model.model, dialectCapabilities };
+		expect(() => receiver.compile(plan, removed)).toThrow(
+			'the option dialectCapabilities no longer exists',
 		);
 		expect(answer).not.toHaveBeenCalled();
 		expect(await read.all()).toEqual(authoredRow);
@@ -508,17 +505,8 @@ describe('compiler choices for ordinary relation reads', () => {
 			{ model: model.model },
 		);
 		expect([direct.sql, direct.parameters]).toEqual([joinAuthor, [10]]);
-		const directWithOverride = receiver.compile(
-			{ query: plan.intent },
-			{ model: model.model, dialectCapabilities },
-		);
-		expect([directWithOverride.sql, directWithOverride.parameters]).toEqual([
-			joinAuthor,
-			[10],
-		]);
 		expect(answer.mock.calls.map(([, override]) => override)).toEqual([
 			undefined,
-			dialectCapabilities,
 		]);
 	});
 

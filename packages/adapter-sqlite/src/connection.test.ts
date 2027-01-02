@@ -6651,6 +6651,16 @@ test('keeps a compiled lock out of read-only scopes and releases the standalone 
 				([sql]) => sql === 'DELETE FROM "main"."employees" WHERE 0',
 			),
 		).toStrictEqual([['DELETE FROM "main"."employees" WHERE 0']]);
+		// One warning each: plan(), two explain(), which take no lock, and three all().
+		expect(warning.mock.calls).toStrictEqual(
+			Array(6).fill([
+				'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',
+			]),
+		);
+		warning.mockClear();
+		await orm.transaction((tx) =>
+			tx.select('employees').orderBy('id').limit(1).forUpdate().all(),
+		);
 		expect(warning).not.toHaveBeenCalled();
 		await expect(
 			orm.select('employees').distinct().forUpdate().all(),

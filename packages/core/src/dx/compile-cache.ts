@@ -219,6 +219,9 @@ function detach(
 		query.parameters.length !== fresh.query.parameters.length ||
 		positions.length !== values.length ||
 		metadataDifference(query, fresh.query) !== undefined ||
+		// A template does not keep what the statement says that it does.
+		query.answers?.length ||
+		fresh.query.answers?.length ||
 		!hasNoIncludePlan(fresh.report) ||
 		!hasNoIncludePlan(templatePlan)
 	)

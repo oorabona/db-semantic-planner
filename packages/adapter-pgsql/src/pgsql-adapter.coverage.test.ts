@@ -19,6 +19,7 @@ import {
 
 import {
 	and,
+	batchValues,
 	createOrm,
 	eq,
 	exists,
@@ -26,6 +27,7 @@ import {
 	exprRef,
 	fn,
 	gt,
+	InvalidOperationError,
 	literal,
 	outerRef,
 	ref,
@@ -2524,18 +2526,36 @@ describe('synthetic binding includes', () => {
 			},
 		} as PlanReport;
 
-		expect(() =>
-			adapter.compile(plan, {
-				dialectCapabilities: {
-					...adapter.dialectCapabilities,
-					supportsJsonAgg: false,
-				},
-			}),
-		).toThrow(
+		expect(() => adapter.compile(plan)).toThrow(
 			'Adapter compilation requires a report planned by this loaded copy of dbsp (plan(), the ORM or NQL); plan the query with this loaded copy',
 		);
 	});
 });
+
+/** Each way to give the removed option. Reading another option first is an error. */
+function removedOptions(): object[] {
+	const unread = (target: object) =>
+		Object.defineProperties(
+			target,
+			Object.fromEntries(
+				['model', 'schemaName', 'defaultFilters'].map((name) => [
+					name,
+					{
+						enumerable: true,
+						get() {
+							throw new Error(`${name} was read before the refusal`);
+						},
+					},
+				]),
+			),
+		);
+	return [
+		unread({ dialectCapabilities: {} }),
+		unread({ dialectCapabilities: false }),
+		unread(Object.create({ dialectCapabilities: {} })),
+		unread(Object.assign(() => {}, { dialectCapabilities: {} })),
+	];
+}
 
 describe('compile without a model', () => {
 	const columns = {
@@ -2686,6 +2706,87 @@ describe('compile without a model', () => {
 		],
 	])('refuses %s without a model', (_name, call) => {
 		expect(() => call(noModel)).toThrow(refusal);
+	});
+
+	it('refuses the removed option dialectCapabilities first, at every entry', () => {
+		const read = { type: 'select', from: 'users' } as const;
+		const orm = createOrm({ schema: db, adapter: withModel });
+		const batch = batchValues([[1], ['x']], ['id', 'name'], ['int4', 'text'], {
+			alias: 'b',
+		});
+		const insertSelect = orm.insert('users').from(batch).dump().intent;
+		const upsertSelect = orm
+			.upsert('users')
+			.from(batch)
+			.onConflict(['id'])
+			.doNothing()
+			.dump().intent;
+		const report = {
+			intent: {
+				cteName: 'tree',
+				maxDepth: 10,
+				track: {},
+				start: {
+					select: ['name'],
+					nodeIdExpr: { kind: 'column', name: 'id' },
+				},
+				traversal: {
+					kind: 'adjacency',
+					nodeTable: 'posts',
+					nodeId: 'id',
+					parentId: 'authorId',
+					direction: 'descendants',
+				},
+			},
+		};
+		const entries = [
+			...validEntries,
+			['compile of a bundle', (a, o) => a.compile({ query: read }, o)],
+			[
+				'compileInsertSelect',
+				(a, o) => a.compileInsertSelect(insertSelect as never, o),
+			],
+			[
+				'compileUpsertSelect',
+				(a, o) => a.compileUpsertSelect(upsertSelect as never, o),
+			],
+			[
+				'compileSetOperation',
+				(a, o) =>
+					a.compileSetOperation(
+						{
+							kind: 'setOperation',
+							op: 'union',
+							all: false,
+							left: read,
+							right: read,
+						},
+						model,
+						o,
+					),
+			],
+			[
+				'compileRecursive',
+				(a, o) => a.compileRecursive(report as never, model, o),
+			],
+		] as Entry[];
+		for (const [name, call] of entries) {
+			const sql = (options: object) =>
+				(call(withModel, options as never) as { sql: string }).sql;
+			expect(sql({ model, dialectCapabilities: undefined }), name).toBe(
+				sql({ model }),
+			);
+			for (const options of removedOptions())
+				expect(() => call(noModel, options as never), name).toThrow(
+					new InvalidOperationError(
+						'compile',
+						'the option dialectCapabilities no longer exists. The adapter decides what it can compile.',
+					),
+				);
+		}
+		expect(() =>
+			noModel.validateNqlBundle({ query: read }, removedOptions()[0]),
+		).toThrow('dialectCapabilities no longer exists');
 	});
 
 	it('compiles every entry with the model from the compile options', () => {
