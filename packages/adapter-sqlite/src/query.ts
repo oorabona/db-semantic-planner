@@ -188,6 +188,11 @@ export function deferredRead(construct: string, rewrite?: string): never {
 	throw error;
 }
 
+/** Refuse an input that SQLite can never run, and say what to write instead. */
+export function refusedRead(reason: string): never {
+	throw new InvalidOperationError('SQLite read', reason);
+}
+
 export function deferredWrite(construct: string): never {
 	throw new NotYetSupportedError(construct, 'SQLite operation', 2341);
 }
@@ -495,9 +500,8 @@ function checkPredicateSubquery(
 		issued &&
 		sourceSqliteModel(issued.model) !== sourceSqliteModel(scope.model)
 	)
-		deferredRead(
-			'Predicate subquery from a different declaring model',
-			'Build the body with the same ORM or use a detached subquery().',
+		refusedRead(
+			'Predicate subquery from a different declaring model is not supported. Build the body with the same ORM or use a detached subquery().',
 		);
 	const local =
 		body.range.source === 'local' &&
@@ -601,9 +605,8 @@ function scalarFieldOutput(
 	const [selectedField] = fields.length ? fields : ['*'];
 	const wildcard = selectedField === '*';
 	if (fields.length > 1 || (wildcard && binding?.outputs.size !== 1))
-		deferredRead(
-			'Scalar subquery without one known output',
-			'Select one field explicitly.',
+		refusedRead(
+			'Scalar subquery without one known output is not supported. Select one field explicitly.',
 		);
 	const field = wildcard ? binding?.outputs.keys().next().value : selectedField;
 	if (field === undefined) return refuseScalarSubquery(selection?.type);
@@ -657,9 +660,8 @@ function checkScalarRead(
 		policy &&
 		sourceSqliteModel(policy.model) !== sourceSqliteModel(scope.model)
 	)
-		deferredRead(
-			`${intent.select?.type === 'aggregate' ? 'Aggregate scalar' : 'Scalar field'} subquery from a different declaring model`,
-			'Build the body with the same ORM or use a detached subquery().',
+		refusedRead(
+			`${intent.select?.type === 'aggregate' ? 'Aggregate scalar' : 'Scalar field'} subquery from a different declaring model is not supported. Build the body with the same ORM or use a detached subquery().`,
 		);
 	const { rootRange, where } = execution;
 	checkConflictRead(rootRange, scope);
@@ -3738,9 +3740,8 @@ function explicitSqliteReadOutputs(
 		requireSqliteNestedOutputName(output.output);
 		const folded = foldSqliteIdentifier(output.output);
 		if (names.has(folded))
-			deferredRead(
-				`Named read output "${output.output}" collides after folding`,
-				'Choose distinctly spelled column aliases.',
+			refusedRead(
+				`Named read output "${output.output}" collides after folding. Choose distinctly spelled column aliases.`,
 			);
 		names.add(folded);
 		return output;
@@ -3940,9 +3941,8 @@ export function prepareSqliteNamedReads(
 	for (const cte of ctes) {
 		const folded = foldSqliteIdentifier(cte.name);
 		if (names.has(folded))
-			deferredRead(
-				`Named read "${cte.name}" collides after folding`,
-				'Choose a distinct name for each CTE.',
+			refusedRead(
+				`Named read "${cte.name}" collides after folding. Choose a distinct name for each CTE.`,
 			);
 		names.add(folded);
 		if (cte.kind === 'unnestCte') continue;

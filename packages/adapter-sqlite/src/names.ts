@@ -16,7 +16,7 @@ export function isSqliteBooleanIdentifier(name: string): boolean {
 export function requireSqliteNestedOutputName(name: string): void {
 	if (!isSqliteBooleanIdentifier(name)) return;
 	throw new InvalidOperationError(
-		'SQLite read',
+		'SQLite named output',
 		`Boolean keyword "${name}" as a named output is not supported. Choose another name for the output.`,
 	);
 }

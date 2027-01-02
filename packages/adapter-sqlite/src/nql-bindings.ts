@@ -5,13 +5,13 @@ import {
 	sqlResTarget,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
-import {
-	type ColumnIR,
-	type CompiledNqlQuery,
-	type InsertSelectIntent,
-	type ModelIR,
-	type NqlRuntimeBinding,
-	type UnnestCteIntent,
+import type {
+	ColumnIR,
+	CompiledNqlQuery,
+	InsertSelectIntent,
+	ModelIR,
+	NqlRuntimeBinding,
+	UnnestCteIntent,
 } from '@dbsp/types';
 import {
 	issuedValueMark,

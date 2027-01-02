@@ -1811,8 +1811,8 @@ A relation that starts from a named query still works: `employees | where active
 
 ### An adapter declares less
 
-You are concerned only if you wrote an adapter for a database, or if you build the capabilities of a dialect yourself. The
-type `Adapter` asked for the fields below, and dbsp read none of them: your adapter already decides when it compiles a
+You are concerned if you wrote an adapter for a database, if you build the capabilities of a dialect yourself, or if your
+application reads `adapter.capabilities` or `adapter.dialectCapabilities` of our adapters, also in JavaScript. The type `Adapter` asked for the fields below, and dbsp read none of them: your adapter already decides when it compiles a
 statement. `createOrm()` also accepts an adapter without `dialectCapabilities`; such an adapter has only the first row to
 read. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)).
 
@@ -1824,10 +1824,17 @@ read. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://g
 | imports of `FeatureTranslator`, `TranslationContext`, `DDLFeatureElementMap`, `DDLFeatureVersionRange` | `@dbsp/types` | nothing used them |
 | imports of `MYSQL_CAPABILITIES`, `DUCKDB_CAPABILITIES`, `MSSQL_CAPABILITIES` | `@dbsp/core/internal` | write the object in your adapter |
 
-`supportsArrayType` and `supportsRecursiveCTE` stay in `dialectCapabilities`. TypeScript reports each leftover field of an
-object literal as an unknown property, so delete until it compiles. An adapter in JavaScript keeps working: dbsp ignores
-the fields. If your adapter cannot do one of these operations, refuse it when it compiles the statement; a `false` in a
-declaration does not refuse it.
+An application that reads one of these fields gets `undefined` now, so a test such as
+`if (adapter.capabilities.supportsReturning)` takes the other branch without an error. Search your code for the names. Decide
+from the adapter that you use: the PostgreSQL and the SQLite adapter both return the columns of a write with `.returning()`.
+
+Search for the names in an adapter too. TypeScript reports a leftover field only in an object literal written where the type
+is expected, and only the first one; it accepts a profile that comes from a variable or from a copy. An adapter in
+JavaScript keeps working: dbsp ignores the fields. If your adapter cannot do one of these operations, refuse it when it
+compiles the statement: these fields refused nothing.
+
+`supportsArrayType` and `supportsRecursiveCTE` stay in `dialectCapabilities`, and a `false` there still counts: dbsp refuses
+a recursive include without the second, and the PostgreSQL compiler refuses `ANY` without the first.
 
 `derivePgCapabilitiesForVersion()` of `@dbsp/adapter-pgsql` no longer returns `supportsTransactionTimeout`.
 `transactionTimeoutMs` still checks the version of the server.

@@ -1820,9 +1820,17 @@ test.each(['direct', 'worker'] as const)(
 		const typed = root.include('profile');
 		for (const query of [typed.unionAll(root), root.unionAll(typed)])
 			await expect(query.all()).rejects.toMatchObject({
-				construct: 'Include in a set-operation arm',
-				issue: 2341,
+				name: 'InvalidOperationError',
+				message:
+					'Invalid SQLite read: Include in a set-operation arm is not supported. Read the relation in a separate typed SELECT.',
 			});
+		await expect(
+			orm.nql`employees | select id, profile.id | flat
+				| union all (employees | select id, profile.id | flat)`.all(),
+		).rejects.toMatchObject({
+			construct: 'Flat include in a set-operation arm',
+			issue: 2341,
+		});
 		await expect(
 			orm
 				.withCte('selected')

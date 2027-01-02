@@ -35,7 +35,7 @@ describe('Dialect Capabilities', () => {
 			});
 		});
 
-		it('capabilities object is frozen for immutability', () => {
+		it('a change of a copy leaves the capabilities as they are', () => {
 			// Note: TypeScript readonly prevents compile-time mutation
 			// For runtime immutability, users should use Object.freeze() if needed
 			// This test documents the expected behavior
