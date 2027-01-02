@@ -58,7 +58,6 @@ function makeCtx(overrides: Partial<PhaseContext> = {}): PhaseContext {
 		schema: makeModel(),
 		tables: [],
 		schemaName: undefined,
-		caps: undefined,
 		fkAutoIndex: true,
 		includeDropStatements: false,
 		automaticIndexes: allocatePgAutomaticIndexes({
@@ -137,16 +136,6 @@ describe('generateExtensionsPhase', () => {
 			);
 		},
 	);
-
-	it('returns empty when supportsDDLExtensions=false', () => {
-		const ctx = makeCtx({
-			schema: makeModel({
-				extensions: [{ name: 'pgvector', schema: 'public' }],
-			}),
-			caps: { supportsDDLExtensions: false } as never,
-		});
-		expect(generateExtensionsPhase(ctx)).toEqual([]);
-	});
 });
 
 // ---------------------------------------------------------------------------
@@ -203,16 +192,6 @@ describe('generateEnumTypesPhase', () => {
 		expect(stmts[0]).toBe(
 			`CREATE TYPE "status_enum" AS ENUM ('active', 'inactive', 'it''s special');`,
 		);
-	});
-
-	it('returns empty when supportsDDLEnumTypes=false', () => {
-		const enumDef = { name: 'status_enum', values: ['active'] };
-		const enums = new Map([['status_enum', enumDef]]);
-		const ctx = makeCtx({
-			schema: makeModel({ enums: enums as never }),
-			caps: { supportsDDLEnumTypes: false } as never,
-		});
-		expect(generateEnumTypesPhase(ctx)).toEqual([]);
 	});
 });
 
@@ -295,7 +274,7 @@ describe('generateConstraintsPhase', () => {
 		expect(stmts[0]).toContain('ADD CONSTRAINT');
 	});
 
-	it('generates check constraints when supportsDDLCheckConstraints=true', () => {
+	it('generates check constraints', () => {
 		const users = makeTable('users', {
 			checkConstraints: [
 				{ name: 'users_age_check', expression: 'CHECK (age > 0)' },
@@ -303,7 +282,6 @@ describe('generateConstraintsPhase', () => {
 		});
 		const ctx = makeCtx({
 			tables: [users],
-			caps: { supportsDDLCheckConstraints: true } as never,
 		});
 		const stmts = generateConstraintsPhase(ctx);
 		expect(stmts).toHaveLength(1);
@@ -321,7 +299,6 @@ describe('generateConstraintsPhase', () => {
 		});
 		const ctx = makeCtx({
 			tables: [users],
-			caps: { supportsDDLCheckConstraints: true } as never,
 		});
 		const stmts = generateConstraintsPhase(ctx);
 		expect(stmts).toEqual([
@@ -550,20 +527,10 @@ describe('generateRlsPhase', () => {
 // ---------------------------------------------------------------------------
 
 describe('generateCommentsPhase', () => {
-	it('returns empty when supportsDDLComments=false', () => {
-		const table = makeTable('users', { comment: 'User accounts' } as never);
-		const ctx = makeCtx({
-			tables: [table],
-			caps: { supportsDDLComments: false } as never,
-		});
-		expect(generateCommentsPhase(ctx)).toEqual([]);
-	});
-
 	it('generates COMMENT ON TABLE when table has a comment', () => {
 		const table = makeTable('users', { comment: 'User accounts' } as never);
 		const ctx = makeCtx({
 			tables: [table],
-			caps: { supportsDDLComments: true } as never,
 		});
 		const stmts = generateCommentsPhase(ctx);
 		expect(stmts).toHaveLength(1);
@@ -584,7 +551,6 @@ describe('generateCommentsPhase', () => {
 		} as never);
 		const ctx = makeCtx({
 			tables: [table],
-			caps: { supportsDDLComments: true } as never,
 		});
 		const stmts = generateCommentsPhase(ctx);
 		expect(stmts).toHaveLength(1);
@@ -595,7 +561,6 @@ describe('generateCommentsPhase', () => {
 		const table = makeTable('users', { comment: "User's data" } as never);
 		const ctx = makeCtx({
 			tables: [table],
-			caps: { supportsDDLComments: true } as never,
 		});
 		const stmts = generateCommentsPhase(ctx);
 		expect(stmts[0]).toContain("'User''s data'");

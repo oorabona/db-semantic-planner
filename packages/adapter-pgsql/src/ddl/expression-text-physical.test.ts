@@ -1,4 +1,4 @@
-import { ModelIRImpl, POSTGRESQL_CAPABILITIES, schema } from '@dbsp/core';
+import { ModelIRImpl, schema } from '@dbsp/core';
 import type { ModelIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -118,9 +118,7 @@ describe('physical SQL expression text', () => {
 				schema: 'public',
 				dbCasing: 'snake_case',
 			});
-			expect(
-				generateDDL(physical, { dialectCapabilities: POSTGRESQL_CAPABILITIES }),
-			).toEqual(expectedDDL(kind, expression));
+			expect(generateDDL(physical)).toEqual(expectedDDL(kind, expression));
 			expect(
 				compareSchemata(
 					physical,
@@ -146,9 +144,7 @@ describe('physical SQL expression text', () => {
 				schema: 'public',
 				dbCasing: 'snake_case',
 			});
-			expect(
-				generateDDL(physical, { dialectCapabilities: POSTGRESQL_CAPABILITIES }),
-			).toEqual(expectedDDL(kind, expression));
+			expect(generateDDL(physical)).toEqual(expectedDDL(kind, expression));
 			expect(
 				compareSchemata(
 					physical,
@@ -189,9 +185,7 @@ describe('physical SQL expression text', () => {
 			schema: 'public',
 			dbCasing: 'snake_case',
 		});
-		expect(
-			generateDDL(physical, { dialectCapabilities: POSTGRESQL_CAPABILITIES }),
-		).toEqual([
+		expect(generateDDL(physical)).toEqual([
 			'CREATE TABLE "public"."events" (\n  "created_at" TIMESTAMPTZ NOT NULL\n);',
 			'ALTER TABLE "public"."events" ADD CONSTRAINT "events_created_at_check" CHECK (createdAt > now());',
 			'CREATE INDEX "events_partial" ON "public"."events" ("created_at") WHERE createdAt > now();',

@@ -14,15 +14,7 @@
  *  7. batch/unnest cast type — validateDbType on the declared type
  */
 
-import {
-	createOrm,
-	exprRef,
-	fn,
-	literal,
-	op,
-	POSTGRESQL_CAPABILITIES,
-	schema,
-} from '@dbsp/core';
+import { createOrm, exprRef, fn, literal, op, schema } from '@dbsp/core';
 import type { ExpressionIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { sqlColumnRef, sqlRangeVar } from '../ast-helpers.js';
@@ -284,29 +276,7 @@ describe('ITEM-5a: partition strategy allowlist (ddl-generator)', () => {
 			extensions: [],
 			sequences: new Map(),
 		} as unknown as Parameters<typeof generateDDL>[0];
-		const caps = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLTableOperations: true,
-			supportsInsert: true,
-			supportsUpdate: true,
-			supportsDelete: true,
-			supportsDDLIndexOperations: true,
-			supportsDDLForeignKeys: true,
-			supportsDDLEnumTypes: true,
-			supportsDDLSequences: true,
-			supportsDDLExtensions: true,
-			supportsDDLComments: true,
-			supportsDDLRowLevelSecurity: true,
-			supportsDDLCheckConstraints: true,
-			supportsDDLCollations: false,
-			supportsDDLGeneratedColumns: false,
-			supportsCursorStreaming: true,
-			supportsSchemaIntrospection: true,
-			supportsAdvancedTypes: true,
-		};
-		expect(() => generateDDL(model, { dialectCapabilities: caps })).toThrow(
-			/Invalid partition strategy/,
-		);
+		expect(() => generateDDL(model)).toThrow(/Invalid partition strategy/);
 	});
 
 	it('rejects injection payload as partition strategy', async () => {
@@ -332,53 +302,11 @@ describe('ITEM-5a: partition strategy allowlist (ddl-generator)', () => {
 			extensions: [],
 			sequences: new Map(),
 		} as unknown as Parameters<typeof generateDDL>[0];
-		const caps = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLTableOperations: true,
-			supportsInsert: true,
-			supportsUpdate: true,
-			supportsDelete: true,
-			supportsDDLIndexOperations: true,
-			supportsDDLForeignKeys: true,
-			supportsDDLEnumTypes: true,
-			supportsDDLSequences: true,
-			supportsDDLExtensions: true,
-			supportsDDLComments: true,
-			supportsDDLRowLevelSecurity: true,
-			supportsDDLCheckConstraints: true,
-			supportsDDLCollations: false,
-			supportsDDLGeneratedColumns: false,
-			supportsCursorStreaming: true,
-			supportsSchemaIntrospection: true,
-			supportsAdvancedTypes: true,
-		};
-		expect(() => generateDDL(model, { dialectCapabilities: caps })).toThrow(
-			/Invalid partition strategy/,
-		);
+		expect(() => generateDDL(model)).toThrow(/Invalid partition strategy/);
 	});
 
 	it('accepts RANGE, LIST, HASH (case-insensitive)', async () => {
 		const { generateDDL } = await import('../ddl/ddl-generator.js');
-		const caps = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLTableOperations: true,
-			supportsInsert: true,
-			supportsUpdate: true,
-			supportsDelete: true,
-			supportsDDLIndexOperations: true,
-			supportsDDLForeignKeys: true,
-			supportsDDLEnumTypes: true,
-			supportsDDLSequences: true,
-			supportsDDLExtensions: true,
-			supportsDDLComments: true,
-			supportsDDLRowLevelSecurity: true,
-			supportsDDLCheckConstraints: true,
-			supportsDDLCollations: false,
-			supportsDDLGeneratedColumns: false,
-			supportsCursorStreaming: true,
-			supportsSchemaIntrospection: true,
-			supportsAdvancedTypes: true,
-		};
 		for (const strategy of ['RANGE', 'LIST', 'HASH', 'range', 'list', 'hash']) {
 			const model: any = {
 				tables: new Map([
@@ -407,7 +335,7 @@ describe('ITEM-5a: partition strategy allowlist (ddl-generator)', () => {
 				getRelation: () => undefined,
 			} as unknown as Parameters<typeof generateDDL>[0];
 			expect(
-				() => generateDDL(model, { dialectCapabilities: caps }),
+				() => generateDDL(model),
 				`strategy "${strategy}" should compile without error`,
 			).not.toThrow();
 		}
