@@ -37,7 +37,6 @@ import {
 	dbTypesEqual,
 	emitsLiveBuiltInType,
 	enumReferenceKind,
-	isPgSerialPseudoType,
 	pgBuiltInTypeFamily,
 	renderColumnDbType,
 } from '../db-type.js';
@@ -2053,6 +2052,9 @@ function compareColumns(
 	}
 }
 
+const MISSING_SEQUENCE =
+	': the column has no sequence of its own in the database. Write an integer type without autoIncrement and without a serial word, or create a sequence owned by the column and make it the default';
+
 function compareColumnDetails(
 	tableName: string,
 	schema: ColumnIR,
@@ -2064,13 +2066,7 @@ function compareColumnDetails(
 	const changeStart = changes.length;
 	const liveGeneratedSequence = db.autoIncrement === true;
 	const declaredGeneratedSequence =
-		schema.default === undefined &&
-		(schema.autoIncrement === true ||
-			// dbType: 'serial' creates its sequence too, and a NOT NULL column.
-			(liveGeneratedSequence &&
-				!schema.nullable &&
-				schema.originalDbType !== undefined &&
-				isPgSerialPseudoType(renderColumnDbType(schema))));
+		schema.default === undefined && schema.autoIncrement === true;
 	const generatedSequenceChanged =
 		declaredGeneratedSequence !== liveGeneratedSequence &&
 		!liveGeneratedDefault;
@@ -2081,7 +2077,7 @@ function compareColumnDetails(
 			table: tableName,
 			column: schema.name,
 			destructive: true,
-			details: `${direction} generated auto-increment for "${schema.name}"`,
+			details: `${direction} generated auto-increment for "${schema.name}"${declaredGeneratedSequence ? MISSING_SEQUENCE : ''}`,
 			meta: {
 				column: schema,
 				fromColumn: db,

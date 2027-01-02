@@ -11348,10 +11348,7 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 				await changesFor({
 					regular: { type: 'integer', dbType: 'serial', nullable: true },
 				}),
-			).toEqual([
-				'Disable generated auto-increment for "regular"',
-				'Change nullable of "regular" from false to true',
-			]);
+			).toEqual(['Change nullable of "regular" from false to true']);
 		} finally {
 			await dropSchema(live);
 		}

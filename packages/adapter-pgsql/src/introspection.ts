@@ -2282,8 +2282,11 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			formattedType?.isComposite && formattedType.typeSchema === 'pg_catalog';
 		const originalDbType =
 			(catalogComposite ? undefined : formattedType?.dbType) ??
-			// Without its quotes, "char" is another type: character(1).
-			(col.udt_name === 'char' ? '"char"' : quoteTypeIdentifier(col.udt_name));
+			// Without its quotes, "char" is another type, character(1), and "bit",
+			// which has no length here, is bit(1).
+			(col.udt_name === 'char' || col.udt_name === 'bit'
+				? `"${col.udt_name}"`
+				: quoteTypeIdentifier(col.udt_name));
 		const originalDbTypeSchema =
 			formattedType?.typeSchema !== undefined &&
 			formattedType.typeSchema !== 'pg_catalog'

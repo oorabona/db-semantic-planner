@@ -145,6 +145,8 @@ orm.select('books').columns(['id', 'tags']).dump().sql;
 
 These spellings name the same type: the aliases of PostgreSQL (`int8` and `bigint`, `varchar` and `character varying`), upper or lower case, a length or a precision (`numeric(10, 2)`, `timestamp(3) with time zone`), the prefix `pg_catalog.`, and `[]` at the end. Another spelling, such as `_int4` for `int4[]` or a name between double quotes, can keep the type that `type` gives.
 
+`serial`, `smallserial`, `bigserial` and their numbered names are words of PostgreSQL's `CREATE TABLE`, not types. In a PostgreSQL schema, `dbType: 'bigserial'` says the same as `dbType: 'int8'` with `autoIncrement: true`: an integer column that is never `NULL` and takes its values from a sequence of its own. So the DDL refuses it with `nullable: true`, and a comparison reports a column of the database that has no such sequence.
+
 The column keeps the type that `type` gives when dbsp does not know the `dbType`: an enum, a domain, a type of an extension, a type in another schema, an array with two pairs of brackets. For those, choose the `type` that matches the value you read. A column without a `dbType` is typed by its `type` alone, even when the column in PostgreSQL has another type. A `ref()` takes the `type` of the key, not its `dbType`: give it [its own](#ref-options).
 
 To write JSON values, declare the column with `type: 'json'` or `type: 'jsonb'`. With `type: 'string'` or `type: 'text'` and `dbType: 'jsonb'`, the value read is typed as JSON, and what you write is the JSON text.

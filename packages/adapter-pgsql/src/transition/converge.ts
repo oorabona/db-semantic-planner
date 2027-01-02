@@ -1068,6 +1068,14 @@ async function compareConvergeMaskedSchema(input: {
 	}
 }
 
+/** Its details say what to write in the declaration, or to create. */
+function lacksDeclaredSequence(change: SchemaChange): boolean {
+	return (
+		change.kind === 'alter_column_auto_increment' &&
+		change.meta?.transition === 'enable'
+	);
+}
+
 function startupSafeAddColumn(change: SchemaChange): boolean {
 	if (change.kind !== 'add_column' || !change.meta?.column) return false;
 	const column = change.meta.column;
@@ -3187,7 +3195,11 @@ export async function convergePgPhysical(
 					[
 						`declared adoption for ${physicalName} refuses live shape mismatch`,
 						...refused
-							.filter(({ kind }) => kind === 'policy_roles_undeclared')
+							.filter(
+								(change) =>
+									change.kind === 'policy_roles_undeclared' ||
+									lacksDeclaredSequence(change),
+							)
 							.map(({ details }) => details),
 					].join('; '),
 				);
@@ -3372,6 +3384,9 @@ export async function convergePgPhysical(
 									: ''
 							}`,
 						]),
+				...others
+					.filter(lacksDeclaredSequence)
+					.map(({ table, details }) => `${table}: ${details}`),
 			];
 			throw refusal('unsupported-change', rejected, details.join('; '));
 		}

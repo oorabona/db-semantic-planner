@@ -1,8 +1,10 @@
 import type { ColumnIR } from '@dbsp/types';
 import {
+	catalogTypeFromDeclaration,
 	isPgSerialPseudoType,
 	pgBuiltInTypeFamily,
 	renderColumnDbType,
+	serialTransportType,
 } from '../db-type.js';
 
 export type ColumnEmissionDecision =
@@ -27,9 +29,9 @@ export class AutoIncrementColumnTypeError extends Error {
 
 /** SMALLSERIAL/SERIAL/BIGSERIAL would silently strengthen an explicitly nullable column. */
 export class AutoIncrementNullableColumnError extends Error {
-	constructor(type: string) {
+	constructor(type: string, column: string) {
 		super(
-			`generator planning refuses autoIncrement: ${type} emits SMALLSERIAL/SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable`,
+			`generator planning refuses autoIncrement: ${type} emits SMALLSERIAL/SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable. Remove nullable: true from the column "${column}", or write its integer type without autoIncrement and without a serial word`,
 		);
 		this.name = 'AutoIncrementNullableColumnError';
 	}
@@ -50,6 +52,26 @@ export function validatePgSerialDefault(
 }
 
 /**
+ * `SERIAL` is a word of CREATE TABLE, not a type: an integer column that
+ * generates its values, which is what `autoIncrement` says. The physical model
+ * replaces the word, so that what reads the model sees one way to say it.
+ */
+export function withoutSerialWord(
+	column: ColumnIR,
+	targetSchema?: string,
+): ColumnIR {
+	validatePgSerialDefault(column, targetSchema);
+	const storage = serialTransportType(renderColumnDbType(column, targetSchema));
+	return storage === undefined
+		? column
+		: {
+				...column,
+				originalDbType: catalogTypeFromDeclaration(storage),
+				autoIncrement: true,
+			};
+}
+
+/**
  * The single source of truth for a column's emitted type/default relationship.
  * The schema DSL rejects autoIncrement with an authored default. ModelIR can
  * also carry an explicit PostgreSQL SERIAL type, which supplies its own default.
@@ -67,7 +89,7 @@ export function decideColumnEmission(
 	const databaseType = renderColumnDbType(column, targetSchema);
 	const family = pgBuiltInTypeFamily(databaseType);
 	if (family !== undefined && column.nullable)
-		throw new AutoIncrementNullableColumnError(databaseType);
+		throw new AutoIncrementNullableColumnError(databaseType, column.name);
 	if (family === 'smallint')
 		return { type: 'smallserial', defaultKind: 'generated-sequence' };
 	if (family === 'integer')

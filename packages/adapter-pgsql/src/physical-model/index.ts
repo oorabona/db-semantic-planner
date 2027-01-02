@@ -24,7 +24,7 @@ import {
 	type PhysicalNameEntry,
 	type PhysicalNameInventory,
 } from '@dbsp/types/internal';
-import { validatePgSerialDefault } from '../ddl/column-emission-decision.js';
+import { withoutSerialWord } from '../ddl/column-emission-decision.js';
 import { quoteCatalogIdentifier } from '../ddl/index-operations.js';
 import {
 	getNamingPluginForDbCasing,
@@ -536,8 +536,8 @@ export function buildPgPhysicalModel(
 		const columnNames = new Map<string, string>();
 		for (const column of table.columns)
 			columnNames.set(column.name, name(column.name));
-		const columns = table.columns.map((column) => {
-			validatePgSerialDefault(column, tableSchema);
+		const columns = table.columns.map((declared) => {
+			const column = withoutSerialWord(declared, tableSchema);
 			const physicalColumn = columnNames.get(column.name)!;
 			let uniqueConstraintName: string | undefined;
 			entries.push(

@@ -15,6 +15,7 @@ import {
 	generateDDL as generatePhysicalDDL,
 	generateDownSQL as generatePhysicalDownSQL,
 	generateMigrationSQL as generatePhysicalMigrationSQL,
+	migratePg,
 	type PgPhysicalModel,
 	ReferencedKeyRemovalError,
 } from '@dbsp/adapter-pgsql';
@@ -27,6 +28,7 @@ import {
 } from '@dbsp/adapter-pgsql/internal';
 import {
 	any,
+	type ColumnDef,
 	createOrm,
 	ModelIRImpl,
 	POSTGRESQL_CAPABILITIES,
@@ -3656,5 +3658,285 @@ export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(e
 		const live = await adapter.introspect({ schema: SCHEMA });
 		expect((await changes(desired)).changes).toEqual([]);
 		expect(live.enums?.get('catalog_status')?.values).toEqual(enumValues);
+	});
+
+	describe('declared column types', () => {
+		const declaring = (
+			name: string,
+			columns: Readonly<Record<string, ColumnDef>>,
+		) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: schema({
+					[name]: { id: { type: 'integer', primaryKey: true }, ...columns },
+				}).model,
+				schema: SCHEMA,
+			});
+		const compared = async (physical: PgPhysicalModel) =>
+			(
+				await comparePhysicalDatabase(adapter, physical, {
+					ignoreUnmanagedExtensions: true,
+				})
+			).changes;
+		const run = async (sql: string) =>
+			(await getTestPool()).query(
+				`SET search_path = ${SCHEMA}; ${sql}; RESET search_path`,
+			);
+		/** What PostgreSQL stores for each column: the type, its modifier, NOT NULL, and a sequence or another default. */
+		const stored = async (name: string) =>
+			(
+				await (
+					await getTestPool()
+				).query<{ column: string; fact: string }>(
+					`SELECT a.attname AS column, pg_catalog.concat_ws(' ', a.atttypid, a.atttypmod, a.attnotnull, CASE WHEN pg_catalog.pg_get_serial_sequence($1, a.attname) IS NOT NULL THEN 'sequence' WHEN a.atthasdef THEN 'default' END) AS fact
+					   FROM pg_catalog.pg_attribute a
+					  WHERE a.attrelid = $1::pg_catalog.regclass AND a.attnum > 0 ORDER BY a.attnum`,
+					[`${SCHEMA}.${name}`],
+				)
+			).rows
+				.slice(1)
+				.map(({ fact }) => fact);
+		const migrated = async (
+			physical: PgPhysicalModel,
+			mode: 'apply' | 'check' = 'apply',
+		) => {
+			const pool = await getTestPool();
+			try {
+				return (
+					mode === 'check'
+						? await migratePg(pool, { physical }, { mode })
+						: await migratePg(
+								pool,
+								{ physical },
+								{ initialize: 'adopt-existing' },
+							)
+				).kind;
+			} catch (error) {
+				return (error as Error).message;
+			}
+		};
+		const ofSerial = { type: 'integer', dbType: 'serial' } as const;
+		const missingSequence =
+			'Enable generated auto-increment for "n": the column has no sequence of its own in the database. Write an integer type without autoIncrement and without a serial word, or create a sequence owned by the column and make it the default';
+
+		// biome-ignore format: one line for each family.
+		const spellings = [
+			'smallint', 'int2', 'integer', 'int', 'int4', 'INT4', 'pg_catalog.int4', 'pg_catalog."int4"', 'bigint', 'int8', 'pg_catalog.int8',
+			'serial', 'serial4', 'SERIAL', '"serial"', 'smallserial', 'serial2', 'bigserial', 'serial8',
+			'numeric', 'decimal', 'numeric(10,2)', 'numeric(10, 2)', 'decimal(10,2)', 'pg_catalog.numeric(10,2)', 'numeric(5,0)',
+			'real', 'float4', 'float(10)', 'float', 'float8', 'float(53)', 'double precision',
+			'varchar', 'character varying', 'varchar(20)', 'character varying(20)', 'pg_catalog.varchar(20)',
+			'char', 'character', 'nchar', 'char(1)', 'char(4)', 'character(4)', 'nchar(4)', 'bpchar', 'bpchar(4)', 'pg_catalog.bpchar', '"char"', 'pg_catalog."char"', 'pg_catalog.char',
+			'text', 'pg_catalog.text', 'boolean', 'bool', 'pg_catalog.bool', 'uuid', 'UUID', 'pg_catalog.uuid', 'oid', 'json', 'jsonb', 'pg_catalog.jsonb', 'bytea',
+			'date', 'time', 'time without time zone', 'timetz', 'time with time zone', 'timestamp', 'timestamp without time zone', 'timestamptz', 'timestamp with time zone', 'pg_catalog.timestamptz', 'timestamptz(3)', 'timestamp(3) with time zone',
+			'interval', 'interval(3)', 'interval day to second', 'bit', 'bit(1)', 'bit(8)', 'varbit', 'bit varying', 'varbit(8)', 'pg_catalog.bit', '"bit"', 'int4range',
+			'integer[]', 'int4[]', 'pg_catalog.int4[]', 'int8[]', 'text[]', 'varchar(20)[]', 'char[]', 'char(1)[]', '"char"[]',
+			`${SCHEMA}.mood`, `"${SCHEMA}"."mood"`, `${SCHEMA}.mood[]`, `${SCHEMA}.code`, `${SCHEMA}.int4`,
+		];
+		/** The same type as another spelling, and still reported as a change. */
+		const stillReported = [
+			'"int4"',
+			'"text"',
+			'"varchar"(20)',
+			'_int4',
+			'_text',
+			'dec',
+			'numeric(5)',
+			'pg_catalog._int4',
+		];
+		const createTypes = `CREATE TYPE mood AS ENUM ('a', 'b'); CREATE DOMAIN code AS varchar(20); CREATE DOMAIN int4 AS text`;
+
+		it('says that two types are the same when PostgreSQL stores the same type (#2194, #1888)', async () => {
+			const declared = [...spellings, ...stillReported];
+			const columns = (types: readonly string[]) =>
+				types.map((type, index) => `c${index} ${type} NOT NULL`).join(', ');
+			await run(
+				`${createTypes}; CREATE TABLE made (id int, ${columns(declared)}); CREATE TABLE items (id int CONSTRAINT pk_items PRIMARY KEY, ${columns(spellings)})`,
+			);
+			const made = await stored('made');
+			const live = await stored('items');
+			const silent: string[] = [];
+			const reported = new Set<string>();
+			for (const [index, dbType] of declared.entries()) {
+				const changed = new Set(
+					(
+						await compared(
+							declaring(
+								'items',
+								Object.fromEntries(
+									spellings.map((_, position) => [
+										`c${position}`,
+										{ type: 'text', dbType },
+									]),
+								),
+							),
+						)
+					).map(({ table: name, column: of }) =>
+						name === 'items' ? of : undefined,
+					),
+				);
+				for (const [position, fact] of live.entries()) {
+					const same = fact === made[index];
+					if (same && changed.has(`c${position}`)) reported.add(dbType);
+					if (!same && !changed.has(`c${position}`))
+						silent.push(`${dbType} = ${spellings[position]}`);
+				}
+			}
+			expect(silent).toEqual([]);
+			expect([...reported].sort()).toEqual(stillReported);
+		}, 120_000);
+
+		it('creates a table with each spelling and finds no difference on it afterwards', async () => {
+			await run(createTypes);
+			const physical = declaring(
+				'items',
+				Object.fromEntries(
+					spellings.map((dbType, index) => [
+						`c${index}`,
+						{ type: 'text', dbType },
+					]),
+				),
+			);
+			expect(await migrated(physical)).toBe('applied');
+			expect(await migrated(physical, 'check')).toBe('no-drift');
+			expect(
+				(await compared(physical)).filter(
+					({ table: name }) => name === 'items',
+				),
+			).toEqual([]);
+			expect(await migrated(physical)).toBe('no-drift');
+			await run(
+				`CREATE TABLE made (id int, ${spellings.map((type, index) => `c${index} ${type} NOT NULL`).join(', ')})`,
+			);
+			expect(await stored('items')).toEqual(await stored('made'));
+		});
+
+		it('reads a bit column without a length as one, and creates it again as one (#1888)', async () => {
+			await run(
+				'CREATE TABLE items (id int CONSTRAINT pk_items PRIMARY KEY, c "bit" NOT NULL)',
+			);
+			await run("INSERT INTO items VALUES (1, B'1010')");
+			const read = await adapter.introspect({ schema: SCHEMA });
+			expect(
+				(
+					await compared(
+						declaring('items', { c: { type: 'string', dbType: 'bit(1)' } }),
+					)
+				).map(({ details }) => details),
+			).toEqual(['Change type of "c" from "bit" to bit(1)']);
+			const copy = createPgPhysicalModel({
+				mode: 'logical',
+				model: read,
+				schema: 'schema_copy',
+			});
+			expect(
+				generatePhysicalDDL(copy).filter((sql) =>
+					sql.startsWith('CREATE TABLE'),
+				),
+			).toEqual([
+				'CREATE TABLE "schema_copy"."items" (\n  "id" INT4 NOT NULL,\n  "c" "bit" NOT NULL,\n  CONSTRAINT "pk_items" PRIMARY KEY ("id")\n);',
+			]);
+		});
+
+		it('refuses a serial column over a column without a sequence, until one of the two changes (#2194)', async () => {
+			const items =
+				'CREATE TABLE items (id int CONSTRAINT pk_items PRIMARY KEY, n int NOT NULL)';
+			await run(items);
+			const serial = declaring('items', { n: ofSerial });
+			expect(
+				(await compared(serial)).map(({ kind, details }) => [kind, details]),
+			).toEqual([['alter_column_auto_increment', missingSequence]]);
+			expect(await migrated(serial)).toBe(
+				`declared adoption for items refuses live shape mismatch; ${missingSequence}`,
+			);
+
+			// The declaration gives way.
+			expect(await migrated(declaring('items', { n: 'integer' }))).toBe(
+				'applied',
+			);
+			expect(await migrated(serial, 'check')).toBe(
+				`converge refuses change alter_column_auto_increment; items: ${missingSequence}`,
+			);
+
+			// The database gives way, with the statements of the upgrading guide.
+			await run(
+				`INSERT INTO items (id, n) VALUES (1, 7);
+				 CREATE SEQUENCE items_n_seq AS integer OWNED BY items.n;
+				 SELECT setval('items_n_seq', COALESCE((SELECT max(n) FROM items), 0) + 1, false);
+				 ALTER TABLE items ALTER COLUMN n SET DEFAULT nextval('items_n_seq')`,
+			);
+			expect(await migrated(serial, 'check')).toBe('no-drift');
+			await run('INSERT INTO items (id) VALUES (2)');
+			const pool = await getTestPool();
+			expect(
+				(await pool.query(`SELECT id, n FROM ${SCHEMA}.items ORDER BY id`))
+					.rows,
+			).toEqual([
+				{ id: 1, n: 7 },
+				{ id: 2, n: 8 },
+			]);
+			const live = await adapter.introspect({ schema: SCHEMA });
+			expect(live.getTable('items')?.columns[1]).toMatchObject({
+				name: 'n',
+				autoIncrement: true,
+			});
+		});
+
+		it.each([
+			['DEFAULT 1', 'the column has a constant default'],
+			[
+				`DEFAULT nextval('${SCHEMA}.shared')`,
+				'the sequence belongs to no column',
+			],
+		])(
+			'refuses a serial column over "n int NOT NULL %s": %s (#2194)',
+			async (live) => {
+				await run(
+					`CREATE SEQUENCE shared; CREATE TABLE items (id int CONSTRAINT pk_items PRIMARY KEY, n int NOT NULL ${live})`,
+				);
+				const serial = declaring('items', { n: ofSerial });
+				expect(
+					(await compared(serial))
+						.filter(({ table: name }) => name === 'items')
+						.map(({ details }) => details),
+				).toEqual([missingSequence]);
+				expect(await migrated(serial)).toBe(
+					`declared adoption for items refuses live shape mismatch; ${missingSequence}`,
+				);
+			},
+		);
+
+		it('refuses a nullable serial column, and creates nothing (#2194)', async () => {
+			expect(
+				await migrated(
+					declaring('items', { n: { ...ofSerial, nullable: true } }),
+				),
+			).toBe(
+				'generator planning refuses autoIncrement: int4 emits SMALLSERIAL/SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable. Remove nullable: true from the column "n", or write its integer type without autoIncrement and without a serial word',
+			);
+			const pool = await getTestPool();
+			expect(
+				(
+					await pool.query(
+						`SELECT to_regclass('${SCHEMA}.items')::text AS made`,
+					)
+				).rows,
+			).toEqual([{ made: null }]);
+		});
+
+		it('refuses to adopt a bpchar column of any length declared as char, which holds one character (#1888)', async () => {
+			await run(
+				'CREATE TABLE items (id int CONSTRAINT pk_items PRIMARY KEY, n bpchar NOT NULL)',
+			);
+			const physical = declaring('items', {
+				n: { type: 'string', dbType: 'char' },
+			});
+			expect((await compared(physical)).map(({ details }) => details)).toEqual([
+				'Change type of "n" from bpchar to char',
+			]);
+			expect(await migrated(physical)).toBe(
+				'declared adoption for items refuses live shape mismatch',
+			);
+		});
 	});
 });

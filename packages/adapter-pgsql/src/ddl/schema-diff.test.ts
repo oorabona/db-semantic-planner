@@ -1,4 +1,4 @@
-import { ModelIRImpl, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import { ModelIRImpl, POSTGRESQL_CAPABILITIES, schema } from '@dbsp/core';
 import {
 	EnumNameMapKeyMismatchError,
 	recordForeignKeyName,
@@ -7300,4 +7300,204 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			).toThrow(refusal);
 		},
 	);
+});
+
+describe('declared column types, through the physical model', () => {
+	/** `items.n` as `schema()` declares it, or as introspection reads it. */
+	const declared = (n: object) =>
+		createPgPhysicalModel({
+			mode: 'logical',
+			model: schema({
+				items: {
+					id: { type: 'integer', primaryKey: true },
+					n: { type: 'integer', ...n },
+				},
+			}).model,
+			schema: 'app',
+		});
+	const live = (n: Partial<ColumnIR>) =>
+		createPgPhysicalModel({
+			mode: 'physical',
+			model: makeModel([
+				makeTable({
+					name: 'items',
+					primaryKey: 'id',
+					primaryKeyName: 'pk_items',
+					columns: [
+						makeCol({ name: 'id', type: 'integer', originalDbType: 'int4' }),
+						makeCol({ name: 'n', type: 'integer', ...n }),
+					],
+				}),
+			]),
+			schema: 'app',
+		});
+	const noSequence =
+		'Enable generated auto-increment for "n": the column has no sequence of its own in the database. Write an integer type without autoIncrement and without a serial word, or create a sequence owned by the column and make it the default';
+
+	describe.each([
+		['serial', 'int4', 'SERIAL'],
+		['serial4', 'int4', 'SERIAL'],
+		['SERIAL', 'int4', 'SERIAL'],
+		['"serial"', 'int4', 'SERIAL'],
+		['smallserial', 'int2', 'SMALLSERIAL'],
+		['serial2', 'int2', 'SMALLSERIAL'],
+		['bigserial', 'int8', 'BIGSERIAL'],
+		['serial8', 'int8', 'BIGSERIAL'],
+	])("dbType '%s' (#2194)", (dbType, originalDbType, word) => {
+		it('reports a live column without a sequence', () => {
+			expect(
+				comparePhysicalSchemata(
+					declared({ dbType }),
+					live({ originalDbType }),
+				).changes.map(({ kind, details }) => ({ kind, details })),
+			).toEqual([{ kind: 'alter_column_auto_increment', details: noSequence }]);
+		});
+
+		it('equals a live column with its sequence, and no other width', () => {
+			const kinds = (type: string) =>
+				changeKinds(
+					comparePhysicalSchemata(
+						declared({ dbType }),
+						live({ originalDbType: type, autoIncrement: true }),
+					).changes,
+				);
+			expect(kinds(originalDbType)).toEqual([]);
+			expect(kinds(originalDbType === 'int8' ? 'int4' : 'int8')).toEqual([
+				'alter_column_auto_increment',
+				'alter_column_type',
+			]);
+		});
+
+		it.each([{}, { autoIncrement: true }])(
+			'creates the column with its sequence, with %j',
+			(option) => {
+				const desired = declared({ dbType, ...option });
+				expect(generateDDL(desired)).toEqual([
+					`CREATE TABLE "app"."items" (\n  "id" INTEGER NOT NULL,\n  "n" ${word},\n  CONSTRAINT "pk_items" PRIMARY KEY ("id")\n);`,
+				]);
+				expect(
+					comparePhysicalSchemata(
+						desired,
+						live({ originalDbType, autoIncrement: true }),
+					).changes,
+				).toEqual([]);
+			},
+		);
+
+		it('reports a live column that has a constant default and no sequence', () => {
+			expect(
+				changeKinds(
+					comparePhysicalSchemata(
+						declared({ dbType }),
+						live({ originalDbType, default: { sql: '1' } }),
+					).changes,
+				),
+			).toEqual(['alter_column_auto_increment']);
+		});
+
+		it('reports a live column that accepts NULL', () => {
+			expect(
+				changeKinds(
+					comparePhysicalSchemata(
+						declared({ dbType }),
+						live({ originalDbType, autoIncrement: true, nullable: true }),
+					).changes,
+				),
+			).toEqual(['alter_column_nullable']);
+		});
+
+		it('refuses a default, which the sequence already gives', () => {
+			expect(() => declared({ dbType, default: 1 })).toThrow(
+				'Column "n" cannot combine a SERIAL type with an authored default',
+			);
+		});
+
+		it('refuses to create a nullable column, which PostgreSQL makes NOT NULL', () => {
+			expect(() => generateDDL(declared({ dbType, nullable: true }))).toThrow(
+				`generator planning refuses autoIncrement: ${originalDbType} emits SMALLSERIAL/SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable. Remove nullable: true from the column "n", or write its integer type without autoIncrement and without a serial word`,
+			);
+		});
+	});
+
+	it('leaves a type named serial of a schema alone', () => {
+		expect(
+			generateDDL(declared({ dbType: 'app.serial', nullable: true })),
+		).toEqual([
+			'CREATE TABLE "app"."items" (\n  "id" INTEGER NOT NULL,\n  "n" app.serial,\n  CONSTRAINT "pk_items" PRIMARY KEY ("id")\n);',
+		]);
+	});
+
+	// The second name is the one that introspection reads for what PostgreSQL stores.
+	it.each([
+		['pg_catalog.uuid', 'uuid'],
+		['pg_catalog.int4', 'int4'],
+		['pg_catalog."int4"', 'int4'],
+		['"pg_catalog".int4', 'int4'],
+		['pg_catalog.int8', 'int8'],
+		['pg_catalog.text', 'text'],
+		['pg_catalog.jsonb', 'jsonb'],
+		['pg_catalog.timestamptz', 'timestamptz'],
+		['pg_catalog.numeric(10,2)', 'numeric(10,2)'],
+		['pg_catalog.varchar(20)', 'character varying(20)'],
+		['pg_catalog.int4[]', 'integer[]'],
+		['pg_catalog.bpchar', 'bpchar'],
+		['pg_catalog."char"', '"char"'],
+		['pg_catalog.char', '"char"'],
+		['char', 'character(1)'],
+		['character', 'character(1)'],
+		['nchar', 'character(1)'],
+		['nchar(4)', 'character(4)'],
+		['char[]', 'character(1)[]'],
+		['bit', 'bit(1)'],
+		['pg_catalog.bit', '"bit"'],
+		['pg_catalog.pg_enum', 'pg_enum'],
+		['float(10)', 'float4'],
+		['float(53)', 'float8'],
+	])(
+		'finds no change between the declared %s and the live %s (#1888)',
+		(dbType, originalDbType) => {
+			expect(
+				comparePhysicalSchemata(declared({ dbType }), live({ originalDbType }))
+					.changes,
+			).toEqual([]);
+		},
+	);
+
+	it.each([
+		['char', 'bpchar'],
+		['character', 'bpchar'],
+		['char', '"char"'],
+		['"char"', 'character(1)'],
+		['pg_catalog.int4', 'int8'],
+		['pg_catalog.numeric(10,2)', 'numeric(10,3)'],
+		['float(24)', 'float8'],
+		['bit', 'bit(8)'],
+		['bit', '"bit"'],
+		['pg_catalog.bit', 'bit(1)'],
+		['pg_catalog.pg_enum', 'pg_type'],
+	])(
+		'reports the declared %s against the live %s (#1888)',
+		(dbType, originalDbType) => {
+			expect(
+				comparePhysicalSchemata(
+					declared({ dbType }),
+					live({ originalDbType }),
+				).changes.map(({ kind, details }) => `${kind}: ${details}`),
+			).toEqual([
+				`alter_column_type: Change type of "n" from ${originalDbType} to ${dbType}`,
+			]);
+		},
+	);
+
+	it('keeps a type of another schema apart from the built-in type of its name', () => {
+		const other = { originalDbType: 'int4', originalDbTypeSchema: 'other' };
+		expect(
+			changeKinds(
+				comparePhysicalSchemata(
+					declared({ dbType: 'pg_catalog.int4' }),
+					live({ ...other, originalDbTypeSchemaScope: 'absolute' }),
+				).changes,
+			),
+		).toEqual(['alter_column_type']);
+	});
 });

@@ -278,8 +278,23 @@ function canonicalTypeName(typeName: string): string {
 
 function canonicalizeDbType(type: string): string {
 	const split = splitDbType(type);
-	const canonicalBase = canonicalTypeName(split.base);
-	return `${canonicalBase}${canonicalTypeSuffix(split)}`;
+	const qualified = splitQualifiedIdentifier(split.base);
+	const named =
+		qualified === null
+			? split.base.includes('"')
+			: normalizeIdentifierForComparison(qualified.schema) !== 'pg_catalog';
+	if (named)
+		return `${canonicalTypeName(split.base)}${canonicalTypeSuffix(split)}`;
+	const { base, modifier } = canonicalDbTypeParts(type);
+	const suffix = canonicalTypeSuffix({ ...split, modifier });
+	// With its schema, each of these names a type that alone needs its quotes:
+	// without them, `char` and `bit` have a length of 1.
+	if (base === 'pg_catalog.char') return `"char"${suffix}`;
+	if (base === 'bit' && modifier === undefined) return `"bit"${suffix}`;
+	// Only a name that is known to be built in is the same without its schema.
+	return qualified !== null && !isPgBuiltInTypeName(base)
+		? `${canonicalTypeName(split.base)}${suffix}`
+		: `${base}${suffix}`;
 }
 
 function canonicalTypeSuffix(split: ReturnType<typeof splitDbType>): string {
@@ -662,8 +677,9 @@ export function canonicalDbTypeParts(
 	const base = normalizeBase(split.base);
 	if (base.includes('"')) return { base, modifier, isArray: split.isArray };
 	const keyword = base.toLowerCase();
-	if (keyword === 'float' && modifier !== undefined) {
-		const precision = Number(modifier);
+	const precision = Number(modifier);
+	// PostgreSQL refuses a precision outside 1 to 53, which then names no type.
+	if (keyword === 'float' && precision >= 1 && precision <= 53) {
 		return {
 			base: precision <= 24 ? 'real' : 'double precision',
 			modifier: undefined,
@@ -949,7 +965,8 @@ export function columnDbTypeSchemaIdentity(col: ColumnIR): string | undefined {
 	const split = splitDbType(originalDbType);
 	const qualified = splitQualifiedIdentifier(split.base);
 	if (qualified !== null) {
-		return `absolute:${normalizeIdentifierForComparison(qualified.schema)}`;
+		const schema = normalizeIdentifierForComparison(qualified.schema);
+		return schema === 'pg_catalog' ? 'builtin' : `absolute:${schema}`;
 	}
 	return undefined;
 }
@@ -982,6 +999,17 @@ export function columnDbTypesDiffer(
 				customTypeName(live.originalDbType)
 			);
 	}
+	// `pg_catalog.bit` has no length and `bit` has one: the schema is read too.
+	// A live type without a schema is built in, also when its name is not listed.
+	if (declaredSchema === 'builtin')
+		return !(
+			dbTypesEqual(declared.originalDbType, live.originalDbType) ||
+			(liveSchema === undefined &&
+				dbTypesEqual(
+					stripDbTypeSchema(declared.originalDbType),
+					live.originalDbType,
+				))
+		);
 	return !dbTypesEqual(
 		stripDbTypeSchema(declared.originalDbType),
 		stripDbTypeSchema(live.originalDbType),

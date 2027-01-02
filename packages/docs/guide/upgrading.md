@@ -1861,3 +1861,50 @@ options.
 | A schema file that the adapter does not accept as a whole for the `--casing` in use, such as one with a table `user-tags` | both commands worked for the other tables | both refuse every table, as NQL does; take the table out of the schema file | table names that are not SQL identifiers |
 | The messages | `Loaded 4 rows into notes (separator: ',', header: yes)` | `Loaded 4 rows into public.notes`, `Dumped 4 rows, 2 columns from public.notes to notes.csv` | `output.contains` in assertion files |
 | A `DbConnection` that a program gives to `processDotCommand` of `@dbsp/cli/batch` | no `runTransfer()` | a new operation, `runTransfer()`, which both commands need: without it, they refuse | objects typed `DbConnection` |
+
+### A column declared with a `serial` word is an `autoIncrement` column
+
+`dbType: 'serial'`, `'smallserial'`, `'bigserial'` and their numbered names, such as `'serial4'`, now mean on PostgreSQL what
+`autoIncrement: true` means ([#2194](https://github.com/oorabona/db-semantic-planner/issues/2194)). You are concerned if your
+schema has one of these words:
+
+```bash
+grep -rnEi "dbType: *['\"](small|big)?serial" src
+```
+
+| Change | Before | Now |
+|---|---|---|
+| The column of the database has the integer type and no sequence of its own, or a constant default | `dbsp verify` and `comparePgDatabaseSchema()` found no difference, and `migratePg()` adopted the table; an `INSERT` without the column failed, or took the constant | reported as `alter_column_auto_increment`, and `migratePg()` and `dbsp migrate` refuse to start: correct one of the two sides, as below |
+| The same declaration with `nullable: true` | `generateDDL()` created the column, and PostgreSQL made it `NOT NULL` | `generateDDL()` refuses with `AutoIncrementNullableColumnError`; remove `nullable: true` |
+| A table that `migratePg()`, `dbsp migrate` or `dbsp apply` creates with such a column | refused after the creation, and nothing stayed | created |
+| The SQL for `serial4`, `serial8` and `serial2` | the same word, in capitals | `SERIAL`, `BIGSERIAL` and `SMALLSERIAL`, which PostgreSQL reads as the same |
+| A run that `dbsp apply` recorded for such a table and did not execute | refused when it was executed | still refused, and nothing stays: record a new run with this version |
+
+Run `dbsp verify`, or `migratePg()` with `mode: 'check'`, before you deploy. When a column is reported, decide which side is
+right. If nothing generates its values, declare the integer type alone: `{ type: 'integer', dbType: 'int4' }`. If the
+database should generate them, give the column its sequence. For a column `n` of `items` that is already `NOT NULL`:
+
+```sql
+CREATE SEQUENCE items_n_seq AS integer OWNED BY items.n;
+SELECT setval('items_n_seq', COALESCE((SELECT max(n) FROM items), 0) + 1, false);
+ALTER TABLE items ALTER COLUMN n SET DEFAULT nextval('items_n_seq');
+```
+
+After `AS`, write the integer type of the column. Keep the name `<table>_<column>_seq`, the one that `SERIAL` gives:
+`dbsp introspect` then writes `autoIncrement: true`.
+
+### A built-in type is the same under each of its names
+
+A comparison read the name of a built-in type as text in more cases than PostgreSQL does
+([#1888](https://github.com/oorabona/db-semantic-planner/issues/1888)).
+
+| Declared `dbType` | Column of the database | Before | Now |
+|---|---|---|---|
+| a built-in type with its schema, such as `pg_catalog.uuid` or `pg_catalog.numeric(10,2)` | the same type | `alter_column_type` at every comparison, and `migratePg()` refused to create the table | no difference |
+| `char`, `character`, `nchar` and `bit` without a length, which mean a length of 1, and `float(10)` or `float(53)` | the same type | the same | no difference |
+| `char` or `character` | `bpchar` without a length, which holds a text of any length | no difference | `alter_column_type`, and `migratePg()` refuses it; write `dbType: 'bpchar'` |
+| `bit` | `"bit"`, which has no length and holds any number of bits; PostgreSQL writes it so in its own dumps | no difference, and `dbsp introspect` wrote `bit`, so a copy of the table held one bit | `alter_column_type`; write `dbType: '"bit"'`, as `dbsp introspect` now does |
+
+`dbTypesEqual()` of `@dbsp/adapter-pgsql` answers in the same way. These spellings are still reported as another type:
+`dec`, `numeric(5)` for `numeric(5,0)`, `_int4` for `int4[]`, and a name in double quotes such as `"int4"`. Write the
+second form, or the name without quotes.
