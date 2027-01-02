@@ -991,7 +991,6 @@ async function compareLiveSchema(
 					model: rawDatabaseModel,
 					schema: options.schema,
 				}).model;
-	const compareCheckConstraints = supportsDDLCheckConstraints(options);
 	const useCanonicalizer = options?.canonicalizeExpressions ?? true;
 	const rawExpressionSurfaces = new Set<string>();
 	let hasRawIndexPredicateFallback = false;
@@ -1041,14 +1040,9 @@ async function compareLiveSchema(
 			assertNoUncanonicalizedLiveExpressionSurfaces(
 				desiredForCompare,
 				dbModelForCompare,
-				compareCheckConstraints,
 			);
 		} else {
-			assertNoRawLiveExpressionSurfaces(
-				desiredForCompare,
-				dbModelForCompare,
-				compareCheckConstraints,
-			);
+			assertNoRawLiveExpressionSurfaces(desiredForCompare, dbModelForCompare);
 		}
 	}
 	const provenIndexNames = useCanonicalizer
@@ -1075,8 +1069,7 @@ async function compareLiveSchema(
 			...toCompareOptions(physicalOptions, {
 				delegateExpressionCanonicalization:
 					options?.requireExpressionCanonicalization === true &&
-					!useCanonicalizer &&
-					compareCheckConstraints,
+					!useCanonicalizer,
 			}),
 			liveForeignKeyFacts,
 			liveUniqueConstraints:
@@ -1488,7 +1481,6 @@ async function canonicalizeLiveExpressions(
 function assertNoUncanonicalizedLiveExpressionSurfaces(
 	desired: ModelIR,
 	dbModel: ModelIR,
-	includeCheckConstraints: boolean,
 ): void {
 	const surfaces = [
 		...collectExpressionSurfaces('schema', desired, {
@@ -1501,11 +1493,7 @@ function assertNoUncanonicalizedLiveExpressionSurfaces(
 			includeCheckConstraints: false,
 			includeIndexPredicates: false,
 		}),
-		...collectDatabaseOnlyExpressionSurfaces(
-			desired,
-			dbModel,
-			includeCheckConstraints,
-		),
+		...collectDatabaseOnlyExpressionSurfaces(desired, dbModel),
 	];
 	if (surfaces.length > 0) {
 		throw new ExpressionCanonicalizationUnavailableError(surfaces);
@@ -1515,7 +1503,6 @@ function assertNoUncanonicalizedLiveExpressionSurfaces(
 function collectDatabaseOnlyExpressionSurfaces(
 	desired: ModelIR,
 	dbModel: ModelIR,
-	includeCheckConstraints: boolean,
 ): string[] {
 	const desiredTables = new Map(
 		[...desired.tables.values()].map((table) => [table.name, table]),
@@ -1524,7 +1511,6 @@ function collectDatabaseOnlyExpressionSurfaces(
 
 	for (const dbTable of dbModel.tables.values()) {
 		const desiredTable = desiredTables.get(dbTable.name);
-		if (!includeCheckConstraints) continue;
 		const desiredChecks = new Set(
 			(desiredTable?.checkConstraints ?? []).map((check) =>
 				getCheckConstraintDatabaseName(check),
@@ -1543,15 +1529,10 @@ function collectDatabaseOnlyExpressionSurfaces(
 function assertNoRawLiveExpressionSurfaces(
 	desired: ModelIR,
 	dbModel: ModelIR,
-	includeCheckConstraints: boolean,
 ): void {
 	const surfaces = [
-		...collectExpressionSurfaces('schema', desired, {
-			includeCheckConstraints,
-		}),
-		...collectExpressionSurfaces('database', dbModel, {
-			includeCheckConstraints,
-		}),
+		...collectExpressionSurfaces('schema', desired),
+		...collectExpressionSurfaces('database', dbModel),
 	];
 	if (surfaces.length > 0) {
 		throw new ExpressionCanonicalizationUnavailableError(surfaces);
@@ -1852,9 +1833,6 @@ function hasEmittedPredicateBearingCreateIndex(
 ): boolean {
 	const migrationOptions = {
 		...(options?.schema === undefined ? {} : { schemaName: options.schema }),
-		...(options?.dialectCapabilities === undefined
-			? {}
-			: { dialectCapabilities: options.dialectCapabilities }),
 	};
 	const inspected = {
 		...diff,
@@ -1911,13 +1889,6 @@ function toIntrospectionOptions(
 	return { schema: options.schema, allColumns: true };
 }
 
-function supportsDDLCheckConstraints(
-	options: ComparePgDatabaseSchemaOptions | undefined,
-): boolean {
-	const caps = options?.dialectCapabilities;
-	return caps === undefined || caps.supportsDDLCheckConstraints === true;
-}
-
 function toCanonicalizerOptions(
 	options: ComparePgDatabaseSchemaOptions | undefined,
 	rawExpressionSurfaces: Set<string>,
@@ -1927,10 +1898,6 @@ function toCanonicalizerOptions(
 		...(options?.requireExpressionCanonicalization !== undefined
 			? { requireCanonicalization: options.requireExpressionCanonicalization }
 			: {}),
-		...(options?.dialectCapabilities !== undefined
-			? { dialectCapabilities: options.dialectCapabilities }
-			: {}),
-		canonicalizeCheckConstraints: supportsDDLCheckConstraints(options),
 		onWarning: (warning) => {
 			if (warning.kind === 'check_constraint') {
 				recordRawCheckExpressionSurface(rawExpressionSurfaces, warning);
@@ -2005,9 +1972,6 @@ function toCompareOptions(
 ): CompareSchemataOptions {
 	return {
 		...(options?.schema !== undefined ? { schema: options.schema } : {}),
-		...(options?.dialectCapabilities !== undefined
-			? { dialectCapabilities: options.dialectCapabilities }
-			: {}),
 		...(options?.ignoreUnmanagedExtensions !== undefined
 			? { ignoreUnmanagedExtensions: options.ignoreUnmanagedExtensions }
 			: {}),

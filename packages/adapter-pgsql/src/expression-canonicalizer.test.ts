@@ -1,9 +1,4 @@
-import {
-	ModelIRImpl,
-	POSTGRESQL_CAPABILITIES,
-	resetLogger,
-	setLogger,
-} from '@dbsp/core';
+import { ModelIRImpl, resetLogger, setLogger } from '@dbsp/core';
 import { EnumNameMapKeyMismatchError } from '@dbsp/core/internal';
 import type {
 	ColumnIR,
@@ -642,71 +637,6 @@ describe('canonicalizeCheckConstraints', () => {
 				makeModel([]),
 			),
 		).rejects.toThrow(EnumNameMapKeyMismatchError);
-	});
-
-	it('skips a mismatched enum map when enum staging is disabled', async () => {
-		const client = new FakePgClient();
-		const desired = new ModelIRImpl(
-			new Map([
-				[
-					'jobs',
-					makeTable({
-						name: 'jobs',
-						checkConstraints: [{ name: 'jobs_mood_check', expression: 'true' }],
-					}),
-				],
-			]),
-			new Map(),
-			new Map([['logical', { name: 'physical', values: ['happy'] }]]),
-		);
-
-		await expect(
-			canonicalizeWithScratch(
-				adapterForPool(new FakePgPool(client)),
-				desired,
-				makeModel([]),
-				{
-					dialectCapabilities: {
-						...POSTGRESQL_CAPABILITIES,
-						supportsDDLEnumTypes: false,
-					},
-				},
-			),
-		).resolves.toBeDefined();
-		expect(client.queries.some((query) => /CREATE TYPE/u.test(query.sql))).toBe(
-			false,
-		);
-	});
-
-	it('skips a mismatched enum map when enum staging support is undeclared', async () => {
-		const client = new FakePgClient();
-		const desired = new ModelIRImpl(
-			new Map([
-				[
-					'jobs',
-					makeTable({
-						name: 'jobs',
-						checkConstraints: [{ name: 'jobs_mood_check', expression: 'true' }],
-					}),
-				],
-			]),
-			new Map(),
-			new Map([['logical', { name: 'physical', values: ['happy'] }]]),
-		);
-		const dialectCapabilities = { ...POSTGRESQL_CAPABILITIES };
-		delete dialectCapabilities.supportsDDLEnumTypes;
-
-		await expect(
-			canonicalizeWithScratch(
-				adapterForPool(new FakePgPool(client)),
-				desired,
-				makeModel([]),
-				{ dialectCapabilities },
-			),
-		).resolves.toBeDefined();
-		expect(client.queries.some((query) => /CREATE TYPE/u.test(query.sql))).toBe(
-			false,
-		);
 	});
 
 	it.each([
@@ -3757,51 +3687,6 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 		} finally {
 			naming.mockRestore();
 		}
-	});
-
-	it('does not stage an unused missing sequence when the migration excludes sequence DDL', async () => {
-		const client = new FakePgClient();
-		const desired = makeModel(
-			[
-				makeTable({
-					name: 'jobs',
-					indexes: [
-						{
-							name: 'jobs_pending_idx',
-							columns: ['id'],
-							where: "status = 'pending'",
-						},
-					],
-				}),
-			],
-			undefined,
-			undefined,
-			[{ name: 'unused_seq' }],
-		);
-		const database = makeModel([makeTable({ name: 'jobs' })]);
-		const dialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLSequences: false,
-		};
-
-		const canonical = await adapterForPool(
-			new FakePgPool(client),
-		).withScratchScope((scratch) =>
-			canonicalizeExpressionSurfaces(scratch, desired, database, {
-				dialectCapabilities,
-			}),
-		);
-
-		expect(
-			client.queries.some((query) =>
-				normalizeSql(query.sql).startsWith('CREATE SEQUENCE'),
-			),
-		).toBe(false);
-		expect(
-			compareSchemata(canonical.desired, canonical.database, {
-				dialectCapabilities,
-			}).changes,
-		).toContainEqual(expect.objectContaining({ kind: 'create_index' }));
 	});
 
 	it('classifies a planned-sequence staging failure as unavailable', async () => {
