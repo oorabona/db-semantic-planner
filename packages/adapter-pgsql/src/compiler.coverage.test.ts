@@ -419,18 +419,31 @@ describe('PlanCompiler - Coverage Tests', () => {
 
 	describe('binding relation columns', () => {
 		it.each([
-			'nodes | select id, parentId | bind n\nn | select id, ascendant.name',
-			'users | select id | bind u\nu | select id, authored.title',
-		])('writes a column of a relation without asking a flag: %s', (program) => {
-			const sql = (orm) => orm.nql`${nqlRaw(program)}`.dump().sql;
-			const withoutFlags = createCompileOrm(bindingDb, {}, (adapter) =>
-				withDialect(adapter, {
-					supportsRecursiveCTE: false,
-					supportsJsonAgg: false,
-				}),
-			);
-			expect(sql(withoutFlags)).toBe(sql(createCompileOrm(bindingDb)));
-		});
+			[
+				'nodes | select id, parentId | bind n\nn | select id, ascendant.name',
+				`WITH n AS (SELECT nodes.id, nodes."parentId" FROM nodes) SELECT n.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE __n.id = n."parentId" UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN nodes AS __n ON __n.id = __rc_0."parentId" WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.name ORDER BY __rc_0.__depth), '[]'::json) FROM __rc_0) AS "ascendant.name" FROM n`,
+			],
+			[
+				'users | select id | bind u\nu | select id, authored.title',
+				`WITH u AS (SELECT users.id FROM users) SELECT u.id, (SELECT COALESCE(json_agg(rc_0.title ORDER BY CAST(rc_0.title AS text) NULLS LAST), '[]'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS "authored.title" FROM u`,
+			],
+		])(
+			'writes a column of a relation without asking a flag: %s',
+			(program, sql) => {
+				for (const flag of [true, false]) {
+					const orm = createCompileOrm(bindingDb, {}, (adapter) =>
+						withDialect(adapter, {
+							supportsRecursiveCTE: flag,
+							supportsJsonAgg: flag,
+						}),
+					);
+					expect(orm.nql`${nqlRaw(program)}`.dump()).toMatchObject({
+						sql,
+						params: [],
+					});
+				}
+			},
+		);
 
 		it('resolves binding-final many-to-many junction keys by declared address', () => {
 			const orm = createCompileOrm(bindingDb, { dbCasing: 'snake_case' });

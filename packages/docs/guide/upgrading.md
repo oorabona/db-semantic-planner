@@ -1877,8 +1877,10 @@ return compiledQueryFromProjection({
 the answer, dbsp throws an `InvalidOperationError` after your adapter compiled the statement and before it runs; `dump()`
 throws too. It used to throw at `.limit()` or `.orderBy()`.
 
-`first()` on a set operation asks for one row, so it needs the answer `setOperationTail` too, also when the query has no
-`limit`. With an `afterQuery` hook or observer it does not: the hook sees every row, and `first()` adds no limit. On an adapter that did not declare `supportsSetOperationTail`, `first()` read every row and kept the first one; it
+`first()` of the builder asks a set operation for one row, so it needs the answer `setOperationTail` too, also when the query
+has no `limit`. With an `afterQuery` hook or observer, `first()` adds no limit, because the hook sees every row; a limit, an
+offset or an order that you wrote still needs the answer. In NQL, `first()` takes the first row of the statement and asks for
+no limit. On an adapter that did not declare `supportsSetOperationTail`, `first()` read every row and kept the first one; it
 now throws. Give the answer, or read with `all()`. The PostgreSQL and the SQLite adapter give it.
 
 `supportsRecursiveCTE`, `supportsLateralJoin` and `supportsJsonAgg` stay in `dialectCapabilities`, and a `false` there still

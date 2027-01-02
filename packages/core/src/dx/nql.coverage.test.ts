@@ -322,6 +322,20 @@ describe('a set operation in NQL asks the compiled statement for its tails', () 
 		expect(() => limited(nql).dump()).toThrow(expect.objectContaining(refused));
 		for (const run of ['all', 'first', 'explain'] as const)
 			await expect(limited(nql)[run](), run).rejects.toMatchObject(refused);
+		// Each clause alone, on the first SELECT and on an operand. NQL has no
+		// clause for the result of the whole operation.
+		for (const [operation, clause] of [
+			['limit', 'limit 0'],
+			['offset', 'offset 0'],
+			['orderBy', 'order by id'],
+		] as const)
+			for (const text of [
+				`users | select id | ${clause} | union all (users | select id)`,
+				`users | select id | union all (users | select id | ${clause})`,
+			])
+				expect(() => nql`${nqlRaw(text)}`.dump(), text).toThrow(
+					expect.objectContaining({ ...refused, operation }),
+				);
 		// The SELECT can be at the end of a longer chain.
 		expect(() =>
 			nql`users | select id | union all (users | select id | union all (users | select id | limit 1))`.dump(),
