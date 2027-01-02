@@ -566,16 +566,13 @@ export default withRowSecurity(
 						},
 					},
 				);
-				await executeDdl(
-					generatePhysicalDDL(
-						createPgPhysicalModel({
-							mode: 'logical',
-							schema: fixture.schema,
-							model,
-							dbCasing: 'snake_case',
-						}),
-					),
-				);
+				const physical = createPgPhysicalModel({
+					mode: 'logical',
+					schema: fixture.schema,
+					model,
+					dbCasing: 'snake_case',
+				});
+				await executeDdl(generatePhysicalDDL(physical));
 				expect(await fixture.tables()).toEqual([
 					{ relname: 'employees', relrowsecurity: true },
 				]);
@@ -584,6 +581,49 @@ export default withRowSecurity(
 						policyname: 'tenant_rows',
 						qual: "(tenant_id = current_setting('app.tenant'::text))",
 					},
+				]);
+				const diff = await comparePgDatabaseSchema(
+					createPgAdapter(fixture.pool),
+					physical,
+				);
+				expect(diff.changes).toEqual([]);
+			}, 60_000);
+
+			it('reads a name of the path in the plan as in the comparison (#2365)', async () => {
+				const fixture = await prepared();
+				const { pool, schema } = fixture;
+				const known = `${schema}_known`;
+				await pool.query(`
+					CREATE FUNCTION public.${known}(integer) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+					CREATE TABLE ${schema}.employees (badge integer NOT NULL);
+					ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
+					CREATE POLICY own ON ${schema}.employees USING (public.${known}(badge) AND badge > 0)`);
+				onTestFinished(async () => {
+					await pool.query(`DROP FUNCTION public.${known} CASCADE`);
+				});
+				const answers = async (using: string) => {
+					const entry = { policies: [{ name: 'own', using }] };
+					await fixture.write(source(entry));
+					const { compareKind, proveKind } = fixture.plan();
+					const { model } = withRowSecurity(
+						declaring({ employees: { badge: 'integer' } }),
+						{ employees: entry },
+					);
+					const { changes } = await comparePgDatabaseSchema(
+						createPgAdapter(pool),
+						createPgPhysicalModel({ mode: 'logical', schema, model }),
+					);
+					return [compareKind, proveKind, changes.map(({ kind }) => kind)];
+				};
+				expect(await answers(`${known}(badge) and badge>0`)).toEqual([
+					'no-drift',
+					'no-drift',
+					[],
+				]);
+				expect(await answers(`${known}(badge) and badge>1`)).toEqual([
+					'unsupported',
+					'blocked',
+					['drop_policy', 'create_policy'],
 				]);
 			}, 60_000);
 
@@ -1340,8 +1380,9 @@ export default withRowSecurity(
 						policies: [{ name: 'p', using: `kind in ('x', 'y')${rest}` }],
 					},
 				});
-				return (await kinds([badges], pool)).filter((kind) =>
-					kind.endsWith('_policy'),
+				return kinds(
+					[badges, table('employees', { columns: employees })],
+					pool,
 				);
 			};
 
@@ -1413,12 +1454,14 @@ export default withRowSecurity(
 			const answer = async (parent: string, partition: string) =>
 				(
 					await diffOf([
-						table('events', policies(parent)),
+						table('events', {
+							...policies(parent),
+							partition: { strategy: 'RANGE', columns: ['id'] },
+						}),
 						table('events_low', policies(partition)),
+						table('employees', { columns: employees }),
 					])
-				).changes
-					.filter(({ kind }) => kind.endsWith('_policy'))
-					.map(({ kind, table: name }) => `${kind} ${name}`);
+				).changes.map(({ kind, table: name }) => `${kind} ${name}`);
 			expect(await answer('id>1', 'id>2')).toEqual([]);
 			expect(await answer('id>1', 'id>3')).toEqual([
 				'drop_policy events_low',
@@ -1447,6 +1490,11 @@ export default withRowSecurity(
 				'a check that the database does not have',
 				'USING (a AND b)',
 				{ using: 'a and b', withCheck: 'c' },
+			],
+			[
+				'a check that the schema does not declare',
+				'USING (a AND b) WITH CHECK (b)',
+				{ using: 'a and b' },
 			],
 			[
 				'another command',
@@ -1606,19 +1654,26 @@ export default withRowSecurity(
 					}),
 				).toEqual(changed);
 				expect(views(sent)).toBe(0);
+				// The option holds for its call only.
+				expect(await kinds([declare(policy)], pool)).toEqual([]);
+				expect(views(sent)).toBe(2);
 			});
 		});
 
-		it('creates again in DOWN the two texts that it read', async () => {
-			await live('USING (tenant_id = 1) WITH CHECK (owner_id = 2)');
-			const diff = await diffOf([
-				declare({ using: 'tenant_id=1', withCheck: 'owner_id=3' }),
-			]);
-			expect(generatePhysicalDownSQL(diff)).toEqual([
-				`DROP POLICY IF EXISTS "p" ON ${namespace}."employees";`,
-				`CREATE POLICY "p" ON ${namespace}."employees" AS PERMISSIVE FOR ALL USING ((tenant_id = 1)) WITH CHECK ((owner_id = 2));`,
-			]);
-		});
+		it.each([
+			['the check', { using: 'tenant_id=1', withCheck: 'owner_id=3' }],
+			['the filter', { using: 'tenant_id=3', withCheck: 'owner_id=2' }],
+		])(
+			'creates again in DOWN the two texts that it read when %s differs',
+			async (_, policy) => {
+				await live('USING (tenant_id = 1) WITH CHECK (owner_id = 2)');
+				const diff = await diffOf([declare(policy)]);
+				expect(generatePhysicalDownSQL(diff)).toEqual([
+					`DROP POLICY IF EXISTS "p" ON ${namespace}."employees";`,
+					`CREATE POLICY "p" ON ${namespace}."employees" AS PERMISSIVE FOR ALL USING ((tenant_id = 1)) WITH CHECK ((owner_id = 2));`,
+				]);
+			},
+		);
 
 		it('reports a policy that changed after it was read', async () => {
 			await live('USING (tenant_id = 2)');
@@ -1635,6 +1690,47 @@ export default withRowSecurity(
 			expect(await kinds(declared, pool)).toEqual(changed);
 			expect(alterations).toBe(1);
 			expect(await kinds(declared, pool)).toEqual([]);
+		});
+
+		it('makes a change of the policy wait for the end of the proof', async () => {
+			await live('USING (tenant_id = 1)');
+			const observer = await getTestPool();
+			const other = await session().connect();
+			let altered: Promise<unknown> | undefined;
+			let waited = false;
+			const pool = session();
+			let created = 0;
+			recorded(pool, async (sql) => {
+				if (!sql.startsWith('CREATE TEMP VIEW')) return;
+				created += 1;
+				// The first view is there, and the second one is not.
+				if (created !== 2) return;
+				const { rows } = await other.query('SELECT pg_backend_pid() AS pid');
+				altered = other.query(
+					`ALTER POLICY p ON ${namespace}.employees USING (tenant_id = 2)`,
+				);
+				await vi.waitFor(
+					async () => {
+						const blocked = await observer.query(
+							'SELECT cardinality(pg_blocking_pids($1)) AS by',
+							[rows[0].pid],
+						);
+						expect(blocked.rows).toEqual([{ by: 1 }]);
+					},
+					{ timeout: 10_000, interval: 50 },
+				);
+				waited = true;
+			});
+			try {
+				const declared = [declare({ using: 'tenant_id=1' })];
+				expect(await kinds(declared, pool)).toEqual([]);
+				expect(waited).toBe(true);
+				await altered;
+				expect(await kinds(declared)).toEqual(changed);
+			} finally {
+				await altered;
+				other.release();
+			}
 		});
 
 		it('leaves a lent client and its transaction as they were', async () => {
@@ -1674,8 +1770,22 @@ export default withRowSecurity(
 					await kinds([declare({ using: 'no_such_function(id)' })], client),
 				).toEqual(changed);
 				expect(await state()).toEqual(expected);
-				await client.query('COMMIT');
+				// The server ends the statement of the proof, and the error is thrown.
+				await executeDdl([
+					`CREATE FUNCTION ${lib}.on_view() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_cancel_backend(pg_backend_pid()); PERFORM pg_sleep(20); END $$`,
+					`CREATE EVENT TRIGGER view_${suffix} ON ddl_command_start WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION ${lib}.on_view()`,
+				]);
+				try {
+					await expect(
+						kinds([declare({ using: 'tenant_id=1' })], client),
+					).rejects.toMatchObject({ code: '57014' });
+				} finally {
+					await executeDdl([`DROP EVENT TRIGGER view_${suffix}`]);
+				}
+				expect(await state()).toEqual(expected);
 			} finally {
+				// Before the schema is dropped: the transaction has locks on it.
+				await client.query('ROLLBACK');
 				client.release();
 			}
 		});

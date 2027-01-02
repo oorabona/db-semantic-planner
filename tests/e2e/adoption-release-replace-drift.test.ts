@@ -1668,6 +1668,9 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				'adopt-intent',
 				'adopt',
 			]);
+			// The table is managed now, and the same schema is accepted again.
+			await expect(apply()).resolves.toMatchObject({ outcome: 'completed' });
+			expect(await events()).toHaveLength(2);
 		});
 
 		it('refuses to adopt a table with another predicate', async () => {
