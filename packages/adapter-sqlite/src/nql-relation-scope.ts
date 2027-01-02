@@ -23,7 +23,7 @@ function refusePosition(): never {
 	const error = new NotYetSupportedError(
 		'Relation read from an NQL binding at this position',
 		'SQLite operation',
-		2223,
+		2341,
 	);
 	error.message +=
 		' Read the relation in the final statement, or in a separate call.';
@@ -34,7 +34,7 @@ function refuseShape(): never {
 	const error = new NotYetSupportedError(
 		'This relation output from an NQL binding',
 		'SQLite read',
-		2223,
+		2341,
 	);
 	error.message += ' Read the relation in a separate call.';
 	throw error;

@@ -1,3 +1,4 @@
+import { InvalidOperationError } from '@dbsp/core';
 import { forEachIntentNode } from '@dbsp/core/internal';
 import type {
 	CompiledNqlQuery,
@@ -226,7 +227,10 @@ export function validateSqliteNqlProgram(
 				(!step.mutation.returning?.length ||
 					step.mutation.returning.includes('*'))
 			)
-				deferredWrite('NQL binding with an unnamed RETURNING column');
+				throw new InvalidOperationError(
+					'SQLite operation',
+					'NQL binding with an unnamed RETURNING column is not supported. List the columns to bind after select.',
+				);
 		}
 	}
 	if (composed) return original;

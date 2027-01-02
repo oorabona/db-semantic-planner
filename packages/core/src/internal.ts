@@ -42,12 +42,7 @@ export {
 	resolveQueryIndex,
 } from './assert/index.js';
 export { copyDefaultFilters } from './default-filter-map.js';
-export {
-	DUCKDB_CAPABILITIES,
-	MSSQL_CAPABILITIES,
-	MYSQL_CAPABILITIES,
-	SQLITE_CAPABILITIES,
-} from './dialects/index.js';
+export { SQLITE_CAPABILITIES } from './dialects/index.js';
 export {
 	assertCompatibleValue,
 	coerceReference,

@@ -3,13 +3,19 @@ import {
 	funcCall,
 	queryLocal,
 	sqlColumnRef,
+	sqlResTarget,
+	stringConstNode,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
 import { compareSqliteDecimals } from './decimal-read.js';
+import { sqliteStoredValue } from './dialect.js';
+import type { SqliteReadOutput } from './read.js';
+import { hasUnprovenDefault } from './schema/defaults.js';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
+	sqliteColumnDeclaration,
 } from './values/column-type.js';
 import { sqliteDecimalAggregates } from './values/decimal-aggregates.js';
 import { sqliteIntegerAggregates } from './values/integer-aggregates.js';
@@ -96,6 +102,36 @@ export function hasSqliteGroupingEquality(type: SqliteColumnType): boolean {
 	);
 }
 
+/**
+ * A value that is compared as a key. Where a SQL default can store another
+ * spelling of a value, stop on a text that the reader would refuse.
+ */
+export function sqliteKeyValue(node: SqlNode, column: ColumnIR): SqlNode {
+	return hasUnprovenDefault(column)
+		? funcCall(sqliteStoredValue, [
+				node,
+				stringConstNode(column.name),
+				stringConstNode(sqliteColumnDeclaration(column)),
+			])
+		: node;
+}
+
+/** The targets of a read whose rows are compared with each other. */
+export function sqliteKeyTargets(
+	targets: readonly SqlNode[] | undefined,
+	outputs: readonly SqliteReadOutput[],
+): SqlNode[] {
+	return (targets ?? []).map((target, index) => {
+		const output = outputs[index];
+		const value = 'ResTarget' in target ? target.ResTarget.val : undefined;
+		if (output?.kind !== 'value' || !value) return target;
+		const key = sqliteKeyValue(value, output.column);
+		return key === value
+			? target
+			: sqlResTarget(key, queryLocal(output.output));
+	});
+}
+
 export function requireSqliteGrouping(column: ColumnIR): void {
 	if (hasSqliteGroupingEquality(classifySqliteColumn(column))) return;
 	throw new InvalidOperationError(
@@ -156,7 +192,10 @@ export function sqliteAggregate(
 			? undefined
 			: referencedColumn(input, lookup);
 	if (calculated) args = [calculated.node];
-	if (call.agg_distinct && column) requireSqliteGrouping(column);
+	if (call.agg_distinct && column) {
+		requireSqliteGrouping(column);
+		args = args.map((arg) => sqliteKeyValue(arg, column));
+	}
 	let resultType: ColumnIR['type'] = 'bigint';
 	let originalDbType: string | undefined;
 	let sqlName: string = name;

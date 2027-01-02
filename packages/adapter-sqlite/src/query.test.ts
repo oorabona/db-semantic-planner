@@ -130,6 +130,13 @@ function vectorFixture(
 	};
 }
 
+function invalidOperation(message: string) {
+	return expect.objectContaining({
+		name: 'InvalidOperationError',
+		message: expect.stringContaining(message),
+	});
+}
+
 test('preserves SQLite vector bytes through assignments, batch writes and nested reads', async (test) => {
 	const { database, orm } = vectorFixture(test);
 	const exact = [0.12345679104328156, -0.5];
@@ -3283,8 +3290,11 @@ test('orders exact left-arm names and applies equality rules only when rows are 
 		exprRef('score').as('\uFFFD'),
 	]);
 	for (const [arm, message] of [
-		[folded, 'collides after folding'],
-		[malformed, 'Use well-formed Unicode output names without NUL'],
+		[folded, invalidOperation('collides after folding')],
+		[
+			malformed,
+			invalidOperation('Use well-formed Unicode output names without NUL'),
+		],
 	] as const) {
 		await expect(arm.exceptAll(second).all()).rejects.toThrow(message);
 		await expect(first.intersectAll(arm).all()).rejects.toThrow(message);
@@ -3624,6 +3634,16 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			[
 				read.columns([op('%', exprRef('rate'), 2).as('value')]),
 				'Use integer or decimal operands to get a remainder.',
+			],
+			[
+				read.columns([fn('mod', exprRef('rate'), 2).as('value')]),
+				'Use integer or decimal operands to get a remainder.',
+			],
+			[
+				read.columns([
+					fn('coalesce', exprRef('rate'), literal('1.5')).as('value'),
+				]),
+				'Use a valid double precision value in this expression.',
 			],
 			[
 				read.columns([op('/', exprRef('hired'), 2).as('value')]),
@@ -4047,6 +4067,224 @@ test('reports from calculated aggregates and copies a table without a named read
 	]);
 });
 
+test('compares stored dates and UUIDs as keys only when a default cannot spell them differently', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const id = { type: 'integer', primaryKey: true } as const;
+	const instant = { type: 'timestamp', dbType: 'timestamptz' } as const;
+	const visit = {
+		id,
+		instant: {
+			...instant,
+			default: { sql: "'2024-01-31 ' || '23:30:00-02:00'" },
+		},
+		day: { type: 'date', default: { sql: "date('2024-01-31')" } },
+	} as const;
+	const definition = schema({
+		visits: visit,
+		copies: { id, instant, day: 'date' },
+		stamps: {
+			id,
+			day: { type: 'date', default: { sql: "'2024-01-31'" } },
+			clock: { type: 'time', default: { sql: "'09:30'" } },
+			civil: {
+				type: 'timestamp',
+				dbType: 'timestamp',
+				default: { sql: "'2024-01-31 09:30'" },
+			},
+			instant: {
+				...instant,
+				default: { sql: "'2024-01-31 23:30:00-02:00'" },
+			},
+			token: {
+				type: 'uuid',
+				default: { sql: "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'" },
+			},
+		},
+	});
+	const ddl = generateDDL(definition.model);
+	expect(
+		ddl.find((sql) => sql.includes('"stamps"'))?.match(/^ .* DEFAULT .*$/gm),
+	).toStrictEqual([
+		`  "day" date_text NOT NULL DEFAULT ('2024-01-31'),`,
+		`  "clock" time_text NOT NULL DEFAULT '09:30:00.000000',`,
+		`  "civil" timestamp_text NOT NULL DEFAULT '2024-01-31T09:30:00.000000',`,
+		`  "instant" timestamptz_text NOT NULL DEFAULT '2024-02-01T01:30:00.000000Z',`,
+		`  "token" uuid_text NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',`,
+	]);
+	for (const statement of ddl) database.exec(statement);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const visits = orm.select('visits');
+	await orm.insert('visits').values({ id: 1 }).execute();
+	await orm
+		.insert('visits')
+		.values({
+			id: 2,
+			instant: new Date('2024-02-01T01:30:00Z'),
+			day: new Date('2024-01-31'),
+		})
+		.execute();
+	const key = (column: string, type: string, table = 'visits') =>
+		`"dbsp_stored_value"("${table}"."${column}", '${column}', '${type}')`;
+	const instantKey = key('instant', 'timestamptz');
+	const counted = [count().as('n')] as const;
+	const first = visits.columns(['instant']).where(eq('id', 1));
+	const second = visits.columns(['instant']).where(eq('id', 2));
+	// Each of these would answer for two values where the column holds one.
+	for (const [read, sql] of [
+		[
+			visits.columns(counted).groupBy(['instant']),
+			`SELECT "count"(*) AS "n" FROM "main"."visits" GROUP BY ${instantKey}`,
+		],
+		[
+			visits.columns([count(distinct('instant')).as('n')]),
+			`SELECT "count"(DISTINCT ${instantKey}) AS "n" FROM "main"."visits"`,
+		],
+		[
+			orm
+				.withCte('read')
+				.as(
+					visits.columns([
+						fn('coalesce', exprRef('instant'), exprRef('instant')).as('value'),
+					]),
+				)
+				.query((db) => db.select('read').columns(counted).groupBy(['value'])),
+			`WITH "read" AS (SELECT COALESCE(${instantKey}, ${instantKey}) AS "value" FROM "main"."visits") SELECT "count"(*) AS "n" FROM "read" GROUP BY "read"."value"`,
+		],
+		[
+			orm
+				.withCte('read')
+				.as(visits.columns(['instant']))
+				.query((db) => db.select('read').columns(counted).groupBy(['instant'])),
+			`WITH "read" AS (SELECT "visits"."instant" FROM "main"."visits") SELECT "count"(*) AS "n" FROM "read" GROUP BY ${key('instant', 'timestamptz', 'read')}`,
+		],
+		[
+			second.except(first),
+			`SELECT ${instantKey} AS "instant" FROM "main"."visits" WHERE "visits"."id" = $1 EXCEPT SELECT ${instantKey} AS "instant" FROM "main"."visits" WHERE "visits"."id" = $2`,
+		],
+		[
+			visits.columns(['instant']).distinct().limit(1),
+			`SELECT DISTINCT ${instantKey} AS "instant" FROM "main"."visits" LIMIT 1`,
+		],
+		[
+			visits.columns(['id']).distinctOn('instant').orderBy('instant'),
+			`SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY ${instantKey} ORDER BY "visits"."instant" ASC NULLS LAST) AS "__dbsp_rank", "visits"."instant" AS "__dbsp_order_0", "visits"."id" FROM "main"."visits") AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST`,
+		],
+		[
+			visits.columns([
+				rowNumber().partitionBy('instant').orderBy('id').as('n'),
+			]),
+			`SELECT "row_number"() OVER (PARTITION BY ${instantKey} ORDER BY "visits"."id" ASC NULLS LAST) AS "n" FROM "main"."visits"`,
+		],
+		[
+			orm
+				.recursive('walk', {
+					base: first,
+					step: orm
+						.select('visits')
+						.join('walk', { on: gt('visits.id', 1) })
+						.columns([exprRef('visits.instant').as('instant')]),
+					unionAll: false,
+				})
+				.columns(counted),
+			`WITH RECURSIVE "walk" AS (SELECT ${instantKey} AS "instant" FROM "main"."visits" WHERE "visits"."id" = $1 UNION SELECT ${instantKey} AS "instant" FROM "main"."visits" JOIN "walk" AS "walk" ON "visits"."id" > $2) SELECT "count"(*) AS "n" FROM "walk"`,
+		],
+	] as const) {
+		expect(read.dump().sql).toBe(sql);
+		await expect(read.all(), sql).rejects.toThrow(
+			'Invalid SQLite timestamptz storage for "instant".',
+		);
+	}
+	// A computed default that stores the canonical text gives its groups.
+	expect(
+		await visits
+			.columns(['day', ...counted])
+			.groupBy(['day'])
+			.all(),
+	).toStrictEqual([{ day: new Date('2024-01-31'), n: 2n }]);
+	// A copy stores what a typed write stores.
+	await orm.nql`insert into copies from visits | select id`.all();
+	expect(database.prepare('SELECT DISTINCT instant FROM copies').all()).toEqual(
+		[{ instant: '2024-02-01T01:30:00.000000Z' }],
+	);
+	for (const [type, sql] of [
+		['date', "'2024-02-30'"],
+		['date', '20240131'],
+		['time', "'25:00'"],
+		['uuid', "'a0eebc99'"],
+	] as const)
+		expect(
+			() =>
+				generateDDL(
+					schema({ bad: { id, value: { type, default: { sql } } } }).model,
+				),
+			sql,
+		).toThrow('SQLite table "bad", column "value"');
+});
+
+test('copies an enum only to the same enum and finds a conflict key by its own name', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const task = (state: string) =>
+		({
+			id: { type: 'integer', primaryKey: true },
+			code: { type: 'text', unique: true },
+			state: { type: 'text', dbType: { enum: state } },
+		}) as const;
+	const definition = schema(
+		{
+			tasks: { ...task('workflow'), rank: { type: 'integer', unique: true } },
+			copies: { ...task('workflow'), rank: 'integer' },
+			archive: { ...task('history'), rank: 'integer' },
+		},
+		{
+			tasks: {
+				checkConstraints: [{ name: 'tasks_code_key', expression: 'id > 0' }],
+				uniqueConstraints: [
+					{ name: 'tasks_rank_key', columns: ['code', 'rank'] },
+				],
+			},
+		},
+		undefined,
+		{ enums: { workflow: ['open', 'done'], history: ['done', 'lost'] } },
+	);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	await orm
+		.insert('tasks')
+		.values({ id: 1, code: 'a', state: 'done', rank: 1 })
+		.execute();
+	expect(
+		await orm.nql`insert into copies from tasks | select id, state`.all(),
+	).toStrictEqual([{ id: 1, state: 'done' }]);
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		orm.nql`insert into archive from tasks | select id, state`.all(),
+	).rejects.toThrow('Column "state" expects the enum "history".');
+	const upsert = (name: string) =>
+		orm
+			.upsert('tasks')
+			.values({ id: 2, code: 'a', state: 'open', rank: 2 })
+			.onConflictConstraint(name)
+			.doUpdate({ state: 'open' });
+	// PostgreSQL gives the key of the code another name.
+	expect(() => upsert('tasks_code_key').dump()).toThrow(
+		'Table "tasks" declares no primary key or unique constraint named "tasks_code_key".',
+	);
+	expect(prepare).not.toHaveBeenCalled();
+	// The declared name comes before the one that the rank would have.
+	expect(upsert('tasks_rank_key').dump().sql).toBe(
+		'INSERT INTO "main"."tasks" ("id", "code", "state", "rank") VALUES ($1, $2, $3, $4) ON CONFLICT ("code", "rank") DO UPDATE SET "state" = $5',
+	);
+});
+
 test.each(['bound Boolean key', 'CTE document'] as const)(
 	'refuses a scalar JSONB extraction from a %s before preparing SQL',
 	async (input) => {
@@ -4326,7 +4564,9 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 			],
 			[
 				departments.columns([other.select('employees').count().asExpr('n')]),
-				'Aggregate scalar subquery from a different declaring model',
+				invalidOperation(
+					'Aggregate scalar subquery from a different declaring model',
+				),
 			],
 			[
 				departments
@@ -4539,7 +4779,7 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 					.withCte('counts')
 					.as(employees.columns([count().as('n'), count('label').as('N')]))
 					.query((db) => db.select('counts').columns(['n', 'N'])),
-				'Named read output "N" collides after folding',
+				invalidOperation('Named read output "N" collides after folding'),
 			],
 		] as const;
 		for (const [query, message] of cases)
@@ -4640,9 +4880,10 @@ test('refuses Boolean keywords before a named output can capture another label',
 			'FaLsE',
 		],
 	] as const) {
-		await expect(query.all()).rejects.toThrow(
-			`Boolean keyword "${label}" as a named output in a SQLite read is not supported yet (#2222). Choose another name for the output.`,
-		);
+		await expect(query.all()).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message: `Invalid SQLite named output: Boolean keyword "${label}" as a named output is not supported. Choose another name for the output.`,
+		});
 	}
 	expect(prepares).not.toHaveBeenCalled();
 	prepares.mockRestore();
@@ -5373,6 +5614,10 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				'Computed predicate in this filter',
 			],
 			[
+				read.columns([fn('avg', op('*', exprRef('rate'), 2)).as('value')]),
+				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
+			],
+			[
 				read
 					.columns(['team', op('/', sum('units'), exprRef('id')).as('value')])
 					.groupBy(['team']),
@@ -5952,12 +6197,12 @@ test('refuses unsupported NQL program shapes and used read filters before openin
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select * | bind written
 				written | select id`,
-				'NQL binding with an unnamed RETURNING column',
+				invalidOperation('NQL binding with an unnamed RETURNING column'),
 			],
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select id as picked, id as "Picked" | bind written
 				written | select picked`,
-				'Colliding output column',
+				invalidOperation('Colliding output column'),
 			],
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select id | bind picked
@@ -6574,9 +6819,11 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 		const otherModel = orm
 			.select('departments')
 			.where(existsSubquery(foreign.select('employees')));
-		await expect(otherModel.all()).rejects.toThrow(
-			'Predicate subquery from a different declaring model in a SQLite read is not supported yet (#2222). Build the body with the same ORM or use a detached subquery().',
-		);
+		await expect(otherModel.all()).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message:
+				'Invalid SQLite read: Predicate subquery from a different declaring model is not supported. Build the body with the same ORM or use a detached subquery().',
+		});
 		const folded = orm
 			.select('departments')
 			.join('employees', {
@@ -6608,8 +6855,8 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 			.select('departments')
 			.columns(['id', subquery('labels').select('*').asExpr('label')]);
 		const scalarRefusal =
-			'Scalar subquery without one known output in a SQLite read is not supported yet (#2222). Select one field explicitly.';
-		expect(() => projection.dump()).toThrow(scalarRefusal);
+			'Invalid SQLite read: Scalar subquery without one known output is not supported. Select one field explicitly.';
+		expect(() => projection.dump()).toThrow(invalidOperation(scalarRefusal));
 		const membership = inSubquery(
 			'id',
 			subquery('employees').select('departmentId'),
@@ -6651,7 +6898,7 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 			}),
 		);
 		await expect(explicit.all()).rejects.toThrow(
-			'Predicate subquery in this filter in a SQLite read is not supported yet (#2222). Use the root WHERE, an IN or EXISTS body, or a separate read.',
+			'Predicate subquery in this filter in a SQLite read is not supported yet (#2341). Use the root WHERE, an IN or EXISTS body, or a separate read.',
 		);
 		expect(execute).not.toHaveBeenCalled();
 		expect(prepare).not.toHaveBeenCalled();
@@ -7850,7 +8097,7 @@ test('uses source types and the issuer default filter when inserting a batch', a
 			db.insert('employees').from('picked', { columns: ['id', 'label'] }),
 		);
 	expect(() => collidingNamedReads.dump()).toThrow(
-		'Named read "PICKED" collides after folding',
+		invalidOperation('Named read "PICKED" collides after folding'),
 	);
 	const unnest = orm
 		.withCte('input')

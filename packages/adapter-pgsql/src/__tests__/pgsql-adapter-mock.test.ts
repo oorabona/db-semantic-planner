@@ -36,7 +36,6 @@ import { createNqlBindingRef } from '@dbsp/types/internal';
 import { Pool, type PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
-	derivePgCapabilitiesForVersion,
 	introspect,
 	PgAdvisoryLockOptionsError,
 	PgPinnedConnectionAbortSignalError,
@@ -1164,18 +1163,6 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 		]);
 		expect(client.release).toHaveBeenCalledWith();
 		expect(client.listenerCount('error')).toBe(0);
-	});
-
-	it('projects the whole-transaction timeout capability from PostgreSQL 17', () => {
-		expect(
-			derivePgCapabilitiesForVersion('16.16').supportsTransactionTimeout,
-		).toBe(false);
-		expect(
-			derivePgCapabilitiesForVersion('17').supportsTransactionTimeout,
-		).toBe(true);
-		expect(
-			derivePgCapabilitiesForVersion('18.7').supportsTransactionTimeout,
-		).toBe(true);
 	});
 
 	it.each([

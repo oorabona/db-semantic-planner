@@ -2227,11 +2227,15 @@ function conflictClauseConfig(
 		};
 	} = {};
 
-	if ('columns' in intent.onConflict) {
-		conflictTarget.columns = intent.onConflict.columns.map((column) =>
+	const targetColumns =
+		'columns' in intent.onConflict
+			? intent.onConflict.columns
+			: deps.conflictColumns?.(intent.table, intent.onConflict);
+	if (targetColumns) {
+		conflictTarget.columns = targetColumns.map((column) =>
 			declaredMutationColumn(deps, intent.table, column),
 		);
-		conflictTarget.columnAddresses = intent.onConflict.columns.map((column) =>
+		conflictTarget.columnAddresses = targetColumns.map((column) =>
 			declaredMutationColumnAddress(deps, intent.table, column),
 		);
 	} else if ('constraint' in intent.onConflict) {

@@ -16,7 +16,6 @@
 import type { RelationIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
-	createDialectCapabilities,
 	POSTGRESQL_CAPABILITIES,
 	SQLITE_CAPABILITIES,
 } from '../../dialects/index.js';
@@ -30,18 +29,13 @@ import { ref, schema } from '../schema.js';
  * Minimal dialect with NO include strategy support.
  * Forces UnsupportedStrategyError for lateral / json_agg / cte.
  */
-const NO_STRATEGY_CAPS = createDialectCapabilities({
+const NO_STRATEGY_CAPS = {
+	...POSTGRESQL_CAPABILITIES,
 	name: 'test-no-strategy',
-	identifierQuote: '"',
-	parameterStyle: 'dollar',
-	limitStyle: 'limit-offset',
-	booleanStyle: 'native',
-	recursivePathStyle: 'string',
-	stringConcatStyle: 'operator',
 	supportsLateralJoin: false,
 	supportsJsonAgg: false,
 	supportsRecursiveCTE: false,
-});
+};
 
 // ============================================================================
 // Schemas

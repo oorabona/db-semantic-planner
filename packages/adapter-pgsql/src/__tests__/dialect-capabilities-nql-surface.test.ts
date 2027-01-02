@@ -5,12 +5,7 @@ import {
 	plan as planQuery,
 	schema,
 } from '@dbsp/core';
-import {
-	DUCKDB_CAPABILITIES,
-	MSSQL_CAPABILITIES,
-	MYSQL_CAPABILITIES,
-	SQLITE_CAPABILITIES,
-} from '@dbsp/core/internal';
+import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
 import type { DialectCapabilities, QueryIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { compileSelect } from '../adapter-compiler-select.js';
@@ -122,10 +117,7 @@ describe('NQL text surface dialect capability gates', () => {
 	it('declares row-level lock capability flags per built-in dialect', () => {
 		const builtIns = [
 			['postgresql', POSTGRESQL_CAPABILITIES, true],
-			['mysql', MYSQL_CAPABILITIES, false],
-			['mssql', MSSQL_CAPABILITIES, false],
 			['sqlite', SQLITE_CAPABILITIES, false],
-			['duckdb', DUCKDB_CAPABILITIES, false],
 		] as const;
 
 		for (const [name, dialectCapabilities, expected] of builtIns) {
@@ -259,16 +251,9 @@ describe('NQL text surface dialect capability gates', () => {
 	});
 
 	it('throws for non-Postgres lock queries because they declare no row locks', () => {
-		for (const dialectCapabilities of [
-			MYSQL_CAPABILITIES,
-			MSSQL_CAPABILITIES,
-			SQLITE_CAPABILITIES,
-			DUCKDB_CAPABILITIES,
-		]) {
-			expect(() => compileResult(lockIntent, dialectCapabilities)).toThrow(
-				new Error('Row-level locks are not supported by this adapter'),
-			);
-		}
+		expect(() => compileResult(lockIntent, SQLITE_CAPABILITIES)).toThrow(
+			new Error('Row-level locks are not supported by this adapter'),
+		);
 	});
 
 	it('throws before emitting lock wait policies when unsupported', () => {

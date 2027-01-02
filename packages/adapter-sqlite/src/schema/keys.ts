@@ -4,7 +4,7 @@ import {
 	type SqliteColumnType,
 } from '../values/column-type.js';
 import { encodeDecimal, sameDecimalValue } from '../values/decimal.js';
-import { canonicalKeyDefault, renderDefault } from './defaults.js';
+import { canonicalKeyDefault, storedDefault } from './defaults.js';
 import { primaryColumns } from './introspect.js';
 import {
 	keyDefaultLiteral,
@@ -81,7 +81,7 @@ function defaultEncodingProblem(
 	try {
 		const sql =
 			observedSql === undefined && column.default !== undefined
-				? renderDefault(column)
+				? storedDefault(column)
 				: observedSql;
 		if (
 			sql === undefined ||

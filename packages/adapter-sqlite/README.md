@@ -239,6 +239,13 @@ Declare a scale for a decimal key. Use a typed default or canonical text in
 SQL defaults on every decimal column, such as `'1.00'` for `numeric(12,2)`
 or `'10'` for an unscaled decimal. Use a scalar column as the key when
 storing a JSON or JSONB document.
+On another column, a SQL literal that is the default of a date, time, timestamp or UUID
+is written in its stored representation, and refused when it is not a value of the type.
+The text that another SQL default gives is known only when a row uses it. A read that
+compares such a column as a key (a group, a distinct value, a set operation, a
+partition) checks each value with an adapter function, and stops on one that is not in
+the stored representation, as a read of that value does. The check does not use an
+index. An insert that reads the column from a table writes the stored representation.
 A partial-index predicate runs in SQLite as written, so compare a UUID, date
 or decimal with the text DBSP stores.
 
@@ -1097,6 +1104,9 @@ numeric sort keys use expressions over the stored text. Without another
 indexable filter, a full decimal range count or numeric sort scans the input.
 Ordering by a selected decimal window, scalar or calculated result materializes the
 selected rows so SQLite computes each result once before sorting and pagination.
+This holds when the sort names the projected result by its alias, in the read that
+calculates. A calculation written again in `orderBy()`, or a later read that sorts
+the decimals of a named read, can be calculated again for the sort.
 Use `inArray()` with a fixed-scale decimal column. For a nullable decimal
 use `isNull()` or `isNotNull()`.
 
@@ -1194,9 +1204,10 @@ apply a decimal predicate to other aggregate outputs.
 min and max, and `fn('count', star())` counts rows.
 Their input can be a declared column, a [calculation](#calculate-with-numbers), a
 CASE, a COALESCE or a NULLIF. In return, an aggregate can be an operand of these
-expressions, such as `op('/', sum('units'), count())` for an average per row or
-`fn('coalesce', sum('units'), literal(0))` for a total without NULL. Both forms work
-in `having()` too. An aggregate cannot contain another aggregate, and sums and
+expressions, also in the condition of a CASE. So
+`fn('coalesce', sum('units'), literal(0))` is a total without NULL. With integers,
+`op('/', sum('units'), count())` is a whole quotient: use `avg('units')` for the mean.
+Both forms work in `having()` too. An aggregate cannot contain another aggregate, and sums and
 averages of double precision numbers are refused.
 For a filtered aggregate in a `DISTINCT` projection, order by its projected alias.
 
@@ -1378,7 +1389,7 @@ rewrite `units + 1 = $1` as `units = $1` with an adjusted binding only when
 every evaluated addition and the adjusted bound are guaranteed to fit int32.
 
 ```js
-import { count, createOrm, exprRef, fn, literal, op, schema, sum } from '@dbsp/core';
+import { avg, count, createOrm, exprRef, fn, literal, op, schema, sum } from '@dbsp/core';
 import { createSqliteAdapter, migrateSqlite } from '@dbsp/adapter-sqlite';
 
 const definition = schema({ sales: {
@@ -1397,8 +1408,9 @@ try {
   console.log(JSON.stringify(await lines.all()));
   // [{"id":1,"total":"31.50","share":"3.5000000000000000"},{"id":2,"total":"0.00","share":null}]
   const [sums] = await orm.select('sales')
-    .columns([fn('sum', total).as('total'), op('/', sum('units'), count()).as('mean', { js: 'number' })]).all();
-  console.log(JSON.stringify(sums)); // {"total":"31.50","mean":1}
+    .columns([fn('sum', total).as('total'), op('/', sum('units'), count()).as('quotient', { js: 'number' }),
+      avg('units').as('mean', { js: 'number' })]).all();
+  console.log(JSON.stringify(sums)); // {"total":"31.50","quotient":1,"mean":1.5}
 } finally {
   await adapter.close();
 }
@@ -1527,7 +1539,9 @@ try {
 
 Use a recursive `.include()` on a declared self-reference to read an ancestor
 chain or a descendant tree in one statement. The parent and referenced keys
-must be matching signed integers, UUIDs or binary text. The traversal honors default
+must be matching signed integers, UUIDs or binary text. Both columns of a UUID
+hierarchy must hold lowercase UUIDs, also in a file that existed before you used this
+adapter: another spelling of a key ends its branch. The traversal honors default
 filters and the relation's depth bound. Use `maxDepth` to set the bound on a
 call. Use `.all()` or `.first()` to read the hydrated result, and fetch a
 sibling JOIN include in a separate typed read.
@@ -2104,7 +2118,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | CASE over lists, JSON documents, bytes and enums | CASE with PostgreSQL common-type resolution | Project the column and choose in the application | Refused |
 | `op('+')`, `op('-')`, `op('*')`, `op('/')`, `op('%')`, `fn('mod')` | Numeric operators of the common type of the operands | The same result type, with exact decimals and a check of the range and of a zero divisor at each step | Available for integer, decimal and double precision operands. `%` and `fn('mod')` are refused for double precision, as in PostgreSQL |
 | `cast(count(), 'int')` | `CAST(count(*) AS int)` | `CAST("count"(*) AS int)` | Available |
-| `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | Native forms with the common type of the values. A single COALESCE argument is its value | Available by type |
+| `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | COALESCE gives the common type of its values, and a single argument is its value. NULLIF gives NULL when its two values are equal, and otherwise the first one, which keeps its type next to an integer of another width and becomes a double precision number next to one. Two decimals are compared by value with an adapter function | Available by type |
 | `fn('lower', …)`, `fn('upper', …)` | `lower(text)`, `upper(text)` under selected collation | Native ASCII case folding, with the same folding as PostgreSQL under the `C` collation | Available for text |
 | Arbitrary `fn`, `op`, `unary`, `namedArg` | PostgreSQL built-ins, registered calls and named arguments | Admitted scalar subset. Additional SQLite calls need a known signature and value contract; PostgreSQL-only names have no automatic equivalent | Partial |
 | `.selectExpression()` | FROM-less `SELECT expression` | The same statement, for a literal, a parameter, a cast, a calculation or a scalar subquery. A bound value other than text needs a `cast()`. A sequence, a clock and `generateSeries()` are refused | Available for typed scalars |
@@ -2172,7 +2186,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.delete()` and related-row guards | DELETE with checked filters and relation predicates | Native DELETE with the admitted WHERE/EXISTS compiler and write guards | Available for admitted filters |
 | `.upsert().values(...)`, DO NOTHING/DO UPDATE, update-side filter | `ON CONFLICT (…) DO NOTHING` or `DO UPDATE … WHERE …` | Native `ON CONFLICT` on a declared primary or complete unique key with the admitted assignments and predicates | Available by input shape |
 | Composite and partial-index conflict targets | Key list and optional predicate in `ON CONFLICT` | Composite targets can name a complete primary or unique key | Partial-index targets refused |
-| `ON CONSTRAINT name` conflict targeting | `ON CONFLICT ON CONSTRAINT name` | `onConflictConstraint()` with the name of a declared primary key or unique constraint. SQLite has no name syntax, so the statement lists the columns of that key | Available for declared keys |
+| `ON CONSTRAINT name` conflict targeting | `ON CONFLICT ON CONSTRAINT name` | `onConflictConstraint()` with the name of a declared primary key or unique constraint. SQLite has no name syntax, so the statement lists the columns of that key. Without `set`, `doUpdate()` assigns every column of the row, the key included | Available for declared keys |
 | `.upsert().from(...)` with a named SELECT or batch source | INSERT from a query or batch with conflict clause | Typed assignment and a duplicate-key check for `DO UPDATE` proposals | Available for admitted sources |
 | `batchValues()` root and joined source | Typed batch source using `unnest` and ordinality | Typed `json_each` rows and bigint ordinality | Available for portable scalar types |
 | `withCte().fromUnnest()` | A CTE from typed arrays, with optional indexed staging | Named typed `json_each` rows for reads, inserts and upserts | Available for portable scalar types, with `withIndex()` |
@@ -2269,7 +2283,7 @@ try {
 | --- | --- | --- | --- |
 | NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles support ordinary reads, sets and `WITH`. The final plain read can follow a proven relation key from a binding. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
 | NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar captures, `INSERT` and `UPSERT` from a binding, and ordinary, `WITH`, or set results in one writer transaction. A captured read can supply the key for a later relation read. | Available for scalar captures |
-| NQL writes directly from a declared table | Read a declared table when the source and target satisfy name and type checks | Use `SELECT` with a named projection, bind its output, and insert or upsert from that binding. | Available through a binding |
+| NQL writes directly from a declared table | Read a declared table when the source and target satisfy name and type checks | Copy the columns by name when both tables have the same column names and matching types. Otherwise bind a `SELECT` with a named projection, and insert or upsert from that binding. | Available |
 
 ### Observability and execution
 

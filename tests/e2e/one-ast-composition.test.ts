@@ -4253,10 +4253,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					schema: model,
 					adapter: createMockAdapter({
 						dbCasing: 'snake_case',
-						dialectCapabilities: {
-							...SQLITE_CAPABILITIES,
-							supportsSchemas: true,
-						},
+						dialectCapabilities: SQLITE_CAPABILITIES,
 					}),
 				}).withSchema(SCHEMA);
 				const body = (issuer: typeof source) =>
