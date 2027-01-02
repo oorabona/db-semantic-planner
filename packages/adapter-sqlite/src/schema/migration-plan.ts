@@ -1051,23 +1051,24 @@ export function planNativeMigration(
 	};
 }
 
+export function decimalScale(table: TableIR | undefined, name: string) {
+	const column = table?.columns.find(
+		(field) => sqliteName(field.name) === sqliteName(name),
+	);
+	const type = column && classifySqliteColumn(column);
+	return type?.kind === 'decimal' ? (type.scale ?? Infinity) : undefined;
+}
+
 /** The decimal columns whose stored values are rounded to a smaller scale. */
 function roundedDecimals(
 	current: TableIR,
 	declared: TableIR,
 	changes: readonly Change[],
 ): string[] {
-	const scale = (table: TableIR, name: string) => {
-		const column = table.columns.find(
-			(field) => sqliteName(field.name) === sqliteName(name),
-		);
-		const type = column && classifySqliteColumn(column);
-		return type?.kind === 'decimal' ? (type.scale ?? Infinity) : undefined;
-	};
 	return changes.flatMap(({ kind, column }) => {
 		if (kind !== 'alter_column_type' || column === undefined) return [];
-		const before = scale(current, column);
-		const after = scale(declared, column);
+		const before = decimalScale(current, column);
+		const after = decimalScale(declared, column);
 		return before !== undefined && after !== undefined && after < before
 			? [column]
 			: [];

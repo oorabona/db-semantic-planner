@@ -591,8 +591,8 @@ transaction does.
 
 ### Go back to the previous schema
 
-To undo a migration, migrate to the former schema. Name what the migration had
-added in `allowDropTables` and `allowDropColumns`, and review the losses:
+To undo a migration, pass the former schema as `schema` and the schema that
+the migration applied as `reverses`. Review the losses and any warnings in check mode:
 
 ```js
 import { ref, schema } from '@dbsp/core';
@@ -613,14 +613,10 @@ try {
   await migrateSqlite(database, next);
   database.exec("INSERT INTO teams VALUES (7); INSERT INTO employees VALUES (2, 'Grace', 7)");
 
-  const added = {
-    allowDropTables: ['teams'],
-    allowDropColumns: [{ table: 'employees', column: 'team_id' }],
-  };
-  const plan = await migrateSqlite(database, former, { ...added, mode: 'check' });
+  const rollback = { ...former, reverses: next.schema };
+  const plan = await migrateSqlite(database, rollback, { mode: 'check' });
   if (plan.kind !== 'would-apply') throw new Error('Nothing to undo.');
-  const { applied } = await migrateSqlite(database, former, {
-    ...added,
+  const { applied } = await migrateSqlite(database, rollback, {
     acceptedPlanDigest: plan.planDigest,
   });
   console.log(JSON.stringify({
@@ -634,12 +630,18 @@ try {
 }
 ```
 
-The migration back gives the former schema, not values that are gone:
+`reverses` authorizes removal of the tables and columns it declares that the
+former schema lacks. Use the schema that the migration actually applied. Any
+extra table declared only in `reverses` is also planned for removal. Check mode
+lists those removals in the losses. `allowDropTables` and `allowDropColumns`
+can authorize additional removals.
 
 - A table that the first migration removed comes back empty. A removed column
-  comes back with its default in every row, or NULL. The check lists the step
-  that adds it, but no loss. If it is NOT NULL without a default, a table with rows refuses it.
-- A decimal that was rounded keeps its rounded value.
+  comes back with its default in every row, or NULL. SQLite refuses to restore
+  a NOT NULL column without a default when the table has rows.
+- A decimal that was rounded keeps its rounded value. Check mode returns
+  `warnings` for lost rows, column values and decimal digits. Apply requires
+  the plan digest when the check reports a warning.
 - Triggers, views, and indexes or constraints that the schema does not declare
   do not come back with a removed table or column.
 
@@ -2417,7 +2419,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `compareSchemata()` and drift summary | Shared comparison with PostgreSQL type, default and name rules | Shared comparison with SQLite rules and separate physical observations | Available |
 | Expression/canonicalization proof helpers | PostgreSQL server-derived canonical expression proof | Bounded SQLite catalogue and affinity checks. Dialect-specific evidence for remaining expression shapes | Partial |
 | Migration plan, destructive approval and migration SQL | `migratePg` and PostgreSQL generation/check paths | `migrateSqlite` performs an ordered check/apply plan with destructive approval and native or rebuild steps | Available for admitted transitions |
-| `generateDownSQL()` or reversal | Generated PostgreSQL reversal with data constraints | `migrateSqlite()` with the former schema, its losses and its check. See [Go back to the previous schema](#go-back-to-the-previous-schema) | No down-SQL function |
+| `generateDownSQL()` or reversal | Generated PostgreSQL reversal with data constraints | `migrateSqlite(db, { schema: previous, reverses: current })` with its losses and warnings. See [Go back to the previous schema](#go-back-to-the-previous-schema) | No down-SQL function |
 | `migratePg` / `migrateSqlite` startup, check and apply | PostgreSQL managed transition and catalogue proof | SQLite rechecks under the writer and applies changes and application steps in one transaction | Available for SQLite lifecycle |
 | Application once/assert step APIs | Transaction-owned operations and PostgreSQL lifecycle receipts | SQLite application steps and an atomic same-transaction outcome | Available for admitted steps |
 | Native SQL in application steps | `migratePg` application steps can use `tx.query()` | `migrateSqlite` permits typed builders and refuses native SQL in checks and application steps | PostgreSQL only |

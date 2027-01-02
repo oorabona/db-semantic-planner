@@ -23,6 +23,8 @@ export type SqliteMigrateApplicationStep<T extends SchemaDefinition> =
 
 export interface SqliteMigrateProgram<T extends SchemaDefinition> {
 	readonly schema: Schema<T>;
+	/** The schema whose migration this one takes back. */
+	readonly reverses?: Pick<Schema<SchemaDefinition>, 'model'>;
 	readonly steps?: readonly SqliteMigrateApplicationStep<T>[];
 }
 
@@ -90,6 +92,8 @@ export type SqliteMigrateCheckResult = {
 			readonly kind: 'would-apply';
 			readonly planDigest: string;
 			readonly steps: readonly SqliteMigratePlannedStep[];
+			/** What the reversed migration removed and this one cannot give back. */
+			readonly warnings?: readonly string[];
 	  }
 );
 
