@@ -75,8 +75,10 @@ import {
 import { executePgPersistedTableReaddress } from './readdress.js';
 import { readPgLedgerScopeCurrency } from './reinitialize-preflight.js';
 import {
+	pgReplacedTablesToCheck,
 	readPgPartitionRemovalRefusal,
 	readPgRemovalEffectsClosure,
+	readPgReplacementRowSecurityRefusal,
 } from './removal-containment.js';
 
 type GeneratorExecutionExecutor = Pool | Pick<PoolClient, 'query' | 'release'>;
@@ -1645,18 +1647,23 @@ async function executeGeneratorPlanSteps(
 				removals,
 				isManaged: (candidate) => managed(executor, candidate),
 			});
-		const refusedPartition = await partitionRefusal(
-			input.pool,
-			removedTables(0),
-			removedTables(0),
-		);
-		if (refusedPartition !== undefined)
+		const refusedTable =
+			(await partitionRefusal(
+				input.pool,
+				removedTables(0),
+				removedTables(0),
+			)) ??
+			(await readPgReplacementRowSecurityRefusal({
+				executor: input.pool,
+				tables: pgReplacedTablesToCheck(replacementSteps),
+			}));
+		if (refusedTable !== undefined)
 			return {
 				outcome: 'destructive-authority-refused',
-				detail: refusedPartition.detail,
+				detail: refusedTable.detail,
 				refusal: {
-					withheldAuthority: refusedPartition.withheldAuthority,
-					address: refusedPartition.address,
+					withheldAuthority: refusedTable.withheldAuthority,
+					address: refusedTable.address,
 				},
 			};
 		for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
@@ -1991,7 +1998,7 @@ async function executeGeneratorPlanSteps(
 					reservation: childReservation,
 				});
 			}
-			let attachedPartition: Awaited<ReturnType<typeof partitionRefusal>>;
+			let lockedRefusal: Awaited<ReturnType<typeof partitionRefusal>>;
 			const admitRequest = {
 				plan: claim,
 				reservations: [baseReservation],
@@ -2009,12 +2016,17 @@ async function executeGeneratorPlanSteps(
 						approval,
 					});
 					if (step.classification === 'removal' && address.kind === 'table')
-						attachedPartition = await partitionRefusal(
-							executor,
-							[address],
-							// Its partitions are gone by now: only a later step can name one.
-							removedTables(stepIndex),
-						);
+						lockedRefusal =
+							(await partitionRefusal(
+								executor,
+								[address],
+								// Its partitions are gone by now: only a later step can name one.
+								removedTables(stepIndex),
+							)) ??
+							(await readPgReplacementRowSecurityRefusal({
+								executor,
+								tables: pgReplacedTablesToCheck([step]),
+							}));
 					if (
 						step.classification === 'removal' &&
 						(containment?.kind !== 'all-contained-or-managed' ||
@@ -2022,7 +2034,7 @@ async function executeGeneratorPlanSteps(
 								'all-contained-or-managed' ||
 							containment.closureDigest !==
 								lockedAuthority.containment.closureDigest ||
-							attachedPartition !== undefined)
+							lockedRefusal !== undefined)
 					) {
 						// The advice says the two closure readings of this step differ.
 						destructiveClosureReplanRequired = closureMoved(
@@ -2042,7 +2054,7 @@ async function executeGeneratorPlanSteps(
 									}) ?? 'destructive containment authority',
 							};
 							if (
-								attachedPartition === undefined &&
+								lockedRefusal === undefined &&
 								lockedAuthority.evidence.ownership !== 'managed-by-me' &&
 								lockedAuthority.evidence.operatorAcceptance ===
 									'destructive-plan-accepted'
@@ -2275,10 +2287,10 @@ async function executeGeneratorPlanSteps(
 				return partial(
 					`destructive claim ${claim.claimId} remains pending after executing: ${executed.reason}`,
 				);
-			if (attachedPartition !== undefined)
-				return refusedStep(attachedPartition.detail, {
-					withheldAuthority: attachedPartition.withheldAuthority,
-					address: attachedPartition.address,
+			if (lockedRefusal !== undefined)
+				return refusedStep(lockedRefusal.detail, {
+					withheldAuthority: lockedRefusal.withheldAuthority,
+					address: lockedRefusal.address,
 				});
 			if (executed.kind !== 'executed-destructive-outcome') {
 				const withheldAuthority = withheldDestructiveAuthorityFromReason(

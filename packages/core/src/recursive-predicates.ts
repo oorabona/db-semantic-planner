@@ -69,6 +69,7 @@ function perRowReason(
 					? first(node.operands, expression)
 					: 'the condition computes a value with an operator';
 			case 'call':
+			case 'operation':
 				return 'the condition holds a function call';
 			case 'subquery':
 				return 'the condition holds a subquery';

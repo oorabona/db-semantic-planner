@@ -4,6 +4,11 @@
  */
 
 import type { ColumnJsReadType } from '../model-ir.js';
+import type {
+	RangeOperation,
+	TextScoreOperation,
+	TextSearchOperation,
+} from './operation.js';
 import type { QueryIntent } from './query-intent.js';
 import type { AggregateFunction } from './select-intent.js';
 import type { WhereIntent } from './where-intent.js';
@@ -375,6 +380,36 @@ export interface CustomFnExpressionIntent {
 	readonly js?: ColumnJsReadType;
 }
 
+interface OperationOutput {
+	readonly as?: string;
+	/** Read type the caller asked for this output with `.as()` or `.asExpr()`. */
+	readonly js?: ColumnJsReadType;
+}
+
+/** A text search, as `fullTextSearch()` builds it. */
+export interface TextSearchExpressionIntent
+	extends TextSearchOperation<RefExpressionIntent, ExpressionIntent>,
+		OperationOutput {}
+
+/** A text search score, as `textScore()` builds it. */
+export interface TextScoreExpressionIntent
+	extends TextScoreOperation<ExpressionIntent>,
+		OperationOutput {}
+
+/** A range built from two bounds, as the tuple form of a range helper builds it. */
+export interface RangeExpressionIntent
+	extends RangeOperation<ExpressionIntent>,
+		OperationOutput {}
+
+/**
+ * An operation that dbsp names and each database writes in its own way, told
+ * apart by `name`. The adapter compiles it or refuses it.
+ */
+export type OperationExpressionIntent =
+	| TextSearchExpressionIntent
+	| TextScoreExpressionIntent
+	| RangeExpressionIntent;
+
 /** Column reference in custom expressions */
 export interface RefExpressionIntent {
 	readonly kind: 'ref';
@@ -480,6 +515,7 @@ export type ExpressionIntent =
 	| JsonPathExtractIntent
 	| CustomOpExpressionIntent
 	| CustomFnExpressionIntent
+	| OperationExpressionIntent
 	| RefExpressionIntent
 	| ParamExpressionIntent
 	| CastExpressionIntent
@@ -498,6 +534,7 @@ export type ExpressionIntent =
 export type StandaloneWhereExpressionIntent =
 	| CustomOpExpressionIntent
 	| CustomFnExpressionIntent
+	| OperationExpressionIntent
 	| RefExpressionIntent
 	| ParamExpressionIntent
 	| CastExpressionIntent

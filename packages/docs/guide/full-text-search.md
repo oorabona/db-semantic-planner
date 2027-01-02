@@ -18,6 +18,10 @@ one or more text columns of a table, with optional per-field boost weights.
 
 **Prerequisite:** A BM25 index must exist on the target table (see DDL section below).
 
+**Other databases:** both helpers say what to search, and the adapter writes it. This page shows the PostgreSQL adapter.
+`@dbsp/adapter-sqlite` refuses them before it runs any SQL: use its `fts5Match()` and `fts5Score()`. Two engines do not cut
+a text into words in the same way, so the rows and the scores of one are not those of the other.
+
 ---
 
 ## API

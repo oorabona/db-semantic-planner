@@ -45,6 +45,7 @@ import {
 	some,
 	star,
 	subquery,
+	textScore,
 	wSum,
 } from '@dbsp/core';
 import { describe, expect, it, vi } from 'vitest';
@@ -2739,6 +2740,36 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			new Error(
 				"ColumnRef 'writings.published' resolves to a row outside this subquery body; in a function argument or FILTER there, SQL would evaluate the call in the enclosing query if it is an aggregate.",
 			),
+		);
+	});
+
+	const outsideCase = () =>
+		caseWhen(eq(users.writings.published, true), literal(1)).else(
+			literal(null),
+		);
+	it.each([
+		[
+			'projection',
+			() =>
+				d
+					.select('posts')
+					.columns([textScore(outsideCase()).as('n')])
+					.asExpr('n'),
+		],
+		[
+			'where',
+			() =>
+				d
+					.select('posts')
+					.columns(['id'])
+					.where(textScore(outsideCase()).gt(0))
+					.asExpr('n'),
+		],
+	])('R7 / operand of an operation, in the %s of a body (#1692)', (_, body) => {
+		expect(() =>
+			dumpOf(() => d.select('users').columns(['id', body()])),
+		).toThrow(
+			"ColumnRef 'writings.published' resolves to a row outside this subquery body; in a function argument or FILTER there,",
 		);
 	});
 

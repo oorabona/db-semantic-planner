@@ -181,6 +181,11 @@ export {
 	dropsJoinIncludeData,
 } from './intent/join-include.js';
 export {
+	mapOperation,
+	type Operation,
+	operationExpressions,
+} from './intent/operation.js';
+export {
 	brandIssuedValue,
 	CAPTURED_ARRAY_SOURCE,
 	FIELD_REF_INTENT_IDENTITY,
