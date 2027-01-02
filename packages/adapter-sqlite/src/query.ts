@@ -76,6 +76,7 @@ import {
 	sqliteBatchFields,
 } from './batch.js';
 import {
+	computedColumn,
 	hasResolvedComputedValue,
 	isComputedReadFunction,
 	isComputedReadIntent,
@@ -183,13 +184,18 @@ const sqlitePredicateComparison = {
 };
 
 export function deferredRead(construct: string, rewrite?: string): never {
-	const error = new NotYetSupportedError(construct, 'SQLite read', 2222);
+	const error = new NotYetSupportedError(construct, 'SQLite read', 2341);
 	if (rewrite) error.message += ` ${rewrite}`;
 	throw error;
 }
 
+/** Refuse an input that the caller has to correct, and say what to write instead. */
+export function refusedRead(reason: string): never {
+	throw new InvalidOperationError('SQLite read', reason);
+}
+
 export function deferredWrite(construct: string): never {
-	throw new NotYetSupportedError(construct, 'SQLite operation', 2223);
+	throw new NotYetSupportedError(construct, 'SQLite operation', 2341);
 }
 
 function columnFromTable(
@@ -495,9 +501,8 @@ function checkPredicateSubquery(
 		issued &&
 		sourceSqliteModel(issued.model) !== sourceSqliteModel(scope.model)
 	)
-		deferredRead(
-			'Predicate subquery from a different declaring model',
-			'Build the body with the same ORM or use a detached subquery().',
+		refusedRead(
+			'Predicate subquery from a different declaring model is not supported. Build the body with the same ORM or use a detached subquery().',
 		);
 	const local =
 		body.range.source === 'local' &&
@@ -601,9 +606,8 @@ function scalarFieldOutput(
 	const [selectedField] = fields.length ? fields : ['*'];
 	const wildcard = selectedField === '*';
 	if (fields.length > 1 || (wildcard && binding?.outputs.size !== 1))
-		deferredRead(
-			'Scalar subquery without one known output',
-			'Select one field explicitly.',
+		refusedRead(
+			'Scalar subquery without one known output is not supported. Select one field explicitly.',
 		);
 	const field = wildcard ? binding?.outputs.keys().next().value : selectedField;
 	if (field === undefined) return refuseScalarSubquery(selection?.type);
@@ -657,9 +661,8 @@ function checkScalarRead(
 		policy &&
 		sourceSqliteModel(policy.model) !== sourceSqliteModel(scope.model)
 	)
-		deferredRead(
-			`${intent.select?.type === 'aggregate' ? 'Aggregate scalar' : 'Scalar field'} subquery from a different declaring model`,
-			'Build the body with the same ORM or use a detached subquery().',
+		refusedRead(
+			`${intent.select?.type === 'aggregate' ? 'Aggregate scalar' : 'Scalar field'} subquery from a different declaring model is not supported. Build the body with the same ORM or use a detached subquery().`,
 		);
 	const { rootRange, where } = execution;
 	checkConflictRead(rootRange, scope);
@@ -865,6 +868,7 @@ function checkCondition(
 						false,
 						undefined,
 						true,
+						decimalWhere,
 					);
 				checkComputedWhen(expression, checkWhen);
 				checkComputedWhen(comparison?.right, checkWhen);
@@ -1031,6 +1035,7 @@ function checkCondition(
 						false,
 						undefined,
 						true,
+						decimalWhere,
 					),
 				);
 				return;
@@ -1739,6 +1744,7 @@ function checkHaving(
 						false,
 						undefined,
 						true,
+						decimalReads,
 					),
 				);
 				continue;
@@ -1780,6 +1786,7 @@ function checkHaving(
 		false,
 		undefined,
 		true,
+		decimalReads,
 	);
 }
 
@@ -1872,7 +1879,7 @@ function prepareReadTargets(
 				output,
 				column: {
 					name: output,
-					type: literal.type === 'null' ? 'text' : literal.type,
+					...computedColumn(literal.type),
 					nullable: literal.type === 'null',
 				},
 				computed: 'expression',
@@ -1990,7 +1997,7 @@ function prepareReadTargets(
 				output,
 				column: {
 					name: output,
-					type: scalar.type,
+					...scalar.column,
 					nullable: true,
 					...(collation !== undefined && { collation }),
 				},
@@ -2208,10 +2215,19 @@ function lowerReadOrdering(
 		}
 		const scalar =
 			output?.kind === 'value' && output.computed === 'expression'
-				? { node: sourceNode }
+				? { node: sourceNode, column: output.column }
 				: computed.output(sourceNode, false);
 		if (scalar) {
 			checkComputedOrdering();
+			const column = {
+				name: 'computed value',
+				nullable: true,
+				...scalar.column,
+			};
+			if (classifySqliteColumn(column).kind === 'decimal') {
+				materialize ||= decimalReads;
+				return order({ ...sort, node: scalar.node }, column);
+			}
 			const value = scalar.node;
 			// SQLite renders Boolean literals as 0 or 1. In ORDER BY, a bare
 			// integer means an output position even when it came from an expression.
@@ -3357,12 +3373,7 @@ function prepareSqliteRead(
 								false,
 								undefined,
 								!intentPath.endsWith('.filter'),
-								decimalReads &&
-									(intentPath.endsWith('.filter') ||
-										(ordinaryRead &&
-											/^select\.columns\[\d+\]\.when\[\d+\]\.condition$/.test(
-												intentPath,
-											))),
+								decimalReads,
 							);
 					}
 				}
@@ -3493,12 +3504,7 @@ function prepareSqliteRead(
 					: undefined;
 				const where = statement.whereClause;
 				const typedWhere =
-					whereComputed && where
-						? whereComputed.predicate(
-								where,
-								ordinaryRead ? checkDecimalCollation : undefined,
-							)
-						: where;
+					whereComputed && where ? whereComputed.predicate(where) : where;
 				const { ordered, partition, privatePrefix, wildcardPrivatePrefix } =
 					lowerReadOrdering(
 						{
@@ -3738,9 +3744,8 @@ function explicitSqliteReadOutputs(
 		requireSqliteNestedOutputName(output.output);
 		const folded = foldSqliteIdentifier(output.output);
 		if (names.has(folded))
-			deferredRead(
-				`Named read output "${output.output}" collides after folding`,
-				'Choose distinctly spelled column aliases.',
+			refusedRead(
+				`Named read output "${output.output}" collides after folding. Choose distinctly spelled column aliases.`,
 			);
 		names.add(folded);
 		return output;
@@ -3940,9 +3945,8 @@ export function prepareSqliteNamedReads(
 	for (const cte of ctes) {
 		const folded = foldSqliteIdentifier(cte.name);
 		if (names.has(folded))
-			deferredRead(
-				`Named read "${cte.name}" collides after folding`,
-				'Choose a distinct name for each CTE.',
+			refusedRead(
+				`Named read "${cte.name}" collides after folding. Choose a distinct name for each CTE.`,
 			);
 		names.add(folded);
 		if (cte.kind === 'unnestCte') continue;

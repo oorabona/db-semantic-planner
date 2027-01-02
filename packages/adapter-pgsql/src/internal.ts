@@ -186,3 +186,7 @@ export {
 	isPostLockAdmissionEvidence,
 	type PostLockAdmissionEvidence,
 } from './transition/post-lock-admission-evidence.js';
+export {
+	pgRowSecurityOffDeclaration,
+	readPgReplacementRowSecurityRefusal,
+} from './transition/removal-containment.js';

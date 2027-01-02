@@ -16,25 +16,65 @@ import {
 	referenceFields,
 	sqliteAggregate,
 } from './aggregate-read.js';
-import { compareSqliteDecimals } from './decimal-read.js';
-import { sqliteInt32Result } from './dialect.js';
+import {
+	sqliteDecimalArithmetic,
+	sqliteDecimalCompare,
+	sqliteDecimalNullif,
+	sqliteFloatArithmetic,
+	sqliteFloatValue,
+	sqliteInt32Result,
+	sqliteIntegerArithmetic,
+} from './dialect.js';
+import { unsupportedCollation } from './schema/feature-admission.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeDecimal } from './values/decimal.js';
-import { encodeInteger } from './values/encode.js';
+import {
+	encodeInteger,
+	encodeSqliteOperand,
+	type SqliteValue,
+} from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
-type ScalarFamily = 'integer' | 'text' | 'boolean';
-type IntegerBits = Parameters<typeof encodeInteger>[1];
+
+/** What a computed value of each type declares to the row decoder. */
+const resultColumns = {
+	int16: { type: 'integer', originalDbType: 'smallint' },
+	int32: { type: 'integer' },
+	int64: { type: 'bigint' },
+	decimal: { type: 'decimal' },
+	float: { type: 'number', originalDbType: 'double precision' },
+	text: { type: 'text' },
+	boolean: { type: 'boolean' },
+	uuid: { type: 'uuid' },
+	date: { type: 'date' },
+	time: { type: 'time' },
+	timestamp: { type: 'timestamp', originalDbType: 'timestamp' },
+	timestamptz: { type: 'timestamp', originalDbType: 'timestamptz' },
+} satisfies Record<string, Pick<ColumnIR, 'type' | 'originalDbType'>>;
+type ScalarType = keyof typeof resultColumns;
+// PostgreSQL takes the widest of two numeric types, in this order.
+const numericTypes: readonly ScalarType[] = [
+	'float',
+	'decimal',
+	'int64',
+	'int32',
+	'int16',
+];
+const integerBits: Partial<Record<string, 16 | 32 | 64>> = {
+	int16: 16,
+	int32: 32,
+	int64: 64,
+};
+
 type Scalar = {
 	readonly node: SqlNode;
-	readonly type: ScalarFamily | 'null';
-	/** Integer width established in SQL, independent of bound values. */
-	readonly integerBits?: IntegerBits;
+	/** PostgreSQL types a parameter or a quoted literal from its context. */
+	readonly type: ScalarType | 'unknown' | 'null';
 };
 
 const comparisons = new Set(['=', '<>', '!=', '<', '>', '<=', '>=']);
-const arithmetic = new Set(['+', '-', '*']);
+const arithmetic = new Set(['+', '-', '*', '/', '%']);
 const computedFunctions = new Set([
 	'mod',
 	'coalesce',
@@ -43,12 +83,17 @@ const computedFunctions = new Set([
 	'upper',
 ]);
 
-export function checkedInt32Arithmetic(
-	operator: string,
-	left: SqlNode,
-	right: SqlNode,
-): SqlNode {
-	return funcCall(sqliteInt32Result, [binaryExpr(operator, left, right)]);
+/** The computed type of a declared column, or nothing for a document, a list or an enum. */
+function scalarType(column: ColumnIR): ScalarType | undefined {
+	const type = classifySqliteColumn(column);
+	if (type.kind === 'integer') return `int${type.bits}`;
+	return type.kind in resultColumns ? (type.kind as ScalarType) : undefined;
+}
+
+export function computedColumn(
+	type: Scalar['type'],
+): Pick<ColumnIR, 'type' | 'originalDbType'> {
+	return resultColumns[type === 'null' || type === 'unknown' ? 'text' : type];
 }
 
 export function isComputedReadFunction(name: string | undefined): boolean {
@@ -117,27 +162,29 @@ function refuse(reason: string): never {
 	throw new InvalidOperationError('SQLite computed read', reason);
 }
 
-function commonFamily(
-	values: readonly Scalar[],
-	message: string,
-): ScalarFamily | undefined {
-	const type = values.find((value) => value.type !== 'null')?.type;
-	if (type === undefined || type === 'null') return;
-	if (
-		values.some(
-			(value) =>
-				(value.type !== 'null' && value.type !== type) ||
-				(value.integerBits !== undefined && value.integerBits !== 32),
-		)
-	)
-		return refuse(message);
-	return type;
+function compareDecimals(
+	operator: string,
+	left: SqlNode,
+	right: SqlNode,
+): SqlNode {
+	return binaryExpr(
+		operator,
+		funcCall(sqliteDecimalCompare, [left, right]),
+		integerNode(0),
+	);
 }
 
-function hasTypedBoolean(values: readonly Scalar[]): boolean {
-	return values.some(
-		({ node, type }) => type === 'boolean' && !('ParamRef' in node),
+/** One type for these values, or nothing when PostgreSQL would need a cast. */
+function commonType(values: readonly Scalar[]): ScalarType | undefined {
+	const types = new Set(
+		values.flatMap(({ type }) =>
+			type === 'unknown' || type === 'null' ? [] : [type],
+		),
 	);
+	if (types.size === 1) return [...types][0];
+	return [...types].every((type) => numericTypes.includes(type))
+		? numericTypes.find((type) => types.has(type))
+		: undefined;
 }
 
 function callName(node: SqlNode): string | undefined {
@@ -199,12 +246,10 @@ export function literalValue(node: SqlNode | undefined): unknown {
 	return undefined;
 }
 
-export function sqliteProjectedLiteral(node: SqlNode | undefined):
-	| {
-			readonly node: SqlNode;
-			readonly type: ScalarFamily | 'bigint' | 'decimal' | 'null';
-	  }
-	| undefined {
+/** A literal with the type PostgreSQL gives it. Alone in a projection, a string is text. */
+export function sqliteProjectedLiteral(
+	node: SqlNode | undefined,
+): Scalar | undefined {
 	if (!node) return;
 	const value = literalValue(node);
 	if (value === null) return { node, type: 'null' };
@@ -230,8 +275,8 @@ export function sqliteProjectedLiteral(node: SqlNode | undefined):
 	const integer = encodeInteger(digits, 64);
 	if (integer !== undefined) {
 		if (int32(integer))
-			return { node: integerNode(Number(integer)), type: 'integer' };
-		return { node: { Float: { fval: String(integer) } }, type: 'bigint' };
+			return { node: integerNode(Number(integer)), type: 'int32' };
+		return { node: { Float: { fval: String(integer) } }, type: 'int64' };
 	}
 	const decimal = encodeDecimal(digits, undefined, undefined);
 	if (decimal === undefined)
@@ -239,16 +284,6 @@ export function sqliteProjectedLiteral(node: SqlNode | undefined):
 			'Use a projected numeric literal in the PostgreSQL numeric domain.',
 		);
 	return { node: stringConstNode(decimal), type: 'decimal' };
-}
-
-/** PostgreSQL gives integer literals their own type, independent of the other operand. */
-function comparisonLiteralBits(value: unknown): IntegerBits | undefined {
-	if (int32(value)) return 32;
-	if (
-		(typeof value === 'number' || typeof value === 'bigint') &&
-		encodeInteger(value, 64) !== undefined
-	)
-		return 64;
 }
 
 export function sqliteComputedRead(
@@ -262,7 +297,7 @@ export function sqliteComputedRead(
 		readonly isJsonText?: (node: SqlNode) => boolean;
 	} = {},
 ) {
-	const encoded = new Map<number, bigint>();
+	const encoded = new Map<number, SqliteValue>();
 
 	function readReference(node: SqlNode | undefined) {
 		const fields = referenceFields(node);
@@ -323,44 +358,122 @@ export function sqliteComputedRead(
 		return number === undefined ? literalValue(node) : parameters[number - 1];
 	}
 
-	function bindComparedInteger(
-		operand: Scalar,
-		bits: IntegerBits | undefined,
-	): void {
-		if (
-			operand.type !== 'integer' ||
-			!('ParamRef' in operand.node) ||
-			bits === undefined
-		)
-			return;
-		const number = operand.node.ParamRef.number;
-		if (number === undefined) return;
-		const integer = encodeInteger(parameters[number - 1], bits);
-		if (integer === undefined)
-			refuse(
-				`Use an exact signed ${bits}-bit integer parameter for this comparison.`,
+	/** Give a parameter or a quoted literal the type that its context sets. */
+	function typed(value: Scalar, type: ScalarType): SqlNode {
+		const { node } = value;
+		const raw = parameterOrLiteral(node);
+		const bits = integerBits[type];
+		const describe = bits
+			? `signed ${bits}-bit integer`
+			: type === 'float'
+				? 'double precision'
+				: type;
+		let operand: SqliteValue;
+		try {
+			operand = encodeSqliteOperand(
+				{ name: 'value', nullable: true, ...resultColumns[type] },
+				raw,
 			);
-		encoded.set(number - 1, integer);
+		} catch {
+			return refuse(`Use a valid ${describe} value in this expression.`);
+		}
+		const number = 'ParamRef' in node ? node.ParamRef.number : undefined;
+		if (number !== undefined) {
+			encoded.set(number - 1, operand);
+			return node;
+		}
+		if (typeof operand === 'string') return stringConstNode(operand);
+		if (typeof operand === 'bigint')
+			return { Float: { fval: String(operand) } };
+		return refuse(`Use a ${describe} literal without quotes.`);
 	}
 
-	function lowerPredicate(
-		node: SqlNode,
-		checkMixedDecimal?: (column: ColumnIR) => void,
-	): SqlNode {
+	function convert(value: Scalar, type: ScalarType): SqlNode {
+		if (value.type === 'null' || value.type === type) return value.node;
+		if (value.type === 'unknown') return typed(value, type);
+		if (type === 'decimal') return typeCast(value.node, 'text');
+		return type === 'float'
+			? funcCall(sqliteFloatValue, [value.node])
+			: value.node;
+	}
+
+	/** Values without a type are text when they are all strings, as in PostgreSQL. */
+	function resultType(
+		values: readonly Scalar[],
+		construct: string,
+	): ScalarType | undefined {
+		const unknown = values.filter(({ type }) => type === 'unknown');
+		if (values.every(({ type }) => type === 'unknown' || type === 'null')) {
+			const raw = unknown
+				.map(({ node }) => parameterOrLiteral(node))
+				.find((value) => typeof value !== 'string');
+			if (raw !== undefined)
+				return refuse(
+					`Use a column or a SQL literal in ${construct} to type its ${typeof raw === 'boolean' ? 'Boolean' : 'numeric'} values.`,
+				);
+			return unknown.length ? 'text' : undefined;
+		}
+		return (
+			commonType(values) ??
+			refuse(
+				`Use values of one type in ${construct}. Integer, decimal and double precision values can be mixed.`,
+			)
+		);
+	}
+
+	function calculate(name: string, left: Scalar, right: Scalar): Scalar {
+		const type = commonType([left, right]);
+		if (!type || !numericTypes.includes(type))
+			return refuse(
+				left.type === 'unknown' || right.type === 'unknown'
+					? 'Use a numeric column or literal when calculating with bound values.'
+					: 'Use numeric operands in a calculation.',
+			);
+		const bits = integerBits[type];
+		if (type === 'float') {
+			if (name === '%')
+				return refuse('Use integer or decimal operands to get a remainder.');
+			const operand = (value: Scalar) =>
+				value.type === 'unknown' ? typed(value, type) : value.node;
+			return {
+				node: funcCall(sqliteFloatArithmetic, [
+					operand(left),
+					stringConstNode(name),
+					operand(right),
+				]),
+				type,
+			};
+		}
+		const operands = [convert(left, type), convert(right, type)] as const;
+		if (bits === 32 && name !== '/' && name !== '%')
+			return {
+				node: funcCall(sqliteInt32Result, [binaryExpr(name, ...operands)]),
+				type,
+			};
+		return {
+			node: funcCall(bits ? sqliteIntegerArithmetic : sqliteDecimalArithmetic, [
+				operands[0],
+				stringConstNode(name),
+				operands[1],
+				...(bits ? [integerNode(bits)] : []),
+			]),
+			type,
+		};
+	}
+
+	function lowerPredicate(node: SqlNode): SqlNode {
 		if ('BoolExpr' in node && node.BoolExpr.args)
 			return {
 				BoolExpr: {
 					...node.BoolExpr,
-					args: node.BoolExpr.args.map((arg) =>
-						lowerPredicate(arg, checkMixedDecimal),
-					),
+					args: node.BoolExpr.args.map((arg) => lowerPredicate(arg)),
 				},
 			};
 		if ('BooleanTest' in node && node.BooleanTest.arg)
 			return {
 				BooleanTest: {
 					...node.BooleanTest,
-					arg: lowerPredicate(node.BooleanTest.arg, checkMixedDecimal),
+					arg: lowerPredicate(node.BooleanTest.arg),
 				},
 			};
 		if (
@@ -371,44 +484,6 @@ export function sqliteComputedRead(
 			return {
 				NullTest: { ...node.NullTest, arg: lower(node.NullTest.arg).node },
 			};
-		if (
-			checkMixedDecimal &&
-			'A_Expr' in node &&
-			node.A_Expr.kind === 'AEXPR_OP'
-		) {
-			const { lexpr, rexpr } = node.A_Expr;
-			const name = operator(node);
-			if (
-				name !== undefined &&
-				comparisons.has(name) &&
-				rexpr &&
-				hasComputedNode(rexpr)
-			) {
-				const source = readReference(lexpr);
-				if (
-					source &&
-					classifySqliteColumn(source.declaration).kind === 'decimal'
-				) {
-					checkMixedDecimal(source.declaration);
-					const right = lower(rexpr);
-					if (right.type !== 'integer' || right.integerBits !== 32)
-						return refuse(
-							'Compare a decimal column with an int32 computation.',
-						);
-					const left = sqlColumnRef(
-						queryLocal(source.declaration.name),
-						queryLocal(source.qualifier ?? rootQualifier),
-					);
-					const predicate = compareSqliteDecimals(
-						name,
-						left,
-						typeCast(right.node, 'text'),
-					);
-					if (!predicate) throw new Error('Missing SQLite decimal comparison.');
-					return predicate;
-				}
-			}
-		}
 		const lowered = needsLowering(node) ? lower(node).node : node;
 		if (
 			'A_Expr' in lowered &&
@@ -430,28 +505,26 @@ export function sqliteComputedRead(
 		return lowered;
 	}
 
-	function lower(node: SqlNode, comparison = false): Scalar {
+	function lower(node: SqlNode): Scalar {
 		if (options.isJsonText?.(node)) return { node, type: 'text' };
 		const source = readReference(node);
 		if (source) {
 			const { name, qualifier, declaration } = source;
 			checkGrouped?.(name, qualifier);
-			const type = classifySqliteColumn(declaration);
-			const reference = sqlColumnRef(
-				queryLocal(declaration.name),
-				queryLocal(qualifier ?? rootQualifier),
-			);
-			if (type.kind === 'integer' && (comparison || type.bits === 32))
-				return {
-					node: reference,
-					type: 'integer',
-					integerBits: type.bits,
-				};
-			if (type.kind === 'text' || type.kind === 'boolean')
-				return { node: reference, type: type.kind };
-			return refuse(
-				'Use a declared int32, text or Boolean column in this expression.',
-			);
+			const type = scalarType(declaration);
+			if (!type)
+				return refuse(
+					'Use a declared number, text, Boolean, UUID, date or time column in this expression.',
+				);
+			if (type === 'decimal' && unsupportedCollation(declaration.collation))
+				return refuse('Declare a binary collation for exact decimals.');
+			return {
+				node: sqlColumnRef(
+					queryLocal(declaration.name),
+					queryLocal(qualifier ?? rootQualifier),
+				),
+				type,
+			};
 		}
 		if (
 			'Integer' in node ||
@@ -459,45 +532,20 @@ export function sqliteComputedRead(
 			'A_Const' in node ||
 			'ParamRef' in node
 		) {
-			const number = 'ParamRef' in node ? node.ParamRef.number : undefined;
 			const value = parameterOrLiteral(node);
-			if (comparison) {
-				if (
-					number !== undefined &&
-					(typeof value === 'number' || typeof value === 'bigint')
-				)
-					return { node, type: 'integer' };
-				const integerBits = comparisonLiteralBits(value);
-				if (number === undefined && integerBits !== undefined)
-					return { node, type: 'integer', integerBits };
-			}
-			if (int32(value)) {
-				if (number !== undefined) encoded.set(number - 1, BigInt(value));
-				return {
-					node,
-					type: 'integer',
-					...(number === undefined && { integerBits: 32 }),
-				};
-			}
-			if (typeof value === 'boolean') {
-				if (number !== undefined) encoded.set(number - 1, value ? 1n : 0n);
-				return { node, type: 'boolean' };
-			}
 			if (value === null) return { node, type: 'null' };
-			if (typeof value === 'string' && isWellFormedText(value))
-				return { node, type: 'text' };
-			return refuse(
-				'Use an exact signed 32-bit integer, text, Boolean or NULL in this expression.',
+			if ('ParamRef' in node || typeof value === 'string') {
+				if (typeof value === 'string' && !isWellFormedText(value))
+					return refuse('Use text without NUL or unpaired surrogates.');
+				return { node, type: 'unknown' };
+			}
+			return (
+				sqliteProjectedLiteral(node) ??
+				refuse('Use a number, text, Boolean or NULL value.')
 			);
 		}
 		if ('CaseExpr' in node) {
-			const values: Scalar[] = [];
-			const branch = (value: SqlNode) => {
-				const result = lower(value);
-				values.push(result);
-				return result.node;
-			};
-			const args = (node.CaseExpr.args ?? []).map((parameter) => {
+			const branches = (node.CaseExpr.args ?? []).map((parameter) => {
 				if (
 					!('CaseWhen' in parameter) ||
 					!parameter.CaseWhen.expr ||
@@ -505,67 +553,52 @@ export function sqliteComputedRead(
 				)
 					return refuse('Use a condition and result in each CASE branch.');
 				return {
-					CaseWhen: {
-						...parameter.CaseWhen,
-						expr: lowerPredicate(parameter.CaseWhen.expr),
-						result: branch(parameter.CaseWhen.result),
-					},
+					when: parameter.CaseWhen,
+					expr: lowerPredicate(parameter.CaseWhen.expr),
+					result: lower(parameter.CaseWhen.result),
 				};
 			});
-			const defresult =
-				node.CaseExpr.defresult && branch(node.CaseExpr.defresult);
-			const type = commonFamily(
-				values,
-				'Use one result type, int32, text or Boolean, across all CASE branches.',
-			);
-			if (!type)
-				return refuse(
-					'Give at least one CASE branch a non-NULL int32, text or Boolean result.',
-				);
-			if (
-				type === 'integer' &&
-				!values.some(({ integerBits }) => integerBits === 32)
-			)
-				return refuse(
-					'Give a numeric CASE one branch with an int32 column or literal.',
-				);
-			if (type === 'boolean' && !hasTypedBoolean(values))
-				return refuse(
-					'Give a Boolean CASE one branch with a Boolean column or SQL literal.',
-				);
+			const fallback =
+				node.CaseExpr.defresult && lower(node.CaseExpr.defresult);
+			const type =
+				resultType(
+					[
+						...branches.map(({ result }) => result),
+						...(fallback ? [fallback] : []),
+					],
+					'CASE',
+				) ?? 'text';
 			return {
 				node: {
-					CaseExpr: { ...node.CaseExpr, args, ...(defresult && { defresult }) },
+					CaseExpr: {
+						...node.CaseExpr,
+						args: branches.map(({ when, expr, result }) => ({
+							CaseWhen: { ...when, expr, result: convert(result, type) },
+						})),
+						...(fallback && { defresult: convert(fallback, type) }),
+					},
 				},
 				type,
-				...(type === 'integer' && { integerBits: 32 }),
 			};
 		}
 		if ('FuncCall' in node && callName(node) === 'mod') {
 			const [value, divisor] = node.FuncCall.args ?? [];
-			const division = literalValue(divisor);
 			if (
 				!value ||
-				divisor === undefined ||
+				!divisor ||
 				node.FuncCall.args?.length !== 2 ||
 				node.FuncCall.agg_distinct ||
 				node.FuncCall.agg_filter ||
 				node.FuncCall.agg_order?.length ||
-				node.FuncCall.over ||
-				!int32(division) ||
-				division === 0
+				node.FuncCall.over
 			)
-				return refuse(
-					'Use mod(value, divisor) with a nonzero signed 32-bit integer literal divisor.',
-				);
-			const argument = lower(value);
-			if (argument.type !== 'integer' || (argument.integerBits ?? 32) !== 32)
-				return refuse('Use an int32 operand with mod().');
-			return {
-				node: binaryExpr('%', argument.node, divisor),
-				type: 'integer',
-				integerBits: 32,
-			};
+				return refuse('Use mod(value, divisor) with two numbers.');
+			const left = lower(value);
+			const division = literalValue(divisor);
+			// A known nonzero divisor leaves nothing to check.
+			return left.type === 'int32' && int32(division) && division !== 0
+				? { node: binaryExpr('%', left.node, divisor), type: 'int32' }
+				: calculate('%', left, lower(divisor));
 		}
 		const name = 'CoalesceExpr' in node ? 'coalesce' : callName(node);
 		if (
@@ -590,9 +623,13 @@ export function sqliteComputedRead(
 				if (!argument || args.length !== 1)
 					return refuse(`Use one text argument with ${name}().`);
 				const value = lower(argument);
-				if (value.type !== 'text' && value.type !== 'null')
+				if (
+					value.type !== 'text' &&
+					value.type !== 'null' &&
+					value.type !== 'unknown'
+				)
 					return refuse(`Use one text argument with ${name}().`);
-				return { node: funcCall(name, [value.node]), type: 'text' };
+				return { node: funcCall(name, [convert(value, 'text')]), type: 'text' };
 			}
 			if (name === 'coalesce' ? args.length === 0 : args.length !== 2)
 				return refuse(
@@ -601,46 +638,34 @@ export function sqliteComputedRead(
 						: 'Give nullif() exactly two arguments.',
 				);
 			const values = args.map((arg) => lower(arg));
-			const type =
-				commonFamily(
-					values,
-					`Use one type, int32, text or Boolean, across the arguments to ${name}().`,
-				) ?? 'text';
-			if (
-				type === 'integer' &&
-				!values.some(({ integerBits }) => integerBits === 32)
-			)
-				return refuse(
-					`Use an int32 column or literal in ${name}() to type its numeric arguments.`,
-				);
-			if (type === 'boolean' && !hasTypedBoolean(values))
-				return refuse(
-					`Use a Boolean column or SQL literal in ${name}() to type its Boolean arguments.`,
-				);
-			const [first] = values;
+			const type = resultType(values, `${name}()`) ?? 'text';
+			const nodes = values.map((value) => convert(value, type));
+			const [first, second] = nodes;
+			if (name === 'nullif' && first && second) {
+				const written = values[0]?.type;
+				return {
+					node: funcCall(
+						type === 'decimal' ? sqliteDecimalNullif : name,
+						nodes,
+					),
+					// Integers of two widths compare as they are, so the first keeps its type.
+					type:
+						written && integerBits[written] && integerBits[type]
+							? (written as ScalarType)
+							: type,
+				};
+			}
 			return {
-				node:
-					first && values.length === 1
-						? first.node
-						: funcCall(
-								name,
-								values.map(({ node }) => node),
-							),
+				node: first && nodes.length === 1 ? first : funcCall(name, nodes),
 				type,
-				...(type === 'integer' && { integerBits: 32 }),
 			};
 		}
 		if (options.allowAggregateOperands) {
 			const aggregate = sqliteAggregate(node, column);
 			if (aggregate) {
-				const type = classifySqliteColumn(aggregate.result);
-				if (type.kind === 'integer')
-					return {
-						node: aggregate.node,
-						type: 'integer',
-						integerBits: type.bits,
-					};
-				if (type.kind === 'text') return { node: aggregate.node, type: 'text' };
+				const type = scalarType(aggregate.result);
+				if (type === 'text' || (type && integerBits[type]))
+					return { node: aggregate.node, type };
 				return refuse(
 					'Compare a computed value with an aggregate of the same supported type.',
 				);
@@ -649,56 +674,26 @@ export function sqliteComputedRead(
 		if ('A_Expr' in node && node.A_Expr.lexpr && node.A_Expr.rexpr) {
 			const { kind, lexpr, rexpr } = node.A_Expr;
 			const name = operator(node);
-			if (kind !== 'AEXPR_OP' && kind !== 'AEXPR_DISTINCT')
-				return refuse(
-					'Use a scalar comparison, addition, subtraction or multiplication.',
-				);
-			const comparing = name !== undefined && comparisons.has(name);
-			const left = lower(lexpr, comparing);
-			const right = lower(rexpr, comparing);
-			const type = left.type === 'null' ? right.type : left.type;
-			if (name !== undefined && arithmetic.has(name)) {
-				if (
-					type !== 'integer' ||
-					(right.type !== 'integer' && right.type !== 'null') ||
-					(left.integerBits ?? 32) !== 32 ||
-					(right.integerBits ?? 32) !== 32
-				)
-					return refuse(
-						'Use int32 operands with addition, subtraction or multiplication.',
-					);
-				if (left.integerBits === undefined && right.integerBits === undefined)
-					return refuse(
-						'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
-					);
-				return {
-					node: checkedInt32Arithmetic(name, left.node, right.node),
-					type: 'integer',
-					integerBits: 32,
-				};
+			if (
+				(kind !== 'AEXPR_OP' && kind !== 'AEXPR_DISTINCT') ||
+				name === undefined
+			)
+				return refuse('Use a scalar comparison or a calculation.');
+			const left = lower(lexpr);
+			const right = lower(rexpr);
+			if (arithmetic.has(name)) return calculate(name, left, right);
+			if (!comparisons.has(name))
+				return refuse('Use a scalar comparison or a calculation.');
+			const type = resultType([left, right], 'a comparison') ?? 'text';
+			const operands = [convert(left, type), convert(right, type)] as const;
+			if (type === 'decimal') {
+				if (kind === 'AEXPR_DISTINCT')
+					return refuse('Compare decimals with =, <>, <, <=, > or >=.');
+				return { node: compareDecimals(name, ...operands), type: 'boolean' };
 			}
-			if (
-				!comparing ||
-				(left.type !== 'null' &&
-					right.type !== 'null' &&
-					left.type !== right.type)
-			)
-				return refuse(
-					'Compare integer values with integers, or text expressions with text.',
-				);
-			if (
-				type === 'integer' &&
-				left.integerBits === undefined &&
-				right.integerBits === undefined
-			)
-				return refuse(
-					'Use a typed integer expression or literal in a numeric comparison.',
-				);
-			bindComparedInteger(left, right.integerBits);
-			bindComparedInteger(right, left.integerBits);
 			return {
 				node: {
-					A_Expr: { ...node.A_Expr, lexpr: left.node, rexpr: right.node },
+					A_Expr: { ...node.A_Expr, lexpr: operands[0], rexpr: operands[1] },
 				},
 				type: 'boolean',
 			};
@@ -711,7 +706,13 @@ export function sqliteComputedRead(
 	function output(
 		node: SqlNode | undefined,
 		projected = true,
-	): { node: SqlNode; type: ScalarFamily; name: string } | undefined {
+	):
+		| {
+				node: SqlNode;
+				column: ReturnType<typeof computedColumn>;
+				name: string;
+		  }
+		| undefined {
 		if (!node || !hasComputedNode(node)) return;
 		if ('TypeCast' in node && countCast(node)) {
 			if (!projected)
@@ -735,19 +736,20 @@ export function sqliteComputedRead(
 					: call.args?.length !== 1 || (!star && literalValue(value) !== 1))
 			)
 				return refuse('Cast COUNT(*) or COUNT(1) without modifiers to int.');
-			return { node, type: 'integer', name: 'count' };
+			return { node, column: resultColumns.int32, name: 'count' };
 		}
 		const result = lower(node);
 		if (
 			result.type === 'null' ||
+			result.type === 'unknown' ||
 			(result.type === 'boolean' && 'A_Expr' in node)
 		)
 			return refuse(
-				'Select a computed int32 or text value, or a typed Boolean CASE or function.',
+				'Select a computed value. Use CASE to give a comparison a Boolean output.',
 			);
 		return {
 			node: result.node,
-			type: result.type,
+			column: computedColumn(result.type),
 			name:
 				'CaseExpr' in node
 					? 'case'
@@ -759,7 +761,20 @@ export function sqliteComputedRead(
 
 	return {
 		output,
-		assignment: lower,
+		/** The value for a column of this type, or nothing when it needs a cast. */
+		assignment(node: SqlNode, column: ColumnIR): SqlNode | undefined {
+			const type = scalarType(column);
+			const value = lower(node);
+			if (!type || type === 'boolean') return;
+			const assignable =
+				value.type === type ||
+				value.type === 'unknown' ||
+				value.type === 'null' ||
+				(integerBits[value.type] !== undefined &&
+					(integerBits[type] !== undefined || type === 'decimal')) ||
+				(type === 'float' && numericTypes.some((name) => name === value.type));
+			return assignable ? convert(value, type) : undefined;
+		},
 		predicate: lowerPredicate,
 		bind() {
 			for (const [index, value] of encoded) parameters[index] = value;

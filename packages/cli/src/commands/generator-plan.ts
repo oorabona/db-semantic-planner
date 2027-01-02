@@ -38,6 +38,8 @@ import {
 	modelForRecordedAdoption,
 	needsDataMigration,
 	pgDeclaredAdoptionDeclaration,
+	pgRowSecurityOffDeclaration,
+	readPgReplacementRowSecurityRefusal,
 } from '@dbsp/adapter-pgsql/internal';
 import type { InProcessProvenPlan } from '@dbsp/core/internal';
 import {
@@ -591,6 +593,21 @@ export async function runGeneratorPlan(input: {
 	}
 	const { pool } = await createDbConnection(input.db);
 	try {
+		// The execution of the plan checks this again: it can come much later.
+		const secured = await readPgReplacementRowSecurityRefusal({
+			executor: pool,
+			tables: [...physical.model.tables.values()]
+				.filter(
+					(table) =>
+						table.replace === true &&
+						pgRowSecurityOffDeclaration(table) === undefined,
+				)
+				.map(({ name }) => ({ schema, name })),
+		});
+		if (secured !== undefined)
+			throw new Error(
+				`generator planning refuses replacement ${secured.address.name}: ${secured.detail}`,
+			);
 		const compared = await comparePgDatabaseSchema(
 			createPgAdapter(pool),
 			physical.model,
@@ -1065,9 +1082,12 @@ export async function runGeneratorPlan(input: {
 					kind: 'replacement' as const,
 					selector: `table:${change.table}`,
 				};
+				const rowSecurityOff =
+					replacementTable && pgRowSecurityOffDeclaration(replacementTable);
 				lifecycleSteps.push(
 					lifecycleStep({
 						...base,
+						...(rowSecurityOff && { expectedDeclaration: rowSecurityOff }),
 						stepKey: `generator:${base.order}:replacement-retire`,
 						classification: 'removal',
 						statements: change.replacement.retireStatements,
