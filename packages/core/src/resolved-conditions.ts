@@ -1923,10 +1923,14 @@ export function resolveConditionContext(
 				return inFrame(callFrame(), () =>
 					mapOperation(
 						input,
-						({ column: name }): ResolvedExpression => ({
-							kind: 'wholeRow',
-							range: operand(name.endsWith('.*') ? name : `${name}.*`).range,
-						}),
+						(row): ResolvedExpression => {
+							assertNoOperandReadType(row);
+							const name = row.column;
+							return {
+								kind: 'wholeRow',
+								range: operand(name.endsWith('.*') ? name : `${name}.*`).range,
+							};
+						},
 						expr,
 					),
 				);
@@ -2616,7 +2620,7 @@ export function assertScanDefaultFilter(
 				mapOperation(
 					node,
 					(row) => expression(row),
-					(operand) => expression(operand),
+					(operand) => expression(operand, node.name !== 'textSearch'),
 				);
 				return;
 			case 'operator':

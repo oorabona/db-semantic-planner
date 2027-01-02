@@ -238,8 +238,14 @@ export function compileSelectedExpression(
 			return compileOperation(
 				mapOperation(
 					intent,
-					({ column }) =>
-						expressionWholeRowRef(column.replace(/\.\*$/, ''), ctx, true),
+					(row) => {
+						assertNoOperandReadType(row);
+						return expressionWholeRowRef(
+							row.column.replace(/\.\*$/, ''),
+							ctx,
+							true,
+						);
+					},
 					(operand) => compileExpressionIntent(operand, ctx, state),
 				),
 				(value) =>

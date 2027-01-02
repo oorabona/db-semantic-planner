@@ -44,6 +44,8 @@ import {
 	outerRef,
 	param,
 	plan,
+	rangeContainedBy,
+	rangeContains,
 	rangeOverlaps,
 	rank,
 	ref,
@@ -1287,11 +1289,53 @@ test('refuses the PostgreSQL spelling of a search like any other unknown express
 	for (const condition of [
 		op('@@@', exprRef('posts.*'), param('trail')),
 		fn('paradedb.score', exprRef('id')).gt(0),
-	])
-		expect(() => orm.select('posts').where(condition).dump()).toThrow(
+	]) {
+		let refusal: unknown;
+		try {
+			orm.select('posts').where(condition).dump();
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(NotYetSupportedError);
+		expect(refusal).toHaveProperty(
+			'message',
 			'expression condition in a SQLite read is not supported yet (#2222).',
 		);
+	}
 });
+
+test.each([
+	['rangeOverlaps', rangeOverlaps],
+	['rangeContains', rangeContains],
+	['rangeContainedBy', rangeContainedBy],
+] as const)(
+	'reads a bound list and refuses a tuple on a list column with %s',
+	async (_name, helper) => {
+		using database = openSqliteDatabase();
+		database.exec(
+			`CREATE TABLE notes (id INTEGER PRIMARY KEY, tags TEXT); INSERT INTO notes VALUES (1, '["a","b"]'), (2, '["c"]')`,
+		);
+		const orm = createOrm({
+			schema: schema({
+				notes: {
+					id: { type: 'integer', primaryKey: true },
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const notes = orm.select('notes').columns(['id']);
+		expect(
+			await notes.where(and(helper('tags', param(['a', 'b'])))).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(() => notes.where(helper('tags', ['a', 'b'])).dump()).toThrow(
+			new InvalidOperationError(
+				'SQLite list predicate',
+				'Use a related table for predicates on stored lists.',
+			),
+		);
+	},
+);
 
 test('rejects a physical wildcard column that would shadow an FTS5 score alias', async (test) => {
 	const database = fts5Fixture(test);

@@ -44,6 +44,18 @@ function present<T>(value: T, name: string, part: string): T {
 	return value;
 }
 
+/** The fields of a search: at least one, and none missing from the array. */
+function searchedFields<TRow, TExpression>({
+	name,
+	fields,
+}: TextSearchOperation<TRow, TExpression>) {
+	if (present(fields, name, 'fields').length === 0)
+		throw new Error(`Operation '${name}' has no field to search.`);
+	return Array.from(fields, (field, index) =>
+		present(field, name, `field at index ${index}`),
+	);
+}
+
 /**
  * The same operation over other operands: `row` and `expression` are called in
  * the order the operation reads its operands. Refuses an unknown operation and
@@ -63,7 +75,7 @@ export function mapOperation<TRow, TExpression, TRowOut, TOut>(
 				kind,
 				name,
 				row: row(present(operation.row, name, 'row')),
-				fields: present(operation.fields, name, 'fields').map((field) => ({
+				fields: searchedFields(operation).map((field) => ({
 					name: present(field.name, name, 'name for a field'),
 					boost: present(field.boost, name, 'boost for a field'),
 					words: expression(present(field.words, name, 'words for a field')),

@@ -25,11 +25,14 @@ import {
 	inSubquery,
 	literal,
 	NotYetSupportedError,
+	namedArg,
 	not,
 	op,
 	or,
 	outerRef,
 	param,
+	rangeContainedBy,
+	rangeContains,
 	rangeOverlaps,
 	ref,
 	schema,
@@ -38,6 +41,8 @@ import {
 	subquery,
 	textScore,
 } from '@dbsp/core';
+import type { CompiledNqlQuery, QueryIntent, WhereIntent } from '@dbsp/types';
+import { issueValue, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { normalizeSQL } from '../ast-helpers.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -1231,22 +1236,23 @@ describe('a text search, a score and a range at every position of a statement (#
 		);
 	});
 
-	it('finds an aggregate inside a range: a joined include is refused', () => {
-		expect(() =>
-			orm
-				.select('posts')
-				.include('author', { join: 'left' })
-				.columns([
-					rangeOverlaps('span', [
-						fn('max', exprRef('startsOn')),
-						'2024-02-01',
-					]).as('m'),
-				])
-				.dump(),
-		).toThrow(
-			"Include include[0](author) cannot use 'join' with aggregation, groupBy or DISTINCT because its data would be dropped.",
-		);
-	});
+	it.each([
+		['lower', [fn('max', exprRef('startsOn')), '2024-02-01']],
+		['upper', ['2024-01-01', fn('max', exprRef('startsOn'))]],
+	] as const)(
+		'finds an aggregate in the %s bound of a range: a joined include is refused',
+		(_bound, bounds) => {
+			expect(() =>
+				orm
+					.select('posts')
+					.include('author', { join: 'left' })
+					.columns([rangeOverlaps('span', bounds).as('m')])
+					.dump(),
+			).toThrow(
+				"Include include[0](author) cannot use 'join' with aggregation, groupBy or DISTINCT because its data would be dropped.",
+			);
+		},
+	);
 
 	it('finds a star inside an operation of a statement without a row', () => {
 		expect(() => orm.selectExpression(textScore(star()).as('s'))).toThrow(
@@ -1280,104 +1286,228 @@ describe('a text search, a score and a range at every position of a statement (#
 		});
 	});
 
-	it('quotes a field name and a weight that are not what the types say', () => {
-		expect(
-			orm
-				.select('posts')
-				.columns(['id'])
-				.where(
-					fullTextSearch({
-						query: 'ada',
-						tableAlias: 'posts',
-						fields: [{ name: "a'b", boost: '1); drop' as never }],
-					}),
-				)
-				.dump().sql,
-		).toBe(
-			"SELECT posts.id FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost('1); drop', paradedb.parse(field => 'a''b', query_string => $1))])",
-		);
+	it('quotes a field name and refuses a range type that is no name', () => {
+		const query = orm
+			.select('posts')
+			.columns(['id'])
+			.where(
+				fullTextSearch({
+					query: 'ada',
+					tableAlias: 'posts',
+					fields: [{ name: "a'b", boost: 2 }],
+				}),
+			)
+			.dump();
+		expect({ sql: query.sql, params: query.params }).toEqual({
+			sql: "SELECT posts.id FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'a''b', query_string => $1))])",
+			params: ['ada'],
+		});
 		expect(() => rangeOverlaps('span', [1, 2], 'x y' as never)).toThrow(
 			'Invalid function name: x y',
 		);
 	});
 
-	it('shows a hook the three operations, and no PostgreSQL name', async () => {
-		const seen: unknown[] = [];
-		const adapter = createPgCompileOnlyAdapter({ model: db.model });
-		const hooked = createOrm({
-			schema: db,
-			adapter: Object.defineProperties(adapter, {
-				connectionAvailability: { value: { status: 'available' } },
-				execute: { value: async () => [] },
-			}),
-			hooks: createHookManager().beforeQuery(({ intent }) => {
-				seen.push(intent.where, intent.orderBy);
-				return undefined;
-			}),
-		});
-		await hooked
+	it('compiles a column as the upper bound of a range', () => {
+		const query = orm
 			.select('posts')
 			.columns(['id'])
-			.where(
+			.where(rangeOverlaps('span', [1, exprRef('endsOn')], 'int4range'))
+			.dump();
+		expect({ sql: query.sql, params: query.params }).toEqual({
+			sql: 'SELECT posts.id FROM posts WHERE posts.span && int4range($1, posts.ends_on)',
+			params: [1],
+		});
+	});
+
+	it('refuses a search of the row that an INSERT writes', () => {
+		expect(() =>
+			orm
+				.insert('posts')
+				.values({ id: 1, hit: search('ada') })
+				.dump(),
+		).toThrow('an INSERT row has no columns in scope');
+	});
+
+	it('refuses a search without a field and a field that is missing from the array', () => {
+		const searched = (fields: { name: string; boost: number }[]) => () =>
+			orm
+				.select('posts')
+				.where(fullTextSearch({ query: 'ada', tableAlias: 'posts', fields }))
+				.dump();
+		expect(searched([])).toThrow(
+			"Operation 'textSearch' has no field to search.",
+		);
+		const sparse = new Array<{ name: string; boost: number }>(2);
+		sparse[1] = { name: 'body', boost: 1 };
+		expect(searched(sparse)).toThrow(
+			"Operation 'textSearch' has no field at index 0.",
+		);
+	});
+
+	it('keeps the rule of named arguments in a default filter', () => {
+		const filtered = (posts: WhereIntent) => {
+			const model = schema(definition, undefined, {
+				defaultFilters: { posts },
+			});
+			const query = createOrm({
+				schema: model,
+				adapter: createPgCompileOnlyAdapter({ model: model.model }),
+			})
+				.select('posts')
+				.columns(['id'])
+				.dump();
+			return [query.sql, query.params];
+		};
+		expect(filtered(textScore(namedArg('key', exprRef('id'))).gt(0))).toEqual([
+			'SELECT posts.id FROM posts WHERE paradedb.score(key => posts.id) > $1',
+			[0],
+		]);
+		expect(
+			filtered(
 				and(
+					rangeOverlaps('span', [
+						namedArg('low', exprRef('startsOn')),
+						namedArg('high', exprRef('endsOn')),
+					]),
+				),
+			),
+		).toEqual([
+			'SELECT posts.id FROM posts WHERE posts.span && daterange(low => posts."startsOn", high => posts."endsOn")',
+			[],
+		]);
+		expect(() => filtered(and(search(namedArg('q', literal('ada')))))).toThrow(
+			"forbidden operand 'namedArg' outside a function argument",
+		);
+	});
+
+	it('compiles an operation as a result of a CASE inside a typed function', () => {
+		const branch = caseWhen(eq('id', 1), textScore()).else(literal(0));
+		const query = orm
+			.select('posts')
+			.columns([
+				new ExpressionRef({
+					kind: 'function',
+					name: 'coalesce',
+					args: [issueValue(branch.intent, NQL_EXPRESSION_IDENTITY)],
+				} as never).as('m'),
+			])
+			.dump();
+		expect({ sql: query.sql, params: query.params }).toEqual({
+			sql: 'SELECT COALESCE(CASE WHEN posts.id = $1 THEN paradedb.score(id) ELSE 0 END) AS m FROM posts',
+			params: [1],
+		});
+	});
+
+	it('keeps a binding that only an operand reads when a final CTE has its name', () => {
+		const read = (from: string): QueryIntent => ({
+			type: 'select',
+			from,
+			select: { type: 'fields', fields: ['id'] },
+		});
+		const bundle: CompiledNqlQuery = {
+			bindings: new Map<string, QueryIntent>([
+				['picked', read('posts')],
+				[
+					'observed',
+					{
+						...read('posts'),
+						where: textScore(
+							new ExpressionRef({ kind: 'subquery', query: read('picked') }),
+						).gt(0),
+					},
+				],
+				['written', read('users')],
+			]),
+			mutationBindings: new Map([
+				[
+					'written',
+					{
+						type: 'insert_from',
+						table: 'users',
+						source: 'observed',
+						columns: ['id'],
+						returning: ['id'],
+					},
+				],
+			]),
+			cteQuery: {
+				kind: 'cteQuery',
+				ctes: [{ kind: 'simpleCte', name: 'picked', query: read('users') }],
+				query: read('picked'),
+			},
+		};
+		const compiled = createPgCompileOnlyAdapter({ model: db.model }).compile(
+			bundle,
+		);
+		expect([compiled.sql, compiled.parameters]).toEqual([
+			'WITH __dbsp_write_source_1 AS (SELECT posts.id FROM posts), observed AS (SELECT posts.id FROM posts WHERE paradedb.score((SELECT __dbsp_write_source_1.id FROM __dbsp_write_source_1)) > $1), written AS (INSERT INTO users (id) SELECT observed.id AS id FROM observed RETURNING users.id AS id), picked AS (SELECT users.id FROM users) SELECT picked.id FROM picked',
+			[0],
+		]);
+	});
+
+	it.each([
+		['rangeOverlaps', rangeOverlaps],
+		['rangeContains', rangeContains],
+		['rangeContainedBy', rangeContainedBy],
+	] as const)(
+		'shows a hook the whole operations and nothing else, with %s',
+		async (_name, helper) => {
+			const seen: unknown[] = [];
+			const adapter = createPgCompileOnlyAdapter({ model: db.model });
+			const hooked = createOrm({
+				schema: db,
+				adapter: Object.defineProperties(adapter, {
+					connectionAvailability: { value: { status: 'available' } },
+					execute: { value: async () => [] },
+				}),
+				hooks: createHookManager().beforeQuery(({ intent }) => {
+					if (intent.select?.type !== 'expressions')
+						throw new Error('Expected expression columns');
+					for (const column of intent.select.columns) {
+						if (column.kind === 'customOp') seen.push(column.right);
+						else if (column.kind === 'operation') seen.push(column);
+					}
+					return undefined;
+				}),
+			});
+			await hooked
+				.select('posts')
+				.columns([
 					fullTextSearch({
 						query: 'ada',
 						tableAlias: 'posts',
 						fields: [{ name: 'body', boost: 2 }],
-					}),
-					rangeOverlaps('span', [1, exprRef('endsOn')], 'int4range'),
-				),
-			)
-			.orderBy(textScore(), 'desc')
-			.all();
-		expect(seen).toMatchObject([
-			{
-				kind: 'and',
-				conditions: [
-					{
-						kind: 'expression',
-						expr: {
-							kind: 'operation',
-							name: 'textSearch',
-							row: { kind: 'ref', column: 'posts.*' },
-							fields: [
-								{
-									name: 'body',
-									boost: 2,
-									words: { kind: 'param', value: 'ada' },
-								},
-							],
-						},
-					},
-					{
-						kind: 'expression',
-						expr: {
-							kind: 'customOp',
-							operator: '&&',
-							left: { kind: 'ref', column: 'span' },
-							right: {
-								kind: 'operation',
-								name: 'range',
-								rangeType: 'int4range',
-								lower: { kind: 'param', value: 1 },
-								upper: { kind: 'ref', column: 'endsOn' },
-							},
-						},
-					},
-				],
-			},
-			[
+					}).as('a'),
+					textScore().as('b'),
+					helper('span', [1, exprRef('endsOn')], 'int4range').as('c'),
+				])
+				.all();
+			expect(seen).toStrictEqual([
 				{
-					expression: {
-						kind: 'operation',
-						name: 'textScore',
-						keyField: { kind: 'ref', column: 'id' },
-					},
-					direction: 'desc',
+					kind: 'operation',
+					name: 'textSearch',
+					row: { kind: 'ref', column: 'posts.*' },
+					fields: [
+						{ name: 'body', boost: 2, words: { kind: 'param', value: 'ada' } },
+					],
+					as: 'a',
 				},
-			],
-		]);
-	});
+				{
+					kind: 'operation',
+					name: 'textScore',
+					keyField: { kind: 'ref', column: 'id' },
+					as: 'b',
+				},
+				{
+					kind: 'operation',
+					name: 'range',
+					rangeType: 'int4range',
+					lower: { kind: 'param', value: 1 },
+					upper: { kind: 'ref', column: 'endsOn' },
+				},
+			]);
+		},
+	);
 
 	it.each([
 		[{ name: 'textSearch', fields: [] }, "Operation 'textSearch' has no row."],
@@ -1392,6 +1522,43 @@ describe('a text search, a score and a range at every position of a statement (#
 				fields: [{ name: 'body', boost: 1 }],
 			},
 			"Operation 'textSearch' has no words for a field.",
+		],
+		[
+			{
+				name: 'textSearch',
+				row: { kind: 'ref', column: 'posts.*' },
+				fields: [{ boost: 1, words: literal('ada').intent }],
+			},
+			"Operation 'textSearch' has no name for a field.",
+		],
+		[
+			{
+				name: 'textSearch',
+				row: { kind: 'ref', column: 'posts.*' },
+				fields: [{ name: 'body', words: literal('ada').intent }],
+			},
+			"Operation 'textSearch' has no boost for a field.",
+		],
+		[
+			{
+				name: 'textSearch',
+				row: { kind: 'ref', column: 'posts.*', js: 'number' },
+				fields: [{ name: 'body', boost: 1, words: literal('ada').intent }],
+			},
+			'Invalid js option:',
+		],
+		[
+			{ name: 'range', rangeType: 'int4range', upper: literal(2).intent },
+			"Operation 'range' has no lower.",
+		],
+		[
+			{
+				name: 'range',
+				rangeType: 'int4range',
+				lower: literal(1).intent,
+				upper: null,
+			},
+			"Operation 'range' has no upper.",
 		],
 		[{ name: 'textScore' }, "Operation 'textScore' has no keyField."],
 		[

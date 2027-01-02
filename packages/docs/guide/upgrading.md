@@ -1864,9 +1864,10 @@ options.
 
 ### The intents of `fullTextSearch()`, `textScore()` and a range tuple
 
-The helpers, their imports, their calls and the SQL of the PostgreSQL adapter are the same. What changes is the intent that
-they build ([#1692](https://github.com/oorabona/db-semantic-planner/issues/1692)): it says what you ask, and no longer
-holds the PostgreSQL functions that answer it. You are concerned if a hook, or other code, reads these intents, or if you
+The helpers, their imports and their calls are the same, and so is the SQL of the PostgreSQL adapter, except for the two
+refusals in the table. What changes is the intent that the helpers build
+([#1692](https://github.com/oorabona/db-semantic-planner/issues/1692)): it says what you ask, and no longer holds the
+PostgreSQL functions that answer it. You are concerned if a hook, or other code, reads these intents, or if you
 wrote an adapter.
 
 | Change | Before | Now | Find it |
@@ -1875,6 +1876,8 @@ wrote an adapter.
 | `textScore(keyField)` | a `customFn` named `paradedb.score` | `{ kind: 'operation', name: 'textScore', keyField }` | `'paradedb.score'` in hooks |
 | The tuple of `rangeOverlaps()`, `rangeContains()` and `rangeContainedBy()` | a `customFn` named like the range type, on the right of the operator | `{ kind: 'operation', name: 'range', rangeType, lower, upper }`, at the same place. The object form is unchanged | `'daterange'` and the other range types in hooks |
 | The type `ExpressionIntent` | | has one more kind, `operation`: a `switch` that must cover every kind needs a case for it | `ExpressionIntent` |
+| `fullTextSearch()` with `fields: []`, or an array with a missing field | `ARRAY[]` in the SQL for an empty list | refused: `Operation 'textSearch' has no field to search.` | `fields` built by a program |
+| `star()` as the key of `textScore()` or as a bound of a tuple, in `orm.selectExpression()` | `paradedb.score(*)` in the SQL | refused: `selectExpression() cannot read column '*'` | `star()` in `selectExpression(` |
 | `op('@@@', ...)` and `fn('paradedb.score', ...)` with `@dbsp/adapter-sqlite` | refused, with the advice to use `fts5Match()` or `fts5Score()` | refused like any other expression that SQLite does not compute; `fullTextSearch()` and `textScore()` keep the advice | tests on the message |
 
 A hook that looked for a search now reads its name:
@@ -1896,5 +1899,6 @@ const hooks = createHookManager().beforeQuery(({ intent }) => {
 });
 ```
 
-An adapter compiles an operation with the functions of its database, or refuses it before it runs any SQL. Core does not
-refuse for it: the refusal of a kind or of a `name` that an adapter does not know is the work of its own compiler.
+Core refuses an operation whose `name` it does not know, or that lacks a part. An adapter compiles an operation that core
+knows with the functions of its database, or refuses it before it runs any SQL. Core does not know what an adapter can do:
+if you wrote an adapter, its compiler must refuse the operations that it does not write.

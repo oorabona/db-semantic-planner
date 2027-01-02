@@ -117,6 +117,7 @@ import {
 	NQL_BINDING_ROW_TEXT,
 	NQL_BINDING_SUBMITTED_SQL,
 	type NqlBindingProducer,
+	operationExpressions,
 	type PredicateScope,
 	predicateFieldPath,
 	predicateScopes,
@@ -2716,6 +2717,10 @@ function* legacyExpressionSources(
 	switch (expression.kind) {
 		case 'subquery':
 			yield* legacyReadSources(expression.query, model, scopes);
+			return;
+		case 'operation':
+			for (const operand of operationExpressions(expression))
+				yield* legacyExpressionSources(operand, source, model, scopes);
 			return;
 		case 'customFn':
 			for (const argument of expression.args)
