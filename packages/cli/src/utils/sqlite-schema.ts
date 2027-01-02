@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { SchemaDiff } from '@dbsp/adapter-pgsql';
 import type { DbCasing, ModelIR } from '@dbsp/types';
+import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import {
 	existingSqliteFile,
 	loadProjectSqliteAdapter,
@@ -33,6 +34,9 @@ interface SqliteSchemaSnapshot extends ModelIR {
 
 interface SqliteSchemaDriver {
 	openSqliteDatabase(path: string): DatabaseSync;
+	createSqliteCompileOnlyAdapter(): {
+		readonly schemaTranslation: SchemaTranslationAnswers;
+	};
 	generateDDL(
 		model: ModelIR,
 		options: { readonly schema: 'main' },

@@ -2556,6 +2556,12 @@ CREATE INDEX "main"."idx_Employees_departmentID" ON "Employees" ("departmentID")
 import { appendFileSync } from 'node:fs';
 import * as sqlite from ${JSON.stringify(adapterUrl)};
 export const { compareSchemata, generateDDL, migrateSqlite, SqliteMigrateRefusalError } = sqlite;
+export function createSqliteCompileOnlyAdapter() {
+	const { schemaTranslation } = sqlite.createSqliteCompileOnlyAdapter();
+	return process.env.DBSP_TEST_SQLITE_TYPES
+		? { schemaTranslation: { ...schemaTranslation, columnType: ({ originalDbType }) => ({ dbType: originalDbType === 'text' ? 'varchar(77)' : originalDbType }) } }
+		: { schemaTranslation };
+}
 const note = (line) => appendFileSync('receipt.log', line + '\\n');
 export function openSqliteDatabase(uri) {
 	const database = sqlite.openSqliteDatabase(uri);
@@ -2723,7 +2729,7 @@ export default schema({ employees: { id: { type: 'integer', primaryKey: true }, 
 			address: { table: 'employees', object: 'office' },
 			error:
 				'To remove SQLite column "office", name it in allowDropColumns. To keep it, declare it in the target schema.',
-			hint: 'For changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.',
+			hint: 'For changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.',
 		};
 		for (const mode of ['--check', '--apply'])
 			expect(sqliteMigrate(directory, file, 'base.ts', 1, mode)).toStrictEqual(
@@ -2813,9 +2819,64 @@ export default schema({ employees: { id: { type: 'integer', primaryKey: true }, 
 		expect([failed.status, failed.stdout, failed.stderr]).toStrictEqual([
 			1,
 			'',
-			'SQLite migration: failed\nmigration-failed: Foreign-key check failed on SQLite table "Badges" (foreign key 0 referencing "Teams"). Write the child effects explicitly before commit.\nFor changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.\n',
+			'SQLite migration: failed\nmigration-failed: Foreign-key check failed on SQLite table "Badges" (foreign key 0 referencing "Teams"). Write the child effects explicitly before commit.\nFor changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.\n',
 		]);
 		expect(await readFile(join(directory, 'team.db'))).toStrictEqual(before);
+	}, 120_000);
+
+	it('names the migration API instead of rounding the decimals of a SQLite file', async () => {
+		const directory = await project();
+		for (const scale of [4, 2])
+			await writeFile(
+				join(directory, `scale${scale}.ts`),
+				`import { schema } from '@dbsp/core'; export default schema({ prices: { id: { type: 'integer', primaryKey: true }, amount: { type: 'decimal', dbType: 'numeric(10,${scale})' } } });`,
+			);
+		sqliteMigrate(directory, 'shop.db', 'scale4.ts', 0, '--apply');
+		sqliteFile(
+			directory,
+			'shop.db',
+			"INSERT INTO prices VALUES (1, '1.2345');",
+		);
+		const before = await readFile(join(directory, 'shop.db'));
+		expect(sqliteMigrate(directory, 'shop.db', 'scale2.ts', 2)).toMatchObject({
+			outcome: 'would-apply',
+			steps: [
+				{
+					kind: 'rebuild_table',
+					losses: [
+						{
+							type: 'values',
+							table: 'prices',
+							name: 'amount',
+							definition: '"amount" decimal_text(10,4) NOT NULL',
+						},
+					],
+				},
+			],
+		});
+		const refused = execute(directory, [
+			'migrate',
+			'scale2.ts',
+			'--db',
+			'sqlite:shop.db',
+			'--apply',
+		]);
+		expect([refused.status, refused.stdout, refused.stderr]).toStrictEqual([
+			1,
+			'',
+			'SQLite migration: failed\ndestructive-plan-not-accepted: This SQLite migration rounds the decimals of "prices"."amount". Run in check mode and pass its current planDigest as acceptedPlanDigest.\nFor changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.\n',
+		]);
+		expect(
+			sqliteMigrate(directory, 'shop.db', 'scale2.ts', 1, '--apply'),
+		).toStrictEqual({
+			outcome: 'failed',
+			exitCode: 1,
+			code: 'destructive-plan-not-accepted',
+			error:
+				'This SQLite migration rounds the decimals of "prices"."amount". Run in check mode and pass its current planDigest as acceptedPlanDigest.',
+			hint: 'For changes that require allowances, an accepted plan digest or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.',
+		});
+		expect(await readFile(join(directory, 'shop.db'))).toStrictEqual(before);
 	}, 120_000);
 
 	it('refuses invalid SQLite migration options and paths before opening or creating a file', async () => {
@@ -3328,16 +3389,51 @@ CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
 		).toStrictEqual([
 			0,
 			`CREATE TABLE "main"."Catalog" (
-  "id" INT NOT NULL,
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
   "label" TEXT NOT NULL,
   "payload" BLOB,
-  PRIMARY KEY ("id"),
   CONSTRAINT "nonempty" CHECK (label <> ''),
   CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
   CONSTRAINT "dbsp_payload_type" CHECK ("payload" IS NULL OR (typeof("payload") = 'blob'))
 );
 
 CREATE INDEX "main"."Item index" ON "Catalog" ("label");
+`,
+		]);
+	}, 120_000);
+
+	it('declares the types of a SQLite file as the installed adapter says', async () => {
+		const directory = await project(true);
+		sqliteFile(directory, 'typed.db', 'CREATE TABLE notes (body TEXT, n INT)');
+		vi.stubEnv('DBSP_TEST_SQLITE_TYPES', '1');
+		try {
+			const exported = execute(directory, [
+				'introspect',
+				'--db',
+				'sqlite:typed.db',
+				'--out',
+				'typed.ts',
+			]);
+			expect(exported.status, exported.stderr).toBe(0);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		const created = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'typed.ts',
+		]);
+		expect([created.status, created.stdout], created.stderr).toStrictEqual([
+			0,
+			`CREATE TABLE "main"."notes" (
+  "body" varchar(77),
+  "n" INT,
+  CONSTRAINT "dbsp_body_type" CHECK ("body" IS NULL OR (typeof("body") = 'text' AND instr("body", char(0)) = 0 AND length("body") <= 77)),
+  CONSTRAINT "dbsp_n_type" CHECK ("n" IS NULL OR (typeof("n") = 'integer' AND "n" BETWEEN -2147483648 AND 2147483647))
+);
 `,
 		]);
 	}, 120_000);

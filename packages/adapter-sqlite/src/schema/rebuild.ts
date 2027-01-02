@@ -327,7 +327,11 @@ export function prepareTableRebuild(
 	const source = facts.sql;
 	if (!source) refuse(table, table, 'the current table definition is unread');
 	const autoincrement = facts.rowidGeneration === 'autoincrement';
-	if (readTableSql(targetSql).autoincrement !== autoincrement)
+	// The rebuilt table keeps the definition of a key that SQLite fills by itself.
+	if (
+		readTableSql(targetSql).autoincrement !== autoincrement &&
+		facts.rowidGeneration !== 'rowid'
+	)
 		refuse(table, table, 'the AUTOINCREMENT mode would change');
 	const { definition, changesColumns, changesAffinity, retained } =
 		renderTableParts(

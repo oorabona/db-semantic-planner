@@ -1654,6 +1654,20 @@ describe('SQLite schema', () => {
 		});
 	});
 
+	it('runs the README example that goes back to the previous schema', () => {
+		expect(runReadmeExample('Go back to the previous schema')).toStrictEqual({
+			applied: [
+				'drop_index:employees.idx_employees_team_id',
+				'rebuild_table:employees',
+				'drop_table:teams',
+			],
+			rows: [
+				{ id: 1, name: 'Ada' },
+				{ id: 2, name: 'Grace' },
+			],
+		});
+	});
+
 	it('creates only in main and reads constraints and a partial index back', (test) => {
 		const database = open(test);
 		database.exec('CREATE TEMP TABLE employees (name TEXT, department_id INT)');
@@ -2074,9 +2088,7 @@ describe('SQLite schema', () => {
 		expect(read.tables.get('regular')?.columns[0]).toMatchObject({
 			nullable: false,
 		});
-		expect(
-			read.tables.get('regular')?.columns[0]?.autoIncrement,
-		).toBeUndefined();
+		expect(read.tables.get('regular')?.columns[0]?.autoIncrement).toBe(true);
 		expect(read.tables.get('generated')?.columns[0]).toMatchObject({
 			nullable: false,
 			autoIncrement: true,
@@ -2337,9 +2349,7 @@ describe('SQLite schema', () => {
 			},
 		]);
 		expect(read.sqlite.get('native')?.rowidGeneration).toBe('rowid');
-		expect(
-			read.tables.get('native')?.columns[0]?.autoIncrement,
-		).toBeUndefined();
+		expect(read.tables.get('native')?.columns[0]?.autoIncrement).toBe(true);
 		expect(
 			new Map(
 				read.tables

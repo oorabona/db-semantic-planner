@@ -142,6 +142,7 @@ export class SqliteNative {
 		ddl: Parameters<typeof planNativeMigration>[2],
 		options: SqliteMigrateOptions,
 		rebuilding: boolean,
+		hasSteps: boolean,
 	): Omit<NativePlan, 'plannedNames'> {
 		if (!rebuilding && this.getFlag('foreign_keys') !== 1)
 			throw new SqliteMigrateRefusalError(
@@ -153,6 +154,7 @@ export class SqliteNative {
 			restoreModelData(data),
 			ddl,
 			options,
+			hasSteps,
 		);
 		this.plannedNames = plannedNames;
 		return plan;

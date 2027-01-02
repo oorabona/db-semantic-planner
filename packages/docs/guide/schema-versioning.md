@@ -424,6 +424,9 @@ describe the database.** If that model omits an extension that already exists, U
 succeeds without creating it, and DOWN then removes the existing one. If it omits a
 table that already exists, UP fails: do not run DOWN, it could remove that table.
 
+On SQLite there is no such function: migrate to the former schema, as the README of `@dbsp/adapter-sqlite` shows in
+[Go back to the previous schema](https://github.com/oorabona/db-semantic-planner/blob/main/packages/adapter-sqlite/README.md#go-back-to-the-previous-schema).
+
 DOWN does not restore everything:
 
 - The values of a removed column or table are lost.

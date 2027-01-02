@@ -27,6 +27,7 @@ import {
 } from './ddl.js';
 import { canonicalKeyDefault, readDefault, renderDefault } from './defaults.js';
 import {
+	ENUM_DISAGREEMENT,
 	primaryColumns,
 	type SqliteIntrospectedModel,
 	type SqliteSchemaWarning,
@@ -466,6 +467,19 @@ function changedEnumIdentity(
 	}
 }
 
+function removesOneLabel(
+	previous: readonly string[],
+	next: readonly string[],
+): boolean {
+	const removed = previous.findIndex((label, index) => label !== next[index]);
+	return (
+		previous.length === next.length + 1 &&
+		previous
+			.filter((_, index) => index !== removed)
+			.every((label, index) => label === next[index])
+	);
+}
+
 function refuseEnumChanges(
 	desired: ModelIR,
 	observed: SqliteIntrospectedModel,
@@ -493,9 +507,14 @@ function refuseEnumChanges(
 		);
 		let reason: string | undefined;
 		if (previous === undefined && copies.length > 0) {
-			reason = 'SQLite enum CHECKs disagree on the ordered label list';
-		} else if (delta?.kind === 'unsupported') {
-			reason = 'SQLite can only add one enum label after an existing label';
+			reason = ENUM_DISAGREEMENT;
+		} else if (
+			previous &&
+			delta?.kind === 'unsupported' &&
+			!removesOneLabel(previous.values, next.values)
+		) {
+			reason =
+				'SQLite can only add one enum label after an existing label, or remove one label';
 		} else {
 			const inaccessible = copies.find(([table, facts]) => {
 				const key = sqliteName(table);
@@ -736,15 +755,23 @@ function projectObserved(
 			// enforces uniqueness if the column constraint is removed.
 			return { ...index, name: INTERNAL_NAME + index.name };
 		}),
-		columns: table.columns.map((column) =>
-			projectColumn(
-				column,
+		columns: table.columns.map((column) => {
+			// SQLite fills this key without AUTOINCREMENT, and then ignores its default.
+			const native = column.autoIncrement && facts?.rowidGeneration === 'rowid';
+			const declared = desiredColumns.get(sqliteName(column.name));
+			const autoIncrement = native
+				? declared?.autoIncrement === true
+				: column.autoIncrement === true;
+			return projectColumn(
+				{ ...column, autoIncrement },
 				column.name,
-				facts?.columns.get(column.name)?.defaultSql,
+				native && autoIncrement
+					? null
+					: facts?.columns.get(column.name)?.defaultSql,
 				column.nullable,
 				keyed?.has(sqliteName(column.name)) ?? false,
-			),
-		),
+			);
+		}),
 		checkConstraints: [
 			...(table.checkConstraints ?? []).map((check) =>
 				facts?.anonymousChecks.has(check.name)

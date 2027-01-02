@@ -132,8 +132,8 @@ Apply calculates the plan against the current file under the write lock. It can
 create a missing file and leaves unmanaged tables in place. Apply exits with
 status 0 on success or 1 on failure. Migration uses `main` and the names as
 written in the schema. `--format json` reports the outcome and exit code.
-Use `migrateSqlite` in application code for approved destructive changes or
-migration callbacks.
+Apply refuses a plan that removes data or rounds decimals. Use `migrateSqlite` in
+application code to accept such a plan, or to run migration callbacks.
 
 Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
 file stays alongside the package. Node applications can use ESM `import`
@@ -229,6 +229,70 @@ declarations, raw default text and generated storage CHECKs remain in
 `sqlite` alongside the ordinary model. A table with an unread column is
 present in those facts even when it is absent from the model's `tables`.
 
+### Read the schema of an existing file
+
+`getSchemaFromDb()` of `@dbsp/core` builds a schema from the file when the program
+starts, as it does on PostgreSQL: tables, columns, keys, relations, enums, named CHECK
+constraints and indexes. Pass it to `createOrm()`. The names of the relations follow the
+[same rules](../docs/guide/schema.md#names-in-an-introspected-schema).
+
+```js
+import { createOrm, getSchemaFromDb } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+    CREATE TABLE employees (id INTEGER PRIMARY KEY, department_id INTEGER REFERENCES departments);
+    CREATE TABLE visits (id INTEGER PRIMARY KEY, made DATETIME);
+    INSERT INTO departments VALUES (1, 'Sales');
+    INSERT INTO employees VALUES (7, 1);
+  `);
+  const adapter = createSqliteAdapter(database);
+  const db = await getSchemaFromDb(adapter, { exclude: ['audit_*'] });
+  const orm = createOrm({ schema: db, adapter });
+  console.log(JSON.stringify(await orm.select('employees').include('department').all()));
+  console.log(db.warnings.filter((warning) => warning.includes('visits')).join());
+} finally {
+  database.close();
+}
+```
+
+The example prints the employee with its department, and the warning about `visits`. SQLite keeps
+the type that a table declares as text. The types that this adapter writes are read back, and so are
+`INTEGER`, `INT`, `SMALLINT`, `BIGINT`, `REAL`, `TEXT`, `VARCHAR` and `BLOB`. An `INTEGER`
+or `INT` column is read as a 32-bit integer. A table with another type, such as `DATETIME`, is left
+out with the foreign keys that refer to it, because the file does not say how its values are
+stored. Declare such a table with `schema()` if you know it.
+
+An `INTEGER PRIMARY KEY` that is the rowid of its table is read as `autoIncrement: true`, because SQLite gives the
+key of a row that has none. A comparison of this schema with the file finds no difference in that key, and a migration keeps it
+as it is. A file that the schema creates has `AUTOINCREMENT`. One thing differs: without `AUTOINCREMENT`, SQLite
+can give the number of the last row again after that row is deleted. A migration does not change that, also when you
+wrote `autoIncrement: true` yourself.
+
+`warnings` has at most one line for each fact of a table. It names:
+
+- what is left out: these tables, views, indexes on expressions or with another collation, and CHECK constraints
+  without a name or with the name that the DDL gives to its own CHECK;
+- the columns that should have a storage CHECK of this adapter and do not. A read stops on a value of another type,
+  such as an integer above 32 bits. A text column never has such a CHECK, so it is not named: SQLite can hold bytes
+  there, and a read stops on them;
+- a primary key that accepts NULL in the file, as SQLite allows outside `INTEGER PRIMARY KEY`. A table that the schema
+  creates declares it NOT NULL;
+- what a schema does not declare, such as `STRICT`;
+- a timestamp column that the file fills with `CURRENT_TIMESTAMP`. That text is not the stored form of this adapter, and a
+  read stops on it. A table that the schema creates writes the time in the stored form;
+- a table that the schema cannot create, with the reason, such as a foreign key between two types. The table can
+  still be read, and written where its keys allow it. An include through such a foreign key is refused.
+
+Triggers are not named. The names of foreign keys and of primary keys are not read. The model that
+`adapter.introspect()` gives has the same tables without relations. `tables` and
+`exclude` take the names and patterns that the [guide](../docs/guide/schema.md#reading-a-schema-from-postgresql)
+describes, and `schema` can only be `main`. The enums are those of the tables that you ask for. The table of migration
+receipts is never read.
+
 For primary keys, unique constraints, unique indexes and foreign keys, DBSP
 encodes bound assignments and verifies that defaults use the same encoding.
 When writing through native SQLite or retaining historical rows, preserve
@@ -250,7 +314,9 @@ A partial-index predicate runs in SQLite as written, so compare a UUID, date
 or decimal with the text DBSP stores.
 
 When a decimal declaration changes, a rebuild encodes retained values for the
-destination precision and scale. The migration rolls back if a value falls
+destination precision and scale. A smaller scale rounds them, so `migrateSqlite`
+then reports a loss of type `values` and asks for the `planDigest` of its check
+before it applies. The migration rolls back if a value falls
 outside the new range, a unique key would contain duplicates, or a retained
 value does not fit another changed column type.
 
@@ -338,8 +404,10 @@ column. Keep CHECK enforcement enabled when writing through native SQLite.
 `migrateSqlite()` can insert one new label after an existing one, including an
 append. It rebuilds all managed tables that use the changed enum together.
 Deploy the expanded model to every typed reader and writer before writing the
-first row with the new label. The migration refuses label removal, rename,
-reordering and an addition before the first label.
+first row with the new label. It can also remove one label: if a row still has
+it, the CHECK of the replacement table refuses that row, and the migration
+changes nothing. It refuses a rename, reordering, an addition before the first
+label, and two changes of one enum in one migration.
 
 On a SQLite table whose schema and migrations you manage in native SQL, a
 matching expression index can serve enum ordering. Copy the CASE expression
@@ -461,8 +529,14 @@ Check and apply list undeclared tables left in place in `unmanagedTables`.
 Proposed table removals appear in the check plan. To remove an undeclared
 table, pass its exact physical name in `allowDropTables`. For a retired column on
 a declared table, pass its exact `table` and `column` in `allowDropColumns`.
-For operations that remove rows or column values, review the reported losses,
-then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
+For operations that remove rows or column values, or round decimals, review the
+reported losses, then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
+The digest accepts operations, which apply to the rows present when they run,
+also those written after the check: a removed table takes its rows, a removed
+column takes its values, and a smaller decimal scale rounds.
+When a foreign key or a CHECK goes and its columns stay, the plan names it but
+does not always show its whole definition, such as the `ON DELETE` action or the
+expression. Read the definition in the file before you accept the plan.
 Use the same adapter build for check and apply, and check again after
 rebuilding or upgrading. Apply refuses if the plan with data losses has changed.
 On an existing table, adding or removing a column named `rowid`, `oid`, or
@@ -476,8 +550,13 @@ original. It preserves compatible indexes, triggers, and views. A named
 `SqliteMigrateRefusalError` identifies a dependency whose behavior cannot
 be verified. For conversions that change stored values, the rebuild handles
 adding a decimal scale as described above. Stage other value conversions in a
-separate application migration. If the same table needs an early replacement
-and another replacement to retire a column, use two migrations.
+separate application migration. A change of the kept columns and the removal of
+a column that needs a replacement share one replacement when the program has no
+application steps. With steps, they need one each, before and after the steps:
+use two migrations.
+A table can go in the same migration as the columns that refer to it. To remove
+a key column that a remaining table refers to, remove the reference in a first
+migration.
 
 A step needs an `id`, a `digest`, and a `phase` of `before-generated-ddl`
 or `after-generated-ddl`. The `after-generated-ddl` phase runs before the
@@ -509,6 +588,69 @@ application steps, including their nested transactions, refuse native SQL.
 The caller owns the database and closes it when finished. A check or migration
 ends the effect of `defer_foreign_keys` at commit or rollback, as any SQLite
 transaction does.
+
+### Go back to the previous schema
+
+To undo a migration, migrate to the former schema. Name what the migration had
+added in `allowDropTables` and `allowDropColumns`, and review the losses:
+
+```js
+import { ref, schema } from '@dbsp/core';
+import { migrateSqlite, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+const id = { type: 'integer', primaryKey: true };
+const former = { schema: schema({ employees: { id, name: 'text' } }) };
+const next = {
+  schema: schema({
+    teams: { id },
+    employees: { id, name: 'text', team_id: ref('teams', { nullable: true }) },
+  }),
+};
+try {
+  await migrateSqlite(database, former);
+  database.exec("INSERT INTO employees VALUES (1, 'Ada')");
+  await migrateSqlite(database, next);
+  database.exec("INSERT INTO teams VALUES (7); INSERT INTO employees VALUES (2, 'Grace', 7)");
+
+  const added = {
+    allowDropTables: ['teams'],
+    allowDropColumns: [{ table: 'employees', column: 'team_id' }],
+  };
+  const plan = await migrateSqlite(database, former, { ...added, mode: 'check' });
+  if (plan.kind !== 'would-apply') throw new Error('Nothing to undo.');
+  const { applied } = await migrateSqlite(database, former, {
+    ...added,
+    acceptedPlanDigest: plan.planDigest,
+  });
+  console.log(JSON.stringify({
+    applied,
+    rows: database.prepare('SELECT * FROM employees ORDER BY id').all(),
+  }));
+  // {"applied":["drop_index:employees.idx_employees_team_id","rebuild_table:employees","drop_table:teams"],
+  //  "rows":[{"id":1,"name":"Ada"},{"id":2,"name":"Grace"}]}
+} finally {
+  database.close();
+}
+```
+
+The migration back gives the former schema, not values that are gone:
+
+- A table that the first migration removed comes back empty. A removed column
+  comes back with its default in every row, or NULL. The check lists the step
+  that adds it, but no loss. If it is NOT NULL without a default, a table with rows refuses it.
+- A decimal that was rounded keeps its rounded value.
+- Triggers, views, and indexes or constraints that the schema does not declare
+  do not come back with a removed table or column.
+
+To be able to restore them, copy the file before a migration that removes or rounds
+something, with `database.exec("VACUUM INTO 'before.db'")`. The target must not
+exist, and the statement runs outside a transaction.
+
+If rows written since then break the former schema, such as a NULL in a column
+that was NOT NULL or a duplicate of a unique value, the migration is refused
+and the file is unchanged. Correct the rows, then run it again. A `once` step that already ran does not
+run again when you apply the same migration again: give it a new ID.
 
 ## Assignment values
 
@@ -1089,6 +1231,13 @@ try {
 }
 ```
 
+A read with `distinct()` compares the related rows of a JSON include too: two
+roots are one row when their lists are equal. Two spellings of one JSON document
+are different texts on SQLite. An include that holds a document therefore needs the
+relation key in `.columns([...])`, such as `id` for the employees of a department.
+With `distinctOn()`, the include belongs to the row that is kept. The last read of
+`withCte()` can include the relations of a table that it reads.
+
 An explicit to-one `join: 'left'` or `join: 'inner'` controls root visibility.
 An authored `where` on that JOIN filters the root result. A target default
 filter stays in the JOIN condition. A to-one `lateral` hint with equivalent
@@ -1493,7 +1642,10 @@ Use `withCte()` to name one or more ordinary, grouped or ranked reads and typed
 input sources. List the output columns in SELECT producers and ranked receivers.
 A receiver without `distinctOn()` can read all columns of a closed binding.
 An earlier binding can supply an INNER or LEFT
-JOIN in a producer or receiver. Qualify projected columns from joined ranges.
+JOIN in a producer or receiver. An unqualified name in `.columns([...])` is a
+column of the table in `.select()`. Qualify the columns of joined ranges. A
+receiver that reads a table can include its relations. A producer cannot: NQL
+accepts an include there with `| flat`.
 Use a separate statement for a locking read.
 Choose another output name for `true` or `false` in any casing. SQLite renames
 these labels when building a named relation. This applies to typed batch
@@ -1609,7 +1761,8 @@ try {
 Combine reads issued in the same ORM scope, including the same transaction
 or savepoint. Each arm selects named outputs with matching positional storage
 and numeric read options. The result takes its names from the first arm.
-An arm can use `distinct()` for its own rows.
+An arm can use `distinct()` for its own rows. In NQL, an arm can read a relation
+with `| flat`. An include that returns nested rows needs a separate read.
 
 `unionAll()` keeps every row. `union()` keeps one copy of each row.
 `intersect()` keeps distinct rows present on both sides. `except()` keeps
@@ -2175,14 +2328,15 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite's native materialization hints on a named SELECT or typed source | Available |
 | Authored `orm.recursive()` reads | `WITH RECURSIVE` with a caller-provided anchor and step | Native recursive UNION or UNION ALL with one direct recursive input, typed positional outputs and an optional int32 depth bound | Available for admitted arms and receivers |
-| Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads |
+| Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads and for the receiver of a named read |
 | Flat NQL include with a per-parent limit | LEFT JOIN LATERAL with ordered child selection | Ordered selection of related primary keys followed by LEFT JOIN | Available on direct declared paths with non-null primary keys |
 | To-one LATERAL hint with equivalent JOIN output | LEFT JOIN LATERAL with dotted fields | LEFT JOIN preserves the root and dotted fields. A zero limit produces a null child | Available for equivalent to-one requests |
 | Recursive `.include()` on a self-reference | Correlated recursive CTE with an array of visited keys | Correlated recursive CTE with exact integer, UUID or binary text keys and typed JSON rows | Available in top-level typed `.all()` and `.first()` reads |
 | Many-to-many or authored `where` inside a JSON include | Shape-specific relation contracts and diagnostics | Shared refusals | Not yet |
-| DISTINCT or DISTINCT ON with an include | PostgreSQL applies its own strategy and projection rules | `DISTINCT` with an include planned as JOIN uses the shared invalid-operation error. `DISTINCT ON` and `DISTINCT` with other include strategies report `DISTINCT with an include` | Not yet |
-| Include in a set-operation arm | PostgreSQL applies its own arm projection rules | `Include in a set-operation arm` | Not yet |
-| Include in a named read producer or receiver | PostgreSQL applies its own binding and projection rules | `Include in a named read` | Not yet |
+| `DISTINCT` with an include | The list of related rows is one `jsonb` value, which DISTINCT compares. A JOIN include is refused | The list is one JSON text, which DISTINCT compares. A JOIN include is refused with the same error | Available. A JSON document in the include needs the relation key among the outputs |
+| `DISTINCT ON` with an include | The JSON or JOIN include of the kept row | Rank the roots, then keep the include of the first one | Available |
+| Include in a set-operation arm | `\| flat` in NQL. Nested rows are refused | Same flat rows, with a per-parent limit too. Nested rows are refused | Available for flat includes |
+| Include in a named read | Any include in the receiver, and `\| flat` in a producer. Nested rows in a producer are refused | Same rule | Available for a receiver that reads a table, and for flat includes in a producer |
 | `rowNumber`, `rank`, `denseRank` | `row_number()`, `rank()`, `dense_rank()` over column partitions and sorts | Native bigint results, peer groups and PostgreSQL default NULL placement | Available in named read projections |
 | `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input. Floating SUM/AVG and decimal window extrema are refused |
 | `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |
@@ -2252,17 +2406,18 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `schema()`, `generateDDL()` | Portable and PostgreSQL-specific CREATE TABLE definitions | SQLite affinity, CHECK constraints and logical type declarations. DDL currently generates ordinary tables | Available for portable shapes |
 | Column casing, naming and validation | PostgreSQL physical-name resolver, identifier limits and quoting | Quoted identifiers over declared names, with SQLite catalogue case handling | Available with SQLite naming rules |
 | Types, column defaults and `now()` | Native declared types, default expressions and transaction time | SQLite type/codec declarations, verified defaults and statement clock for translated `now()` | Available for admitted shapes |
-| Enums, enum label order and evolution | Native ENUM declaration, PostgreSQL label order and updates | Declared scalar enums use TEXT and a named CHECK. Typed reads use declaration order. Migrations can add a label after an existing one. | Available for scalar enum columns |
+| Enums, enum label order and evolution | Native ENUM declaration, PostgreSQL label order and updates | Declared scalar enums use TEXT and a named CHECK. Typed reads use declaration order. Migrations can add a label after an existing one, or remove one that no row has. | Available for scalar enum columns |
 | Generated identity, rowid and sequence defaults | PostgreSQL identity options, independent sequences and `nextval()` | SQLite `INTEGER PRIMARY KEY` and AUTOINCREMENT. Managed rebuild carries sequence high-water. A general sequence needs a separate allocation policy | Rowid counterpart available |
 | UNIQUE, CHECK, FK and lookup indexes | Named constraints, FK actions and generated lookup indexes | SQLite constraints and existing shared FK lookup logic. Fixed-scale text is required for decimal keys | Available for admitted constraints |
 | Index keys, predicates, expressions, collations, operator classes | PostgreSQL key/partial/expression indexes and operator classes | Managed portable indexes and proof of observed identity. Additional expressions/predicates need a SQLite contract; PostgreSQL operator classes are database-specific | Partial |
 | Generated columns and expression defaults | Generated stored expressions and server defaults | SQLite STORED/VIRTUAL and dialect-specific defaults are candidates. Portable defaults and the observed catalogue subset are available | Partial |
 | Views, triggers and dependencies | PostgreSQL objects and dependency catalogue | SQLite rebuild preserves supported existing dependencies. Declared creation/evolution needs dedicated SQLite definitions and proof | Preservation available |
+| `getSchemaFromDb()` | Schema with relations, built from the catalogue, with `warnings` | Same function over the SQLite catalogue. A table with a type that the file does not explain is left out and named in `warnings` | Available |
 | `introspect()`, `IntrospectionOptions` | PostgreSQL catalogue queries with hierarchy and metadata | SQLite catalogue + PRAGMA snapshot with warnings and physical facts available even when a fact is unread | Available for declared SQLite contract |
 | `compareSchemata()` and drift summary | Shared comparison with PostgreSQL type, default and name rules | Shared comparison with SQLite rules and separate physical observations | Available |
 | Expression/canonicalization proof helpers | PostgreSQL server-derived canonical expression proof | Bounded SQLite catalogue and affinity checks. Dialect-specific evidence for remaining expression shapes | Partial |
 | Migration plan, destructive approval and migration SQL | `migratePg` and PostgreSQL generation/check paths | `migrateSqlite` performs an ordered check/apply plan with destructive approval and native or rebuild steps | Available for admitted transitions |
-| `generateDownSQL()` or reversal | Generated PostgreSQL reversal with data constraints | SQLite rolls back the active attempt atomically. Reversing a committed operation needs an explicit inverse plan or backup | No down-SQL facade |
+| `generateDownSQL()` or reversal | Generated PostgreSQL reversal with data constraints | `migrateSqlite()` with the former schema, its losses and its check. See [Go back to the previous schema](#go-back-to-the-previous-schema) | No down-SQL function |
 | `migratePg` / `migrateSqlite` startup, check and apply | PostgreSQL managed transition and catalogue proof | SQLite rechecks under the writer and applies changes and application steps in one transaction | Available for SQLite lifecycle |
 | Application once/assert step APIs | Transaction-owned operations and PostgreSQL lifecycle receipts | SQLite application steps and an atomic same-transaction outcome | Available for admitted steps |
 | Native SQL in application steps | `migratePg` application steps can use `tx.query()` | `migrateSqlite` permits typed builders and refuses native SQL in checks and application steps | PostgreSQL only |
