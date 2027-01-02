@@ -97,6 +97,29 @@ describe('createDbConnection', () => {
 			expect(result.executionTimeMs).toBeGreaterThanOrEqual(0);
 		});
 
+		it.each([
+			[701, 'NaN', 'NaN'],
+			[700, '-Infinity', '-Infinity'],
+			[701, '1e-07', 1e-7],
+			[1022, '{NaN,NULL,1.5}', ['NaN', null, 1.5]],
+			[1231, '{NaN,1.50,1e400}', ['NaN', 1.5, '1e400']],
+			[3802, '{"n":1e400,"list":[1.50]}', { n: '1e400', list: [1.5] }],
+			[3807, '{"{\\"n\\": 1e400}",NULL}', [{ n: '1e400' }, null]],
+			[1001, '{"\\\\x00ff",NULL}', ['\\x00ff', null]],
+			[1017, '{"(1.5,2)"}', ['(1.5,2)']],
+			[1187, '{"1 day 02:00:00"}', ['1 day 02:00:00']],
+			[1182, '{{2026-01-02},{infinity}}', [['2026-01-02'], ['infinity']]],
+			[718, '<(1,2),3>', '<(1,2),3>'],
+		] as const)('reads the type %i from %s', async (type, text, value) => {
+			const conn = await createDbConnection('postgres://localhost/testdb');
+			mockClientQuery.mockResolvedValueOnce({
+				rows: [[text]],
+				fields: [{ name: 'v', dataTypeID: type }],
+				rowCount: 1,
+			});
+			expect((await conn.executeRaw('SELECT v')).rows).toEqual([{ v: value }]);
+		});
+
 		it('gives the text of PostgreSQL where the driver makes an object, and the value of the driver elsewhere', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
 			const sent = [
@@ -143,29 +166,6 @@ describe('createDbConnection', () => {
 					left: null,
 				},
 			]);
-		});
-
-		it.each([
-			[701, 'NaN', 'NaN'],
-			[700, '-Infinity', '-Infinity'],
-			[701, '1e-07', 1e-7],
-			[1022, '{NaN,NULL,1.5}', ['NaN', null, 1.5]],
-			[1231, '{NaN,1.50,1e400}', ['NaN', 1.5, '1e400']],
-			[3802, '{"n":1e400,"list":[1.50]}', { n: '1e400', list: [1.5] }],
-			[3807, '{"{\\"n\\": 1e400}",NULL}', [{ n: '1e400' }, null]],
-			[1001, '{"\\\\x00ff",NULL}', ['\\x00ff', null]],
-			[1017, '{"(1.5,2)"}', ['(1.5,2)']],
-			[1187, '{"1 day 02:00:00"}', ['1 day 02:00:00']],
-			[1182, '{{2026-01-02},{infinity}}', [['2026-01-02'], ['infinity']]],
-			[718, '<(1,2),3>', '<(1,2),3>'],
-		] as const)('reads the type %i from %s', async (type, text, value) => {
-			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockClientQuery.mockResolvedValueOnce({
-				rows: [[text]],
-				fields: [{ name: 'v', dataTypeID: type }],
-				rowCount: 1,
-			});
-			expect((await conn.executeRaw('SELECT v')).rows).toEqual([{ v: value }]);
 		});
 
 		it('returns error on query failure', async () => {
