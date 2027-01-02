@@ -564,7 +564,7 @@ it('plans the removal of an explicit index that shares a redundant column UNIQUE
 	expect([changes, refusals]).toStrictEqual([[], []]);
 });
 
-function runReadmeExample(heading: string): unknown {
+function runReadmeExample(heading: string, env = process.env): unknown {
 	const readme = readFileSync(
 		new URL('../../README.md', import.meta.url),
 		'utf8',
@@ -579,6 +579,7 @@ function runReadmeExample(heading: string): unknown {
 		{
 			cwd: fileURLToPath(new URL('../../', import.meta.url)),
 			encoding: 'utf8',
+			env,
 		},
 	);
 	expect(result.status, result.stderr).toBe(0);
@@ -1655,7 +1656,31 @@ describe('SQLite schema', () => {
 	});
 
 	it('runs the README example that goes back to the previous schema', () => {
-		expect(runReadmeExample('Go back to the previous schema')).toStrictEqual({
+		const heading = 'Go back to the previous schema';
+		const preview = runReadmeExample(heading, {
+			...process.env,
+			ACCEPTED_PLAN_DIGEST: '',
+		});
+		expect(preview).toMatchObject({
+			kind: 'would-apply',
+			planDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+			steps: [
+				{
+					kind: 'drop_index',
+					table: 'employees',
+					object: 'idx_employees_team_id',
+				},
+				{ kind: 'rebuild_table', table: 'employees' },
+				{ kind: 'drop_table', table: 'teams' },
+			],
+		});
+		const { planDigest } = preview as { planDigest: string };
+		expect(
+			runReadmeExample(heading, {
+				...process.env,
+				ACCEPTED_PLAN_DIGEST: planDigest,
+			}),
+		).toStrictEqual({
 			applied: [
 				'drop_index:employees.idx_employees_team_id',
 				'rebuild_table:employees',

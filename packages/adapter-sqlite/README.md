@@ -618,12 +618,15 @@ try {
   const rollback = { ...former, reverses: next.schema };
   const plan = await migrateSqlite(database, rollback, { mode: 'check' });
   if (plan.kind !== 'would-apply') throw new Error('Nothing to undo.');
-  console.dir(plan, { depth: null });
   const acceptedPlanDigest = process.env.ACCEPTED_PLAN_DIGEST;
-  if (acceptedPlanDigest) {
-    await migrateSqlite(database, rollback, { acceptedPlanDigest });
-    console.log(JSON.stringify(database.prepare('SELECT * FROM employees ORDER BY id').all()));
-    // [{"id":1,"name":"Ada"},{"id":2,"name":"Grace"}]
+  if (!acceptedPlanDigest) {
+    console.log(JSON.stringify(plan, null, 2));
+  } else {
+    const { applied } = await migrateSqlite(database, rollback, { acceptedPlanDigest });
+    console.log(JSON.stringify({
+      applied,
+      rows: database.prepare('SELECT * FROM employees ORDER BY id').all(),
+    }));
   }
 } finally {
   database.close();

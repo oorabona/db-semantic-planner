@@ -86,10 +86,13 @@ export function migrationReversal(
 						const address = `${table}.${quoteIdentifier(column)}`;
 						const columnKey = sqliteName(column);
 						const afterField = current.columns.get(columnKey);
-						if (kind === 'add_column' && !afterField)
-							return [
-								`Cannot reverse drop_column ${address}: SQLite uses the default or NULL where permitted and cannot restore earlier values.`,
-							];
+						if (kind === 'add_column' && !afterField) {
+							const restoration =
+								step.kind === 'create_table'
+									? 'SQLite recreates the table empty and cannot restore earlier values.'
+									: 'SQLite uses the default or NULL where permitted and cannot restore earlier values.';
+							return [`Cannot reverse drop_column ${address}: ${restoration}`];
+						}
 						if (kind !== 'alter_column_type' && kind !== 'add_column')
 							return [];
 						const before = decimalScale(previous?.columns.get(columnKey));
@@ -97,7 +100,7 @@ export function migrationReversal(
 						if (before === undefined || after === undefined || before <= after)
 							return [];
 						return [
-							`Cannot reverse alter_column_type ${address}: restoring the former scale cannot recover any digits rounded at scale ${after}.`,
+							`Cannot reverse alter_column_type ${address}: any digits rounded at scale ${after} during the reversed migration cannot be recovered.`,
 						];
 					});
 				})
