@@ -1559,7 +1559,6 @@ describe('SQLite NQL reference guide reads', () => {
 				output: 'nested',
 				intentPath: 'include[0]',
 			}),
-			undefined,
 		);
 		const dump = liteRead.dump();
 		expect(liteRead.plan()).toMatchObject({
@@ -1648,7 +1647,6 @@ describe('SQLite NQL reference guide reads', () => {
 			expect.objectContaining({
 				requested: { strategy: 'join', reason: 'relation hint' },
 			}),
-			undefined,
 		);
 		expect(withDump).toMatchObject({
 			plan: {

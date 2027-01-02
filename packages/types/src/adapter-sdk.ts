@@ -190,9 +190,13 @@ export function rebuildCompiledQuery<T>(
 		...(prior.hydrationPlan !== undefined
 			? { hydrationPlan: prior.hydrationPlan }
 			: {}),
-		// An answer is about the SQL: other SQL does not inherit it.
+		// An answer is about the SQL and its values, such as the value of a limit.
 		...(prior.answers !== undefined &&
-			prior.sql === patch.sql && { answers: prior.answers }),
+			prior.sql === patch.sql &&
+			prior.parameters.length === patch.parameters.length &&
+			prior.parameters.every((value, index) =>
+				Object.is(value, patch.parameters[index]),
+			) && { answers: prior.answers }),
 	});
 	compiledQueryRegistry.add(query);
 	const rebuilt = query as CompiledQuery<T>;

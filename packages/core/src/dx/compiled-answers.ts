@@ -61,7 +61,7 @@ export function requireAnswers<T>(
 	compiled: CompiledQuery<T>,
 ): CompiledQuery<T> {
 	for (const { answer, operation, asked } of demands)
-		if (!compiled.answers?.includes(answer))
+		if (!Array.isArray(compiled.answers) || !compiled.answers.includes(answer))
 			throw new InvalidOperationError(
 				operation,
 				`${asked} is not supported by this adapter; its compiled statement does not say that it does it`,
@@ -69,12 +69,16 @@ export function requireAnswers<T>(
 	return compiled;
 }
 
-/** The first tail of the tree, the SELECT operands included. */
+/** The first tail of the tree, the SELECT operands included. A chain can be long. */
 function tailOf(
-	node: SetOperationIntent | QueryIntent,
+	root: SetOperationIntent,
 ): 'orderBy' | 'limit' | 'offset' | undefined {
-	if (node.orderBy?.length) return 'orderBy';
-	if (node.limit !== undefined) return 'limit';
-	if (node.offset !== undefined) return 'offset';
-	return 'kind' in node ? (tailOf(node.left) ?? tailOf(node.right)) : undefined;
+	const waiting: (SetOperationIntent | QueryIntent)[] = [root];
+	for (let node = waiting.pop(); node; node = waiting.pop()) {
+		if (node.orderBy?.length) return 'orderBy';
+		if (node.limit !== undefined) return 'limit';
+		if (node.offset !== undefined) return 'offset';
+		if ('kind' in node) waiting.push(node.right, node.left);
+	}
+	return undefined;
 }

@@ -121,8 +121,9 @@ export interface CompiledColumnMetadata {
 
 /**
  * A demand that a compiled statement meets: rows returned in the order of the
- * inputs, the check that no row is matched twice, or every `orderBy`, `limit`
- * and `offset` of a set operation and of its operands.
+ * inputs, the adapter's check for rows matched twice, with the bounds that its
+ * guide gives, or every `orderBy`, `limit` and `offset` of a set operation and
+ * of its operands.
  */
 export type CompiledAnswer =
 	| 'matchInput'
@@ -156,8 +157,9 @@ export interface CompiledQuery<T = unknown> {
 	readonly hydrationPlan?: PlanReport;
 	/**
 	 * What this statement does of the demands that an adapter may not know. The
-	 * ORM refuses a demand without its answer before it runs the statement, so
-	 * an adapter writes an answer only when the SQL really does it.
+	 * ORM refuses a demand that the caller wrote, and that has no answer, before
+	 * it runs the statement: write an answer only when the SQL really does it. A
+	 * demand that `validateNqlBundle()` adds is the adapter's own business.
 	 */
 	readonly answers?: readonly CompiledAnswer[];
 	/** Phantom type for result inference - not used at runtime */

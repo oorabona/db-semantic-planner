@@ -399,6 +399,30 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		},
 	);
 
+	it('reads a chain of 12,000 operands, and refuses answers that are no list', () => {
+		const compileSetOperation = vi.fn(() => ({
+			sql: 'SELECT 1',
+			parameters: [],
+		}));
+		const o = createOrm({
+			schema: testSchema,
+			adapter: {
+				...createMockAdapter(),
+				compileSetOperation: compileSetOperation as never,
+			},
+		});
+		const ids = () => o.select('employees').columns(['id']);
+		let chain = ids().unionAll(ids());
+		for (let index = 2; index < 12_000; index++) chain = chain.unionAll(ids());
+		expect(chain.dump().sql).toBe('SELECT 1');
+		compileSetOperation.mockReturnValue({
+			sql: 'SELECT 1',
+			parameters: [],
+			answers: 'setOperationTail',
+		} as never);
+		expect(refusal(() => chain.limit(1).dump()).operation).toBe('limit');
+	});
+
 	it('refuses invalid builder input (RF-3)', () => {
 		const s = () => arm().unionAll(arm());
 		const cases: [() => unknown, string, string][] = [
