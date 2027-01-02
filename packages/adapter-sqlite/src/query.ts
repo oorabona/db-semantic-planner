@@ -76,6 +76,7 @@ import {
 	sqliteBatchFields,
 } from './batch.js';
 import {
+	computedColumn,
 	hasResolvedComputedValue,
 	isComputedReadFunction,
 	isComputedReadIntent,
@@ -865,6 +866,7 @@ function checkCondition(
 						false,
 						undefined,
 						true,
+						decimalWhere,
 					);
 				checkComputedWhen(expression, checkWhen);
 				checkComputedWhen(comparison?.right, checkWhen);
@@ -1031,6 +1033,7 @@ function checkCondition(
 						false,
 						undefined,
 						true,
+						decimalWhere,
 					),
 				);
 				return;
@@ -1872,7 +1875,7 @@ function prepareReadTargets(
 				output,
 				column: {
 					name: output,
-					type: literal.type === 'null' ? 'text' : literal.type,
+					...computedColumn(literal.type),
 					nullable: literal.type === 'null',
 				},
 				computed: 'expression',
@@ -1990,7 +1993,7 @@ function prepareReadTargets(
 				output,
 				column: {
 					name: output,
-					type: scalar.type,
+					...scalar.column,
 					nullable: true,
 					...(collation !== undefined && { collation }),
 				},
@@ -2208,10 +2211,19 @@ function lowerReadOrdering(
 		}
 		const scalar =
 			output?.kind === 'value' && output.computed === 'expression'
-				? { node: sourceNode }
+				? { node: sourceNode, column: output.column }
 				: computed.output(sourceNode, false);
 		if (scalar) {
 			checkComputedOrdering();
+			const column = {
+				name: 'computed value',
+				nullable: true,
+				...scalar.column,
+			};
+			if (classifySqliteColumn(column).kind === 'decimal') {
+				materialize ||= decimalReads && aliasIndex !== -1;
+				return order({ ...sort, node: scalar.node }, column);
+			}
 			const value = scalar.node;
 			// SQLite renders Boolean literals as 0 or 1. In ORDER BY, a bare
 			// integer means an output position even when it came from an expression.
@@ -3357,12 +3369,7 @@ function prepareSqliteRead(
 								false,
 								undefined,
 								!intentPath.endsWith('.filter'),
-								decimalReads &&
-									(intentPath.endsWith('.filter') ||
-										(ordinaryRead &&
-											/^select\.columns\[\d+\]\.when\[\d+\]\.condition$/.test(
-												intentPath,
-											))),
+								decimalReads,
 							);
 					}
 				}
@@ -3493,12 +3500,7 @@ function prepareSqliteRead(
 					: undefined;
 				const where = statement.whereClause;
 				const typedWhere =
-					whereComputed && where
-						? whereComputed.predicate(
-								where,
-								ordinaryRead ? checkDecimalCollation : undefined,
-							)
-						: where;
+					whereComputed && where ? whereComputed.predicate(where) : where;
 				const { ordered, partition, privatePrefix, wildcardPrivatePrefix } =
 					lowerReadOrdering(
 						{

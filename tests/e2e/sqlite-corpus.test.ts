@@ -14401,6 +14401,500 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 	}
 });
 
+it('calculates with every numeric type and chooses between typed values on both databases', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	await client.query("SET TIME ZONE 'UTC'");
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const definition = schema({
+		sales: {
+			id: { type: 'integer', primaryKey: true },
+			small: { type: 'integer', dbType: 'smallint', nullable: true },
+			units: { type: 'integer', nullable: true },
+			wide: { type: 'bigint', nullable: true },
+			price: { type: 'decimal', dbType: 'numeric(10,2)', nullable: true },
+			rate: { type: 'decimal', nullable: true },
+			weight: {
+				type: 'number',
+				dbType: 'double precision',
+				nullable: true,
+			},
+			day: { type: 'date', nullable: true },
+			opens: { type: 'time', nullable: true },
+			civil: { type: 'timestamp', dbType: 'timestamp', nullable: true },
+			instant: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
+			token: { type: 'uuid', nullable: true },
+		},
+	});
+	for (const statement of generatePgDDL(
+		createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'pg_temp',
+			model: definition.model,
+		}),
+	))
+		await client.query(statement);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const empty = {
+		small: null,
+		units: null,
+		wide: null,
+		price: null,
+		rate: null,
+		weight: null,
+		day: null,
+		opens: null,
+		civil: null,
+		instant: null,
+		token: null,
+	};
+	const token = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+	const rows = [
+		{
+			id: 1,
+			small: 2,
+			units: 7,
+			wide: 9007199254740993n,
+			price: '10.50',
+			rate: '0.25',
+			weight: 1.5,
+			day: '2024-01-31',
+			opens: '09:30:00.000001',
+			civil: '2024-01-31T09:30:00.123456',
+			instant: '2024-01-31T09:30:00.123456Z',
+			token,
+		},
+		{
+			...empty,
+			id: 2,
+			small: -3,
+			units: -7,
+			wide: -5n,
+			price: '-3.10',
+			rate: '3',
+			weight: -0.1,
+		},
+		{ ...empty, id: 3 },
+		{
+			...empty,
+			id: 4,
+			small: 32767,
+			units: 2147483647,
+			wide: 9223372036854775807n,
+			price: '99999999.99',
+			rate: '123456789012345678901234567890.123',
+			weight: 1e300,
+		},
+	];
+	for (const orm of [postgres, sqlite])
+		await orm.insert('sales').values(rows).execute();
+
+	const chosen = (
+		column: ReturnType<typeof exprRef>,
+		fallback: ReturnType<typeof literal>,
+	) => caseWhen(gt('units', 0), column).else(fallback);
+	const when = (result: string, fallback: string, bound = '$1') =>
+		`CASE WHEN "sales"."units" > ${bound} THEN ${result} ELSE ${fallback} END`;
+	const values = [
+		// Integers keep the wider type, truncate toward zero and check every result.
+		[
+			op('/', exprRef('units'), literal(2)),
+			`"dbsp_integer_arithmetic"("sales"."units", '/', 2, 32)`,
+			[3, -3, null, 1073741823],
+		],
+		[
+			op('%', exprRef('units'), param(4)),
+			`"dbsp_integer_arithmetic"("sales"."units", '%', $1, 32)`,
+			[3, -3, null, 3],
+			[4n],
+		],
+		[
+			op('-', exprRef('units'), literal('5')),
+			`"dbsp_int32_result"("sales"."units" - 5)`,
+			[2, -12, null, 2147483642],
+		],
+		[
+			fn('mod', exprRef('small'), param(2)),
+			`"dbsp_integer_arithmetic"("sales"."small", '%', $1, 16)`,
+			[0, -1, null, 1],
+			[2n],
+		],
+		[
+			op('*', exprRef('small'), literal(2)),
+			`"dbsp_int32_result"("sales"."small" * 2)`,
+			[4, -6, null, 65534],
+		],
+		[
+			op('-', exprRef('wide'), exprRef('small')),
+			`"dbsp_integer_arithmetic"("sales"."wide", '-', "sales"."small", 64)`,
+			[9007199254740991n, -2n, null, 9223372036854743040n],
+		],
+		// Decimals stay exact, and a quotient takes PostgreSQL's number of digits.
+		[
+			op('*', exprRef('price'), exprRef('units')),
+			`"dbsp_decimal_arithmetic"("sales"."price", '*', CAST("sales"."units" AS text))`,
+			['73.50', '21.70', null, '214748364678525163.53'],
+		],
+		[
+			op('*', exprRef('price'), param('1.1')),
+			`"dbsp_decimal_arithmetic"("sales"."price", '*', $1)`,
+			['11.550', '-3.410', null, '109999999.989'],
+			['1.1'],
+		],
+		[
+			op('/', exprRef('price'), exprRef('rate')),
+			`"dbsp_decimal_arithmetic"("sales"."price", '/', "sales"."rate")`,
+			[
+				'42.0000000000000000',
+				'-1.03333333333333333333',
+				null,
+				'0.0000000000000000000008100000072090000656',
+			],
+		],
+		[
+			op('%', exprRef('price'), literal(3)),
+			`"dbsp_decimal_arithmetic"("sales"."price", '%', CAST(3 AS text))`,
+			['1.50', '-0.10', null, '0.99'],
+		],
+		// A double precision operand makes the result double precision.
+		[
+			op('/', exprRef('weight'), literal(3)),
+			`"dbsp_float_arithmetic"("sales"."weight", '/', 3)`,
+			[0.5, -0.03333333333333333, null, 3.3333333333333335e299],
+		],
+		[
+			op('*', exprRef('weight'), exprRef('price')),
+			`"dbsp_float_arithmetic"("sales"."weight", '*', "sales"."price")`,
+			[15.75, 0.31000000000000005, null, 9.999999999e307],
+		],
+		[
+			op('*', exprRef('weight'), literal(0)),
+			`"dbsp_float_arithmetic"("sales"."weight", '*', 0)`,
+			[0, -0, null, 0],
+		],
+		// CASE, COALESCE and NULLIF take the common type of their values.
+		[
+			chosen(exprRef('wide'), exprRef('units')),
+			when('"sales"."wide"', '"sales"."units"'),
+			[9007199254740993n, -7n, null, 9223372036854775807n],
+			[0n],
+		],
+		[
+			chosen(exprRef('price'), exprRef('units')),
+			when('"sales"."price"', 'CAST("sales"."units" AS text)'),
+			['10.50', '-7', null, '99999999.99'],
+			[0n],
+		],
+		[
+			chosen(exprRef('weight'), exprRef('price')),
+			when('"sales"."weight"', '"dbsp_float_value"("sales"."price")'),
+			[1.5, -3.1, null, 1e300],
+			[0n],
+		],
+		[
+			chosen(exprRef('day'), param('2020-02-29')),
+			when('"sales"."day"', '$2'),
+			[
+				new Date('2024-01-31'),
+				new Date('2020-02-29'),
+				new Date('2020-02-29'),
+				null,
+			],
+			[0n, '2020-02-29'],
+		],
+		[
+			chosen(exprRef('opens'), literal('18:00')),
+			when('"sales"."opens"', `'18:00:00.000000'`),
+			['09:30:00.000001', '18:00:00', '18:00:00', null],
+			[0n],
+		],
+		[
+			chosen(exprRef('civil'), literal(null)),
+			when('"sales"."civil"', 'NULL'),
+			[new Date('2024-01-31T09:30:00.123Z'), null, null, null],
+			[0n],
+		],
+		[
+			chosen(exprRef('instant'), param('2024-02-01T00:00:00+02:00')),
+			when('"sales"."instant"', '$2'),
+			[
+				new Date('2024-01-31T09:30:00.123Z'),
+				new Date('2024-01-31T22:00:00Z'),
+				new Date('2024-01-31T22:00:00Z'),
+				null,
+			],
+			[0n, '2024-01-31T22:00:00.000000Z'],
+		],
+		[
+			fn('coalesce', exprRef('token'), param(token.toUpperCase())),
+			'COALESCE("sales"."token", $1)',
+			[token, token, token, token],
+			[token],
+		],
+		[
+			fn('coalesce', exprRef('price'), literal(0)),
+			'COALESCE("sales"."price", CAST(0 AS text))',
+			['10.50', '-3.10', '0', '99999999.99'],
+		],
+		[
+			fn('nullif', exprRef('price'), literal(10.5)),
+			`CASE WHEN "dbsp_decimal_compare"("sales"."price", '10.5') = 0 THEN NULL ELSE "sales"."price" END`,
+			[null, '-3.10', null, '99999999.99'],
+		],
+		[
+			fn('nullif', exprRef('small'), exprRef('wide')),
+			'"nullif"("sales"."small", "sales"."wide")',
+			[2, -3, null, 32767],
+		],
+	] as const;
+	for (const [expression, sql, expected, params = []] of values) {
+		const query = (orm: typeof sqlite) =>
+			orm
+				.select('sales')
+				.columns(['id', expression.as('value')])
+				.orderBy('id');
+		const dump = query(sqlite).dump();
+		expect([dump.sql, dump.params]).toStrictEqual([
+			`SELECT "sales"."id", ${sql} AS "value" FROM "main"."sales" ORDER BY "sales"."id" ASC NULLS LAST`,
+			params,
+		]);
+		const result = expected.map((value, index) => ({ id: index + 1, value }));
+		expect(await query(postgres).all(), sql).toStrictEqual(result);
+		expect(await query(sqlite).all(), sql).toStrictEqual(result);
+	}
+
+	const total = op('*', exprRef('price'), exprRef('units'));
+	const totalSql = `"dbsp_decimal_arithmetic"("sales"."price", '*', CAST("sales"."units" AS text))`;
+	const filters = [
+		[
+			total.gt(param('21.7')),
+			`"dbsp_decimal_compare"(${totalSql}, $1) > 0`,
+			[1, 4],
+			['21.7'],
+		],
+		[
+			gt('price', op('/', exprRef('units'), param(2))),
+			`"dbsp_decimal_compare"("sales"."price", CAST("dbsp_integer_arithmetic"("sales"."units", '/', $1, 32) AS text)) > 0`,
+			[1],
+			[2n],
+		],
+		[
+			op('*', exprRef('weight'), literal(2)).gte(param(3)),
+			`"dbsp_float_arithmetic"("sales"."weight", '*', 2) >= $1`,
+			[1, 4],
+			[3],
+		],
+		[
+			fn('coalesce', exprRef('day'), param('2022-01-01')).gt('2022-12-31'),
+			'COALESCE("sales"."day", $1) > $2',
+			[1],
+			['2022-01-01', '2022-12-31'],
+		],
+		[
+			op('/', exprRef('wide'), literal(5)).eq(-1),
+			`"dbsp_integer_arithmetic"("sales"."wide", '/', 5, 64) = $1`,
+			[2],
+			[-1n],
+		],
+	] as const;
+	for (const [condition, sql, expected, params] of filters) {
+		const query = (orm: typeof sqlite) =>
+			orm.select('sales').columns(['id']).where(condition).orderBy('id');
+		const dump = query(sqlite).dump();
+		expect([dump.sql, dump.params]).toStrictEqual([
+			`SELECT "sales"."id" FROM "main"."sales" WHERE ${sql} ORDER BY "sales"."id" ASC NULLS LAST`,
+			params,
+		]);
+		for (const orm of [postgres, sqlite])
+			expect(await query(orm).all(), sql).toStrictEqual(
+				expected.map((id) => ({ id })),
+			);
+	}
+
+	for (const orm of [postgres, sqlite]) {
+		const sales = orm.select('sales');
+		// Text order would put 109999999.989 before 11.550.
+		expect(
+			await sales
+				.columns(['id', op('*', exprRef('price'), literal(1.1)).as('value')])
+				.orderBy('value', 'desc')
+				.all(),
+		).toStrictEqual([
+			{ id: 3, value: null },
+			{ id: 4, value: '109999999.989' },
+			{ id: 1, value: '11.550' },
+			{ id: 2, value: '-3.410' },
+		]);
+		expect(
+			await sales
+				.columns(['id'])
+				.orderBy(op('/', exprRef('price'), exprRef('units')))
+				.all(),
+		).toStrictEqual([{ id: 4 }, { id: 2 }, { id: 1 }, { id: 3 }]);
+		// A decimal condition of CASE filters and sorts by value too.
+		const cheap = caseWhen(lt('price', '9'), literal(1)).else(literal(0));
+		expect(
+			await sales.columns(['id']).where(cheap.eq(0)).orderBy('id').all(),
+		).toStrictEqual([{ id: 1 }, { id: 3 }, { id: 4 }]);
+		expect(
+			await sales.columns(['id']).orderBy(cheap, 'desc').orderBy('id').all(),
+		).toStrictEqual([{ id: 2 }, { id: 1 }, { id: 3 }, { id: 4 }]);
+		// NULLIF takes away the divisor that would fail.
+		expect(
+			await sales
+				.columns([
+					'id',
+					op(
+						'/',
+						exprRef('rate'),
+						fn('nullif', op('-', exprRef('id'), literal(1)), literal(0)),
+					).as('share', { js: 'number' }),
+				])
+				.where(lt('id', 4))
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([
+			{ id: 1, share: null },
+			{ id: 2, share: 3 },
+			{ id: 3, share: null },
+		]);
+		expect(
+			await orm
+				.withCte('totals')
+				.as(sales.columns(['id', total.as('total')]))
+				.query((db) => db.select('totals').columns([sum('total').as('sum')]))
+				.all(),
+		).toStrictEqual([{ sum: '214748364678525258.73' }]);
+		expect(
+			await sales
+				.columns([total.as('total')])
+				.where(eq('id', 1))
+				.unionAll(sales.columns(['rate']).where(eq('id', 2)))
+				.orderBy('total')
+				.all(),
+		).toStrictEqual([{ total: '3' }, { total: '73.50' }]);
+		expect(
+			await sales
+				.columns([count().as('n')])
+				.groupBy(['units'])
+				.having(op('+', count(), literal(1)).gt(1))
+				.orderBy('n')
+				.limit(1)
+				.all(),
+		).toStrictEqual([{ n: 1n }]);
+		expect(
+			await orm.nql`sales | where price > units / 2 | select id, units / 2 as half, price / 4 as part | order by id`.all(),
+		).toStrictEqual([{ id: 1, half: 3, part: '2.6250000000000000' }]);
+
+		for (const [failing, message] of [
+			[
+				op('/', exprRef('units'), op('-', exprRef('id'), 2)),
+				'division by zero',
+			],
+			[op('%', exprRef('wide'), literal(0)), 'division by zero'],
+			[op('/', exprRef('price'), literal(0)), 'division by zero'],
+			[op('/', exprRef('weight'), literal(0)), 'division by zero'],
+			[op('+', exprRef('small'), exprRef('small')), 'smallint out of range'],
+			[op('+', exprRef('wide'), literal(1)), 'bigint out of range'],
+			[
+				op('/', op('-', op('*', exprRef('units'), -1), 1), literal(-1)),
+				'integer out of range',
+			],
+			[
+				op('*', exprRef('weight'), exprRef('weight')),
+				'value out of range: overflow',
+			],
+			[
+				op('/', literal(1e-300), op('*', exprRef('weight'), literal(1))),
+				'value out of range: underflow',
+			],
+		] as const)
+			await expect(
+				sales.columns([failing.as('value')]).all(),
+				message,
+			).rejects.toThrow(message);
+
+		const updated = await orm
+			.update('sales')
+			.set({
+				units: op('/', exprRef('units'), literal(2)),
+				wide: op('%', exprRef('wide'), literal(10)),
+				price: op('/', exprRef('price'), exprRef('small')),
+				weight: op('*', exprRef('price'), literal(2)),
+				day: caseWhen(gt('units', 0), param('2024-03-01')).else(exprRef('day')),
+				opens: fn('coalesce', exprRef('opens'), literal('18:00')),
+				civil: fn('coalesce', exprRef('civil'), param('2020-02-29T12:00:00')),
+				instant: fn(
+					'coalesce',
+					exprRef('instant'),
+					param('2020-02-29T12:00:00+02:00'),
+				),
+				token: fn('coalesce', exprRef('token'), param(token)),
+			})
+			.where(total.gt(0))
+			.returning(['id', 'units', 'wide', 'price', 'weight', 'day'])
+			.execute();
+		expect(updated.sort((a, b) => a.id - b.id)).toStrictEqual([
+			{
+				id: 1,
+				units: 3,
+				wide: 3n,
+				price: '5.25',
+				weight: 21,
+				day: new Date('2024-03-01'),
+			},
+			{ id: 2, units: -3, wide: -5n, price: '1.03', weight: -6.2, day: null },
+			{
+				id: 4,
+				units: 1073741823,
+				wide: 7n,
+				price: '3051.85',
+				weight: 199999999.98,
+				day: new Date('2024-03-01'),
+			},
+		]);
+		expect(
+			await sales
+				.columns(['opens', 'civil', 'instant', 'token'])
+				.where(eq('opens', '18:00'))
+				.limit(1)
+				.all(),
+		).toStrictEqual([
+			{
+				opens: '18:00:00',
+				civil: new Date('2020-02-29T12:00:00Z'),
+				instant: new Date('2020-02-29T10:00:00Z'),
+				token,
+			},
+		]);
+		expect(
+			await sales
+				.columns(['id'])
+				.where(
+					and(
+						eq('opens', '09:30:00.000001'),
+						eq('civil', '2024-01-31T09:30:00.123456'),
+						eq('instant', '2024-01-31T09:30:00.123456Z'),
+					),
+				)
+				.all(),
+		).toStrictEqual([{ id: 1 }]);
+	}
+});
+
 it('matches computed UPDATE assignments and their stored values on both databases', async () => {
 	const client = await (await getTestPool()).connect();
 	onTestFinished(() => client.release(true));
@@ -14689,11 +15183,11 @@ it('validates UPDATE CASE predicates and copies compatible declared columns', as
 		schema: definition,
 		adapter: createSqliteAdapter(database),
 	});
-	const unchecked = (
+	const quotient = (
 		orm: typeof postgres,
 	) => orm.nql`update products set stock = case when price > 100 / 5 then 1 else 0 end
 		where id = 1 | select id, stock`;
-	const unsafeFluent = (orm: typeof postgres) =>
+	const fluentQuotient = (orm: typeof postgres) =>
 		orm
 			.update('products')
 			.set({
@@ -14709,16 +15203,6 @@ it('validates UPDATE CASE predicates and copies compatible declared columns', as
 	) => orm.nql`update products set stock = case when price in (1.25) then 1 else 0 end
 		where id = 2 | select id, stock`;
 	const rejecting = [
-		[
-			unchecked(sqlite),
-			() => unchecked(sqlite).all(),
-			'Expression in a comparison',
-		],
-		[
-			unsafeFluent(sqlite),
-			() => unsafeFluent(sqlite).execute(),
-			'Expression in a comparison',
-		],
 		[
 			unscaledMembership(sqlite),
 			() => unscaledMembership(sqlite).all(),
@@ -14761,14 +15245,21 @@ it('validates UPDATE CASE predicates and copies compatible declared columns', as
 		initialFirst,
 		initialSecond,
 	]);
-	expect(unchecked(postgres).dump()).toMatchObject({
+	expect(quotient(postgres).dump()).toMatchObject({
 		sql: 'UPDATE pg_temp.products SET stock = CASE WHEN products.price > (100 / 5) THEN 1 ELSE 0 END WHERE products.id = $1 RETURNING products.id AS id, products.stock AS stock',
 		params: [1],
 	});
-	expect(await unchecked(postgres).all()).toStrictEqual([{ id: 1, stock: 1 }]);
-	expect(await unsafeFluent(postgres).execute()).toStrictEqual([
-		{ id: 1, stock: 1 },
-	]);
+	expect(quotient(sqlite).dump()).toMatchObject({
+		sql: `UPDATE "main"."products" SET "stock" = "dbsp_batch_assignment"(CASE WHEN "dbsp_decimal_compare"("products"."price", CAST("dbsp_integer_arithmetic"(100, '/', 5, 32) AS text)) > 0 THEN 1 ELSE 0 END, 'stock', 'integer', 'nullable') WHERE "products"."id" = $1 RETURNING "products"."id" AS "id", "products"."stock" AS "stock"`,
+		params: [1n],
+	});
+	for (const orm of [postgres, sqlite]) {
+		// Text order would put the price of 100.00 before the quotient, 20.
+		expect(await quotient(orm).all()).toStrictEqual([{ id: 1, stock: 1 }]);
+		expect(await fluentQuotient(orm).execute()).toStrictEqual([
+			{ id: 1, stock: 1 },
+		]);
+	}
 	expect(unscaledMembership(postgres).dump()).toMatchObject({
 		sql: 'UPDATE pg_temp.products SET stock = CASE WHEN products.price = ANY ($1) THEN 1 ELSE 0 END WHERE products.id = $2 RETURNING products.id AS id, products.stock AS stock',
 		params: [[1.25], 2],
@@ -14923,11 +15414,8 @@ it('preserves integer types and NULL handling in decimal UPDATE operands', async
 	await expect(overflowing(postgres).all()).rejects.toMatchObject({
 		code: '22003',
 	});
-	expect(() => overflowing(sqlite).dump()).toThrow(
-		'Use exact decimal or integer operands',
-	);
 	await expect(overflowing(sqlite).all()).rejects.toThrow(
-		'Use exact decimal or integer operands',
+		'smallint out of range',
 	);
 	for (const orm of [postgres, sqlite]) {
 		expect(await orm.select('products').orderBy('id').all()).toStrictEqual([
@@ -15061,7 +15549,7 @@ it('matches PostgreSQL integer operand types in computed HAVING comparisons', as
 			code: '22003',
 		});
 		expect(() => having(sqlite, comparison).dump()).toThrow(
-			`Use an exact signed ${width} integer parameter for this comparison.`,
+			`Use a valid signed ${width} integer value in this expression.`,
 		);
 	}
 });

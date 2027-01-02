@@ -111,15 +111,28 @@ export function formatDecimalCoefficient(
 	);
 }
 
+function exactDecimal(value: unknown): Coefficient {
+	const exact = typeof value === 'string' && readDecimalCoefficient(value);
+	if (!exact) throw new TypeError('Decimal arithmetic requires exact text.');
+	return exact;
+}
+
+/** The sign of the difference between two exact decimals. */
+export function compareDecimal(left: unknown, right: unknown): number | null {
+	const difference = calculateDecimal(left, '-', right);
+	if (difference === null) return null;
+	if (difference.startsWith('-')) return -1;
+	return /[1-9]/.test(difference) ? 1 : 0;
+}
+
 export function calculateDecimal(
 	left: unknown,
 	operator: unknown,
 	right: unknown,
 ): string | null {
 	if (left === null || right === null) return null;
-	const a = typeof left === 'string' && readDecimalCoefficient(left);
-	const b = typeof right === 'string' && readDecimalCoefficient(right);
-	if (!a || !b) throw new TypeError('Decimal arithmetic requires exact text.');
+	const a = exactDecimal(left);
+	const b = exactDecimal(right);
 
 	let coefficient: bigint;
 	let scale: number;
@@ -142,9 +155,15 @@ export function calculateDecimal(
 				? leftAligned + rightAligned
 				: leftAligned - rightAligned;
 	} else {
-		throw new TypeError(
-			'Use addition, subtraction or multiplication for exact decimals.',
-		);
+		if (b.coefficient === 0n) throw new RangeError('division by zero');
+		if (operator === '/') {
+			({ coefficient, scale } = divideDecimals(a, b));
+		} else {
+			scale = Math.max(a.scale, b.scale);
+			coefficient =
+				(a.coefficient * 10n ** BigInt(scale - a.scale)) %
+				(b.coefficient * 10n ** BigInt(scale - b.scale));
+		}
 	}
 	const result = formatDecimalCoefficient(coefficient, scale);
 	const point = result.indexOf('.');
@@ -163,23 +182,43 @@ function leadingGroup(value: bigint, scale: number) {
 	return { weight, digit: Number(digits.slice(0, width).padEnd(width, '0')) };
 }
 
+type Coefficient = { coefficient: bigint; scale: number };
+
+function absolute(value: bigint): bigint {
+	return value < 0n ? -value : value;
+}
+
+function divideDecimals(left: Coefficient, right: Coefficient): Coefficient {
+	const dividend = absolute(left.coefficient);
+	const divisor = absolute(right.coefficient);
+	// PostgreSQL chooses the division scale from the leading base-10000 digits.
+	const numerator = leadingGroup(dividend, left.scale);
+	const denominator = leadingGroup(divisor, right.scale);
+	const weight =
+		numerator.weight -
+		denominator.weight -
+		Number(numerator.digit <= denominator.digit);
+	const scale = Math.min(
+		1000,
+		Math.max(left.scale, right.scale, 16 - 4 * weight),
+	);
+	const shift = scale + right.scale - left.scale;
+	const top = dividend * 10n ** BigInt(Math.max(0, shift));
+	const bottom = divisor * 10n ** BigInt(Math.max(0, -shift));
+	const rounded = (2n * top + bottom) / (2n * bottom);
+	const negative = left.coefficient < 0n !== right.coefficient < 0n;
+	return { coefficient: negative ? -rounded : rounded, scale };
+}
+
 export function averageDecimal(
 	sum: bigint,
 	count: bigint,
 	scale: number,
 ): string | null {
 	if (count === 0n) return null;
-	const magnitude = sum < 0n ? -sum : sum;
-	// PostgreSQL chooses the division scale from the leading base-10000 digits.
-	const numerator = leadingGroup(magnitude, scale);
-	const denominator = leadingGroup(count, 0);
-	const weight =
-		numerator.weight -
-		denominator.weight -
-		Number(numerator.digit <= denominator.digit);
-	const resultScale = Math.min(1000, Math.max(scale, 16 - 4 * weight));
-	const dividend = magnitude * 10n ** BigInt(Math.max(0, resultScale - scale));
-	const divisor = count * 10n ** BigInt(Math.max(0, scale - resultScale));
-	const rounded = (2n * dividend + divisor) / (2n * divisor);
-	return formatDecimalCoefficient(sum < 0n ? -rounded : rounded, resultScale);
+	const average = divideDecimals(
+		{ coefficient: sum, scale },
+		{ coefficient: count, scale: 0 },
+	);
+	return formatDecimalCoefficient(average.coefficient, average.scale);
 }

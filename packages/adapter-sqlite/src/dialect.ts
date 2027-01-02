@@ -27,8 +27,13 @@ import {
 } from './json-predicates.js';
 import { prepareSqliteMetadata } from './metadata-statement.js';
 import { foldSqliteIdentifier, isSqliteBooleanIdentifier } from './names.js';
+import {
+	calculateFloat,
+	calculateInteger,
+	floatValue,
+} from './values/arithmetic.js';
 import { classifySqliteColumn } from './values/column-type.js';
-import { calculateDecimal } from './values/decimal.js';
+import { calculateDecimal, compareDecimal } from './values/decimal.js';
 import {
 	registerSqliteDecimalAggregates,
 	sqliteDecimalAggregates,
@@ -53,7 +58,11 @@ const unicodeLowerName = 'dbsp_unicode_lower';
 const scalarCardinalityError = 'dbsp_many_rows';
 export const sqliteDecimalAtScale = 'dbsp_decimal_at_scale';
 export const sqliteDecimalArithmetic = 'dbsp_decimal_arithmetic';
+export const sqliteDecimalCompare = 'dbsp_decimal_compare';
 export const sqliteInt32Result = 'dbsp_int32_result';
+export const sqliteIntegerArithmetic = 'dbsp_integer_arithmetic';
+export const sqliteFloatArithmetic = 'dbsp_float_arithmetic';
+export const sqliteFloatValue = 'dbsp_float_value';
 export const sqliteBatchAssignment = 'dbsp_batch_assignment';
 export const sqliteUniqueBatchKeys = 'dbsp_unique_batch_keys';
 export const sqliteJsonbFunctions = {
@@ -63,6 +72,14 @@ export const sqliteJsonbFunctions = {
 	equal: 'dbsp_jsonb_equal',
 	normalize: 'dbsp_jsonb_normalize',
 } as const;
+
+const exactIntegerFunctions = new Set<string>([
+	sqliteBatchAssignment,
+	sqliteInt32Result,
+	sqliteIntegerArithmetic,
+	sqliteFloatArithmetic,
+	sqliteFloatValue,
+]);
 
 export function registerSqliteReadFunctions(database: DatabaseSync): void {
 	const functions = {
@@ -147,6 +164,10 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 			);
 		},
 		[sqliteDecimalArithmetic]: calculateDecimal,
+		[sqliteDecimalCompare]: compareDecimal,
+		[sqliteIntegerArithmetic]: calculateInteger,
+		[sqliteFloatArithmetic]: calculateFloat,
+		[sqliteFloatValue]: floatValue,
 	};
 	const registered = prepareSqliteMetadata(
 		database,
@@ -179,8 +200,7 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 			{
 				deterministic: true,
 				directOnly: true,
-				...((functionName === sqliteBatchAssignment ||
-					functionName === sqliteInt32Result) && {
+				...(exactIntegerFunctions.has(functionName) && {
 					useBigIntArguments: true,
 				}),
 			},

@@ -691,6 +691,15 @@ async function openReferenceScalars(test: TestContext) {
 	return { client, database, postgres, sqlite };
 }
 
+/** A comparison with a calculation reads each operand once. */
+function expectedComputedPredicate(
+	operator: string,
+	left: string,
+	right: string,
+) {
+	return `"dbsp_decimal_compare"(${left}, ${right}) ${operator} 0`;
+}
+
 function expectedDecimalPredicate(
 	operator: string,
 	left: string,
@@ -1071,7 +1080,7 @@ describe('SQLite NQL reference guide reads', () => {
 				sql: `${pgRead}employees.salary ${sqlOperator} (employees.stock * 2)${pgOrder}`,
 				params: [],
 			});
-			const liteWhere = expectedDecimalPredicate(
+			const liteWhere = expectedComputedPredicate(
 				sqlOperator,
 				salary,
 				checkedProduct,
@@ -1104,7 +1113,7 @@ describe('SQLite NQL reference guide reads', () => {
 		const boundProduct =
 			'CAST("dbsp_int32_result"("employees"."stock" * $1) AS text)';
 		expect(liteBound.dump()).toMatchObject({
-			sql: `${liteRead}${expectedDecimalPredicate('>', salary, boundProduct)} AND ${expectedDecimalPredicate('>', salary, '$2')}${liteOrder}`,
+			sql: `${liteRead}${expectedComputedPredicate('>', salary, boundProduct)} AND ${expectedDecimalPredicate('>', salary, '$2')}${liteOrder}`,
 			params: [2n, '50000'],
 		});
 		const boundRows = [{ id: 2 }, { id: 3 }, { id: 7 }];
@@ -1121,7 +1130,7 @@ describe('SQLite NQL reference guide reads', () => {
 			params: [],
 		});
 		expect(liteFixed.dump()).toMatchObject({
-			sql: `${liteRead}${expectedDecimalPredicate('>', '"employees"."fixed_salary"', checkedProduct)}${liteOrder}`,
+			sql: `${liteRead}${expectedComputedPredicate('>', '"employees"."fixed_salary"', checkedProduct)}${liteOrder}`,
 			params: [],
 		});
 		const fixedRows = [{ id: 2 }, { id: 3 }, { id: 6 }];
@@ -1148,6 +1157,32 @@ describe('SQLite NQL reference guide reads', () => {
 		await expect(sqlite.nql`${intermediate}`.all()).rejects.toThrow(
 			'integer out of range',
 		);
+	});
+
+	it('filters a CASE and an UPDATE with a decimal calculation', async (test) => {
+		const { postgres, sqlite } = await openReferenceScalars(test);
+		const computed = op('*', exprRef('stock'), literal(2));
+		for (const orm of [postgres, sqlite]) {
+			const employees = orm.select('employees').orderBy('id');
+			expect(
+				await employees
+					.columns(['id'])
+					.where(
+						caseWhen(gt('salary', computed), literal(true))
+							.else(literal(false))
+							.eq(literal(true)),
+					)
+					.all(),
+			).toStrictEqual([{ id: 2 }, { id: 3 }, { id: 6 }, { id: 7 }]);
+			await orm
+				.update('employees')
+				.set({ stock: 0 })
+				.where(gt('salary', computed))
+				.execute();
+			expect(
+				await employees.columns(['id']).where(eq('stock', 0)).all(),
+			).toStrictEqual([2, 3, 5, 6, 7, 9].map((id) => ({ id })));
+		}
 	});
 
 	it('retains the scalar projection and predicate boundaries before prepare', async (test) => {
@@ -1184,27 +1219,7 @@ describe('SQLite NQL reference guide reads', () => {
 			],
 			[
 				() => employees.where(isDistinctFrom('salary', computed)).all(),
-				'Use a declared int32, text or Boolean column',
-			],
-			[
-				() =>
-					employees
-						.where(
-							caseWhen(gt('salary', computed), literal(true))
-								.else(literal(false))
-								.eq(literal(true)),
-						)
-						.all(),
-				'Use a declared int32, text or Boolean column',
-			],
-			[
-				() =>
-					sqlite
-						.update('employees')
-						.set({ stock: 0 })
-						.where(gt('salary', computed))
-						.execute(),
-				'Use a declared int32, text or Boolean column',
+				'Compare decimals with =, <>, <, <=, > or >=.',
 			],
 		] as const)
 			await expect(run(), reason).rejects.toThrow(reason);
