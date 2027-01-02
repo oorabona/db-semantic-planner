@@ -1,6 +1,6 @@
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 import { createOrm, nqlRaw, ref, schema } from '@dbsp/core';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { compileNqlToSql } from './nql-executor.js';
 
 const db = schema({
@@ -53,6 +53,21 @@ it.each(cases)('CLI and tag agree for %s', async (text, sql) => {
 	expect(cli.params).toEqual([]);
 	expect(tag.sql).toBe(cli.sql);
 	expect(!('intent' in tag) && tag.params).toEqual(cli.params);
+});
+
+it('reads an include as its adapter chooses', async (test) => {
+	const choose = vi
+		.spyOn(
+			Object.getPrototypeOf(createPgCompileOnlyAdapter()),
+			'resolveIncludeStrategy',
+		)
+		.mockReturnValue({ strategy: 'join', reason: 'own', alternatives: [] });
+	test.onTestFinished(() => choose.mockRestore());
+	expect(
+		(await compileNqlToSql('posts | select id, author.name', db.model)).sql,
+	).toBe(
+		'SELECT posts.id, author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts JOIN users AS author ON posts."authorId" = author.id',
+	);
 });
 
 const refusal =

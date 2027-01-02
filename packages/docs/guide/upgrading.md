@@ -1902,11 +1902,14 @@ orm.select('posts').withPlanOptions({ defaultIncludeStrategy: 'join' }).include(
 A `join` written on the include and the hint of the relation still come first.
 
 **If you call `plan()` yourself, give it the adapter that compiles the plan:** `plan(query, model, { adapter })` in place of
-`plan(query, model, { dialectCapabilities: adapter.dialectCapabilities })`. Without an adapter, a nested to-one include is
-planned as a join, and these are refused: a nested to-many include, a recursive one, and a flat one with a limit.
+`plan(query, model, { dialectCapabilities: adapter.dialectCapabilities })`. Without an adapter, a recursive include is
+refused. Where you chose no strategy, a nested to-one include is planned as a join, and a nested to-many include and a flat
+one with a limit are refused.
 
-**If you wrote an adapter, it needs `resolveIncludeStrategy()`.** dbsp asks it once for each include of a plan, also in an NQL
-program with a `bind`, and no longer asks a flag in its place. The type `Adapter` requires the method. `createOrm()` accepts
+**If you wrote an adapter, it needs `resolveIncludeStrategy()`.** dbsp asks it how to read an include, also in an NQL program
+with a `bind`, and no longer asks a flag in its place. It does not ask for a relation read from a bound name
+(`posts | bind p`, then `p | select id, author.*`): that one is always `json_agg`, unless your adapter has
+`preflightNqlProgramStep()`. The type `Adapter` requires `resolveIncludeStrategy()`. `createOrm()` accepts
 an adapter without it, and then plans as `plan()` without an adapter: an adapter with `supportsJsonAgg: true` and no method
 read a to-one include with a JSON aggregate, and now reads it with a join; its to-many includes are refused. A recursive
 include always has the strategy `cte`: refuse it when you compile, if you cannot write it.

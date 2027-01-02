@@ -3945,9 +3945,7 @@ export function compileSqliteCteRead<T>(
 	plan: PlanReport;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
-	const resolveIncludeStrategy = bindingSchemas
-		? includeStrategyOf(adapter)
-		: undefined;
+	const resolveIncludeStrategy = includeStrategyOf(adapter);
 	const deps = {
 		...compilerDeps(options),
 		...(bindingSchemas && { nqlBindingOutputSchemas: bindingSchemas }),

@@ -337,6 +337,31 @@ describe('handleExecuteNQL — included rows', () => {
 		]);
 		expect(query.mock.lastCall?.[0]).toMatch(/ LIMIT 3 OFFSET 2$/);
 	});
+
+	it('reads an include as its adapter chooses', async (test) => {
+		const { ref, schema } = await import('@dbsp/core');
+		const { createPgCompileOnlyAdapter } = await import('@dbsp/adapter-pgsql');
+		const model = schema({
+			shops: { id: { type: 'integer', primaryKey: true } },
+			sales: { id: 'integer', shopId: ref('shops', { as: 'shop' }) },
+		}).model;
+		const choose = vi
+			.spyOn(
+				Object.getPrototypeOf(createPgCompileOnlyAdapter()),
+				'resolveIncludeStrategy',
+			)
+			.mockReturnValue({ strategy: 'join', reason: 'own', alternatives: [] });
+		test.onTestFinished(() => choose.mockRestore());
+		const mod = await import('./query-executor.js');
+		const result = await mod.handleExecuteNQL(
+			{ connectionId: 'c1', nql: 'sales | select id, shop.id' },
+			() => ({ query: async () => ({ rows: [], fields: [] }) }) as never,
+			async () => model,
+		);
+		expect(result.sql).toBe(
+			'SELECT sales.id, shop.id AS "shop.id", shop.id AS __dbsp_presence_shop FROM sales JOIN shops AS shop ON sales."shopId" = shop.id',
+		);
+	});
 });
 
 const mutationCases: [string, string, unknown[]][] = [

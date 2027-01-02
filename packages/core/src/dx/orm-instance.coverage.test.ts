@@ -10,6 +10,7 @@ import { ModelIRImpl } from '../model-impl.js';
 import type { TableIR } from '../model-ir.js';
 import { InvalidOperationError } from './errors.js';
 import { createOrmInstance } from './orm-instance.js';
+import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
 
 // `orm.transaction()` is deliberately NOT an async method: an async method awaits
@@ -544,6 +545,47 @@ describe('orm-instance coverage', () => {
 				return 42;
 			});
 			expect(txOrm).toBeDefined();
+		});
+
+		it('asks the adapter of each scope how to read an include', async () => {
+			const db = schema({
+				users: { id: 'integer' },
+				posts: { id: 'integer', authorId: ref('users', { as: 'author' }) },
+			});
+			const answering = (strategy: 'join' | 'lateral' | 'json_agg') => ({
+				...createTransactionalMockAdapter(),
+				resolveIncludeStrategy: () => ({
+					strategy,
+					reason: 'its own answer',
+					alternatives: [],
+				}),
+			});
+			const choice = (orm: ReturnType<typeof createOrmInstance>) =>
+				orm
+					.select('posts')
+					.include('author')
+					.plan()
+					.decisions.find((d) => d.type === 'include-strategy')?.choice;
+			const root = answering('json_agg');
+			const scoped = answering('lateral');
+			const orm = createOrmInstance(db.model, {}, {
+				...root,
+				capabilities: {
+					...root.capabilities,
+					supportsPinnedConnections: true,
+				},
+				withSchema: () => scoped,
+				transaction: (run: (adapter: typeof scoped) => unknown) =>
+					run(answering('join')),
+				withPinnedConnection: (run: (adapter: typeof scoped) => unknown) =>
+					run(scoped),
+			} as never);
+			expect([
+				choice(orm),
+				choice(orm.withSchema('tenant')),
+				await orm.transaction(async (tx) => choice(tx as never)),
+				await orm.withPinnedConnection(async (pin) => choice(pin as never)),
+			]).toEqual(['json_agg', 'lateral', 'join', 'lateral']);
 		});
 
 		it('should propagate all options to transaction ORM', async () => {

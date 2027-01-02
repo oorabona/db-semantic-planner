@@ -277,12 +277,12 @@ export function createOrm<T extends SchemaDefinition>(
 	} = options;
 	// The ORM already treats an absent live or captured profile as unavailable.
 	const adapter = options.adapter as Adapter<unknown>;
-	const cacheLimits = compileCacheLimits(compileCache);
 	refuseDialectCapabilities(
 		globalPlanOptions,
 		'createOrm planOptions',
 		'Use defaultIncludeStrategy to choose how to read the includes.',
 	);
+	const cacheLimits = compileCacheLimits(compileCache);
 
 	// ARCH-006: Either schema or model is required
 	// Schema provides full type inference; model is simpler for introspection/tests

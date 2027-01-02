@@ -274,9 +274,8 @@ export function plan(
 		'plan',
 		'Pass { adapter }: it chooses how to read each include.',
 	);
-	const { adapter, ...planOptions } = options;
-	return planInScope(intent, model, planOptions, {
-		resolveIncludeStrategy: includeStrategyOf(adapter),
+	return planInScope(intent, model, options, {
+		resolveIncludeStrategy: includeStrategyOf(options.adapter),
 	});
 }
 
@@ -1788,7 +1787,6 @@ function planOrdinaryInclude(
 				),
 	};
 	let decision: IncludeStrategyDecision;
-	let preserveParent = false;
 	if (forced) {
 		// NQL compiles includes on a binding as JSON regardless of ordinary preferences.
 		decision = {
@@ -1806,20 +1804,15 @@ function planOrdinaryInclude(
 		}
 		if (request.requested) {
 			decision = { ...decision, reason: request.requested.reason };
-		} else if (output === 'nested') {
-			if (requestedStrategy === 'lateral' && isToManyInclude(relation)) {
-				throw new InvalidOperationError(
-					'include',
-					`Include ${intentPath}(${relationPath}) cannot use 'lateral' for a nested to-many relation. Use NQL | flat or choose a strategy that returns one array per parent.`,
-				);
-			}
-			preserveParent =
-				decision.strategy === 'join' &&
-				decision.equivalentTo === undefined &&
-				request.defaultFilter !== undefined &&
-				include.where === undefined &&
-				relation.joinDefault === 'auto' &&
-				opts.forceJoinType === undefined;
+		} else if (
+			output === 'nested' &&
+			requestedStrategy === 'lateral' &&
+			isToManyInclude(relation)
+		) {
+			throw new InvalidOperationError(
+				'include',
+				`Include ${intentPath}(${relationPath}) cannot use 'lateral' for a nested to-many relation. Use NQL | flat or choose a strategy that returns one array per parent.`,
+			);
 		}
 		if (include.strategy === 'flat') checkFlatStrategy(request, decision);
 	} else {
@@ -1827,16 +1820,26 @@ function planOrdinaryInclude(
 	}
 	return {
 		...decision,
-		preserveParent,
+		// A join that nobody asked for keeps the parent of a filtered-out row.
+		preserveParent:
+			!forced &&
+			!request.requested &&
+			output === 'nested' &&
+			decision.strategy === 'join' &&
+			decision.equivalentTo === undefined &&
+			request.defaultFilter !== undefined &&
+			include.where === undefined &&
+			relation.joinDefault === 'auto' &&
+			opts.forceJoinType === undefined,
 		alternatives: filterIncludeAlternatives(request, decision),
 	};
 }
 
-const COMPILER_STRATEGIES: readonly ResolvedIncludeStrategy[] = [
+const COMPILER_STRATEGIES: readonly ResolvedIncludeStrategy[] = Object.freeze([
 	'join',
 	'lateral',
 	'json_agg',
-];
+]);
 
 /** The choice of a compiler that can write a join, LATERAL and a JSON aggregate. */
 export function selectIncludeStrategy(

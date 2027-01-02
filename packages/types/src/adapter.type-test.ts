@@ -10,6 +10,7 @@ import type {
 import type { DialectCapabilities } from './dialects.js';
 import type { SchemaUse, TableIR } from './model-ir.js';
 import type { LogicalNameAddress } from './physical-name-inventory.js';
+import type { PlanOptions } from './planner.js';
 
 declare const compilingAdapter: CompilingAdapter;
 declare const fullAdapter: Adapter;
@@ -56,6 +57,14 @@ type NoPolicies = TableIR['policies'];
 type NoRlsEnabled = TableIR['rlsEnabled'];
 // @ts-expect-error The capabilities of a dialect do not name row-level security.
 type NoRlsCapability = DialectCapabilities['supportsDDLRowLevelSecurity'];
+// @ts-expect-error The adapter chooses how to read a recursive include.
+type NoRecursiveCte = DialectCapabilities['supportsRecursiveCTE'];
+// @ts-expect-error The adapter chooses whether an include is a lateral join.
+type NoLateralJoin = DialectCapabilities['supportsLateralJoin'];
+// @ts-expect-error The adapter chooses whether an include is a JSON aggregate.
+type NoJsonAgg = DialectCapabilities['supportsJsonAgg'];
+// @ts-expect-error A plan takes no capabilities.
+type NoPlanCapabilities = PlanOptions['dialectCapabilities'];
 // @ts-expect-error The policy of a model that was read has its link itself.
 const noPolicyUse: SchemaUse = { table: 't', policy: 'p', objects: [] };
 // @ts-expect-error Row-level security is not a DDL feature of the shared types.
@@ -72,7 +81,15 @@ const noPolicyAddress: LogicalNameAddress = {
 	name: 'p',
 };
 
-export type { NoPolicies, NoRlsCapability, NoRlsEnabled };
+export type {
+	NoJsonAgg,
+	NoLateralJoin,
+	NoPlanCapabilities,
+	NoPolicies,
+	NoRecursiveCte,
+	NoRlsCapability,
+	NoRlsEnabled,
+};
 
 void noPolicyUse;
 void noDdlFeature;

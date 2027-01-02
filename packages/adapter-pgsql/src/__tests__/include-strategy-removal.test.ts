@@ -70,15 +70,19 @@ describe('#894 removed include strategy refusal', () => {
 		);
 	});
 	it('reads a recursive include on an adapter without a profile', () => {
-		const read = (local: typeof adapter) =>
-			createOrm({ schema: db, adapter: local })
-				.select('categories')
-				.include('children', { recursive: true, direction: 'descendants' })
-				.dump().sql;
 		const withoutProfile = Object.create(adapter, {
 			dialectCapabilities: { value: undefined },
 		});
-		expect(read(withoutProfile)).toBe(read(adapter));
+		for (const local of [adapter, withoutProfile]) {
+			const dump = createOrm({ schema: db, adapter: local })
+				.select('categories')
+				.include('children', { recursive: true, direction: 'descendants' })
+				.dump();
+			expect([dump.sql, dump.params]).toEqual([
+				`SELECT categories.*, COALESCE((WITH RECURSIVE children_walk AS (SELECT __n.id AS id, __n."parentId" AS "parentId", 1 AS __depth, array_remove(ARRAY[categories.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM categories AS __n WHERE __n."parentId" = categories.id AND __n.id IS DISTINCT FROM categories.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n."parentId" AS "parentId", children_walk.__depth + 1 AS __depth, children_walk.__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n."parentId" AS text) AS __parent_text FROM children_walk JOIN categories AS __n ON __n."parentId" = children_walk.id WHERE children_walk.__depth < 100 AND __n.id <> ALL (children_walk.__visited)), children_output AS (SELECT children_walk.id, children_walk."parentId", children_walk.__depth, children_walk.__visited, children_walk.__node_text, children_walk.__parent_text FROM children_walk UNION ALL SELECT categories.id AS id, categories."parentId" AS "parentId", 0 AS __depth, array_remove(ARRAY[categories.id], NULL) AS __visited, CAST(categories.id AS text) AS __node_text, CAST(categories."parentId" AS text) AS __parent_text) SELECT json_agg(json_build_object('id', children_walk.id, 'parentId', children_walk."parentId", '__dbsp_node', children_walk.__node_text, '__dbsp_parent', children_walk.__parent_text, '__dbsp_depth', children_walk.__depth) ORDER BY children_walk.__depth, children_walk.id) FROM children_output AS children_walk), '[]'::json) AS children_json FROM categories`,
+				[],
+			]);
+		}
 	});
 });
 

@@ -14,7 +14,7 @@
 
 import type { IncludeIntent } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Adapter } from './adapter.js';
 import { InvalidOperationError } from './dx/errors.js';
 import { eq, inSubquery, not } from './dx/filters.js';
@@ -1356,6 +1356,7 @@ describe('the removed option dialectCapabilities', () => {
 			for (const options of [
 				{ dialectCapabilities: {} },
 				{ dialectCapabilities: false },
+				{ dialectCapabilities: null },
 				Object.create({ dialectCapabilities: {} }),
 				Object.assign(() => {}, { dialectCapabilities: {} }),
 			])
@@ -1368,6 +1369,43 @@ describe('the removed option dialectCapabilities', () => {
 			expect(() => call({ dialectCapabilities: undefined })).not.toThrow();
 		},
 	);
+
+	it('is refused before anything else is read', () => {
+		const unread = (what: string) =>
+			new Proxy(
+				{},
+				{
+					get(_target, key) {
+						throw new Error(`read ${what}.${String(key)}`);
+					},
+				},
+			) as never;
+		const removed = /the option dialectCapabilities no longer exists/;
+		const planOptions = {
+			dialectCapabilities: {},
+			get defaultFilters(): never {
+				throw new Error('read the other options');
+			},
+		};
+		expect(() => plan(unread('intent'), db.model, planOptions)).toThrow(
+			removed,
+		);
+		const captureCompiler = vi.fn();
+		expect(() =>
+			createOrm({
+				schema: db,
+				adapter: { ...createMockAdapter(), captureCompiler },
+				compileCache: { maxEntries: 0 },
+				planOptions,
+			}),
+		).toThrow(removed);
+		expect(captureCompiler).not.toHaveBeenCalled();
+		const read = createOrm({
+			schema: db,
+			adapter: createMockAdapter(),
+		}).select('users');
+		expect(() => read.withPlanOptions(planOptions)).toThrow(removed);
+	});
 });
 
 describe('the adapter chooses how to read an include', () => {
@@ -1401,6 +1439,27 @@ describe('the adapter chooses how to read an include', () => {
 				db.model,
 			),
 		).toThrow(InvalidOperationError);
+	});
+
+	it('shares no list of strategies that a reader can change', () => {
+		const { alternatives } = selectIncludeStrategy({
+			include: { relation: 'author' },
+		} as Parameters<typeof selectIncludeStrategy>[0]);
+		expect(() => (alternatives as string[]).pop()).toThrow(TypeError);
+	});
+
+	it('puts the hint of a relation before the default of a nested include', () => {
+		const hinted = schema(db.definition);
+		for (const relation of hinted.model.relations.values())
+			Object.assign(relation, { includeStrategy: 'join' });
+		expect(
+			choice(
+				plan(author, hinted.model, {
+					adapter: COMPILER,
+					defaultIncludeStrategy: 'json_agg',
+				}),
+			),
+		).toBe('join');
 	});
 
 	it('the ORM asks it with or without a profile, and plans a join without the method', () => {
