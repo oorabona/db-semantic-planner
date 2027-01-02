@@ -630,25 +630,35 @@ export default withRowSecurity(
 					const owner =
 						place === 'public' ? 'public' : cliFixtures.schemaName();
 					if (owner !== 'public') await createSchema(owner);
+					// It has a function of the same name and arguments.
+					const elsewhere = cliFixtures.schemaName();
+					await createSchema(elsewhere);
 					await fixture.pool.query(`
 					CREATE FUNCTION ${owner}.${known}(integer) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+					CREATE FUNCTION ${elsewhere}.${known}(integer) RETURNS boolean LANGUAGE sql AS 'SELECT false';
 					CREATE TABLE ${schema}.employees (badge integer NOT NULL);
 					ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
 					CREATE POLICY own ON ${schema}.employees USING (${owner}.${known}(badge) AND badge > 0)`);
-					const url = new URL(databaseUrl);
-					if (owner !== 'public')
-						url.searchParams.set('options', `-c search_path=${owner}`);
-					const pool = new pg.Pool({ connectionString: url.href });
+					const connection = (path?: string) => {
+						const url = new URL(databaseUrl);
+						if (path !== undefined)
+							url.searchParams.set('options', `-c search_path=${path}`);
+						const pool = new pg.Pool({ connectionString: url.href });
+						return { url: url.href, pool };
+					};
+					const usual = connection(owner === 'public' ? undefined : owner);
+					const other = connection(elsewhere);
 					onTestFinished(async () => {
-						await pool.end();
+						await usual.pool.end();
+						await other.pool.end();
 						await fixture.pool.query(
 							`DROP FUNCTION IF EXISTS ${owner}.${known} CASCADE`,
 						);
 					});
-					const answers = async (using: string) => {
+					const answers = async (using: string, { url, pool } = usual) => {
 						const entry = { policies: [{ name: 'own', using }] };
 						await fixture.write(source(entry));
-						const { compareKind, proveKind } = fixture.plan(url.href);
+						const { compareKind, proveKind } = fixture.plan(url);
 						const { model } = withRowSecurity(
 							declaring({ employees: { badge: 'integer' } }),
 							{ employees: entry },
@@ -665,11 +675,18 @@ export default withRowSecurity(
 							'no-drift',
 							[],
 						]);
-						expect(await answers(`${known}(badge) and badge>1`)).toEqual([
+						const different = [
 							'unsupported',
 							'blocked',
 							['drop_policy', 'create_policy'],
-						]);
+						];
+						expect(await answers(`${known}(badge) and badge>1`)).toEqual(
+							different,
+						);
+						// The same text, which names the other function there.
+						expect(await answers(`${known}(badge) and badge>0`, other)).toEqual(
+							different,
+						);
 					};
 					await answerBoth();
 					// The same on a table that dbsp manages.
@@ -688,7 +705,7 @@ export default withRowSecurity(
 					);
 					expect(
 						await migratePg(
-							pool,
+							usual.pool,
 							{
 								physical: createPgPhysicalModel({
 									mode: 'logical',
@@ -699,6 +716,10 @@ export default withRowSecurity(
 							{ initialize: 'adopt-existing' },
 						),
 					).toEqual({ kind: 'applied', applied: ['adopt_table'] });
+					const { rows: adoptions } = await fixture.pool.query(
+						`SELECT address_name FROM ${schema}.dbsp_ledger_event WHERE event_kind = 'adopt'`,
+					);
+					expect(adoptions).toEqual([{ address_name: 'employees' }]);
 					await answerBoth();
 				},
 				120_000,
@@ -1801,20 +1822,32 @@ export default withRowSecurity(
 		);
 
 		it('makes a change of the policy wait for the end of the proof', async () => {
-			await live('USING (tenant_id = 1)');
 			const observer = await getTestPool();
-			const other = await session('lock_timeout=20s').connect();
-			const { rows } = await other.query('SELECT pg_backend_pid() AS pid');
+			// As a dump and its restoration store it: the proof then reads a third view.
+			const using = "kind::varchar in ('x', 'y')";
+			await live(`USING (${using})`);
+			const { rows: stored } = await observer.query(
+				"SELECT qual FROM pg_policies WHERE schemaname = $1 AND tablename = 'employees'",
+				[target],
+			);
+			await executeDdl([
+				`ALTER POLICY p ON ${namespace}.employees USING (${stored[0].qual})`,
+			]);
+			const other = await session(
+				'lock_timeout=20s',
+				'application_name=change',
+			).connect();
 			const waitsForProof = async () => {
 				const blocking = await observer.query(
-					'SELECT application_name AS by FROM pg_stat_activity WHERE pid = ANY(pg_blocking_pids($1))',
-					[rows[0].pid],
+					`SELECT proof.application_name AS by
+					   FROM pg_stat_activity waiting, pg_stat_activity proof
+					  WHERE waiting.application_name = 'change' AND proof.pid = ANY(pg_blocking_pids(waiting.pid))`,
 				);
 				expect(blocking.rows).toEqual([{ by: 'proof' }]);
 			};
 			let altered: Promise<unknown> | undefined;
 			let created = 0;
-			let readings = 0;
+			let ended = false;
 			const pool = session('application_name=proof');
 			recorded(pool, async (sql) => {
 				if (sql.startsWith('CREATE TEMP VIEW')) created += 1;
@@ -1830,16 +1863,15 @@ export default withRowSecurity(
 						);
 					await vi.waitFor(waitsForProof, { timeout: 10_000, interval: 50 });
 				}
-				// Until the last reading of the proof.
-				if (altered !== undefined && sql.includes('pg_get_viewdef(ev_class')) {
-					await waitsForProof();
-					readings += 1;
-				}
+				// Before each statement, and the one that gives the lock back.
+				if (altered === undefined || ended) return;
+				await waitsForProof();
+				ended = created === 3 && sql.startsWith('ROLLBACK');
 			});
 			try {
-				const declared = [declare({ using: 'tenant_id=1' })];
+				const declared = [declare({ using })];
 				expect(await kinds(declared, pool)).toEqual([]);
-				expect(readings).toBe(2);
+				expect([created, ended]).toEqual([3, true]);
 				expect(await altered).toBe('done');
 				expect(await kinds(declared)).toEqual(changed);
 			} finally {
@@ -1893,14 +1925,17 @@ export default withRowSecurity(
 				await executeDdl([
 					`CREATE FUNCTION ${lib}.on_view() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
 						IF EXISTS (SELECT FROM pg_catalog.pg_class WHERE relnamespace = pg_my_temp_schema() AND relname LIKE '\\_dbsp\\_policy\\_%') THEN
-							PERFORM pg_cancel_backend(pg_backend_pid()); PERFORM pg_sleep(20);
+							RAISE WARNING 'second view'; PERFORM pg_cancel_backend(pg_backend_pid()); PERFORM pg_sleep(20);
 						END IF; END $$`,
 					`CREATE EVENT TRIGGER view_${suffix} ON ddl_command_start WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION ${lib}.on_view()`,
 				]);
+				const notices: unknown[] = [];
+				client.on('notice', ({ message }) => notices.push(message));
 				try {
 					await expect(
 						kinds([declare({ using: 'tenant_id=1' })], client),
 					).rejects.toMatchObject({ code: '57014' });
+					expect(notices).toEqual(['second view']);
 				} finally {
 					await executeDdl([`DROP EVENT TRIGGER view_${suffix}`]);
 				}
