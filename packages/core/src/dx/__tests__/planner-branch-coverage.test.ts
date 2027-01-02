@@ -441,7 +441,6 @@ describe('planner: flat strategy with nested limit', () => {
 
 	it('selects join when flat + PG caps but excludeNested=true + no limit', () => {
 		// flat → determineFlatIncludeStrategy without a per-parent limit
-		// caps.supportsJsonAgg && !excludeNested → false → hasLimit=false → join
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'users',

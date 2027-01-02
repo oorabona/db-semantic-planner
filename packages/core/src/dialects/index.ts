@@ -10,13 +10,6 @@ export type { DialectCapabilities } from '@dbsp/types';
 export const POSTGRESQL_CAPABILITIES: DialectCapabilities = {
 	name: 'postgresql',
 
-	// Features
-	supportsRecursiveCTE: true,
-
-	// Include Strategy Capabilities (CORE-006)
-	supportsLateralJoin: true,
-	supportsJsonAgg: true,
-
 	// DDL Feature Support (CAPS-001)
 	supportsDDLEnumTypes: true,
 	supportsDDLSequences: true,
@@ -41,11 +34,4 @@ export const POSTGRESQL_CAPABILITIES: DialectCapabilities = {
  */
 export const SQLITE_CAPABILITIES: DialectCapabilities = {
 	name: 'sqlite',
-
-	// Features
-	supportsRecursiveCTE: true,
-
-	// Include Strategy Capabilities (CORE-006)
-	supportsLateralJoin: false, // Not supported
-	supportsJsonAgg: false, // json_group_array exists but is limited
 };

@@ -1423,7 +1423,7 @@ function processInclude(
 		validateIncludeStrategy(relation.includeStrategy);
 	} else if (!state.resolveIncludeStrategy && !state.includesAs) {
 		throw new UnsupportedStrategyError(
-			`Recursive include at ${intentPath}(${fullPath}) needs an adapter that chooses how to read relations. Call plan() with { adapter }.`,
+			`Recursive include at ${intentPath}(${fullPath}) needs an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.`,
 		);
 	}
 	// Validate runtime strategy inputs before recursive/join shortcuts can discard them.
@@ -1687,7 +1687,7 @@ function processInclude(
  *    - The compiler's choice
  *    - Recursive relations → cte
  *
- * @throws {UnsupportedStrategyError} if requested strategy not supported by dialect
+ * @throws {UnsupportedStrategyError} if the compiler cannot honour the requested strategy
  */
 const INCLUDE_STRATEGIES = ['join', 'json_agg', 'lateral', 'cte', 'auto'];
 
@@ -1866,7 +1866,7 @@ function selectWithoutCompiler(
 		checkFlatStrategy(request, choice);
 		if (choice.strategy === 'lateral')
 			throw new UnsupportedStrategyError(
-				`Flat output for relation '${request.relationPath}' needs a lateral join, and so an adapter that chooses how to read relations. Call plan() with { adapter }.`,
+				`Flat output for relation '${request.relationPath}' needs a lateral join, and so an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.`,
 			);
 	}
 	return { ...choice, alternatives: ['join'] };

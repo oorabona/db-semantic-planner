@@ -21,6 +21,11 @@ import type {
 	ResolvedRhs,
 	ResolvedSubqueryBody,
 } from '@dbsp/types';
+import {
+	mapOperation,
+	type Operation,
+	operationExpressions,
+} from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
@@ -101,6 +106,7 @@ import {
 	validateJsonCollection,
 } from './json-array-cells.js';
 import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
+import { compileOperation } from './operations.js';
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
@@ -211,6 +217,10 @@ function validateOperators(input: unknown): void {
 			(node.comparison as { operator: string }).operator,
 		);
 	if (node.kind === 'namedArg') validateOperators(node.value);
+	if (node.kind === 'operation')
+		operationExpressions(input as Operation<unknown, unknown>).forEach(
+			validateOperators,
+		);
 	// Parameter values, ranges and relation-path metadata are data, not syntax.
 	for (const key of [
 		'conditions',
@@ -1128,7 +1138,7 @@ function compileResolvedExpressionUnchecked(
 		case 'namedArg':
 			if (typeof expr.name !== 'string')
 				throw new Error(
-					`namedArg(): name must be a plain string, got ${typeof expr.name}.`,
+					`namedArg(): name must be a plain string, got ${typeof (expr as { name: unknown }).name}.`,
 				);
 			validateIdentifier(expr.name, 'alias');
 			return {
@@ -1220,6 +1230,10 @@ function compileResolvedExpressionUnchecked(
 				},
 			};
 		}
+		case 'operation':
+			return compileOperation(mapOperation(expr, compile, compile), (value) =>
+				compile({ kind: 'literal', value }),
+			);
 		case 'call': {
 			const args = expr.args.map(compile);
 			const json =

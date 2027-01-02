@@ -93,7 +93,7 @@ describe('ordinary include strategy authority', () => {
 		},
 	);
 
-	it('uses the declarations when the adapter has no strategy method', () => {
+	it('plans a join when the adapter has no strategy method', () => {
 		const compiler = createPgCompileOnlyAdapter({
 			model: db.model,
 			schemaName: 'pg_temp',
@@ -109,18 +109,48 @@ describe('ordinary include strategy authority', () => {
 			.include('author')
 			.where(eq('id', 10))
 			.dump();
-		expect([dump.sql, dump.params]).toEqual([jsonSql, [10]]);
+		expect([dump.sql, dump.params]).toEqual([joinSql, [10]]);
 		expect(
 			dump.plan?.decisions.find((entry) => entry.type === 'include-strategy'),
 		).toEqual({
 			id: 'includestrategy-001',
 			type: 'include-strategy',
-			choice: 'json_agg',
+			choice: 'join',
 			reasoning:
-				'Relation posts.author (belongsTo, cardinality: one) - using json_agg selected by nested output',
-			alternatives: ['join', 'lateral'],
+				'Relation posts.author (belongsTo, cardinality: one) - using join selected by nested output',
+			alternatives: [],
 			context: { intentPath: 'include[0]', nodeId: 'include[0]' },
 		});
+	});
+
+	it('asks the adapter once for an include of a program with a bind', () => {
+		const live = createPgCompileOnlyAdapter({
+			model: db.model,
+			schemaName: 'pg_temp',
+		});
+		const choose = vi
+			.spyOn(live, 'resolveIncludeStrategy')
+			.mockImplementation(() => ({
+				strategy: 'join',
+				reason: 'compiler preference',
+				alternatives: [],
+			}));
+		const program = createOrm({ schema: db, adapter: live })
+			.nql`posts | where id = 10 | select id | bind picked
+posts | where id in (picked | select id) | select id, author.id`;
+		const plan = program.plan();
+		expect(choose).toHaveBeenCalledTimes(1);
+		const decision = plan.decisions.find((d) => d.type === 'include-strategy');
+		expect([decision?.choice, decision?.reasoning]).toEqual([
+			'join',
+			'Relation posts.author (belongsTo, cardinality: one) - using join selected by compiler preference',
+		]);
+		// dump() makes its own plan, and the compiler does not ask again.
+		expect(program.dump()).toMatchObject({
+			sql: 'WITH picked AS (SELECT posts.id FROM pg_temp.posts WHERE posts.id = $1) SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = ANY (SELECT picked_subq_1.id FROM picked AS picked_subq_1)',
+			params: [10],
+		});
+		expect(choose).toHaveBeenCalledTimes(2);
 	});
 
 	it('passes an explicit join to the compiler and refuses a different strategy', () => {

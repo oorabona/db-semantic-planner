@@ -1,11 +1,4 @@
-import {
-	createOrm,
-	eq,
-	POSTGRESQL_CAPABILITIES,
-	plan,
-	ref,
-	schema,
-} from '@dbsp/core';
+import { createOrm, eq, plan, ref, schema } from '@dbsp/core';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -25,7 +18,7 @@ const db = schema({
 });
 const adapter = createPgCompileOnlyAdapter({ model: db.model });
 const orm = createOrm({ schema: db, adapter });
-const options = { dialectCapabilities: POSTGRESQL_CAPABILITIES };
+const options = { adapter };
 
 describe('#877 recursive include boundaries', () => {
 	it('casts both identity keys in the walk independently of public policies', () => {

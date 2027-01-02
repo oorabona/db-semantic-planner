@@ -243,7 +243,7 @@ describe('compiler choices for ordinary relation reads', () => {
 		]);
 	});
 
-	it('preserves filtered roots under an override that leaves the strategy free', async () => {
+	it('preserves filtered roots when the adapter chooses a join, not when the author does', async () => {
 		const filtered = schema(model.definition, undefined, {
 			defaultFilters: { users: eq('id', 2) },
 		});
@@ -252,12 +252,8 @@ describe('compiler choices for ordinary relation reads', () => {
 				.select('posts')
 				.include('author', { select: { type: 'fields', fields: ['id'] } })
 				.orderBy('id');
-		const stock = adapter();
-		const imposed = select(stock).withPlanOptions({
-			dialectCapabilities: {
-				...stock.dialectCapabilities,
-				supportsJsonAgg: false,
-			},
+		const imposed = select(adapter()).withPlanOptions({
+			defaultIncludeStrategy: 'join',
 		});
 		const authored = imposed.dump();
 		expect([authored.sql, authored.params]).toEqual([
@@ -270,9 +266,7 @@ describe('compiler choices for ordinary relation reads', () => {
 
 		const pg = adapter();
 		preferJoin(pg);
-		const query = select(pg).withPlanOptions({
-			dialectCapabilities: { ...pg.dialectCapabilities },
-		});
+		const query = select(pg);
 		expect(await query.all()).toEqual([
 			{ id: 10, authorId: 1, author: null },
 			{ id: 11, authorId: 2, author: { id: 2 } },
@@ -469,10 +463,7 @@ describe('compiler choices for ordinary relation reads', () => {
 		const stored = receiver.compile(plan, { model: model.model });
 		expect([stored.sql, stored.parameters]).toEqual([jsonAuthor, [10]]);
 		expect(answer).not.toHaveBeenCalled();
-		const dialectCapabilities = {
-			...issuer.dialectCapabilities,
-			supportsJsonAgg: false,
-		};
+		const dialectCapabilities = issuer.dialectCapabilities;
 		const removed = { model: model.model, dialectCapabilities };
 		expect(() => receiver.compile(plan, removed)).toThrow(
 			'the option dialectCapabilities no longer exists',
@@ -493,7 +484,11 @@ describe('compiler choices for ordinary relation reads', () => {
 		expect(await cte.execute()).toEqual(authoredRow);
 		expect(answer).toHaveBeenCalledTimes(1);
 
-		const override = read.withPlanOptions({ dialectCapabilities });
+		const option = { dialectCapabilities } as object;
+		expect(() => read.withPlanOptions(option)).toThrow(
+			'the option dialectCapabilities no longer exists',
+		);
+		const override = read.withPlanOptions({ defaultIncludeStrategy: 'join' });
 		const overridden = override.dump();
 		expect([overridden.sql, overridden.params]).toEqual([joinAuthor, [10]]);
 		expect(await override.all()).toEqual(authoredRow);
@@ -505,9 +500,7 @@ describe('compiler choices for ordinary relation reads', () => {
 			{ model: model.model },
 		);
 		expect([direct.sql, direct.parameters]).toEqual([joinAuthor, [10]]);
-		expect(answer.mock.calls.map(([, override]) => override)).toEqual([
-			undefined,
-		]);
+		expect(answer).toHaveBeenCalledTimes(1);
 	});
 
 	it('asks for strategies in flat set operands and a write source compiled from an intent', async () => {

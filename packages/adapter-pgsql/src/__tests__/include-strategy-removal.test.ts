@@ -21,10 +21,8 @@ const adapter = createPgCompileOnlyAdapter({ model: db.model });
 const orm = createOrm({ schema: db, adapter });
 // Stale values cross the runtime API boundary despite the removed type member.
 const removed = 'subquery' as unknown as IncludeStrategy;
-const resolvedError =
-	"Strategy 'subquery' is not supported by postgresql. Supported strategies: 'join', 'json_agg', 'lateral', 'cte'.";
-
-const error = resolvedError.replace("'cte'.", "'cte', 'auto'.");
+const error =
+	"Unknown strategy 'subquery'. Valid strategies: 'join', 'json_agg', 'lateral', 'cte', 'auto'.";
 
 describe('#894 removed include strategy refusal', () => {
 	it('refuses defaultIncludeStrategy at the public boundary', () => {
@@ -34,9 +32,7 @@ describe('#894 removed include strategy refusal', () => {
 				.withPlanOptions({ defaultIncludeStrategy: removed })
 				.include('posts')
 				.dump(),
-		).toThrow(
-			"Unknown strategy 'subquery'. Valid strategies: 'join', 'json_agg', 'lateral', 'cte', 'auto'.",
-		);
+		).toThrow(error);
 	});
 	it('refuses per-include strategy at the public boundary', () => {
 		const options = { strategy: removed } as unknown as Parameters<
@@ -60,29 +56,30 @@ describe('#894 removed include strategy refusal', () => {
 			),
 		);
 	});
-	for (const missing of [false, true]) {
-		it(`refuses recursive include with ${missing ? 'no capabilities' : 'no recursive CTE support'}`, () => {
-			const localAdapter = Object.create(adapter);
-			Object.defineProperty(localAdapter, 'dialectCapabilities', {
-				value: missing
-					? undefined
-					: {
-							...adapter.dialectCapabilities,
-							name: 'NoRecursive',
-							supportsRecursiveCTE: false,
-						},
-			});
-			const localOrm = createOrm({ schema: db, adapter: localAdapter });
-			expect(() =>
-				localOrm
-					.select('categories')
-					.include('children', { recursive: true, direction: 'descendants' })
-					.dump(),
-			).toThrow(
-				`Recursive include at include[0](children) requires a dialect with supportsRecursiveCTE; current dialect (${missing ? 'no capabilities' : 'NoRecursive'}) does not support it.`,
-			);
+	it('refuses a recursive include on an adapter that chooses no strategy', () => {
+		const localAdapter = Object.create(adapter, {
+			resolveIncludeStrategy: { value: undefined },
 		});
-	}
+		expect(() =>
+			createOrm({ schema: db, adapter: localAdapter })
+				.select('categories')
+				.include('children', { recursive: true, direction: 'descendants' })
+				.dump(),
+		).toThrow(
+			'Recursive include at include[0](children) needs an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.',
+		);
+	});
+	it('reads a recursive include on an adapter without a profile', () => {
+		const read = (local: typeof adapter) =>
+			createOrm({ schema: db, adapter: local })
+				.select('categories')
+				.include('children', { recursive: true, direction: 'descendants' })
+				.dump().sql;
+		const withoutProfile = Object.create(adapter, {
+			dialectCapabilities: { value: undefined },
+		});
+		expect(read(withoutProfile)).toBe(read(adapter));
+	});
 });
 
 describe('#900 recursive strategy contract', () => {

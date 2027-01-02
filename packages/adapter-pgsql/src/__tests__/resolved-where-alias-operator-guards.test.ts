@@ -53,7 +53,7 @@ describe('resolved WHERE alias reservation and operator guards', () => {
 		expect(result.params).toEqual([0]);
 	});
 
-	it.each(['arithmetic', 'comparison', 'range'] as const)(
+	it.each(['arithmetic', 'comparison', 'range', 'operation'] as const)(
 		'refuses hostile %s operators from an issued plain-column report',
 		(family) => {
 			const where = (family === 'range'
@@ -62,15 +62,31 @@ describe('resolved WHERE alias reservation and operator guards', () => {
 					? { kind: 'comparison', field: 'id', operator: hostile, value: 1 }
 					: {
 							kind: 'expression',
-							expr: {
-								kind: 'arithmetic',
-								operator: hostile,
-								left: { kind: 'column', column: 'id' },
-								right: { kind: 'literal', value: 1 },
-							},
+							expr:
+								family === 'operation'
+									? {
+											kind: 'operation',
+											name: 'textScore',
+											keyField: {
+												kind: 'customOp',
+												operator: hostile,
+												left: { kind: 'ref', column: 'id' },
+												right: { kind: 'param', value: 1 },
+											},
+										}
+									: {
+											kind: 'arithmetic',
+											operator: hostile,
+											left: { kind: 'column', column: 'id' },
+											right: { kind: 'literal', value: 1 },
+										},
 							operator: 'gt',
 							value: 0,
 						}) as unknown as WhereIntent;
+			const message =
+				family === 'operation'
+					? `Invalid operator "${hostile}"`
+					: `Unsupported ${family} operator '${hostile}'`;
 			const report = JSON.parse(
 				JSON.stringify({
 					rootTable: 'users',
@@ -101,11 +117,11 @@ describe('resolved WHERE alias reservation and operator guards', () => {
 					{ rootTable: 'users', model: db.model, maxRecursiveDepth: 100 },
 					state,
 				),
-			).toThrow(`Unsupported ${family} operator '${hostile}'`);
+			).toThrow(message);
 			expect(state.parameters).toEqual([]);
 			expect(state.paramIndex).toBe(0);
 			expect(() => adapter.compile(plan(report.intent!, db.model))).toThrow(
-				`Unsupported ${family} operator '${hostile}'`,
+				message,
 			);
 		},
 	);

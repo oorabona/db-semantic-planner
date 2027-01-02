@@ -1556,8 +1556,8 @@ export interface QueryBuilder<
 	 * for free while FROM joins (`inner`/`left`/`lateral`/`cte`, incl. recursive)
 	 * ride along and filter/multiply the root rows just as they would in the full
 	 * query. `groupBy`, `having`, and `offset` are preserved (they affect the
-	 * result). A recursive include therefore builds its CTE here (and throws on a
-	 * dialect without `supportsRecursiveCTE`) rather than a cheaper shortcut.
+	 * result). A recursive include therefore builds its CTE here (and throws where
+	 * the adapter refuses it) rather than a cheaper shortcut.
 	 *
 	 * Requires `db` to be configured in createOrm() options.
 	 *

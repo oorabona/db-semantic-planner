@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream';
 import { runInNewContext } from 'node:vm';
-import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import { plan as nativePlan } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 /**
  * PgAdapter Unit Tests
  *
@@ -2408,7 +2409,7 @@ describe('owned compiled reads', () => {
 		}
 	});
 
-	it('keeps ORM-owned NQL capabilities in direct and bound reads on the selected client', async () => {
+	it('runs direct and bound NQL reads on the selected client', async () => {
 		const db = schema({
 			owners: { id: { type: 'integer', primaryKey: true } },
 			entries: {
@@ -2445,32 +2446,6 @@ owners | where id in (src | select id) | select id, entries.label`;
 		const controls = [direct(orm).dump(), bound(orm).dump()];
 		expect(controls[0]?.sql).toContain('json_agg');
 		expect(controls[1]?.sql).toContain('json_agg');
-		const original = {
-			supportsJsonAgg: POSTGRESQL_CAPABILITIES.supportsJsonAgg,
-			supportsLateralJoin: POSTGRESQL_CAPABILITIES.supportsLateralJoin,
-		};
-		try {
-			Object.assign(POSTGRESQL_CAPABILITIES, {
-				supportsJsonAgg: false,
-				supportsLateralJoin: false,
-			});
-			const freshAdapter = createPgAdapter(pool, { model: db.model });
-			vi.spyOn(freshAdapter, 'compile');
-			const live = createOrm({ schema: db, adapter: freshAdapter });
-			for (const [index, build] of [direct, bound].entries()) {
-				const captured = build(orm).dump();
-				const expected = controls[index];
-				if (!expected || !('params' in expected))
-					throw new Error('Expected a query dump');
-				expect(captured).toMatchObject({
-					sql: expected.sql,
-					params: expected.params,
-				});
-				expect(() => build(live).dump()).toThrow();
-			}
-		} finally {
-			Object.assign(POSTGRESQL_CAPABILITIES, original);
-		}
 		const stats = observeCompileCache();
 		const before = { ...stats };
 		await orm.nql`owners | where id = 1 | select id | bind src

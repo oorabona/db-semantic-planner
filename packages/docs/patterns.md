@@ -224,10 +224,10 @@ The planner must choose how to fetch related data for each `IncludeIntent` witho
 | Role | Location |
 |------|----------|
 | Strategy type | `packages/types/src/model-ir.ts` — `IncludeStrategy` |
-| Strategy selection and capability validation | `packages/core/src/planner.ts` — `determineFlatIncludeStrategy()`, `determineIncludeStrategy()` and `selectNestedOutputStrategy()`; private `validateStrategy()` shares membership/capability validation, `validateIncludeStrategy()` accepts planner input including `auto`, and `validateResolvedIncludeStrategy()` validates resolved adapter decisions |
+| Strategy selection | `packages/core/src/planner.ts` — `planOrdinaryInclude()` applies what the author asked for, then asks `resolveIncludeStrategy()` of the adapter; `validateIncludeStrategy()` refuses an unknown name |
+| The choice of the PostgreSQL adapter | `packages/core/src/planner.ts` — `selectIncludeStrategy()` |
 | Handler dispatch | `packages/adapter-pgsql/src/handlers/index.ts` — `getIncludeHandler()` |
 | Concrete handlers | `packages/adapter-pgsql/src/handlers/include/cte.ts`, `join.ts`, `json-agg.ts`, `lateral.ts` (`shared.ts` supplies shared utilities) |
-| Dialect capabilities | `packages/types/src/dialects.ts` — `DialectCapabilities` |
 
 Strategies:
 
@@ -251,24 +251,24 @@ const plan = orm.select('users').include('posts', { limit: 10 }).plan();
 Auto-resolution (planner, `planner.ts`):
 
 ```
-recursive → 'cte' (requires supportsRecursiveCTE; explicit join refused; default ignored)
-non-recursive → explicit include.join → relation hint → applicable default → shape selection (a resolved 'cte' is refused)
-flat shape (determineFlatIncludeStrategy) → direct/nested per-parent limit ? 'lateral' : 'join'
-nested shape (selectNestedOutputStrategy) → supportsJsonAgg ? 'json_agg' : 'join'
+recursive → 'cte' (explicit join refused; default ignored; the adapter compiles or refuses it)
+non-recursive → explicit include.join → relation hint → applicable default → the adapter (a resolved 'cte' is refused)
+PostgreSQL, flat shape → direct/nested per-parent limit ? 'lateral' : 'join'
+PostgreSQL, nested shape → 'json_agg'
 ```
 
-Flat output runs through `determineFlatIncludeStrategy()`; nested output runs through `selectNestedOutputStrategy()` after authority resolution. `selectNestedOutputStrategy()` does not inspect relation cardinality, so to-one and to-many relations share the nested selection. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
+The PostgreSQL adapter does not look at the cardinality of the relation: to-one and to-many relations get the same nested choice. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then the choice of the adapter; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
 
 ### Convention
 
 - `'auto'` is always resolved to a concrete strategy before `PlanReport` is emitted — it never reaches the compiler
 - The adapter dispatch keys are `join`, `lateral`, `json_agg`, and `cte`
 - INCLUDE dispatch is closed: a new dispatchable handler strategy requires coordinated updates to `INCLUDE_STRATEGIES` and `allIncludeHandlers`.
-- Query-level include options such as `join` and `limit` influence strategy resolution; the planner validates the resolved strategy against `DialectCapabilities`
+- Query-level include options such as `join` and `limit` influence strategy resolution; the adapter answers with a strategy that it can write
 
 ### When to use
 
-Use the strategy pattern for any decision that has multiple valid implementations and where the choice is delegated to the planner (core) while the implementation lives in the adapter. The planner may inspect strategy values to select and validate them against dialect capabilities; SQL emission belongs in adapter handlers.
+Use the strategy pattern for any decision that has multiple valid implementations and where the choice is delegated to the planner (core) while the implementation lives in the adapter. The planner never predicts what an adapter can do: it asks. SQL emission belongs in adapter handlers.
 
 ---
 

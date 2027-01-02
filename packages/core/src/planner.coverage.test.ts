@@ -1086,13 +1086,10 @@ describe('planner coverage', () => {
 	// ==================================================================
 
 	// ==================================================================
-	// NEW: recursive resolution without CTE support
+	// NEW: recursive resolution without an adapter
 	// ==================================================================
 
-	it('should throw UnsupportedStrategyError for recursive relation on dialect without CTE support', () => {
-		// FIND-013: Previously this silently produced a CTE plan even when the
-		// dialect declared supportsRecursiveCTE=false (wrong behaviour).
-		// Now it throws UnsupportedStrategyError to alert the caller.
+	it('should throw UnsupportedStrategyError for a recursive relation without an adapter', () => {
 		const treeSchema = schema({
 			categories: {
 				id: { type: 'integer', primaryKey: true },

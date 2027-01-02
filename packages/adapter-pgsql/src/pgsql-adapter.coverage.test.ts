@@ -172,9 +172,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			const caps = adapter.dialectCapabilities;
 
 			expect(caps).toBeDefined();
-			expect(caps.supportsJsonAgg).toBe(true);
-			expect(caps.supportsLateralJoin).toBe(true);
-			expect(caps.supportsRecursiveCTE).toBe(true);
+			expect(caps.name).toBe('postgresql');
 		});
 	});
 
@@ -2711,7 +2709,7 @@ describe('compile without a model', () => {
 			],
 		] as Entry[])
 			for (const options of [
-				{ model, dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ model, dialectCapabilities: withModel.dialectCapabilities },
 				Object.assign(removed, { model }),
 			])
 				expect(() => call(withModel, options), name).toThrow(

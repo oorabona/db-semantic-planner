@@ -89,6 +89,8 @@ execution errors.
    the construct. No flag announces the decision: core hands over what is asked, and the adapter writes it or refuses
    it (#2236).
    - The cause does not matter: an engine limit, a partial translation, or a choice.
+   - How an include is read is the adapter's choice too: core asks `resolveIncludeStrategy()` once for each include of a
+     plan, after what the author wrote. Without an adapter, a plan uses joins only and refuses the rest.
    - For a demand that an older adapter may not know, and would leave out without a word, the compiled statement says
      what it does (`answers`). Core refuses a demand without its answer, before the statement runs.
    - Example: a compiler that cannot realise a requested `lateral` include refuses the strategy.

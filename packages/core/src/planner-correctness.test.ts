@@ -3,7 +3,7 @@
  *
  * Covers:
  * - FIND-012: NOT IN on nullable FK preserves NOT IN semantics (no NOT EXISTS rewrite)
- * - FIND-013: Recursive includes on dialect without supportsRecursiveCTE throw
+ * - FIND-013: Recursive includes without an adapter throw
  * - FIND-014: include.limit with join strategy throws InvalidOperationError
  * - FIND-130 (item 1): IN→EXISTS optimization aligns report.intent with plan.decisions
  * - FIND-015: Lenient ambiguity resolution is alphabetically deterministic
@@ -141,7 +141,7 @@ describe('FIND-012: NOT IN on nullable FK preserves NOT IN semantics', () => {
 });
 
 // ============================================================================
-// FIND-013 — Recursive includes gate on supportsRecursiveCTE capability
+// FIND-013 — A recursive include needs an adapter
 // ============================================================================
 
 describe('FIND-013: a recursive include needs an adapter', () => {
@@ -190,7 +190,7 @@ describe('FIND-013: a recursive include needs an adapter', () => {
 			include: [{ relation: 'children', recursive: { maxDepth: 5 } }],
 		};
 		expect(() => plan(intent, categoriesSchema.model)).toThrow(
-			'Recursive include at include[0](children) needs an adapter that chooses how to read relations. Call plan() with { adapter }.',
+			'Recursive include at include[0](children) needs an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.',
 		);
 	});
 });
@@ -1254,14 +1254,14 @@ describe('#900 flat strategy precedence', () => {
 		it(`refuses required lateral without an adapter (${hint}/${fallback})`, () =>
 			expect(() => resolve(hint, fallback, extra, null)).toThrow(
 				new UnsupportedStrategyError(
-					"Flat output for relation 'posts' needs a lateral join, and so an adapter that chooses how to read relations. Call plan() with { adapter }.",
+					"Flat output for relation 'posts' needs a lateral join, and so an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.",
 				),
 			));
 	}
 	it('refuses a nested limit without an adapter', () =>
 		expect(() => resolve('auto', 'auto', limited[1], null)).toThrow(
 			new UnsupportedStrategyError(
-				"Flat output for relation 'posts' needs a lateral join, and so an adapter that chooses how to read relations. Call plan() with { adapter }.",
+				"Flat output for relation 'posts' needs a lateral join, and so an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.",
 			),
 		));
 	it('skips json_agg default without an adapter', () =>
@@ -1286,7 +1286,7 @@ describe('#900 flat strategy precedence', () => {
 			),
 		).toThrow(
 			new UnsupportedStrategyError(
-				"Flat output for relation 'posts' needs a lateral join, and so an adapter that chooses how to read relations. Call plan() with { adapter }.",
+				"Flat output for relation 'posts' needs a lateral join, and so an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.",
 			),
 		);
 	});

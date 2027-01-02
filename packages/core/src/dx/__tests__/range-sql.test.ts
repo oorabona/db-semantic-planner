@@ -177,6 +177,24 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 		).toEqual([where('posts.span <@ int4range($1, $2)'), [1, 5]]);
 	});
 
+	it.each([
+		['int8range', 1, 5],
+		['numrange', 1.5, 5],
+		['tsrange', '2024-01-01 00:00', '2024-02-01 00:00'],
+		['tstzrange', '2024-01-01T00:00Z', '2024-02-01T00:00Z'],
+	] as const)(
+		'tuple form: the constructor of %s',
+		(rangeType, lower, upper) => {
+			expect(
+				out(
+					q()
+						.where(rangeOverlaps(posts.span, [lower, upper], rangeType))
+						.dump(),
+				),
+			).toEqual([where(`posts.span && ${rangeType}($1, $2)`), [lower, upper]]);
+		},
+	);
+
 	it('AC6 RangeValue bounds honoured: each bounds form is the constructor third argument (#1047)', () => {
 		for (const bounds of ['[]', '()', '(]', '[)'] as const) {
 			expect(

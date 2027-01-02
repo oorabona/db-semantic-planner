@@ -117,20 +117,6 @@ function createHookProbeAdapter(executeResult: unknown[] = []) {
 	};
 }
 
-/**
- * A real pgsql compile-only adapter with `dialectCapabilities` monkey-patched
- * to declare `supportsRecursiveCTE: false` — used to prove the planner's
- * #230 recursive-include skip fires BEFORE the `supportsRecursiveCTE`
- * capability throw (planner.ts), through the FULL public `.exists()` /
- * `.existsDump()` entry point rather than a hand-built PlanReport that
- * bypasses the planner entirely (the gap a compiler-only test cannot close).
- *
- * The real pgsql adapter's `dialectCapabilities` is a class getter (always
- * `supportsRecursiveCTE: true` — PostgreSQL natively supports `WITH
- * RECURSIVE`), so `Object.defineProperty` shadows it with an own property on
- * the SAME instance — every other adapter method (compile, createDump, …)
- * stays the real implementation; only capability negotiation is overridden.
- */
 /** An adapter that does not say how it reads a relation. */
 function createAdapterWithoutStrategies() {
 	const adapter = createPgCompileOnlyAdapter();
@@ -461,7 +447,7 @@ describe('DX-CATA-1: .exists() and .existsDump()', () => {
 					.select('categories')
 					.include('children', { recursive: true, direction: 'descendants' })
 					.dump(),
-			).toThrow(/needs an adapter that chooses/);
+			).toThrow(/needs an adapter with resolveIncludeStrategy/);
 
 			// ...and exists throws identically. Because D keeps the include, the
 			// planner refuses it in the same way — exists no longer suppresses
@@ -472,7 +458,7 @@ describe('DX-CATA-1: .exists() and .existsDump()', () => {
 					.select('categories')
 					.include('children', { recursive: true, direction: 'descendants' })
 					.existsDump(),
-			).toThrow(/needs an adapter that chooses/);
+			).toThrow(/needs an adapter with resolveIncludeStrategy/);
 		});
 
 		it('keeps relation-level recursive validation under exists while omitting scalar payload targets', () => {

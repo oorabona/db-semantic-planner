@@ -20,7 +20,7 @@ features:
       width: 24
       height: 24
     title: Semantic Planning
-    details: The planner tests relations with EXISTS and chooses include strategies by query shape and dialect capabilities. You describe what, it decides how.
+    details: The planner tests relations with EXISTS and chooses include strategies by query shape and the choice of the adapter. You describe what, it decides how.
   - icon:
       src: /icons/search.svg
       width: 24
@@ -85,7 +85,7 @@ features:
     <div class="step-number">2</div>
     <div class="step-content">
       <h3>Planner decides</h3>
-      <p>The semantic planner tests relations with EXISTS and selects include strategies by query shape and capabilities.</p>
+      <p>The semantic planner tests relations with EXISTS and selects include strategies by query shape and the choice of the adapter.</p>
       <code class="step-code">include-strategy: json_agg (PostgreSQL default)</code>
     </div>
   </div>
@@ -133,7 +133,7 @@ dump.plan.decisions
 <div class="why-row reverse">
   <div class="why-text">
     <h3>vs Drizzle</h3>
-    <p>Automatic include strategy selection — no manual JOINs for relations. The planner resolves explicit include joins, relation hints, and applicable defaults before query shape and dialect capabilities; flat output uses join or lateral, nested output defaults to json_agg when supported, and recursive includes use cte. Built-in pgvector and ParadeDB helpers.</p>
+    <p>Automatic include strategy selection — no manual JOINs for relations. The planner resolves explicit include joins, relation hints, and applicable defaults before the choice of the adapter; on PostgreSQL, flat output uses join or lateral, nested output uses json_agg, and recursive includes use cte. Built-in pgvector and ParadeDB helpers.</p>
   </div>
   <div class="why-code">
 

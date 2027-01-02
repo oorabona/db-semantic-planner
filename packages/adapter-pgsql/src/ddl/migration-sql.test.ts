@@ -5915,9 +5915,6 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 		): DialectCapabilitiesWithForeignKeys {
 			return {
 				name: 'test',
-				supportsRecursiveCTE: false,
-				supportsLateralJoin: false,
-				supportsJsonAgg: false,
 				...overrides,
 			};
 		}
