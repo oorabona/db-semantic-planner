@@ -106,6 +106,22 @@ describe('predicate-branded expression primitives', () => {
 		expect(search.sql).toContain('documents.* @@@');
 	});
 
+	it('accepts an operation through unsafeAsPredicate()', () => {
+		const { intent } = fullTextSearch({
+			query: 'database',
+			tableAlias: 'documents',
+			fields: [{ name: 'doc', boost: 1 }],
+		});
+		const query = orm
+			.select('documents')
+			.where(unsafeAsPredicate(new ExpressionRef(intent)))
+			.dump();
+		expect([query.sql, query.params]).toEqual([
+			"SELECT documents.* FROM documents WHERE documents.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'doc', query_string => $1))])",
+			['database'],
+		]);
+	});
+
 	it('composes predicates under AND and NOT', () => {
 		const query = orm
 			.select('documents')

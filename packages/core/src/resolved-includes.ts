@@ -1322,6 +1322,7 @@ export function resolveReportIncludes(
 			refuseTypedFunctionOriginRef();
 		const isCall =
 			node.kind === 'customFn' ||
+			node.kind === 'operation' ||
 			node.kind === 'aggregate' ||
 			node.kind === 'function' ||
 			(node.kind === undefined && typeof node.function === 'string');

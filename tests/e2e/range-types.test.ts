@@ -10,8 +10,12 @@
  */
 
 import {
+	and,
+	caseWhen,
 	createOrm,
 	exists,
+	exprRef,
+	literal,
 	rangeContainedBy,
 	rangeContains,
 	rangeOverlaps,
@@ -343,6 +347,38 @@ describe('PostgreSQL Range Types', () => {
 			).toEqual([]);
 			expect(await ids(rangeOverlaps('span', { lower: 0, upper: 4 }))).toEqual([
 				2,
+			]);
+		});
+
+		it('reads the rows of a range written as a tuple, in a condition, a CASE and an order', async () => {
+			// [0, 5) reads the row [0, 1) and not the row [5, 6): the upper bound is out.
+			expect(await ids(rangeOverlaps('span', [0, 5], 'int4range'))).toEqual([
+				2,
+			]);
+			expect(
+				await ids(rangeOverlaps('span', [exprRef('id'), 6], 'int4range')),
+			).toEqual([1]);
+			const orm = createOrm({
+				schema: d6Db,
+				adapter: await getTestAdapter(),
+			});
+			const january = () =>
+				rangeContainedBy('period', ['2024-01-01', '2024-02-01']);
+			expect(
+				await orm
+					.withSchema(D6)
+					.select('spans')
+					.columns([
+						'id',
+						caseWhen(and(january()), literal(1)).else(literal(0)).as('january'),
+					])
+					.orderBy(january())
+					.orderBy('id', 'desc')
+					.all(),
+			).toEqual([
+				{ id: 2, january: 0 },
+				{ id: 3, january: 1 },
+				{ id: 1, january: 1 },
 			]);
 		});
 

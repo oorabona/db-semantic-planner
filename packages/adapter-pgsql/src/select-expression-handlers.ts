@@ -382,6 +382,8 @@ export const EXPRESSION_HANDLERS: Record<string, SelectExpressionHandler> = {
 		handleCustomExpressionSelect(expr, rootTable, decisions),
 	customFn: (expr, rootTable, decisions) =>
 		handleCustomExpressionSelect(expr, rootTable, decisions),
+	operation: (expr, rootTable, decisions) =>
+		handleCustomExpressionSelect(expr, rootTable, decisions),
 	ref: (expr, rootTable, decisions) =>
 		handleCustomExpressionSelect(expr, rootTable, decisions),
 	param: (expr, rootTable, decisions) =>

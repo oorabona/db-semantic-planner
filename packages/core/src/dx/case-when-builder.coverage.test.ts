@@ -180,14 +180,15 @@ describe('CaseBuilder.as() and toExpr()', () => {
 describe('textScore() default arg', () => {
 	it('uses "id" as default keyField when called with no args', () => {
 		const expr = textScore();
-		// fn('paradedb.score', ref('id'))
-		expect(expr.intent.kind).toBe('customFn');
-		expect(expr.intent.name).toBe('paradedb.score');
-		expect(expr.intent.args[0].column).toBe('id');
+		expect(expr.intent).toEqual({
+			kind: 'operation',
+			name: 'textScore',
+			keyField: { kind: 'ref', column: 'id' },
+		});
 	});
 
 	it('uses custom keyField when provided', () => {
 		const expr = textScore('doc_id');
-		expect(expr.intent.args[0].column).toBe('doc_id');
+		expect(expr.intent.keyField.column).toBe('doc_id');
 	});
 });
