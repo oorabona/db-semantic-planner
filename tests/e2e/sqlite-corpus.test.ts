@@ -7769,7 +7769,6 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 		}),
 	});
 	const sqliteAdapter = createSqliteAdapter(database);
-	expect(sqliteAdapter.capabilities.supportsWindowFunctions).toBe(true);
 	const sqlite = createOrm({
 		schema: definition,
 		adapter: sqliteAdapter,
@@ -9779,7 +9778,7 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 			const prepare = vi.spyOn(database, 'prepare');
 			try {
 				await expect(mutation.execute()).rejects.toThrow(
-					'Scalar field subquery in this comparison in a SQLite read is not supported yet (#2222). Use an equality or greater-than comparison in a read’s root WHERE, or read the scalar separately.',
+					'Scalar field subquery in this comparison in a SQLite read is not supported yet (#2341). Use an equality or greater-than comparison in a read’s root WHERE, or read the scalar separately.',
 				);
 				expect(prepare).not.toHaveBeenCalled();
 			} finally {

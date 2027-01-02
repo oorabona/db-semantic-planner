@@ -13,8 +13,8 @@ adapter. `DialectCapabilities` remains a published contract. Adapters can use it
 NQL text checks use `assertDialectCapability` and refuse a flag explicitly set to `false`, as
 `<feature> not supported by this adapter`. ADR 0001 defines the treatment of an undeclared flag.
 
-A flag records what an adapter realises today, not what the database engine could do. The MySQL profile sets its lock
-flags to `false` with the comment "revisit MySQL with per-strength caps" (`packages/core/src/dialects/index.ts:87`).
+A flag records what an adapter realises today, not what the database engine could do. The MySQL profile that core
+had then set its lock flags to `false` with the comment "revisit MySQL with per-strength caps".
 
 Core also refuses query constructs that are valid SQL and valid intent, only because its resolved form has no place for
 them. Measured on `main` at `d41cfeb0`, with probes `m1` and `m2` of #891 slice 5b. The example is a scalar subquery

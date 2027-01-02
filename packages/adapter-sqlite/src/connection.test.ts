@@ -1801,7 +1801,7 @@ test.each(['direct', 'worker'] as const)(
 				root.distinctOn('id').include('profile'),
 				{
 					constructor: NotYetSupportedError,
-					issue: 2222,
+					issue: 2341,
 					construct: 'DISTINCT with an include',
 				},
 			],
@@ -1809,7 +1809,7 @@ test.each(['direct', 'worker'] as const)(
 				root.distinct().include('profile'),
 				{
 					constructor: NotYetSupportedError,
-					issue: 2222,
+					issue: 2341,
 					construct: 'DISTINCT with an include',
 				},
 			],
@@ -1820,9 +1820,17 @@ test.each(['direct', 'worker'] as const)(
 		const typed = root.include('profile');
 		for (const query of [typed.unionAll(root), root.unionAll(typed)])
 			await expect(query.all()).rejects.toMatchObject({
-				construct: 'Include in a set-operation arm',
-				issue: 2222,
+				name: 'InvalidOperationError',
+				message:
+					'Invalid SQLite read: Include in a set-operation arm is not supported. Read the relation in a separate typed SELECT.',
 			});
+		await expect(
+			orm.nql`employees | select id, profile.id | flat
+				| union all (employees | select id, profile.id | flat)`.all(),
+		).rejects.toMatchObject({
+			construct: 'Flat include in a set-operation arm',
+			issue: 2341,
+		});
 		await expect(
 			orm
 				.withCte('selected')
@@ -1831,7 +1839,7 @@ test.each(['direct', 'worker'] as const)(
 				.all(),
 		).rejects.toMatchObject({
 			construct: 'Include in a named read',
-			issue: 2222,
+			issue: 2341,
 		});
 		await expect(
 			orm
@@ -1843,7 +1851,7 @@ test.each(['direct', 'worker'] as const)(
 				.all(),
 		).rejects.toMatchObject({
 			construct: 'Include in a named read',
-			issue: 2222,
+			issue: 2341,
 		});
 		const lateral = root.withPlanOptions({ defaultIncludeStrategy: 'lateral' });
 		await expect(

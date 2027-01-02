@@ -204,11 +204,8 @@ describe('orm-instance coverage', () => {
 		it('should create ORM with dialectCapabilities', () => {
 			const adapter = createMockAdapter();
 			const orm = createOrmInstance(model, {}, adapter, undefined, {
-				supportsReturning: true,
-				supportsSchemas: true,
 				supportsRecursiveCTE: true,
 				supportsLateralJoin: true,
-				supportsWindowFunctions: true,
 				supportsJsonAgg: true,
 				supportsArrayType: true,
 				supportsForUpdate: true,
@@ -336,15 +333,6 @@ describe('orm-instance coverage', () => {
 			const orm = createOrmInstance(model, {}, adapter);
 			orm.withSchema('tenant_123');
 			expect(withSchemaSpy).toHaveBeenCalledWith('tenant_123');
-		});
-
-		it('lets the adapter decide schema selection', () => {
-			const adapter = createMockAdapter();
-			adapter.capabilities.supportsSchemas = false;
-			const withSchema = vi.spyOn(adapter, 'withSchema');
-			const orm = createOrmInstance(model, {}, adapter);
-			orm.withSchema('tenant_123');
-			expect(withSchema).toHaveBeenCalledExactlyOnceWith('tenant_123');
 		});
 
 		it('should propagate all options to scoped ORM', () => {
@@ -912,11 +900,8 @@ describe('orm-instance coverage', () => {
 				adapter,
 				'tenant_123',
 				{
-					supportsReturning: true,
-					supportsSchemas: true,
 					supportsRecursiveCTE: true,
 					supportsLateralJoin: true,
-					supportsWindowFunctions: true,
 					supportsJsonAgg: true,
 					supportsArrayType: true,
 					supportsForUpdate: true,

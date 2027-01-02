@@ -1,8 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-	MYSQL_CAPABILITIES,
-	POSTGRESQL_CAPABILITIES,
-} from './dialects/index.js';
+import { POSTGRESQL_CAPABILITIES } from './dialects/index.js';
 import { exists } from './dx/filters.js';
 import { ref, schema } from './dx/schema.js';
 import type { QueryIntent } from './index.js';
@@ -824,7 +821,11 @@ describe('Semantic Planner', () => {
 			};
 
 			const report = plan(intent, q2Schema, {
-				dialectCapabilities: MYSQL_CAPABILITIES,
+				dialectCapabilities: {
+					...POSTGRESQL_CAPABILITIES,
+					name: 'test-no-lateral',
+					supportsLateralJoin: false,
+				},
 			});
 
 			const includeDecision = report.decisions.find(
