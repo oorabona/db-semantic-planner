@@ -409,7 +409,7 @@ export async function executeBatch(
 				break;
 			}
 			// The rest would run without the settings that the batch gave the session.
-			if (engine?.connectionReplaced) break;
+			if (engine?.refusals) break;
 		}
 		uncommittedWrites = (await engine?.mayHoldUncommittedWrites()) ?? false;
 	} finally {

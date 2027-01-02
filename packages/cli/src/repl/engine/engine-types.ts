@@ -81,9 +81,6 @@ export interface EngineState {
 /**
  * Configuration for creating a ReplEngine.
  */
-export type EngineConfig = ReplConfig & {
-	/** Whether a user types the statements: `.import` then keeps the search_path. */
-	interactive?: boolean;
-};
+export type EngineConfig = ReplConfig;
 
 export type EngineEventHandler = (event: EngineEvent) => void;

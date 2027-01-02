@@ -47,8 +47,6 @@ export interface BatchState {
 	outputMode: 'json' | 'table' | 'csv';
 	/** DB column casing (intuitive). */
 	dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
-	/** Whether a user types the statements: `.import` then keeps the search_path. */
-	interactive?: boolean;
 	/** E16c: Whether a transaction is currently active */
 	inTransaction: boolean;
 }
@@ -409,6 +407,9 @@ const handleCommit: DotCommandHandler = (_arg, _schema, state) =>
 const handleRollback: DotCommandHandler = (_arg, _schema, state) =>
 	runTransactionAction(state, 'rollback');
 
+const IMPORT_PATH =
+	'the search_path of the session is now the one of this import. To go back to the one of the connection: !RESET search_path';
+
 async function handleImport(
 	arg: string,
 	_schema: LoadedSchema,
@@ -446,17 +447,17 @@ async function handleImport(
 		}
 
 		dbSuccess = false;
-		const result = await state.dbConnection.executeRaw(
-			sqlContent,
-			[],
-			...(state.interactive && state.schemaName
-				? [{ keepSearchPath: true }]
-				: []),
-		);
+		const { refusals } = state.dbConnection;
+		const result = await state.dbConnection.executeRaw(sqlContent, []);
 
 		if (result.error !== undefined) {
+			// An error undoes the SET, unless the file had committed before.
+			const note =
+				state.schemaName && state.dbConnection.refusals === refusals
+					? `\nIf the file committed before the error, ${IMPORT_PATH}`
+					: '';
 			return {
-				output: `❌ Import failed: ${result.error}`,
+				output: `❌ Import failed: ${result.error}${note}`,
 				success: false,
 				dbSuccess,
 				error: result.error,
@@ -468,7 +469,9 @@ async function handleImport(
 			result.affectedRows !== undefined
 				? ` (${result.affectedRows} rows affected)`
 				: '';
-		const schemaInfo = state.schemaName ? ` (schema: ${state.schemaName})` : '';
+		const schemaInfo = state.schemaName
+			? ` (schema: ${state.schemaName})\nNote: ${IMPORT_PATH}`
+			: '';
 		return {
 			output: `✅ Imported: ${arg}${rowInfo}${schemaInfo}`,
 			success: true,

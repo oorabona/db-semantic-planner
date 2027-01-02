@@ -33,9 +33,6 @@ const ROW_WRITING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
 const COMMIT_ROLLED_BACK =
 	'PostgreSQL rolled the transaction back because one of its statements failed';
 
-const SEARCH_PATH_NOT_RESTORED =
-	'The search_path can still be the one of the import: after .rollback, read it with !SHOW search_path.';
-
 /** Said once, in place of what would have run on the new connection. */
 const NEW_CONNECTION =
 	'The connection to PostgreSQL was lost, and with it the settings of the session, such as a SET ROLE. ' +
@@ -65,14 +62,10 @@ export interface TransferSession {
 export type TransferConnection = Pick<DbConnection, 'runTransfer'>;
 
 export interface DbConnection {
-	/**
-	 * Execute a raw SQL query. With `keepSearchPath`, the `search_path` is after
-	 * it what it was before.
-	 */
+	/** Execute a raw SQL query */
 	executeRaw(
 		query: string,
 		params?: readonly unknown[],
-		options?: { keepSearchPath?: boolean },
 	): Promise<ExecutionResult>;
 	/**
 	 * Run the statements of an NQL program that writes one after the other, as
@@ -103,8 +96,11 @@ export interface DbConnection {
 	rollbackTransaction(): Promise<void>;
 	/** Whether a transaction is currently active */
 	readonly inTransaction: boolean;
-	/** Whether a new connection took the place of the one that had the settings. */
-	readonly connectionReplaced?: boolean;
+	/**
+	 * How many statements or commands did not run because the connection with the
+	 * settings of the session was gone.
+	 */
+	readonly refusals?: number;
 	/**
 	 * Whether the session is in a transaction that may hold writes, which closing
 	 * it would roll back. PostgreSQL also counts a transaction that locked rows,
@@ -218,36 +214,44 @@ export async function createDbConnection(
 	// opens another one.
 	pool.on('error', () => {});
 
-	// Test connection
+	// The client that has the settings of the session.
+	let sessionClient: pg.PoolClient;
 	try {
-		await pool.query('SELECT 1');
+		sessionClient = await connectPgCheckout(pool);
+		try {
+			await sessionClient.query('SELECT 1');
+		} finally {
+			releasePgCheckout(sessionClient);
+		}
 	} catch (error) {
 		await pool.end();
 		const message = error instanceof Error ? error.message : String(error);
 		throw new Error(`Failed to connect to database: ${message}`);
 	}
 
-	// The client that has the settings of the session.
-	let sessionClient: pg.PoolClient | undefined;
-	let connectionReplaced = false;
+	let refusals = 0;
 
-	/** Take the client of the session from the pool, outside a transaction. */
+	/** Take the client of the session from the pool, or refuse what would run. */
 	async function takeClient(): Promise<pg.PoolClient> {
-		const client = await connectPgCheckout(pool);
-		const replaced = sessionClient !== undefined && sessionClient !== client;
-		sessionClient = client;
-		if (replaced) {
-			connectionReplaced = true;
-			releasePgCheckout(client);
-			throw new Error(NEW_CONNECTION);
+		let client: pg.PoolClient;
+		try {
+			client = await connectPgCheckout(pool);
+		} catch (error) {
+			refusals += 1;
+			throw error;
 		}
-		return client;
+		const lost = lostPgCheckout(client);
+		if (!lost && client === sessionClient) return client;
+		refusals += 1;
+		if (!lost) sessionClient = client;
+		releasePgCheckout(client);
+		throw lost ?? new Error(NEW_CONNECTION);
 	}
 
 	// The client of an open transaction, whether `.begin` or a raw BEGIN opened
 	// it. If the connection is lost once PostgreSQL has answered in the
 	// transaction, the client stays: every statement is refused until the user
-	// ends the transaction.
+	// rolls the transaction back.
 	let txClient: pg.PoolClient | null = null;
 	let closing = false;
 	let closed: Promise<void> | undefined;
@@ -266,6 +270,7 @@ export async function createDbConnection(
 	async function learnState(client: pg.PoolClient): Promise<void> {
 		try {
 			await queryPgCheckout(client, () => client.query(''));
+			silentClients.delete(client);
 		} catch {
 			silentClients.add(client);
 		}
@@ -313,6 +318,8 @@ export async function createDbConnection(
 			throw new Error('No active transaction. Use .begin first.');
 		}
 		const client = txClient;
+		const lost = lostPgCheckout(client);
+		if (lost && sql === 'COMMIT') throw describeLoss(client, lost);
 		let failure: unknown;
 		try {
 			const result = await queryPgCheckout(client, () => client.query(sql));
@@ -346,47 +353,16 @@ export async function createDbConnection(
 		if (closing) throw new Error('The connection is closed');
 	}
 
-	/** Run on a client, and give back the search_path that `run` changes. */
-	async function keepSearchPath<T>(
-		client: pg.PoolClient,
-		run: () => Promise<T>,
-	): Promise<T> {
-		const { rows } = await ask(client, () =>
-			client.query("SELECT pg_catalog.current_setting('search_path') AS path"),
-		);
-		const [ran] = await Promise.allSettled([run()]);
-		const [restored] = await Promise.allSettled([
-			ask(client, () =>
-				client.query("SELECT pg_catalog.set_config('search_path', $1, false)", [
-					rows[0]?.path,
-				]),
-			),
-		]);
-		// A failed transaction refuses it. Its rollback gives the search_path back,
-		// unless the text had committed before.
-		if (restored.status === 'rejected' && !lostPgCheckout(client)) {
-			const error = ran.status === 'rejected' ? ran.reason : restored.reason;
-			const reason = error instanceof Error ? error.message : String(error);
-			throw new Error(`${reason}\n${SEARCH_PATH_NOT_RESTORED}`);
-		}
-		if (ran.status === 'rejected') throw ran.reason;
-		return ran.value;
-	}
-
 	/** Send a query on the client of the open transaction, or on one of the pool. */
 	async function send(
 		query: pg.QueryArrayConfig,
-		keepsSearchPath = false,
 	): Promise<pg.QueryArrayResult | pg.QueryArrayResult[]> {
 		// This statement may have waited for the one in progress.
 		assertNotClosing();
 		const held = txClient !== null;
 		const client = txClient ?? (await takeClient());
 		try {
-			const run = () => ask(client, () => client.query(query));
-			const answer = await (keepsSearchPath
-				? keepSearchPath(client, run)
-				: run());
+			const answer = await ask(client, () => client.query(query));
 			settle(client, held);
 			return answer;
 		} catch (error) {
@@ -401,20 +377,16 @@ export async function createDbConnection(
 	async function executeRaw(
 		query: string,
 		params: readonly unknown[] = [],
-		options: { keepSearchPath?: boolean } = {},
 	): Promise<ExecutionResult> {
 		const startTime = performance.now();
 
 		try {
-			const answer = await send(
-				{
-					text: query,
-					values: [...params],
-					rowMode: 'array',
-					types: { getTypeParser: () => String },
-				},
-				options.keepSearchPath,
-			);
+			const answer = await send({
+				text: query,
+				values: [...params],
+				rowMode: 'array',
+				types: { getTypeParser: () => String },
+			});
 			// A text with several statements gets one result for each.
 			// The rows shown are those of the last one.
 			const results = Array.isArray(answer) ? answer : [answer];
@@ -687,8 +659,8 @@ export async function createDbConnection(
 			return runTransactionControl('ROLLBACK');
 		},
 
-		get connectionReplaced(): boolean {
-			return connectionReplaced;
+		get refusals(): number {
+			return refusals;
 		},
 
 		get inTransaction(): boolean {

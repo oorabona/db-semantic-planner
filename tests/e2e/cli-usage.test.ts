@@ -93,13 +93,17 @@ function execute(
 	);
 }
 
-/** `dbsp repl` in a terminal of its own. Its home is the directory. */
-function openTerminal(directory: string, database: string) {
+/**
+ * `dbsp repl` in a terminal of its own. Its home is the directory. `setup` is
+ * JavaScript that runs in it first.
+ */
+function openTerminal(directory: string, database: string, setup = '') {
 	const preload = `data:text/javascript,${encodeURIComponent(`
 		import os from 'node:os';
 		import { syncBuiltinESMExports } from 'node:module';
 		os.homedir = () => process.env.DBSP_REPL_TEST_HOME;
 		syncBuiltinESMExports();
+		${setup}
 	`)}`;
 	const terminal = spawn(
 		'script',
@@ -371,12 +375,13 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		]);
 	}, 60_000);
 
-	/** A session on a table of its own. `interactive` is what the terminal gives. */
-	async function open(setting?: string, interactive = false) {
+	/** A session on a table of its own, with these parameters in its URL. */
+	async function open(parameters: Record<string, string> = {}) {
 		if (!process.env.DATABASE_URL)
 			throw new Error('DATABASE_URL is required for CLI E2E');
 		const databaseUrl = new URL(process.env.DATABASE_URL);
-		if (setting) databaseUrl.searchParams.set('query_timeout', setting);
+		for (const [name, value] of Object.entries(parameters))
+			databaseUrl.searchParams.set(name, value);
 		const scope = testSchema();
 		schemas.push(scope);
 		await createSchema(scope);
@@ -392,7 +397,6 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			schemaPath: 'dbsp.schema.ts',
 			databaseUrl: databaseUrl.href,
 			initialExecMode: true,
-			interactive,
 		});
 		const results: ExecutionResult[] = [];
 		const messages: string[] = [];
@@ -420,7 +424,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				return messages[before];
 			},
 			stored: async () =>
-				(await observer.query(`SELECT id FROM ${table}`)).rows,
+				(await observer.query(`SELECT id FROM ${table} ORDER BY id`)).rows,
 			observer,
 		};
 	}
@@ -536,8 +540,9 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		);
 
 		it('ends the transaction when .commit gets no answer in time', async () => {
-			const { engine, table, submit, command, stored, observer } =
-				await open('300');
+			const { engine, table, submit, command, stored, observer } = await open({
+				query_timeout: '300',
+			});
 			const refusal = table.replace('employees', 'refusal');
 			try {
 				await observer.query(`
@@ -572,7 +577,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		}
 
 		it('keeps its role over a pause', async () => {
-			const { engine, submit } = await open(undefined, true);
+			const { engine, submit } = await open();
 			try {
 				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 				try {
@@ -592,7 +597,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		it.each(['pg_terminate_backend', 'idle_session_timeout'])(
 			'refuses one statement after %s, before it runs with other rights',
 			async (cause) => {
-				const opened = await open(undefined, true);
+				const opened = await open();
 				const { engine, insert, submit, stored, observer } = opened;
 				try {
 					await submit('!SET ROLE pg_monitor');
@@ -626,8 +631,50 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			},
 		);
 
+		it('refuses the first statement when the connection ends before it', async () => {
+			const name = `first_${randomUUID()}`;
+			const { engine, insert, submit, stored, observer } = await open({
+				application_name: name,
+			});
+			try {
+				const ended = await observer.query(
+					'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = $1',
+					[name],
+				);
+				expect(ended.rows).toEqual([{ pg_terminate_backend: true }]);
+				const first = (await submit(insert)).error;
+				if (first !== NEW_CONNECTION) {
+					expect(first).toMatch(/terminat/i);
+					expect((await submit(insert)).error).toBe(NEW_CONNECTION);
+				}
+				expect(await stored()).toEqual([]);
+				expect((await submit(insert)).affectedRows).toBe(1);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('keeps a connection that answers again after a timeout', async () => {
+			const { engine, submit, command } = await open({ query_timeout: '1000' });
+			try {
+				await submit('!SET ROLE pg_monitor');
+				await submit('!BEGIN');
+				// Neither this statement nor the question after it gets an answer in time.
+				expect((await submit('!SELECT pg_sleep(2.4)')).error).toBe(
+					'Query read timeout',
+				);
+				expect(await command('.commit')).toContain('committed');
+				expect((await submit('!SELECT 1/0')).error).toBe('division by zero');
+				expect((await submit(currentUser)).rows).toEqual([
+					{ name: 'pg_monitor' },
+				]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
 		it('refuses a .begin and a program in the same way', async () => {
-			const opened = await open(undefined, true);
+			const opened = await open();
 			const { engine, scope, submit, command, stored } = opened;
 			const program =
 				'insert into employees set id = 2 | select id | bind added\nemployees | select id!';
@@ -655,16 +702,16 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		it.each(['.dump', '.load'])(
 			'refuses a %s in the same way',
 			async (name) => {
-				const opened = await open(undefined, true);
+				const opened = await open();
 				const { engine, scope, command, stored } = opened;
-				const directory = await mkdtemp(
-					join(repositoryRoot, '.dbsp-cli-usage-'),
-				);
-				directories.push(directory);
-				const file = join(directory, 'rows.csv');
-				if (name === '.load') await writeFile(file, 'id\n1\n');
-				const transfer = `${name} employees ${file}`;
 				try {
+					const directory = await mkdtemp(
+						join(repositoryRoot, '.dbsp-cli-usage-'),
+					);
+					directories.push(directory);
+					const file = join(directory, 'rows.csv');
+					if (name === '.load') await writeFile(file, 'id\n1\n');
+					const transfer = `${name} employees ${file}`;
 					await command(`.use ${scope}`);
 					await endBackend(opened);
 					const first = await command(transfer);
@@ -684,8 +731,8 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		);
 
 		it('refuses the first statement after the .rollback of a lost transaction', async () => {
-			const opened = await open(undefined, true);
-			const { engine, insert, submit, stored } = opened;
+			const opened = await open();
+			const { engine, insert, submit, command, stored } = opened;
 			try {
 				await submit('!SET ROLE pg_monitor');
 				await submit('!BEGIN');
@@ -693,6 +740,11 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				expect((await submit(insert)).error).toMatch(
 					/The transaction is lost: no statement runs before \.rollback\.$/,
 				);
+				// It commits nothing, and does not take the place of .rollback.
+				expect(await command('.commit')).toMatch(
+					/^❌ Commit failed: .*no statement runs before \.rollback\.$/,
+				);
+				expect((await submit(insert)).error).toMatch(/before \.rollback\.$/);
 				await engine.submit('.rollback');
 				expect((await submit(insert)).error).toBe(NEW_CONNECTION);
 				expect(await stored()).toEqual([]);
@@ -701,68 +753,137 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}
 		});
 
-		it('gives the search_path back after an .import', async () => {
-			const { engine, scope, submit, command, stored } = await open(
-				undefined,
-				true,
-			);
-			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
-			directories.push(directory);
-			const file = async (name: string, sql: string) => {
-				await writeFile(join(directory, name), sql);
-				return `.import ${join(directory, name)}`;
-			};
+		it('says after an .import what the search_path is', async () => {
+			const { engine, scope, submit, command, stored } = await open();
+			const note =
+				'the search_path of the session is now the one of this import. ' +
+				'To go back to the one of the connection: !RESET search_path';
 			const path = async () => (await submit(searchPath)).rows[0]?.path;
-			const before = 'pg_temp, "Other, one"';
 			try {
-				const good = await file('good.sql', 'INSERT INTO employees VALUES (1)');
-				const inTransaction = await file(
-					'more.sql',
-					'INSERT INTO employees VALUES (2)',
+				const directory = await mkdtemp(
+					join(repositoryRoot, '.dbsp-cli-usage-'),
 				);
-				const refused = await file('refused.sql', 'SELECT nope');
-				const halfway = await file(
-					'halfway.sql',
-					'BEGIN; INSERT INTO employees VALUES (3); COMMIT; BEGIN; SELECT nope; COMMIT;',
-				);
-				await submit(`!SET search_path TO ${before}`);
+				directories.push(directory);
+				const load = async (sql: string) => {
+					await writeFile(join(directory, 'file.sql'), sql);
+					return command(`.import ${join(directory, 'file.sql')}`);
+				};
+				const initial = await path();
+				expect(await load('SELECT 1')).not.toContain('search_path');
+
 				await command(`.use ${scope}`);
+				expect(
+					(await load('INSERT INTO employees VALUES (1)'))?.split('\n'),
+				).toEqual([expect.stringContaining('✅ Imported'), `Note: ${note}`]);
+				expect(await path()).toBe(`${scope}, public`);
+				await submit('!RESET search_path');
+				expect(await path()).toBe(initial);
 
-				expect(await command(good)).toContain('✅ Imported');
-				expect(await path()).toBe(before);
-				expect(await command(refused)).toContain('column "nope"');
-				expect(await path()).toBe(before);
-
-				await command('.begin');
-				expect(await command(inTransaction)).toContain('✅ Imported');
-				expect(await path()).toBe(before);
-				await command('.commit');
-				expect(await path()).toBe(before);
-
-				await command('.use');
-				expect(await path()).toBe(before);
-				expect((await submit('!INSERT INTO employees VALUES (9)')).error).toBe(
-					'relation "employees" does not exist',
+				expect(
+					await load(
+						'BEGIN; INSERT INTO employees VALUES (2); COMMIT; SELECT 1/0',
+					),
+				).toBe(
+					`❌ Import failed: division by zero\nIf the file committed before the error, ${note}`,
 				);
+				expect(await path()).toBe(`${scope}, public`);
 
-				const cut = await file(
-					'cut.sql',
-					'SELECT pg_terminate_backend(pg_backend_pid())',
+				expect(
+					await load('SELECT pg_terminate_backend(pg_backend_pid())'),
+				).toContain('❌ Import failed: terminating connection');
+				expect(await load('INSERT INTO employees VALUES (3)')).toBe(
+					`❌ Import failed: ${NEW_CONNECTION}`,
 				);
-				await command(`.use ${scope}`);
-				expect(await command(cut)).not.toContain(NEW_CONNECTION);
-				expect((await submit(searchPath)).error).toBe(NEW_CONNECTION);
-
-				// PostgreSQL gives nothing back in the failed transaction of a file.
-				await command(`.use ${scope}`);
-				expect(await command(halfway)).toBe(
-					`❌ Import failed: column "nope" does not exist\nThe search_path can still be the one of the import: after .rollback, read it with !SHOW search_path.`,
-				);
-				expect(await stored()).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+				expect(await stored()).toEqual([{ id: 1 }, { id: 2 }]);
 			} finally {
 				await engine.destroy();
 			}
 		});
+
+		/** `dbsp repl` in a terminal, connected, with exec mode on and a role. */
+		async function terminalOn(database: URL, setup?: string) {
+			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+			directories.push(directory);
+			await writeFile(
+				join(directory, 'dbsp.schema.ts'),
+				"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: { type: 'integer', primaryKey: true } } });\n",
+			);
+			const opened = openTerminal(directory, database.href, setup);
+			const { waitForText } = opened;
+			/** Types an input, and waits until the terminal takes the next one. */
+			const submit = async (input: string) => {
+				await opened.submit(input);
+				await waitForText(input);
+				await waitForText('Enter query');
+				// The prompt is shown before it listens again.
+				await delay(500);
+			};
+			try {
+				await waitForText('Connected to database');
+				await submit('.exec on');
+				await submit('!SET ROLE pg_monitor');
+			} catch (error) {
+				await opened.end();
+				throw error;
+			}
+			/** Waits for a text anywhere in what the terminal showed. */
+			const sees = (text: RegExp) =>
+				vi.waitFor(
+					() =>
+						expect(
+							stripVTControlCharacters(opened.shown()).replaceAll('\r', ''),
+						).toMatch(text),
+					{ timeout: 15_000, interval: 50 },
+				);
+			return { ...opened, submit, sees };
+		}
+
+		it('keeps the role of a terminal over a pause', async () => {
+			// The pauses of half a minute or more last a tenth of a second here.
+			const { submit, sees, end } = await terminalOn(
+				new URL(process.env.DATABASE_URL as string),
+				`const wait = globalThis.setTimeout;
+				globalThis.setTimeout = (run, ms, ...rest) => wait(run, ms >= 30000 ? 100 : ms, ...rest);`,
+			);
+			try {
+				await submit("!SELECT 'set' || 'tled' AS state");
+				await sees(/settled/);
+				await delay(1000);
+				await submit("!SELECT 'role=' || current_user AS state");
+				await sees(/role=pg_monitor/);
+			} finally {
+				await end();
+			}
+		}, 60_000);
+
+		it('drops what waits in a terminal whose connection is lost', async () => {
+			const { engine, table, stored } = await open();
+			await engine.destroy();
+			const url = new URL(process.env.DATABASE_URL as string);
+			url.searchParams.set('query_timeout', '3000');
+			const { submit, sees, end } = await terminalOn(url);
+			try {
+				await submit('!SELECT pg_sleep(8)');
+				for (const id of [1, 2, 3])
+					await submit(`!INSERT INTO ${table} VALUES (${id})`);
+				await sees(/Query read timeout/);
+				await sees(/The connection to PostgreSQL was lost/);
+				for (const id of [2, 3])
+					await sees(
+						new RegExp(
+							`VALUES \\(${id}\\)\\s+[^\\w\\s]*\\s*Not run: the connection was lost before this input\\.`,
+						),
+					);
+				expect(await stored()).toEqual([]);
+				await submit(`!INSERT INTO ${table} VALUES (4)`);
+				await vi.waitFor(
+					async () => expect(await stored()).toEqual([{ id: 4 }]),
+					8000,
+				);
+			} finally {
+				await end();
+			}
+		}, 60_000);
 
 		it('ends a terminal that is left while it connects', async () => {
 			if (!process.env.DATABASE_URL)
@@ -791,11 +912,18 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				terminal.stdin.write('\x03');
 				await delay(500);
 				const [socket] = waiting;
-				const upstream = connect(Number(target.port), target.hostname);
+				const upstream = connect(Number(target.port || 5432), target.hostname);
 				upstream.on('error', () => {});
+				let answer = '';
+				upstream.on('data', (bytes) => {
+					answer += bytes;
+				});
 				socket?.pipe(upstream).pipe(socket);
 				// Before, the process stayed for the 30 seconds of an idle connection.
 				await waitForText('Terminal input mode restored');
+				// The session was open, and it is closed.
+				expect(answer).toContain('server_version');
+				expect(upstream.closed).toBe(true);
 			} finally {
 				await end();
 				for (const socket of waiting) socket.destroy();
@@ -803,11 +931,25 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}
 		}, 60_000);
 
-		async function batch(lines: string[], setting?: string) {
+		async function batch(
+			lines: string[],
+			{
+				parameters = {},
+				sql = 'SELECT 1',
+				user,
+			}: {
+				parameters?: Record<string, string>;
+				sql?: string;
+				user?: string;
+			} = {},
+			args = ['--input', 'input.dbsp'],
+		) {
 			if (!process.env.DATABASE_URL)
 				throw new Error('DATABASE_URL is required for CLI E2E');
 			const url = new URL(process.env.DATABASE_URL);
-			if (setting) url.searchParams.set('query_timeout', setting);
+			for (const [name, value] of Object.entries(parameters))
+				url.searchParams.set(name, value);
+			if (user) url.username = user;
 			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
 			directories.push(directory);
 			for (const [name, text] of [
@@ -815,7 +957,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					'dbsp.schema.ts',
 					"import { schema } from '@dbsp/core';\nexport default schema({});\n",
 				],
-				['import.sql', 'SELECT 1'],
+				['import.sql', sql],
 				['input.dbsp', lines.join('\n')],
 			] as const)
 				await writeFile(join(directory, name), text);
@@ -823,42 +965,102 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				'repl',
 				'--db',
 				url.href,
-				'--input',
-				'input.dbsp',
+				...args,
 				'--format',
 				'json',
 			]);
 			const { queries } = JSON.parse(stdout) as { queries: BatchResult[] };
 			return { status, queries };
 		}
+		const cut = 'SELECT pg_terminate_backend(pg_backend_pid())';
 
 		it.each([
+			['its connection is lost', cut, {}, 'terminating connection due to'],
 			[
-				'its connection is lost',
-				'!RESET ROLE; SELECT pg_terminate_backend(pg_backend_pid())',
-				undefined,
+				'a statement gets no answer in time',
+				'SELECT pg_sleep(3)',
+				{ query_timeout: '1000' },
+				'Query read timeout',
 			],
-			['a statement gets no answer in time', '!SELECT pg_sleep(3)', '1000'],
 		])(
 			'stops a batch when %s',
-			async (_, cut, setting) => {
+			async (_, statement, parameters, reason) => {
+				const { engine, table, stored } = await open();
+				await engine.destroy();
 				const { status, queries } = await batch(
-					['!SET ROLE pg_monitor', currentUser, cut, currentUser, currentUser],
-					setting,
+					[
+						`!INSERT INTO ${table} VALUES (1)`,
+						`!${statement}`,
+						`!INSERT INTO ${table} VALUES (2)`,
+						`!INSERT INTO ${table} VALUES (3)`,
+					],
+					{ parameters },
 				);
 				expect(queries.map((query) => query.status)).toEqual([
-					'executed',
 					'executed',
 					'failed',
 					'failed',
 					'not-run',
 				]);
-				expect(queries[1]?.rows).toEqual([{ name: 'pg_monitor' }]);
-				expect(queries[3]?.error).toBe(`Database error: ${NEW_CONNECTION}`);
+				expect(queries[1]?.error).toContain(`Database error: ${reason}`);
+				expect(queries[2]?.error).toBe(`Database error: ${NEW_CONNECTION}`);
 				expect(status).toBe(1);
+				expect(await stored()).toEqual([{ id: 1 }]);
 			},
 			60_000,
 		);
+
+		it('stops a batch that cannot connect again, with the real error', async () => {
+			const user = `cli_usage_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+			const observer = await getTestPool();
+			const { password } = new URL(process.env.DATABASE_URL as string);
+			await observer.query(
+				`CREATE ROLE ${user} SUPERUSER LOGIN PASSWORD '${decodeURIComponent(password)}'`,
+			);
+			try {
+				const { status, queries } = await batch(
+					[
+						`!ALTER ROLE ${user} NOLOGIN`,
+						`!${cut}`,
+						currentUser,
+						'.use public',
+						currentUser,
+					],
+					{ user },
+				);
+				expect(queries.map((query) => query.status)).toEqual([
+					'executed',
+					'failed',
+					'failed',
+					'not-run',
+					'not-run',
+				]);
+				expect(queries[2]?.error).toBe(
+					`Database error: role "${user}" is not permitted to log in`,
+				);
+				expect(status).toBe(1);
+			} finally {
+				await observer.query(`DROP ROLE ${user}`);
+			}
+		}, 60_000);
+
+		it('does not run --eval after an --import that loses the connection', async () => {
+			const { engine, table, stored } = await open();
+			await engine.destroy();
+			const { status, queries } = await batch([], { sql: cut }, [
+				'--import',
+				'import.sql',
+				'--eval',
+				`!INSERT INTO ${table} VALUES (1)`,
+			]);
+			expect(queries.map((query) => query.status)).toEqual([
+				'failed',
+				'failed',
+			]);
+			expect(queries[1]?.error).toBe(`Database error: ${NEW_CONNECTION}`);
+			expect(status).toBe(1);
+			expect(await stored()).toEqual([]);
+		}, 60_000);
 
 		it('keeps the search_path of an .import in a batch', async () => {
 			const scope = testSchema();

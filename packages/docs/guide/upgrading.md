@@ -1997,9 +1997,9 @@ On PostgreSQL ([#2378](https://github.com/oorabona/db-semantic-planner/issues/23
 
 | Change | Before | Now | Find it |
 |---|---|---|---|
-| A statement of `--input` after the connection was lost, or after a statement that exceeded the `query_timeout` of the URL | ran on a new connection, with the role of `--db` and without the `SET` of the batch | fails, and the statements after it are reported as `not-run`; run the rest again with its `SET` | batches that close their own connection, and `query_timeout` in `--db` |
+| A statement of `--input` after the connection was lost, or closed by dbsp after a statement that exceeded the `query_timeout` of the URL | ran on a new connection, with the role of `--db` and without the `SET` of the batch | fails, and the statements after it are reported as `not-run`; run the rest again with its `SET` | batches that close their own connection, and `query_timeout` in `--db` |
 | A statement of the terminal in the same case, and after a pause of 30 seconds | the same | the first one is refused once; a pause has no effect | |
-| A raw statement of the terminal after `.use <schema>` and `.import` | could find a name without a schema in the schema of the import | follows the `search_path` from before the import; write the schema | |
+| The message of `.import` after `.use <schema>` | one line | a second line says that the `search_path` of the session is now the one of the import | `output.equals` on an `.import` in assertion files |
 
 ### A column declared with a `serial` word is an `autoIncrement` column
 

@@ -130,7 +130,6 @@ export class ReplEngine {
 	private model: ModelIR;
 	private dbConnection: DbConnection | null = null;
 	private opening: Promise<void> | undefined;
-	private readonly interactive: boolean;
 	private readonly sqlite: EngineConfig['sqlite'];
 	private sqliteSession:
 		| Awaited<ReturnType<typeof openSqliteSession>>
@@ -148,7 +147,6 @@ export class ReplEngine {
 		this.model = config.schema.model;
 		this.databaseUrl = config.databaseUrl;
 		this.sqlite = config.sqlite;
-		this.interactive = config.interactive ?? false;
 		this.completionProvider = new CompletionProvider(config.schema);
 
 		this.state = {
@@ -360,9 +358,9 @@ export class ReplEngine {
 		this.sqliteAcceptingInput = false;
 	}
 
-	/** Whether the settings of the session went with a lost connection. */
-	get connectionReplaced(): boolean {
-		return this.dbConnection?.connectionReplaced ?? false;
+	/** How many inputs did not run because the settings of the session were gone. */
+	get refusals(): number {
+		return this.dbConnection?.refusals ?? 0;
 	}
 
 	/** Whether closing now could lose writes that no COMMIT has kept. */
@@ -435,7 +433,6 @@ export class ReplEngine {
 			...(this.sqlite && { connected: this.state.connected }),
 			schemaName: this.state.schemaName as string | undefined,
 			dbConnection: this.dbConnection ?? undefined,
-			interactive: this.interactive,
 			sqliteTransfers: this.sqliteSession?.transfers,
 			explainMode: this.state.explainMode,
 			parseMode: this.state.parseMode,

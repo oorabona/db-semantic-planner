@@ -311,17 +311,25 @@ The first statement or command that needs the database after that is refused, an
 The connection to PostgreSQL was lost, and with it the settings of the session, such as a SET ROLE. Nothing was run. A new connection is open, with the role of --db: set what you need, then enter the statement again.
 ```
 
-When the connection ends while a statement runs, that statement shows the error of PostgreSQL, and the next one is refused.
-In an open transaction, every statement is refused until `.rollback`, and then the next one is refused in this way. dbsp
-itself closes the connection of a statement that gets no answer within the `query_timeout` of the connection URL.
+When the connection ends while a statement runs, that statement shows the error, and the next one is refused. In an open
+transaction, every statement and `.commit` are refused until `.rollback`, and then the next one is refused in this way.
 
-A batch (`--eval` or `--input`) stops at the refused statement: it is reported as failed, the ones after it as not run,
-and the exit code is 1. What ran before stays.
+- **What waits is dropped.** In the terminal, the inputs that you typed during the statement are shown with
+  `Not run: the connection was lost before this input.`
+- **A batch stops.** With `--eval` or `--input`, the refused statement is reported as failed, the ones after it as not
+  run, and the exit code is 1. This is also so when no new connection can be opened; the error is then the one of the
+  connection.
+- **What was written.** What PostgreSQL confirmed outside a transaction, or with a commit, stays. The writes of a
+  transaction that was still open are undone, also those that a batch reports as executed. When the connection is lost
+  during a commit, or a write outside a transaction, its error does not say whether it was done: look at your data.
+- **`query_timeout` in the connection URL.** After a statement that exceeds it, dbsp asks PostgreSQL for the state of the
+  session. Without an answer in the same time, outside a transaction, dbsp closes the connection, and the next statement
+  is refused. With an answer, the session goes on with its settings.
+- **A pooler** must be in session mode. In transaction mode it can give each transaction another connection of the server,
+  which dbsp cannot see: use a direct connection for a `SET`.
 
-In the terminal, `.import` after `.use <schema>` runs the file with this schema first in the `search_path`, then gives the
-`search_path` back as it was, also when the file changes it. When the file leaves a failed transaction open, PostgreSQL
-refuses this, and the message says so. In a batch, the `search_path` stays the one of the
-import, for the statements that follow it.
+`.import` after `.use <schema>` runs the file with `SET search_path TO "<schema>", public` before it. This stays for the
+statements that follow, and the message says so. `!RESET search_path` goes back to the one of the connection.
 
 ## NQL programs that write
 
