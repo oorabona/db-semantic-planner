@@ -28,6 +28,47 @@ presentation; `apply <run-id>` executes only the recorded plan.
 For caller-owned SQL, use `generate ddl` as rendering output and execute it
 under the caller's own controls. It is not part of the managed apply protocol.
 
+## Leave changes out of a migration
+
+Filter the `changes` of the diff by their `kind`, and give the same filtered diff to `generateMigrationSQL` and
+`generateDownSQL`, so that the second reverses what the first did. To leave out what destroys data, pass
+`includeDestructive: false` to both instead.
+
+```typescript
+import {
+  compareSchemata,
+  createPgPhysicalModel,
+  generateDownSQL,
+  generateMigrationSQL,
+} from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
+
+const desired = schema(
+  { teams: { id: 'integer', size: { type: 'integer', nullable: true } } },
+  { teams: { checkConstraints: [{ name: 'size_positive', expression: 'size > 0' }] } },
+);
+const current = schema({ teams: { id: 'integer' } });
+const diff = compareSchemata(
+  createPgPhysicalModel({ mode: 'logical', model: desired.model, schema: 'public' }),
+  createPgPhysicalModel({ mode: 'logical', model: current.model, schema: 'public' }),
+);
+expect(diff.changes.map(({ kind }) => kind)).toEqual(['add_column', 'add_check_constraint']);
+
+const withoutChecks = {
+  ...diff,
+  changes: diff.changes.filter(({ kind }) => !kind.endsWith('_check_constraint')),
+};
+expect(generateMigrationSQL(withoutChecks)).toEqual([
+  'ALTER TABLE "public"."teams" ADD COLUMN "size" INTEGER;',
+]);
+expect(generateDownSQL(withoutChecks)).toEqual([
+  'ALTER TABLE "public"."teams" DROP COLUMN "size";',
+]);
+```
+
+`summary` and `hasDestructive` of such a copy still count the changes that you left out. A change can need another one:
+without `create_enum`, the SQL that adds a column of that enum fails in PostgreSQL.
+
 ## What migration SQL removes
 
 A generated `DROP` removes the object the plan names and what PostgreSQL treats as

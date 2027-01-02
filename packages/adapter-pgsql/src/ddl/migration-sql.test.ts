@@ -8,11 +8,10 @@
  * - Destructive change filtering
  */
 
-import { ModelIRImpl, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import { ModelIRImpl } from '@dbsp/core';
 import { recordForeignKeyName } from '@dbsp/core/internal';
 import type {
 	ColumnIR,
-	DialectCapabilities,
 	EnumIR,
 	ForeignKeyIR,
 	IndexIR,
@@ -4050,7 +4049,7 @@ describe('changes that need a data migration', () => {
 	);
 
 	it.each(diagnostics.map((change) => [change.kind, change] as const))(
-		'reports %s before the other refusals and whatever the dialect supports',
+		'reports %s before the other refusals',
 		(_kind, change) => {
 			const column = makeCol({ name: 'id', type: 'integer' });
 			const diff = makeDiff([
@@ -4076,18 +4075,7 @@ describe('changes that need a data migration', () => {
 						name: 'AutoIncrementTransitionUnsupportedError',
 					}),
 				);
-				for (const options of [
-					{},
-					{
-						dialectCapabilities: {
-							...POSTGRESQL_CAPABILITIES,
-							supportsDDLEnumTypes: false,
-						},
-					},
-				])
-					expect(() => render(diff, options)).toThrow(
-						DataMigrationRequiredError,
-					);
+				expect(() => render(diff)).toThrow(DataMigrationRequiredError);
 			}
 		},
 	);
@@ -4953,24 +4941,13 @@ describe('Extension schema — migration SQL', () => {
 	);
 
 	it('does not check a change the public filters leave out', () => {
-		const create = publicDiff([extensionChange('create_extension', undefined)]);
 		const drop = publicDiff([extensionChange('drop_extension', undefined)]);
-		const off = {
-			dialectCapabilities: {
-				...POSTGRESQL_CAPABILITIES,
-				supportsDDLExtensions: false,
-			},
-		};
 		expect(
 			generatePhysicalDownSQL(drop, { includeDestructive: false }),
 		).toEqual([]);
 		expect(
 			generatePhysicalMigrationSQL(drop, { includeDestructive: false }),
 		).toEqual([]);
-		for (const change of [create, drop]) {
-			expect(generatePhysicalMigrationSQL(change, off)).toEqual([]);
-			expect(generatePhysicalDownSQL(change, off)).toEqual([]);
-		}
 	});
 });
 
@@ -5910,19 +5887,6 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 	});
 
 	describe('validate_constraint', () => {
-		type DialectCapabilitiesWithForeignKeys = DialectCapabilities & {
-			readonly supportsDDLForeignKeys?: boolean;
-		};
-
-		function makeCaps(
-			overrides: Partial<DialectCapabilitiesWithForeignKeys>,
-		): DialectCapabilitiesWithForeignKeys {
-			return {
-				name: 'test',
-				...overrides,
-			};
-		}
-
 		it('should generate VALIDATE CONSTRAINT for FK', () => {
 			const fk: ForeignKeyIR = {
 				columns: ['user_id'],
@@ -5964,55 +5928,6 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 			expect(sql[0]).toBe(
 				'ALTER TABLE "users" VALIDATE CONSTRAINT "users_age_check";',
 			);
-		});
-
-		it('skips CHECK validation when CHECK DDL is disabled', () => {
-			const sql = generateMigrationSQL(
-				makeDiff([
-					{
-						kind: 'validate_constraint',
-						table: 'users',
-						destructive: false,
-						details: '',
-						meta: {
-							check: {
-								name: 'users_age_check',
-								expression: 'CHECK ((age > 0))',
-							},
-						},
-					},
-				]),
-				{
-					dialectCapabilities: makeCaps({
-						supportsDDLCheckConstraints: false,
-					}),
-				},
-			);
-			expect(sql).toEqual([]);
-		});
-
-		it('skips FK validation when FK DDL is disabled', () => {
-			const fk: ForeignKeyIR = {
-				columns: ['user_id'],
-				references: { table: 'users', columns: ['id'] },
-			};
-			const sql = generateMigrationSQL(
-				makeDiff([
-					{
-						kind: 'validate_constraint',
-						table: 'posts',
-						destructive: false,
-						details: '',
-						meta: { fk },
-					},
-				]),
-				{
-					dialectCapabilities: makeCaps({
-						supportsDDLForeignKeys: false,
-					}),
-				},
-			);
-			expect(sql).toEqual([]);
 		});
 
 		it('should generate VALIDATE CONSTRAINT with schema prefix', () => {

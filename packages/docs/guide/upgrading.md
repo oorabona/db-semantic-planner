@@ -1848,6 +1848,7 @@ accepts an adapter without `dialectCapabilities`. The fields are gone from `@dbs
 | `supportsRecursiveCTE`, `supportsLateralJoin`, `supportsJsonAgg` | `dialectCapabilities` of the adapter | `resolveIncludeStrategy()` of the adapter (below) |
 | the option `dialectCapabilities` | every compile method, such as `adapter.compile(plan, options)` | the adapter |
 | the option `dialectCapabilities` | `createOrm({ planOptions })`, `withPlanOptions()` and `plan()` | `defaultIncludeStrategy`, or the adapter given to `plan()` (below) |
+| the option `dialectCapabilities` | `compareSchemata()`, `comparePgDatabaseSchema()`, `generateMigrationSQL()`, `generateDownSQL()` and `canonicalizeCheckConstraints()` of `@dbsp/adapter-pgsql` | a filter of the changes (below) |
 
 An application that reads one of these fields gets `undefined` now, so a test such as
 `if (adapter.capabilities.supportsReturning)` takes the other branch without an error. Search your code for the names. Decide
@@ -1861,6 +1862,32 @@ compiles the statement.
 The option `dialectCapabilities` is refused with an `InvalidOperationError`: an ignored option would give you other SQL than
 you asked for. Delete it. Nothing replaces `supportsArrayType: false`, which made the
 PostgreSQL adapter write `IN ($1, $2)` in place of `= ANY ($1)`.
+
+**If you passed the option to leave changes out of a migration, filter the diff**, as in
+[leave changes out of a migration](./schema-versioning.md#leave-changes-out-of-a-migration). If you passed the capabilities
+of PostgreSQL as they are, only delete the option: the changes and the SQL are the same.
+
+| A flag set to `false` | The kinds to filter out |
+|---|---|
+| `supportsDDLComments` | `add_comment`, `drop_comment` |
+| `supportsDDLCheckConstraints` | `add_check_constraint`, `drop_check_constraint`, and a `validate_constraint` with `meta.check` |
+| `supportsDDLEnumTypes` | `create_enum`, `drop_enum`, `alter_enum_add_value`, `enum_value_removal`, `enum_value_order` |
+| `supportsDDLExtensions` | `create_extension`, `drop_extension`, `extension_schema_mismatch` |
+| `supportsDDLSequences` | `create_sequence`, `drop_sequence`, `alter_sequence` |
+| `supportsDDLCollation` | `alter_column_collation` |
+| `supportsDDLIdentityColumns` | `alter_column_identity` |
+
+Nothing replaces these effects of a flag set to `false`:
+
+- `supportsDDLCheckConstraints` also kept `comparePgDatabaseSchema()` from asking PostgreSQL to rewrite the CHECK constraints.
+  It now always asks, so with `requireExpressionCanonicalization: true` a CHECK that PostgreSQL cannot rewrite stops the
+  comparison.
+- `supportsDDLEnumTypes` and `supportsDDLCheckConstraints` also skipped the refusal of a wrong declaration: an enum under
+  another name than its key, or two CHECK constraints with one name. Correct the schema.
+- A flag of an index, such as `supportsDDLIndexInclude`, made the migration SQL refuse an index that uses the feature. Every
+  PostgreSQL version that dbsp supports has these features. Check the indexes of the diff yourself if you need the refusal.
+
+`generateDDL()` still takes the option.
 
 **If you wrote an adapter, a compiled statement says what it does.** Three demands change the rows or the safety of a
 statement, and an older adapter may not know them: `returning(columns, { matchInput: true })`, `batchSet(…, {

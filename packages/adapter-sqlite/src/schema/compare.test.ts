@@ -2356,3 +2356,39 @@ describe('SQLite schema comparison', () => {
 		);
 	});
 });
+
+it('compares a CHECK that differs, and nothing of an enum or a comment', (test) => {
+	const model = (limit: number, comment?: string) => {
+		const { model } = schema(
+			{
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					status: { type: 'string', dbType: { enum: 'status' } },
+				},
+			},
+			{
+				employees: {
+					checkConstraints: [{ name: 'id_floor', expression: `id > ${limit}` }],
+				},
+			},
+			undefined,
+			{ enums: { status: ['active', 'left'] } },
+		);
+		if (comment) Object.assign(model.tables.get('employees')!, { comment });
+		return model;
+	};
+	const database = open(test);
+	provision(database, model(0));
+	expect(
+		changes(compareSchemata(model(0), introspect(database))),
+	).toStrictEqual([]);
+	expect(
+		changes(compareSchemata(model(1), introspect(database))),
+	).toStrictEqual([
+		'drop_check_constraint employees',
+		'add_check_constraint employees',
+	]);
+	expect(() =>
+		compareSchemata(model(0, 'People'), introspect(database)),
+	).toThrow('Keep table comments in the application schema documentation.');
+});

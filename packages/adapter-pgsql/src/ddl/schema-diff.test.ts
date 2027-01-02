@@ -1,11 +1,15 @@
-import { ModelIRImpl, POSTGRESQL_CAPABILITIES, schema } from '@dbsp/core';
+import {
+	InvalidOperationError,
+	ModelIRImpl,
+	POSTGRESQL_CAPABILITIES,
+	schema,
+} from '@dbsp/core';
 import {
 	EnumNameMapKeyMismatchError,
 	recordForeignKeyName,
 } from '@dbsp/core/internal';
 import type {
 	ColumnIR,
-	DialectCapabilities,
 	EnumIR,
 	ForeignKeyIR,
 	IndexIR,
@@ -15,9 +19,12 @@ import type {
 import type { PartitionIR } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import {
+	canonicalizeCheckConstraints,
+	comparePgDatabaseSchema,
 	compareSchemata as comparePhysicalSchemata,
 	createPgPhysicalModel,
 	generateDDL,
+	generateDownSQL as generatePublicDownSQL,
 	generateMigrationSQL as generatePublicMigrationSQL,
 	PgPhysicalNameCollisionError,
 } from '../index.js';
@@ -5869,59 +5876,145 @@ describe('buildSummary — missing ChangeKind cases (F-006 regression)', () => {
 	});
 });
 
-describe('compareSchemata with Capabilities (CAPS-003)', () => {
-	// SC-11: compareSchemata ignores unsupported features
-
-	it('should not emit enum changes when supportsDDLEnumTypes is false', () => {
-		const caps: DialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLEnumTypes: false,
-		};
-		const schema = makeModelWithEnums(
-			[],
-			new Map([['status', { name: 'status', values: ['active', 'inactive'] }]]),
-		);
-		const db = makeModel([]);
-		const diff = compareSchemata(schema, db, { dialectCapabilities: caps });
-		const enumChanges = diff.changes.filter(
-			(c) => c.kind === 'create_enum' || c.kind === 'drop_enum',
-		);
-		expect(enumChanges).toHaveLength(0);
-	});
-
-	it('skips a mismatched enum map when supportsDDLEnumTypes is false', () => {
-		const caps: DialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLEnumTypes: false,
-		};
-		const schema = makeModelWithEnums(
-			[],
-			new Map([['logical', { name: 'physical', values: ['active'] }]]),
-		);
-
-		const diff = compareSchemata(schema, makeModel([]), {
-			dialectCapabilities: caps,
+describe('the removed option dialectCapabilities', () => {
+	const physicalOf = (tables: readonly TableIR[], more = {}) =>
+		createPgPhysicalModel({
+			mode: 'physical',
+			schema: 'public',
+			model: Object.assign(makeModel([...tables]), more),
 		});
+	const unread = new Proxy(
+		{},
+		{
+			get(_target, key) {
+				throw new Error(`read ${String(key)}`);
+			},
+		},
+	) as never;
+	const result =
+		'To leave changes out, filter the changes of the result by their kind.';
+	const diff =
+		'Give a diff without the changes to leave out, or pass includeDestructive: false for the destructive ones.';
+	const entries: [string, string, (options: never) => unknown][] = [
+		[
+			'compareSchemata',
+			result,
+			(options) => comparePhysicalSchemata(unread, unread, options),
+		],
+		[
+			'comparePgDatabaseSchema',
+			result,
+			(options) => comparePgDatabaseSchema(unread, unread, options),
+		],
+		[
+			'generateMigrationSQL',
+			diff,
+			(options) => generatePublicMigrationSQL(unread, options),
+		],
+		[
+			'generateDownSQL',
+			diff,
+			(options) => generatePublicDownSQL(unread, options),
+		],
+		[
+			'canonicalizeCheckConstraints',
+			'The call always creates the missing enum types of the schema, then removes them.',
+			(options) =>
+				canonicalizeCheckConstraints(unread, unread, unread, options),
+		],
+	];
 
-		expect(diff.changes).toEqual([]);
-	});
+	it.each(entries)(
+		'%s() refuses it in every form, before it reads anything',
+		async (operation, instead, call) => {
+			for (const options of [
+				{ dialectCapabilities: {} },
+				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ dialectCapabilities: false },
+				{ dialectCapabilities: null },
+				Object.create({ dialectCapabilities: {} }),
+				Object.assign(() => {}, { dialectCapabilities: {} }),
+			])
+				await expect(async () => call(options as never)).rejects.toThrow(
+					new InvalidOperationError(
+						operation,
+						`the option dialectCapabilities no longer exists. ${instead}`,
+					),
+				);
+			await expect(async () =>
+				call({ dialectCapabilities: undefined } as never),
+			).rejects.toThrow(/^read /);
+		},
+	);
 
-	it('should emit enum changes when supportsDDLEnumTypes is true', () => {
-		const caps: DialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLEnumTypes: true,
+	it('a filter of the changes leaves them out of the SQL, both ways', () => {
+		const table = (more: Partial<TableIR>) =>
+			makeTable({
+				name: 'employees',
+				columns: [makeCol({ name: 'id' })],
+				...more,
+			});
+		const full = comparePhysicalSchemata(
+			physicalOf(
+				[
+					table({
+						comment: 'People',
+						checkConstraints: [
+							{ name: 'id_positive', expression: 'CHECK ((id > 0))' },
+						],
+					}),
+				],
+				{
+					enums: new Map([['mood', { name: 'mood', values: ['calm'] }]]),
+					sequences: new Map([['badge', { name: 'badge' }]]),
+				},
+			),
+			physicalOf([table({})]),
+		);
+		const sqlWithout = (...kinds: SchemaChange['kind'][]) => {
+			const kept = {
+				...full,
+				changes: full.changes.filter(({ kind }) => !kinds.includes(kind)),
+			};
+			return [generatePublicMigrationSQL(kept), generatePublicDownSQL(kept)];
 		};
+		const comment = [
+			`COMMENT ON TABLE "public"."employees" IS 'People';`,
+			'COMMENT ON TABLE "public"."employees" IS NULL;',
+		];
+		expect(
+			sqlWithout('create_enum', 'create_sequence', 'add_check_constraint'),
+		).toEqual(comment.map((statement) => [statement]));
+		expect(
+			sqlWithout(
+				'create_enum',
+				'create_sequence',
+				'add_check_constraint',
+				'add_comment',
+			),
+		).toEqual([[], []]);
+		expect(full.changes.map(({ kind }) => kind)).toEqual([
+			'create_enum',
+			'create_sequence',
+			'add_check_constraint',
+			'add_comment',
+		]);
+	});
+});
+
+describe('compareSchemata: enums and CHECK constraints', () => {
+	it('should emit enum changes', () => {
 		const schema = makeModelWithEnums(
 			[],
 			new Map([['status', { name: 'status', values: ['active', 'inactive'] }]]),
 		);
 		const db = makeModel([]);
-		const diff = compareSchemata(schema, db, { dialectCapabilities: caps });
+		const diff = compareSchemata(schema, db);
 		const enumChanges = diff.changes.filter((c) => c.kind === 'create_enum');
 		expect(enumChanges).toHaveLength(1);
 	});
 
-	it('should emit all changes when no dialectCapabilities provided (backward compat)', () => {
+	it('should emit an enum beside its table', () => {
 		const schema = makeModelWithEnums(
 			[makeTable({ name: 'users', columns: [makeCol({ name: 'id' })] })],
 			new Map([['status', { name: 'status', values: ['active'] }]]),
@@ -5932,126 +6025,28 @@ describe('compareSchemata with Capabilities (CAPS-003)', () => {
 		expect(diff.changes.some((c) => c.kind === 'create_table')).toBe(true);
 	});
 
-	it('should not emit sequence changes when supportsDDLSequences is false', () => {
-		const caps: DialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLSequences: false,
-		};
-		const seq: SequenceIR = { name: 'order_seq', startWith: 1 };
-		const schema = makeModelWithSequences([seq]);
-		const db = makeModel([]);
-		const diff = compareSchemata(schema, db, { dialectCapabilities: caps });
-		const seqChanges = diff.changes.filter((c) => c.kind === 'create_sequence');
-		expect(seqChanges).toHaveLength(0);
-	});
-
-	it('should not emit check constraint changes for new table when supportsDDLCheckConstraints is false', () => {
-		const caps: DialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLCheckConstraints: false,
-		};
+	it('runs the CHECK name collision preflight', () => {
 		const schema = makeModel([
 			makeTable({
-				name: 'orders',
-				columns: [makeCol({ name: 'id' }), makeCol({ name: 'amount' })],
+				name: 'userProfiles',
+				columns: [makeCol({ name: 'id' }), makeCol({ name: 'profileAge' })],
 				checkConstraints: [
-					{ name: 'orders_amount_check', expression: 'CHECK ((amount > 0))' },
+					{ name: 'profileAgeCheck', expression: 'CHECK ((profileAge > 0))' },
+					{
+						name: 'profile_age_check',
+						expression: 'CHECK ((profileAge < 150))',
+					},
 				],
 			}),
 		]);
 		const db = makeModel([]);
-		const diff = compareSchemata(schema, db, { dialectCapabilities: caps });
-		const checkChanges = diff.changes.filter(
-			(c) => c.kind === 'add_check_constraint',
+
+		expect(() => compareSnakeCase(schema, db)).toThrow(
+			/PostgreSQL physical name collision in constraint/,
 		);
-		expect(checkChanges).toHaveLength(0);
-		// create_table still emitted
-		expect(diff.changes.some((c) => c.kind === 'create_table')).toBe(true);
 	});
 
-	it('does not run CHECK name collision preflight when supportsDDLCheckConstraints is false', () => {
-		const caps: DialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLCheckConstraints: false,
-		};
-		const schema = makeModel([
-			makeTable({
-				name: 'userProfiles',
-				columns: [makeCol({ name: 'id' }), makeCol({ name: 'profileAge' })],
-				checkConstraints: [
-					{ name: 'profileAgeCheck', expression: 'CHECK ((profileAge > 0))' },
-					{
-						name: 'profile_age_check',
-						expression: 'CHECK ((profileAge < 150))',
-					},
-				],
-			}),
-		]);
-		const db = makeModel([
-			makeTable({
-				name: 'user_profiles',
-				columns: [makeCol({ name: 'id' }), makeCol({ name: 'profile_age' })],
-			}),
-		]);
-
-		expect(() =>
-			compareSnakeCase(schema, db, { dialectCapabilities: caps }),
-		).toThrow('PostgreSQL physical name collision in constraint');
-	});
-
-	it('does not require CHECK expression canonicalization when supportsDDLCheckConstraints is false', () => {
-		const caps: DialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLCheckConstraints: false,
-		};
-		const schema = makeModel([
-			makeTable({
-				name: 'users',
-				columns: [makeCol({ name: 'age', type: 'number' })],
-				checkConstraints: [
-					{ name: 'users_age_check', expression: 'CHECK ((age > 0))' },
-				],
-			}),
-		]);
-		const db = makeModel([
-			makeTable({
-				name: 'users',
-				columns: [makeCol({ name: 'age', type: 'number' })],
-			}),
-		]);
-
-		const diff = compareSchemata(schema, db, {
-			dialectCapabilities: caps,
-			requireExpressionCanonicalization: true,
-		});
-
-		expect(diff.changes).toHaveLength(0);
-	});
-
-	it('still runs CHECK name collision preflight when supportsDDLCheckConstraints is true', () => {
-		const schema = makeModel([
-			makeTable({
-				name: 'userProfiles',
-				columns: [makeCol({ name: 'id' }), makeCol({ name: 'profileAge' })],
-				checkConstraints: [
-					{ name: 'profileAgeCheck', expression: 'CHECK ((profileAge > 0))' },
-					{
-						name: 'profile_age_check',
-						expression: 'CHECK ((profileAge < 150))',
-					},
-				],
-			}),
-		]);
-		const db = makeModel([]);
-
-		expect(() =>
-			compareSnakeCase(schema, db, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
-			}),
-		).toThrow(/PostgreSQL physical name collision in constraint/);
-	});
-
-	it('still requires CHECK expression canonicalization when supportsDDLCheckConstraints is true', () => {
+	it('requires CHECK expression canonicalization', () => {
 		const schema = makeModel([
 			makeTable({
 				name: 'users',
@@ -6070,13 +6065,12 @@ describe('compareSchemata with Capabilities (CAPS-003)', () => {
 
 		expect(() =>
 			compareSchemata(schema, db, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
 				requireExpressionCanonicalization: true,
 			}),
 		).toThrow(ExpressionCanonicalizationUnavailableError);
 	});
 
-	it('should emit check constraints with POSTGRESQL_CAPABILITIES', () => {
+	it('should emit check constraints', () => {
 		const schema = makeModel([
 			makeTable({
 				name: 'orders',
@@ -6087,33 +6081,11 @@ describe('compareSchemata with Capabilities (CAPS-003)', () => {
 			}),
 		]);
 		const db = makeModel([]);
-		const diff = compareSchemata(schema, db, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
-		});
+		const diff = compareSchemata(schema, db);
 		const checkChanges = diff.changes.filter(
 			(c) => c.kind === 'add_check_constraint',
 		);
 		expect(checkChanges).toHaveLength(1);
-	});
-
-	it('should not emit comment changes when supportsDDLComments is false', () => {
-		const caps: DialectCapabilities = {
-			...POSTGRESQL_CAPABILITIES,
-			supportsDDLComments: false,
-		};
-		const schema = makeModel([
-			makeTable({
-				name: 'users',
-				columns: [makeCol({ name: 'id' })],
-				comment: 'User table',
-			}),
-		]);
-		const db = makeModel([
-			makeTable({ name: 'users', columns: [makeCol({ name: 'id' })] }),
-		]);
-		const diff = compareSchemata(schema, db, { dialectCapabilities: caps });
-		const commentChanges = diff.changes.filter((c) => c.kind === 'add_comment');
-		expect(commentChanges).toHaveLength(0);
 	});
 });
 
@@ -7268,7 +7240,7 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			clause: 'NULLS NOT DISTINCT ("area", "code")',
 		},
 	])(
-		'refuses $feature for a target without it, in fresh and in migration SQL',
+		'writes $feature, and refuses it in fresh SQL for a target without it',
 		({ capability, option, feature, clause }) => {
 			const declared = physicalWith([
 				{ ...named('employees_pair')[0]!, ...option },
@@ -7280,21 +7252,12 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 				supportsDDLIndexInclude: true,
 				supportsDDLIndexNullsNotDistinct: true,
 			};
-			expect(
-				generatePublicMigrationSQL(diff, {
-					dialectCapabilities: supported,
-				}),
-			).toEqual([statement]);
+			expect(generatePublicMigrationSQL(diff)).toEqual([statement]);
 			expect(
 				generateDDL(declared, { dialectCapabilities: supported }).at(-1),
 			).toBe(statement);
 			const missing = { ...supported, [capability]: false };
 			const refusal = `index \`employees_pair\`: ${feature} is not enabled in the supplied dialect capabilities`;
-			expect(() =>
-				generatePublicMigrationSQL(diff, {
-					dialectCapabilities: missing,
-				}),
-			).toThrow(refusal);
 			expect(() =>
 				generateDDL(declared, { dialectCapabilities: missing }),
 			).toThrow(refusal);

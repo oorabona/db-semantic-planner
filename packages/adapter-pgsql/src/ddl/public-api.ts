@@ -1,5 +1,6 @@
 /** Public physical-model DDL facade.  The rendering engines remain ModelIR-only. */
 
+import { refuseDialectCapabilities } from '@dbsp/core/internal';
 import type { PgAdapter } from '../pgsql-adapter.js';
 import { withPgAutomaticIndexEntries } from '../physical-model/automatic-indexes.js';
 import {
@@ -73,6 +74,11 @@ export class PgPhysicalModelSchemaMismatchError extends Error {
 	}
 }
 
+const FILTER_RESULT =
+	'To leave changes out, filter the changes of the result by their kind.';
+const FILTER_DIFF =
+	'Give a diff without the changes to leave out, or pass includeDestructive: false for the destructive ones.';
+
 function stamp(diff: SchemaDiff, physical: PgPhysicalModel): PgSchemaDiff {
 	return Object.freeze({
 		...diff,
@@ -116,6 +122,7 @@ export function compareSchemata(
 	database: PgPhysicalModel,
 	options?: CompareSchemataOptions,
 ): PgSchemaDiff {
+	refuseDialectCapabilities(options, 'compareSchemata', FILTER_RESULT);
 	if (desired.schema !== database.schema)
 		throw new PgPhysicalModelSchemaMismatchError(
 			desired.schema,
@@ -143,6 +150,7 @@ export async function comparePgDatabaseSchema(
 	desired: PgPhysicalModel,
 	options?: ComparePgDatabaseSchemaOptions,
 ): Promise<PgSchemaDiff> {
+	refuseDialectCapabilities(options, 'comparePgDatabaseSchema', FILTER_RESULT);
 	return stamp(
 		await comparePgsqlDatabaseSchemaForModel(adapter, desired.model, {
 			...options,
@@ -160,6 +168,7 @@ export function generateMigrationSQL(
 	diff: PgSchemaDiff,
 	options?: MigrationSQLOptions,
 ): readonly string[] {
+	refuseDialectCapabilities(options, 'generateMigrationSQL', FILTER_DIFF);
 	return generateMigrationSQLForDiff(diff, {
 		...publicMigrationOptions(options),
 		schemaName: diff.physical.schema,
@@ -171,6 +180,7 @@ export function generateDownSQL(
 	diff: PgSchemaDiff,
 	options?: MigrationSQLOptions,
 ): readonly string[] {
+	refuseDialectCapabilities(options, 'generateDownSQL', FILTER_DIFF);
 	return generateDownSQLForDiff(diff, {
 		...publicMigrationOptions(options),
 		schemaName: diff.physical.schema,
