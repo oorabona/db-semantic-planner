@@ -276,7 +276,15 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 	)
 		invalid('SQLite migration reverses requires a schema() definition.');
 	const reversal =
-		reverses && migrationReversal(model, reverses.model, admitted);
+		reverses &&
+		migrationReversal(
+			model,
+			restoreModelData(captureModelData(reverses.model)),
+			admitted,
+		);
+	const nativeOptions = reversal
+		? { ...admitted, reverseRemovals: reversal.removals }
+		: admitted;
 	if (
 		[...model.tables.values()].some(
 			({ name }) => sqliteName(name) === RECEIPT_TABLE,
@@ -347,7 +355,7 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 						'migrationPlan',
 						modelData,
 						ddl,
-						reversal?.options ?? admitted,
+						nativeOptions,
 						rebuilding,
 						steps.length > 0,
 					),
@@ -408,9 +416,12 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 					admitted.acceptedPlanDigest !== digest()
 				) {
 					const effects = [
-						...(removals.length || warnings.length ? ['removes data'] : []),
+						...(removals.length ? ['removes data'] : []),
 						...(rounded.length
 							? [`rounds the decimals of ${rounded.join(', ')}`]
+							: []),
+						...(warnings.length
+							? ['has rollback warnings about unrecoverable data']
 							: []),
 					];
 					throw new SqliteMigrateRefusalError(

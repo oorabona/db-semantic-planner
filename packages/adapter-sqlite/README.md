@@ -593,6 +593,8 @@ transaction does.
 
 To undo a migration, pass the former schema as `schema` and the schema that
 the migration applied as `reverses`. Review the losses and any warnings in check mode:
+run this example once to see the plan. To apply it, run again with the digest
+you accepted in `ACCEPTED_PLAN_DIGEST`.
 
 ```js
 import { ref, schema } from '@dbsp/core';
@@ -616,15 +618,13 @@ try {
   const rollback = { ...former, reverses: next.schema };
   const plan = await migrateSqlite(database, rollback, { mode: 'check' });
   if (plan.kind !== 'would-apply') throw new Error('Nothing to undo.');
-  const { applied } = await migrateSqlite(database, rollback, {
-    acceptedPlanDigest: plan.planDigest,
-  });
-  console.log(JSON.stringify({
-    applied,
-    rows: database.prepare('SELECT * FROM employees ORDER BY id').all(),
-  }));
-  // {"applied":["drop_index:employees.idx_employees_team_id","rebuild_table:employees","drop_table:teams"],
-  //  "rows":[{"id":1,"name":"Ada"},{"id":2,"name":"Grace"}]}
+  console.dir(plan, { depth: null });
+  const acceptedPlanDigest = process.env.ACCEPTED_PLAN_DIGEST;
+  if (acceptedPlanDigest) {
+    await migrateSqlite(database, rollback, { acceptedPlanDigest });
+    console.log(JSON.stringify(database.prepare('SELECT * FROM employees ORDER BY id').all()));
+    // [{"id":1,"name":"Ada"},{"id":2,"name":"Grace"}]
+  }
 } finally {
   database.close();
 }
@@ -633,8 +633,9 @@ try {
 `reverses` authorizes removal of the tables and columns it declares that the
 former schema lacks. Use the schema that the migration actually applied. Any
 extra table declared only in `reverses` is also planned for removal. Check mode
-lists those removals in the losses. `allowDropTables` and `allowDropColumns`
-can authorize additional removals.
+lists those removals in the losses. If such a table has a column outside the reversed
+schema, name the table in `allowDropTables` to remove it. `allowDropTables` and
+`allowDropColumns` can authorize additional removals.
 
 - A table that the first migration removed comes back empty. A removed column
   comes back with its default in every row, or NULL. SQLite refuses to restore

@@ -17,6 +17,7 @@ import {
 } from './schema/migration-native.js';
 import {
 	executeNativeStep,
+	type NativeMigrationOptions,
 	type NativePlan,
 	planNativeMigration,
 } from './schema/migration-plan.js';
@@ -25,10 +26,7 @@ import {
 	migrationReceipts,
 	type ReceiptDeclaration,
 } from './schema/migration-steps.js';
-import {
-	type SqliteMigrateOptions,
-	SqliteMigrateRefusalError,
-} from './schema/migration-types.js';
+import { SqliteMigrateRefusalError } from './schema/migration-types.js';
 import {
 	captureCatalogueData,
 	restoreModelData,
@@ -140,7 +138,7 @@ export class SqliteNative {
 	migrationPlan(
 		data: SqliteModelData,
 		ddl: Parameters<typeof planNativeMigration>[2],
-		options: SqliteMigrateOptions,
+		options: NativeMigrationOptions,
 		rebuilding: boolean,
 		hasSteps: boolean,
 	): Omit<NativePlan, 'plannedNames'> {

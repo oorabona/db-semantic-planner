@@ -8,9 +8,14 @@ import { quoteIdentifier, sqliteName } from './sql.js';
 
 const physicalTables = (model: ModelIR) =>
 	new Map(
-		Array.from(model.tables.values(), (table) => [
-			sqliteName(table.name),
-			table,
+		Array.from(model.tables.values(), ({ name, columns }) => [
+			sqliteName(name),
+			{
+				name,
+				columns: new Map(
+					columns.map((column) => [sqliteName(column.name), column]),
+				),
+			},
 		]),
 	);
 
@@ -27,29 +32,33 @@ export function migrationReversal(
 	const currentExternal = new Set(
 		Array.from(current.externalTables ?? [], sqliteName),
 	);
-	const allowDropTables = [...(options.allowDropTables ?? [])];
-	const allowDropColumns = [...(options.allowDropColumns ?? [])];
-	const explicitTables = new Set(allowDropTables.map(sqliteName));
+	const tables: { name: string; columns: string[] }[] = [];
+	const columns: { table: string; column: string }[] = [];
+	const explicitTables = new Set(
+		(options.allowDropTables ?? []).map(sqliteName),
+	);
+	const explicitColumns = new Set(
+		(options.allowDropColumns ?? []).map(({ table, column }) =>
+			JSON.stringify([sqliteName(table), sqliteName(column)]),
+		),
+	);
 	for (const [key, table] of currentTables) {
 		const before = previousTables.get(key);
 		if (!before) {
 			if (!previousExternal.has(key) && !explicitTables.has(key))
-				allowDropTables.push(table.name);
+				tables.push({ name: table.name, columns: [...table.columns.keys()] });
 			continue;
 		}
-		const retained = new Set([
-			...before.columns.map(({ name }) => sqliteName(name)),
-			...allowDropColumns
-				.filter(({ table }) => sqliteName(table) === key)
-				.map(({ column }) => sqliteName(column)),
-		]);
-		for (const { name } of table.columns) {
-			if (!retained.has(sqliteName(name)))
-				allowDropColumns.push({ table: table.name, column: name });
+		for (const [column, { name }] of table.columns) {
+			if (
+				!before.columns.has(column) &&
+				!explicitColumns.has(JSON.stringify([key, column]))
+			)
+				columns.push({ table: table.name, column: name });
 		}
 	}
 	return {
-		options: { ...options, allowDropTables, allowDropColumns },
+		removals: { tables, columns },
 		warnings(steps: readonly SqliteMigrateDdlStep[]): string[] {
 			return steps
 				.flatMap((step) => {
@@ -62,30 +71,34 @@ export function migrationReversal(
 						!currentExternal.has(key)
 					)
 						return [
-							`Cannot reverse drop_table ${table}: its rows were lost. The table comes back empty.`,
+							`Cannot reverse drop_table ${table}: SQLite creates an empty table and cannot restore earlier rows.`,
 						];
-					return (step.changes ?? [step]).flatMap(({ kind, column }) => {
+					const previous = previousTables.get(key);
+					const changes =
+						step.kind === 'create_table'
+							? Array.from(previous?.columns.values() ?? [], ({ name }) => ({
+									kind: 'add_column',
+									column: name,
+								}))
+							: (step.changes ?? [step]);
+					return changes.flatMap(({ kind, column }) => {
 						if (!current || column === undefined) return [];
 						const address = `${table}.${quoteIdentifier(column)}`;
-						if (
-							kind === 'add_column' &&
-							!current.columns.some(
-								({ name }) => sqliteName(name) === sqliteName(column),
-							)
-						)
+						const columnKey = sqliteName(column);
+						const afterField = current.columns.get(columnKey);
+						if (kind === 'add_column' && !afterField)
 							return [
-								`Cannot reverse drop_column ${address}: its values were lost. Every row gets the default of the column, or NULL.`,
+								`Cannot reverse drop_column ${address}: SQLite uses the default or NULL where permitted and cannot restore earlier values.`,
 							];
-						if (kind !== 'alter_column_type') return [];
-						const before = decimalScale(previousTables.get(key), column);
-						const after = decimalScale(current, column);
+						if (kind !== 'alter_column_type' && kind !== 'add_column')
+							return [];
+						const before = decimalScale(previous?.columns.get(columnKey));
+						const after = decimalScale(afterField);
 						if (before === undefined || after === undefined || before <= after)
 							return [];
-						const loss =
-							after === 2
-								? 'digits after the second decimal were lost'
-								: `rounding to scale ${after} lost digits`;
-						return [`Cannot reverse alter_column_type ${address}: ${loss}.`];
+						return [
+							`Cannot reverse alter_column_type ${address}: restoring the former scale cannot recover any digits rounded at scale ${after}.`,
+						];
 					});
 				})
 				.sort();
