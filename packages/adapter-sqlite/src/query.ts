@@ -188,7 +188,7 @@ export function deferredRead(construct: string, rewrite?: string): never {
 	throw error;
 }
 
-/** Refuse an input that SQLite can never run, and say what to write instead. */
+/** Refuse an input that the caller has to correct, and say what to write instead. */
 export function refusedRead(reason: string): never {
 	throw new InvalidOperationError('SQLite read', reason);
 }

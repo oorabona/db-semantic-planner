@@ -1826,7 +1826,7 @@ read. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://g
 
 An application that reads one of these fields gets `undefined` now, so a test such as
 `if (adapter.capabilities.supportsReturning)` takes the other branch without an error. Search your code for the names. Decide
-from the adapter that you use: the PostgreSQL and the SQLite adapter both return the columns of a write with `.returning()`.
+from the adapter that you use: the PostgreSQL and the SQLite adapter both return the columns of a write with `.returning(['id'])`.
 
 Search for the names in an adapter too. TypeScript reports a leftover field only in an object literal written where the type
 is expected, and only the first one; it accepts a profile that comes from a variable or from a copy. An adapter in
