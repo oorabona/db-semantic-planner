@@ -2074,9 +2074,7 @@ describe('SQLite schema', () => {
 		expect(read.tables.get('regular')?.columns[0]).toMatchObject({
 			nullable: false,
 		});
-		expect(
-			read.tables.get('regular')?.columns[0]?.autoIncrement,
-		).toBeUndefined();
+		expect(read.tables.get('regular')?.columns[0]?.autoIncrement).toBe(true);
 		expect(read.tables.get('generated')?.columns[0]).toMatchObject({
 			nullable: false,
 			autoIncrement: true,
@@ -2337,9 +2335,7 @@ describe('SQLite schema', () => {
 			},
 		]);
 		expect(read.sqlite.get('native')?.rowidGeneration).toBe('rowid');
-		expect(
-			read.tables.get('native')?.columns[0]?.autoIncrement,
-		).toBeUndefined();
+		expect(read.tables.get('native')?.columns[0]?.autoIncrement).toBe(true);
 		expect(
 			new Map(
 				read.tables

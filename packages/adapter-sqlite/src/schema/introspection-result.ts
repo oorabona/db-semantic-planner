@@ -1,5 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
 import { ModelIRImpl } from '@dbsp/core';
-import type { IntrospectionResult, TableIR } from '@dbsp/types';
+import type {
+	ColumnIR,
+	EnumIR,
+	IntrospectionResult,
+	TableIR,
+} from '@dbsp/types';
 import type {
 	IntrospectedCheckConstraint,
 	IntrospectionOptions,
@@ -7,9 +13,11 @@ import type {
 } from '@dbsp/types/internal';
 import { classifySqliteColumn } from '../values/column-type.js';
 import { enumDeclaration } from '../values/enum.js';
-import type {
-	SqliteIntrospectedModel,
-	SqliteSchemaWarning,
+import {
+	ENUM_DISAGREEMENT,
+	primaryColumns,
+	type SqliteIntrospectedModel,
+	type SqliteSchemaWarning,
 } from './introspect.js';
 import { sqliteName } from './sql.js';
 import { columnStorage, guardName } from './storage.js';
@@ -46,27 +54,34 @@ function tableFilter({ include, exclude }: IntrospectionOptions) {
 		!exclude?.some((pattern) => matches(pattern, name));
 }
 
-/** The CHECK constraints with a name, as a schema declares them. */
+/** The name of the CHECK that the DDL of this adapter writes for a column. */
+function storageCheck(column: ColumnIR): string | undefined {
+	// An enum is read from its own CHECK.
+	if (column.originalDbTypeSchemaScope === 'target') return;
+	const type = classifySqliteColumn(column);
+	return columnStorage(type, column.name).guard === undefined
+		? undefined
+		: sqliteName(guardName(column.name, type));
+}
+
+/** The CHECK constraints that a schema can declare with their name. */
 function declaredChecks(
-	{ name: table, checkConstraints = [] }: TableIR,
+	{ name: table, columns, checkConstraints = [] }: TableIR,
 	source: SqliteIntrospectedModel,
 	warn: (text: string) => void,
-): IntrospectedCheckConstraint[] {
-	return checkConstraints.flatMap(({ name, expression }) => {
-		if (source.sqlite.get(table)?.anonymousChecks.has(name)) {
+) {
+	const taken = new Set(columns.map(storageCheck));
+	return checkConstraints.filter(({ name, expression }) => {
+		const reason = source.sqlite.get(table)?.anonymousChecks.has(name)
+			? 'has no name'
+			: taken.has(sqliteName(name))
+				? `has the name ${quoted(name)}, which the DDL gives to its own CHECK`
+				: undefined;
+		if (reason)
 			warn(
-				`${quoted(table)}: ${expression} has no name, so the schema does not declare it.`,
+				`${quoted(table)}: ${expression} ${reason}, so the schema does not declare it.`,
 			);
-			return [];
-		}
-		// The reader gives CHECK (...), and a schema declares the condition.
-		return [
-			{
-				name,
-				expression: expression.slice('CHECK ('.length, -1),
-				columns: [],
-			},
-		];
+		return reason === undefined;
 	});
 }
 
@@ -75,18 +90,34 @@ function uncheckedColumns(
 	{ name: table, columns }: TableIR,
 	source: SqliteIntrospectedModel,
 ): string[] {
+	const facts = source.sqlite.get(table);
 	const checks = new Set(
-		[...(source.sqlite.get(table)?.storageChecks.keys() ?? [])].map(sqliteName),
+		[...(facts?.storageChecks.keys() ?? [])].map(sqliteName),
 	);
 	return columns.flatMap((column) => {
-		// An enum is read from its CHECK.
 		if (column.originalDbTypeSchemaScope === 'target') return [];
-		const type = classifySqliteColumn(column);
-		return columnStorage(type, column.name).guard !== undefined &&
-			!checks.has(sqliteName(guardName(column.name, type)))
-			? [column.name]
-			: [];
+		// A STRICT table checks the type, but not the range of an integer.
+		if (facts?.strict && classifySqliteColumn(column).kind !== 'integer')
+			return [];
+		const check = storageCheck(column);
+		return check !== undefined && checks.has(check) ? [] : [column.name];
 	});
+}
+
+/** The enums of these tables, and the names that have more than one list of labels. */
+function tableEnums(names: Iterable<string>, source: SqliteIntrospectedModel) {
+	const enums = new Map<string, EnumIR>();
+	const conflicts = new Set<string>();
+	for (const name of names)
+		for (const definition of source.sqlite.get(name)?.enumColumns?.values() ??
+			[]) {
+			const first = enums.get(definition.name);
+			if (!first) enums.set(definition.name, definition);
+			else if (!isDeepStrictEqual(first.values, definition.values))
+				conflicts.add(definition.name);
+		}
+	for (const name of conflicts) enums.delete(name);
+	return { enums, conflicts };
 }
 
 /** What the generic introspection of an adapter gives, from the SQLite catalogue. */
@@ -95,17 +126,15 @@ export function sqliteIntrospectionResult(
 	options: IntrospectionOptions = {},
 ): IntrospectionResult {
 	const kept = tableFilter(options);
+	const asked = [...source.tables.keys()].filter(kept);
+	const { conflicts } = tableEnums(asked, source);
 	// A table whose enum has no single list of labels has no type for that column.
-	const readable = (table: TableIR | undefined) =>
-		table?.columns.every(
-			({ originalDbType, originalDbTypeSchemaScope }) =>
-				originalDbTypeSchemaScope !== 'target' ||
-				[...(source.enums?.keys() ?? [])].some(
-					(name) => enumDeclaration(name) === originalDbType,
-				),
-		) === true;
-	const read = (name: string) =>
-		kept(name) && readable(source.tables.get(name));
+	const conflictOf = (name: string) =>
+		[...(source.sqlite.get(name)?.enumColumns?.values() ?? [])].find(
+			(definition) => conflicts.has(definition.name),
+		);
+	const readNames = new Set(asked.filter((name) => !conflictOf(name)));
+	const read = (name: string) => readNames.has(name);
 	// A relation needs both of its tables.
 	const tables = new Map(
 		[...source.tables]
@@ -125,13 +154,22 @@ export function sqliteIntrospectionResult(
 	const leftOut = new Map<string, SqliteSchemaWarning[]>();
 	for (const warning of source.warnings) {
 		const { table, object, reason } = warning;
-		if (!kept(table)) continue;
+		// The reader compares the enums of all tables, also of those not asked for.
+		if (!kept(table) || reason === ENUM_DISAGREEMENT) continue;
 		if (tables.has(table))
 			warn(
 				`${quoted(table)}${object === undefined ? '' : `.${quoted(object)}`}: ${reason}`,
 			);
 		else if (!warning.advisory)
 			leftOut.set(table, [...(leftOut.get(table) ?? []), warning]);
+	}
+	for (const table of asked) {
+		const conflict = conflictOf(table);
+		if (conflict)
+			leftOut.set(table, [
+				...(leftOut.get(table) ?? []),
+				{ table, object: conflict.name, reason: ENUM_DISAGREEMENT },
+			]);
 	}
 	for (const [table, reasons] of leftOut)
 		warn(
@@ -146,15 +184,33 @@ export function sqliteIntrospectionResult(
 			warn(`View ${quoted(name)} is left out of the schema.`);
 	const checkConstraints = new Map<string, IntrospectedCheckConstraint[]>();
 	for (const table of tables.values()) {
-		checkConstraints.set(table.name, declaredChecks(table, source, warn));
+		const checks = declaredChecks(table, source, warn);
+		tables.set(table.name, { ...table, checkConstraints: checks });
+		checkConstraints.set(
+			table.name,
+			checks.map(({ name, expression }) => ({
+				name,
+				// The reader gives CHECK (...), and a schema declares the condition.
+				expression: expression.slice('CHECK ('.length, -1),
+				columns: [],
+			})),
+		);
+		const nullable = primaryColumns(table).filter((key) =>
+			table.columns.some((column) => column.name === key && column.nullable),
+		);
+		if (nullable.length)
+			warn(
+				`${quoted(table.name)}: the primary key accepts NULL in ${nullable.map(quoted).join(', ')}. The table that this schema creates declares NOT NULL.`,
+			);
 		const unchecked = uncheckedColumns(table, source);
 		if (unchecked.length)
 			warn(
 				`${quoted(table.name)}: SQLite does not check the values of ${unchecked.map(quoted).join(', ')}. A read stops on a value that is not of the declared type.`,
 			);
 	}
+	const { enums } = tableEnums(tables.keys(), source);
 	return Object.assign(
-		new ModelIRImpl(tables, new Map(), source.enums && new Map(source.enums)),
+		new ModelIRImpl(tables, new Map(), enums.size ? enums : undefined),
 		{
 			introspectedAt: new Date(),
 			checkConstraints,

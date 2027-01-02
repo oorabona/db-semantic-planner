@@ -2555,7 +2555,13 @@ CREATE INDEX "main"."idx_Employees_departmentID" ON "Employees" ("departmentID")
 				`
 import { appendFileSync } from 'node:fs';
 import * as sqlite from ${JSON.stringify(adapterUrl)};
-export const { compareSchemata, createSqliteCompileOnlyAdapter, generateDDL, migrateSqlite, SqliteMigrateRefusalError } = sqlite;
+export const { compareSchemata, generateDDL, migrateSqlite, SqliteMigrateRefusalError } = sqlite;
+export function createSqliteCompileOnlyAdapter() {
+	const { schemaTranslation } = sqlite.createSqliteCompileOnlyAdapter();
+	return process.env.DBSP_TEST_SQLITE_TYPES
+		? { schemaTranslation: { ...schemaTranslation, columnType: ({ originalDbType }) => ({ dbType: originalDbType === 'text' ? 'varchar(77)' : originalDbType }) } }
+		: { schemaTranslation };
+}
 const note = (line) => appendFileSync('receipt.log', line + '\\n');
 export function openSqliteDatabase(uri) {
 	const database = sqlite.openSqliteDatabase(uri);
@@ -3339,6 +3345,29 @@ CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
 
 CREATE INDEX "main"."Item index" ON "Catalog" ("label");
 `,
+		]);
+	}, 120_000);
+
+	it('declares the types of a SQLite file as the installed adapter says', async () => {
+		const directory = await project(true);
+		sqliteFile(directory, 'typed.db', 'CREATE TABLE notes (body TEXT, n INT)');
+		vi.stubEnv('DBSP_TEST_SQLITE_TYPES', '1');
+		try {
+			const exported = execute(directory, [
+				'introspect',
+				'--db',
+				'sqlite:typed.db',
+				'--out',
+				'typed.ts',
+			]);
+			expect(exported.status, exported.stderr).toBe(0);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		const written = await readFile(join(directory, 'typed.ts'), 'utf8');
+		expect(written.match(/dbType: '[^']*'/g)).toStrictEqual([
+			"dbType: 'varchar(77)'",
+			"dbType: 'integer'",
 		]);
 	}, 120_000);
 

@@ -3,7 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { constants, DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
-import { createOrm, eq, ModelIRImpl, ref, schema } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	getSchemaFromDb,
+	ModelIRImpl,
+	ref,
+	schema,
+} from '@dbsp/core';
 import {
 	describe,
 	expect,
@@ -42,6 +49,35 @@ const vectorProgram = (dimensions: number) => ({
 			},
 		},
 	}),
+});
+
+it('keeps a native key when a schema read from the file changes its table', async (test) => {
+	const database = fixture(test, { empty: true });
+	database.exec(
+		'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (7, NULL)',
+	);
+	const read = await getSchemaFromDb(createSqliteAdapter(database));
+	const definition = schema({
+		notes: {
+			...read.definition.notes,
+			extra: { type: 'text', nullable: true },
+		},
+	});
+	expect(await migrateSqlite(database, { schema: definition })).toMatchObject({
+		applied: ['rebuild_table:notes'],
+	});
+	expect(
+		database.prepare("SELECT sql FROM sqlite_schema WHERE name = 'notes'").get()
+			?.sql,
+	).toContain('"id" INTEGER PRIMARY KEY NOT NULL,');
+	database.exec("INSERT INTO notes (body) VALUES ('new')");
+	expect(database.prepare('SELECT id, body, extra FROM notes').all()).toEqual([
+		{ id: 7, body: null, extra: null },
+		{ id: 8, body: 'new', extra: null },
+	]);
+	expect(await migrateSqlite(database, { schema: definition })).toMatchObject({
+		kind: 'no-drift',
+	});
 });
 
 it('preserves rows when SQLite cannot add the missing vector storage guard', async (test) => {

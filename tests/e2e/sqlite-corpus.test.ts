@@ -12617,6 +12617,141 @@ it('returns related records beside a named source, DISTINCT and a set operation 
 			expect(compared(await read.all()), form).toStrictEqual(compared(rows));
 		}
 	}
+	// The same rules at the other entry points. Rows without an order are sorted.
+	const title = { select: fields('title') } as const;
+	const positions: readonly [
+		string,
+		(orm: Orm) => { all(): PromiseLike<readonly unknown[]> },
+		readonly unknown[],
+	][] = [
+		[
+			'an include without a join to the named source',
+			(orm) =>
+				known(orm).query((from) =>
+					from
+						.select('authors')
+						.columns(['id'])
+						.include('books', title)
+						.where(inSubquery('id', subquery('known').select('id'))),
+				),
+			[
+				{ id: 2, books: [{ title: 'C' }] },
+				{ id: 3, books: [{ title: 'A' }, { title: 'B' }] },
+				{ id: 4, books: [] },
+			],
+		],
+		[
+			'a bare root column beside fromUnnest() with the same name',
+			(orm) =>
+				orm
+					.withCte('picked')
+					.fromUnnest(
+						{ id: [99], authorId: [2] },
+						{ id: 'int4', authorId: 'int4' },
+					)
+					.query((from) =>
+						from
+							.select('authors')
+							.columns(['id'])
+							.join('picked', {
+								on: eq('authors.id', exprRef('picked.authorId')),
+							})
+							.include('books', title),
+					),
+			[{ id: 2, books: [{ title: 'C' }] }],
+		],
+		[
+			'a bare root column in a joined producer',
+			(orm) =>
+				orm
+					.withCte('joined')
+					.as(
+						orm
+							.select('books')
+							.columns(['id'])
+							.join('authors', {
+								on: eq('books.authorId', exprRef('authors.id')),
+							})
+							.where(eq('authors.id', 3)),
+					)
+					.query((from) => from.select('joined')),
+			[{ id: 13 }, { id: 14 }],
+		],
+		[
+			'nested rows in the receiver of an NQL WITH',
+			(orm) =>
+				orm.nql`with known as (authors | where id = 3 | select id)
+					authors | where id in (known | select id) | select id, books.title`,
+			[{ id: 3, books: [{ title: 'A' }, { title: 'B' }] }],
+		],
+		[
+			'a limited flat include in both reads of an NQL WITH',
+			(orm) =>
+				orm.nql`with firsts as (authors | select id, books.title as title | flat | limit books 1)
+					authors | where id in (firsts | where title = ${'A'} | select id) | select id, books.title | flat | limit books 1`,
+			[
+				{ id: 1, 'books.title': 'A' },
+				{ id: 3, 'books.title': 'A' },
+			],
+		],
+		[
+			'EXCEPT ALL counts each related row',
+			(orm) =>
+				orm.nql`authors | select name, books.title | flat
+					| except all (authors | where id = 1 | select name, books.title | flat)`,
+			[
+				{ name: 'Ada', 'books.title': 'A' },
+				{ name: 'Ada', 'books.title': 'B' },
+				{ name: 'Ada', 'books.title': null },
+				{ name: 'Bea', 'books.title': 'C' },
+			],
+		],
+		[
+			'a set operation over a binding with flat rows',
+			(orm) =>
+				orm.nql`authors | where id < 3 | select id, books.title as title | flat | limit books 1 | bind heads
+					heads | select id, title | union all (heads | where id = 1 | select id, title)`,
+			[
+				{ id: 1, title: 'A' },
+				{ id: 1, title: 'A' },
+				{ id: 2, title: 'C' },
+			],
+		],
+		[
+			'DISTINCT with nested rows in NQL',
+			(orm) => orm.nql`authors | select distinct name, books.title`,
+			[
+				{ name: 'Ada', books: [] },
+				{ name: 'Ada', books: [{ title: 'A' }, { title: 'B' }] },
+				{ name: 'Bea', books: [{ title: 'C' }] },
+			],
+		],
+		[
+			'DISTINCT ON with a document and without its key',
+			(orm) =>
+				orm
+					.select('books')
+					.columns(['title'])
+					.distinctOn('title')
+					.orderBy('title')
+					.orderBy('id', 'desc')
+					.include('author', { select: fields('profile') }),
+			[
+				{ title: 'A', author: { profile: { rank: 3 } } },
+				{ title: 'B', author: { profile: { rank: 3 } } },
+				{ title: 'C', author: { profile: null } },
+			],
+		],
+	];
+	for (const [form, query, rows] of positions)
+		for (const orm of [postgres, sqlite]) {
+			const found = [...(await query(orm).all())].map((row) =>
+				inspect(row, { sorted: true, depth: 5 }),
+			);
+			expect(found.sort(), form).toStrictEqual(
+				rows.map((row) => inspect(row, { sorted: true, depth: 5 })).sort(),
+			);
+		}
 });
 
 it('gives one returned row for each input on both databases', async () => {
@@ -12745,7 +12880,9 @@ it('reads a schema with its relations from PostgreSQL and from a SQLite file', a
 		undefined,
 		{ enums: { phase: ['new', 'kept'] } },
 	);
-	const lite = openSqliteDatabase();
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-read-back-'));
+	onTestFinished(() => rmSync(directory, { recursive: true }));
+	const lite = openSqliteDatabase(join(directory, 'first.db'));
 	onTestFinished(() => lite.close());
 	for (const sql of generateDDL(definition.model)) lite.exec(sql);
 	const pool = await getTestPool();
@@ -12761,14 +12898,18 @@ it('reads a schema with its relations from PostgreSQL and from a SQLite file', a
 		}),
 	))
 		await pool.query(sql);
-	const seen: unknown[] = [];
-	for (const adapter of [
-		createPgAdapter(pool, { schemaName: 'read_back' }),
-		createSqliteAdapter(lite),
-	]) {
+	for (const [adapter, warnings] of [
+		[createPgAdapter(pool, { schemaName: 'read_back' }), undefined],
+		[
+			createSqliteAdapter(lite),
+			[
+				'"users": SQLite does not check the values of "name". A read stops on a value that is not of the declared type.',
+			],
+		],
+	] as const) {
 		const read = await getSchemaFromDb(adapter);
-		// Nothing of this schema is left out on either database.
-		expect(read.warnings).toBeUndefined();
+		// Nothing is left out. SQLite does not check the type of a text column.
+		expect(read.warnings).toEqual(warnings);
 		expect(read.extras).toEqual({ enums: { phase: ['new', 'kept'] } });
 		expect(read.constraints).toMatchObject({
 			posts: {
@@ -12846,14 +12987,17 @@ it('reads a schema with its relations from PostgreSQL and from a SQLite file', a
 				.values({ id: 0n, author_id: 1, price: '1' })
 				.execute(),
 		).rejects.toThrow('priced');
-		seen.push(
+		expect(
 			Object.fromEntries(
 				Object.entries(read.definition).map(([table, columns]) => [
 					table,
 					Object.keys(columns),
 				]),
 			),
-		);
+		).toEqual({
+			posts: ['id', 'author_id', 'editor_id', 'price', 'posted'],
+			users: ['id', 'name', 'phase', 'manager_id'],
+		});
 		const users = await getSchemaFromDb(adapter, { exclude: ['p*'] });
 		expect(users.tableNames).toEqual(['users']);
 		expect([...users.model.relations.keys()].sort()).toEqual([
@@ -12863,20 +13007,37 @@ it('reads a schema with its relations from PostgreSQL and from a SQLite file', a
 			'users.managers',
 		]);
 	}
-	expect(seen[1]).toEqual(seen[0]);
-	// The schema that was read creates the same file again.
-	const read = await getSchemaFromDb(createSqliteAdapter(lite));
+	// The schema creates a second file, which gives the same schema again.
+	const first = await getSchemaFromDb(createSqliteAdapter(lite));
+	const copy = openSqliteDatabase(join(directory, 'second.db'));
+	onTestFinished(() => copy.close());
 	const declared = schema(
-		read.definition,
-		read.constraints,
+		first.definition,
+		first.constraints,
 		undefined,
-		read.extras,
+		first.extras,
 	);
-	const { changes, refusals } = compareSchemata(
-		declared.model,
-		introspect(lite),
+	for (const sql of generateDDL(declared.model)) copy.exec(sql);
+	const second = await getSchemaFromDb(createSqliteAdapter(copy));
+	// SQLite lists the indexes of a table in the reverse order of their creation.
+	const parts = ({ definition, constraints, extras }: typeof first) => ({
+		definition,
+		extras,
+		posts: {
+			...constraints?.posts,
+			indexes: [...(constraints?.posts?.indexes ?? [])].reverse(),
+		},
+	});
+	expect({ ...parts(second), posts: second.constraints?.posts }).toStrictEqual(
+		parts(first),
 	);
-	expect({ changes, refusals }).toEqual({ changes: [], refusals: [] });
+	for (const file of [lite, copy]) {
+		const { changes, refusals } = compareSchemata(
+			declared.model,
+			introspect(file),
+		);
+		expect({ changes, refusals }).toEqual({ changes: [], refusals: [] });
+	}
 });
 
 it('refuses a nullable component of a SQLite flat include key before preparing SQL', async () => {

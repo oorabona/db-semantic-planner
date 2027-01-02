@@ -266,13 +266,25 @@ or `INT` column is read as a 32-bit integer. A table with another type, such as 
 out with the foreign keys that refer to it, because the file does not say how its values are
 stored. Declare such a table with `schema()` if you know it.
 
-`warnings` names what is left out: these tables, views, indexes on expressions or with another
-collation, CHECK constraints without a name. It also names the columns whose values SQLite does
-not check: a read stops on a value of another type, such as an integer above 32 bits. It names what
-a schema does not declare, such as `STRICT`. Triggers are not named. The model that
-`adapter.introspect()` gives has the same tables without relations. `tables` and `exclude` take the names and patterns that the
-[guide](../docs/guide/schema.md#reading-a-schema-from-postgresql) describes, and `schema` can only be
-`main`. The table of migration receipts is never read.
+An `INTEGER PRIMARY KEY` is read as `autoIncrement: true`, because SQLite gives the key of a row that
+has none. A comparison of this schema with the file finds no difference in that key, and a migration keeps it
+as it is. A file that the schema creates has `AUTOINCREMENT`. One thing differs: without `AUTOINCREMENT`, SQLite
+can give the number of a deleted row again.
+
+`warnings` has at most one line for each fact of a table. It names:
+
+- what is left out: these tables, views, indexes on expressions or with another collation, and CHECK constraints
+  without a name or with the name that the DDL gives to its own CHECK;
+- the columns whose values SQLite does not check, text columns included. A read stops on a value of another type,
+  such as an integer above 32 bits or bytes in a text column;
+- a primary key that accepts NULL in the file, as SQLite allows outside `INTEGER PRIMARY KEY`. A table that the schema
+  creates declares it NOT NULL;
+- what a schema does not declare, such as `STRICT`.
+
+Triggers are not named. The model that `adapter.introspect()` gives has the same tables without relations. `tables` and
+`exclude` take the names and patterns that the [guide](../docs/guide/schema.md#reading-a-schema-from-postgresql)
+describes, and `schema` can only be `main`. The enums are those of the tables that you ask for. The table of migration
+receipts is never read.
 
 For primary keys, unique constraints, unique indexes and foreign keys, DBSP
 encodes bound assignments and verifies that defaults use the same encoding.
@@ -656,10 +668,13 @@ that transaction: its statements commit or roll back with it.
   connection and `close()` waiting.
 - Await each `transaction()` and `withPinnedConnection()` that a callback starts, in a
   `transaction()` too. When the callback ends before one of them, or when nothing waits
-  for its promise, the outer call rejects. Such a transaction does not start, or is
-  rolled back. If it has already committed, the error says so. A pinned callback that has
-  begun goes on, and its statements commit by themselves. The outer call, the connection
-  and `close()` wait for the end of what has begun.
+  for its promise, the outer call rejects. The writes of such a transaction are rolled
+  back, although its callback can have begun. If it has already committed, the error says
+  so. A pinned callback that has begun goes on. Its statements commit by themselves
+  outside a transaction, and follow the transaction inside one. The outer call, the
+  connection and `close()` wait for the end of what has begun.
+- A call that the connection refuses at once, as while a stream is open, is an ordinary
+  rejection of its own promise. Handle it in the callback.
 - A handler on the promise, such as `.catch()`, counts as waiting. To keep all of the
   work or none of it, open a `transaction()` around it.
 - Await each statement too. One that fails and that nobody awaits is an unhandled
@@ -1499,7 +1514,9 @@ A cast goes to the same type or to a wider number type. To `float8`, it can roun
 PostgreSQL. It takes the JavaScript values that an assignment takes: `param(true)` for a
 Boolean and `param(1.5)` for a `float8`, and not `'true'` or `'1.5'`. A text for
 `timestamptz` must have its offset. `time` and `timestamp` leave an offset out. Use casts
-in a projection, a sort or an assignment. A filter compares with the value itself. Select a scalar subquery directly, with a name:
+in a projection, a sort or an assignment. A filter does not compare with a cast: compare
+with the value itself. A function in a filter can hold one, as in
+`fn('upper', cast(exprRef('name'), 'text'))`. Select a scalar subquery directly, with a name:
 `subquery('employees').count().asExpr('n')`.
 
 ## Compare rows with an aggregate scalar

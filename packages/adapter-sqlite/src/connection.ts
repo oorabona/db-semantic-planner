@@ -59,7 +59,12 @@ interface SqliteChild {
 	committed: boolean;
 	/** Why it failed. */
 	failure?: { readonly error: unknown };
+	/** Resolves once it has ended, with its failure recorded. */
+	settled?: Promise<unknown>;
 }
+
+/** The errors that say that a callback has ended. They are not the failure of its work. */
+const endedScopes = new WeakSet<object>();
 
 /** Tells when somebody waits for it: `await` and `Promise.all()` call `then()`. */
 class ChildPromise<T> extends Promise<T> {
@@ -126,7 +131,9 @@ export class SqliteScope {
 	) {}
 
 	get ended(): Error {
-		return new Error(`This SQLite ${this.kind} has ended.`);
+		const error = new Error(`This SQLite ${this.kind} has ended.`);
+		endedScopes.add(error);
+		return error;
 	}
 
 	/** Whether this scope runs inside `outer`, or inside the connection itself. */
@@ -799,6 +806,7 @@ export class SqliteConnection {
 				child.ended = true;
 				forget();
 			});
+		child.settled = work.catch(() => undefined);
 		const promise = new ChildPromise(work, () => {
 			child.awaited = true;
 			forget();
@@ -960,7 +968,6 @@ export class SqliteConnection {
 			outcome = { error };
 		}
 		const forgotten = [...scope.children];
-		const failed = forgotten.find(({ failure }) => failure)?.failure;
 		// Outside a transaction, a statement that nobody awaits commits by itself.
 		const pending =
 			forgotten.length > 0 || (root !== undefined && scope.queue.pending > 0);
@@ -969,6 +976,10 @@ export class SqliteConnection {
 			if (admittedScope === scope || admittedScope?.isInside(scope))
 				stream.stop(scope.ended);
 		await scope.queue.drain();
+		await Promise.all(forgotten.map(({ settled }) => settled));
+		const failed = forgotten.find(
+			({ failure }) => failure && !endedScopes.has(Object(failure.error)),
+		)?.failure;
 		const committed =
 			!root && forgotten.some((child) => child.committed)
 				? ' What it did not await can have been committed.'
