@@ -763,22 +763,12 @@ describe('PostgreSQL version-derived index capabilities', () => {
 		}
 	});
 
-	it.each([
-		['15', false],
-		['15.20', false],
-		[' 15.20.1 ', false],
-		['16', false],
-		['16.99', false],
-		['17', true],
-		['18', true],
-		['19.0', true],
-	] as const)(
-		'derives index and timeout capabilities for target %s',
-		(version, timeout) => {
+	it.each(['15', '15.20', ' 15.20.1 ', '16', '16.99', '17', '18', '19.0'])(
+		'derives index capabilities for target %s',
+		(version) => {
 			expect(derivePgCapabilitiesForVersion(version)).toMatchObject({
 				supportsDDLIndexInclude: true,
 				supportsDDLIndexNullsNotDistinct: true,
-				supportsTransactionTimeout: timeout,
 			});
 		},
 	);

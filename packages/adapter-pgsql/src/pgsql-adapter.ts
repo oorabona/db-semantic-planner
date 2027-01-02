@@ -5079,8 +5079,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		enableCountReads(this);
 		// PostgreSQL capabilities — streaming requires a managed transaction.
 		this._capabilities = {
-			supportsReturning: true,
-			supportsSchemas: true,
 			supportsStreaming: supportsManagedTransactions,
 			supportsTransactions: supportsManagedTransactions,
 			supportsTransactionOptions: supportsManagedTransactions,
@@ -5088,9 +5086,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			supportsBatchDuplicateMatchCheck: true,
 			supportsInsertMatchInput: true,
 			supportsSetOperationTail: true,
-			supportsRecursiveCTE: true,
-			supportsWindowFunctions: true,
-			supportsArrayType: true,
 		};
 	}
 
@@ -11673,11 +11668,6 @@ const pgCompilerPrototype: object = Object.freeze(
 );
 const pgDialectCapabilityNames = Object.keys(POSTGRESQL_CAPABILITIES);
 const pgCompileCapabilityNames = [
-	'supportsReturning',
-	'supportsSchemas',
-	'supportsRecursiveCTE',
-	'supportsWindowFunctions',
-	'supportsArrayType',
 	'supportsBatchDuplicateMatchCheck',
 	'supportsInsertMatchInput',
 	'supportsSetOperationTail',

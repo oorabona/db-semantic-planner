@@ -135,6 +135,13 @@ function vectorFixture(
 	};
 }
 
+function invalidOperation(message: string) {
+	return expect.objectContaining({
+		name: 'InvalidOperationError',
+		message: expect.stringContaining(message),
+	});
+}
+
 test('preserves SQLite vector bytes through assignments, batch writes and nested reads', async (test) => {
 	const { database, orm } = vectorFixture(test);
 	const exact = [0.12345679104328156, -0.5];
@@ -1066,7 +1073,7 @@ test.each<
 		'where',
 		(orm, x) => orm.select('posts').columns(['id']).where(is(x)),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'where, under not() and or()',
@@ -1076,19 +1083,19 @@ test.each<
 				.columns(['id'])
 				.where(or(eq('id', 1), not(is(x)))),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'select list',
 		(orm, x) => orm.select('posts').columns(['id', x.as('m')]),
 		NotYetSupportedError,
-		'Computed projection in a SQLite read is not supported yet (#2222).',
+		'Computed projection in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'order by',
 		(orm, x) => orm.select('posts').columns(['id']).orderBy(x),
 		NotYetSupportedError,
-		'Expression ordering in a SQLite read is not supported yet (#2222).',
+		'Expression ordering in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'CASE condition',
@@ -1097,7 +1104,7 @@ test.each<
 				.select('posts')
 				.columns(['id', caseWhen(is(x), literal(1)).else(literal(0)).as('m')]),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'CASE result',
@@ -1113,7 +1120,7 @@ test.each<
 		(orm, x) =>
 			orm.select('posts').columns([fn('count', star()).filter(is(x)).as('m')]),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'HAVING',
@@ -1125,7 +1132,7 @@ test.each<
 				.count('*', 'n')
 				.having(is(x)),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'argument of a function',
@@ -1147,7 +1154,7 @@ test.each<
 					on: and(eq('posts.authorId', exprRef('u.id')), is(x)),
 				}),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'exists() over a relation',
@@ -1157,7 +1164,7 @@ test.each<
 				.columns(['id'])
 				.where(exists('posts', { where: is(x) })),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'inSubquery()',
@@ -1172,7 +1179,7 @@ test.each<
 					),
 				),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'scalar subquery',
@@ -1184,7 +1191,7 @@ test.each<
 					orm.select('posts').columns(['id']).where(is(x)).limit(1).asExpr('m'),
 				]),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'CTE',
@@ -1194,7 +1201,7 @@ test.each<
 				.as(orm.select('posts').columns(['id']).where(is(x)))
 				.query(orm.select('c' as never)),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'set operation',
@@ -1204,13 +1211,13 @@ test.each<
 				.columns(['id'])
 				.unionAll(orm.select('posts').columns(['id']).where(is(x))),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'where of an update',
 		(orm, x) => orm.update('posts').set({ body: 'a' }).where(is(x)),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'value of an update',
@@ -1222,7 +1229,7 @@ test.each<
 		'where of a delete',
 		(orm, x) => orm.delete('posts').where(is(x)),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 	[
 		'value of an upsert',
@@ -1244,7 +1251,7 @@ test.each<
 				.onConflict(['id'])
 				.doUpdate({ body: 'b' }, is(x)),
 		NotYetSupportedError,
-		'expression condition in a SQLite read is not supported yet (#2222).',
+		'expression condition in a SQLite read is not supported yet (#2341).',
 	],
 ])(
 	'refuses a text search, a score and a range in %s',
@@ -1299,7 +1306,7 @@ test('refuses the PostgreSQL spelling of a search like any other unknown express
 		expect(refusal).toBeInstanceOf(NotYetSupportedError);
 		expect(refusal).toHaveProperty(
 			'message',
-			'expression condition in a SQLite read is not supported yet (#2222).',
+			'expression condition in a SQLite read is not supported yet (#2341).',
 		);
 	}
 });
@@ -3592,8 +3599,11 @@ test('orders exact left-arm names and applies equality rules only when rows are 
 		exprRef('score').as('\uFFFD'),
 	]);
 	for (const [arm, message] of [
-		[folded, 'collides after folding'],
-		[malformed, 'Use well-formed Unicode output names without NUL'],
+		[folded, invalidOperation('collides after folding')],
+		[
+			malformed,
+			invalidOperation('Use well-formed Unicode output names without NUL'),
+		],
 	] as const) {
 		await expect(arm.exceptAll(second).all()).rejects.toThrow(message);
 		await expect(first.intersectAll(arm).all()).rejects.toThrow(message);
@@ -4375,7 +4385,9 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 			],
 			[
 				departments.columns([other.select('employees').count().asExpr('n')]),
-				'Aggregate scalar subquery from a different declaring model',
+				invalidOperation(
+					'Aggregate scalar subquery from a different declaring model',
+				),
 			],
 			[
 				departments
@@ -4580,7 +4592,7 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 					.withCte('counts')
 					.as(employees.columns([count().as('n'), count('label').as('N')]))
 					.query((db) => db.select('counts').columns(['n', 'N'])),
-				'Named read output "N" collides after folding',
+				invalidOperation('Named read output "N" collides after folding'),
 			],
 		] as const;
 		for (const [query, message] of cases)
@@ -4681,9 +4693,10 @@ test('refuses Boolean keywords before a named output can capture another label',
 			'FaLsE',
 		],
 	] as const) {
-		await expect(query.all()).rejects.toThrow(
-			`Boolean keyword "${label}" as a named output in a SQLite read is not supported yet (#2222). Choose another name for the output.`,
-		);
+		await expect(query.all()).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message: `Invalid SQLite named output: Boolean keyword "${label}" as a named output is not supported. Choose another name for the output.`,
+		});
 	}
 	expect(prepares).not.toHaveBeenCalled();
 	prepares.mockRestore();
@@ -5907,12 +5920,12 @@ test('refuses unsupported NQL program shapes and used read filters before openin
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select * | bind written
 				written | select id`,
-				'NQL binding with an unnamed RETURNING column',
+				invalidOperation('NQL binding with an unnamed RETURNING column'),
 			],
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select id as picked, id as "Picked" | bind written
 				written | select picked`,
-				'Colliding output column',
+				invalidOperation('Colliding output column'),
 			],
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select id | bind picked
@@ -6529,9 +6542,11 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 		const otherModel = orm
 			.select('departments')
 			.where(existsSubquery(foreign.select('employees')));
-		await expect(otherModel.all()).rejects.toThrow(
-			'Predicate subquery from a different declaring model in a SQLite read is not supported yet (#2222). Build the body with the same ORM or use a detached subquery().',
-		);
+		await expect(otherModel.all()).rejects.toMatchObject({
+			name: 'InvalidOperationError',
+			message:
+				'Invalid SQLite read: Predicate subquery from a different declaring model is not supported. Build the body with the same ORM or use a detached subquery().',
+		});
 		const folded = orm
 			.select('departments')
 			.join('employees', {
@@ -6563,8 +6578,8 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 			.select('departments')
 			.columns(['id', subquery('labels').select('*').asExpr('label')]);
 		const scalarRefusal =
-			'Scalar subquery without one known output in a SQLite read is not supported yet (#2222). Select one field explicitly.';
-		expect(() => projection.dump()).toThrow(scalarRefusal);
+			'Invalid SQLite read: Scalar subquery without one known output is not supported. Select one field explicitly.';
+		expect(() => projection.dump()).toThrow(invalidOperation(scalarRefusal));
 		const membership = inSubquery(
 			'id',
 			subquery('employees').select('departmentId'),
@@ -6606,7 +6621,7 @@ test('refuses unsupported predicate and scalar subqueries before preparing SQL',
 			}),
 		);
 		await expect(explicit.all()).rejects.toThrow(
-			'Predicate subquery in this filter in a SQLite read is not supported yet (#2222). Use the root WHERE, an IN or EXISTS body, or a separate read.',
+			'Predicate subquery in this filter in a SQLite read is not supported yet (#2341). Use the root WHERE, an IN or EXISTS body, or a separate read.',
 		);
 		expect(execute).not.toHaveBeenCalled();
 		expect(prepare).not.toHaveBeenCalled();
@@ -7803,7 +7818,7 @@ test('uses source types and the issuer default filter when inserting a batch', a
 			db.insert('employees').from('picked', { columns: ['id', 'label'] }),
 		);
 	expect(() => collidingNamedReads.dump()).toThrow(
-		'Named read "PICKED" collides after folding',
+		invalidOperation('Named read "PICKED" collides after folding'),
 	);
 	const unnest = orm
 		.withCte('input')

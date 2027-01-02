@@ -37,7 +37,7 @@ export interface InsertIntent {
 
 	/**
 	 * Columns to return from inserted rows (DX-026).
-	 * Requires adapter capability: supportsReturning
+	 * The adapter refuses it when it cannot return rows.
 	 * @example ['id', 'created_at']
 	 */
 	readonly returning?: readonly string[];
@@ -87,7 +87,7 @@ export interface InsertFromIntent {
 
 	/**
 	 * Columns to return from inserted rows (DX-026).
-	 * Requires adapter capability: supportsReturning
+	 * The adapter refuses it when it cannot return rows.
 	 * @example ['id', 'created_at']
 	 */
 	readonly returning?: readonly string[];
@@ -133,7 +133,7 @@ export interface UpsertFromIntent {
 
 	/**
 	 * Columns to return from affected rows.
-	 * Requires adapter capability: supportsReturning
+	 * The adapter refuses it when it cannot return rows.
 	 */
 	readonly returning?: readonly string[];
 
@@ -162,7 +162,7 @@ export interface UpdateIntent {
 
 	/**
 	 * Columns to return from updated rows (DX-026).
-	 * Requires adapter capability: supportsReturning
+	 * The adapter refuses it when it cannot return rows.
 	 * @example ['id', 'updated_at']
 	 */
 	readonly returning?: readonly string[];
@@ -189,7 +189,7 @@ export interface DeleteIntent {
 
 	/**
 	 * Columns to return from deleted rows (DX-026).
-	 * Requires adapter capability: supportsReturning
+	 * The adapter refuses it when it cannot return rows.
 	 * @example ['id', 'email']
 	 */
 	readonly returning?: readonly string[];
@@ -259,7 +259,7 @@ export interface UpsertIntent {
 
 	/**
 	 * Columns to return from affected rows (DX-026).
-	 * Requires adapter capability: supportsReturning
+	 * The adapter refuses it when it cannot return rows.
 	 * @example ['id', 'created_at', 'updated_at']
 	 */
 	readonly returning?: readonly string[];
