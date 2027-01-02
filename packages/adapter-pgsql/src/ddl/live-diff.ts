@@ -51,6 +51,8 @@ import {
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
 import {
+	observedPgCheckColumns,
+	observedPgColumnUnique,
 	observedPgConstraints,
 	observedPgKeyOptions,
 } from '../physical-model/observed-constraints.js';
@@ -1071,6 +1073,8 @@ async function compareLiveSchema(
 				observedPgConstraints(desiredModel)?.unique ?? [],
 			liveKeyOptions: observedPgKeyOptions(rawDatabaseModel),
 			desiredKeyOptions: observedPgKeyOptions(desiredModel),
+			liveCheckColumns: observedPgCheckColumns(rawDatabaseModel),
+			liveColumnUnique: observedPgColumnUnique(rawDatabaseModel),
 			...(options?.skipExistingFkIndexCreates === undefined
 				? {}
 				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),
