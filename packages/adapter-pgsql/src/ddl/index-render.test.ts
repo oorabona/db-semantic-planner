@@ -1,4 +1,4 @@
-import { InvalidOperationError, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import { InvalidOperationError } from '@dbsp/core';
 import type { IndexIR, TableIR } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -443,7 +443,10 @@ describe('CREATE INDEX features', () => {
 		'%s() refuses the removed capabilities, before it reads the index',
 		(operation, call) => {
 			for (const removed of [
-				{ caps: POSTGRESQL_CAPABILITIES, targetVersion: '15' },
+				{
+					caps: { name: 'postgresql', supportsDDLIndexInclude: true },
+					targetVersion: '15',
+				},
 				{ caps: {} },
 				{},
 				null,

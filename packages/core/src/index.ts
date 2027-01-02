@@ -326,6 +326,7 @@ export {
 	UpsertBuilder,
 	unary,
 	unsafeAsPredicate,
+	unsupportedSchemaFeatures,
 	type VacuumOptions,
 	wAvg,
 	wCount,
@@ -333,13 +334,6 @@ export {
 	wMin,
 	wSum,
 } from './dx/index.js';
-
-// ============================================================================
-// Dialect Capabilities (CORE-004)
-// ============================================================================
-
-export type { DialectCapabilities } from './dialects/index.js';
-export { POSTGRESQL_CAPABILITIES } from './dialects/index.js';
 
 // ============================================================================
 // SQL Utilities
@@ -385,6 +379,7 @@ export type { NqlCompilerOptions } from '@dbsp/nql';
 export type {
 	AggOrderByArg,
 	RecursivePlanReport,
+	UnsupportedSchemaFeature,
 	WhereAnyIntent,
 	WhereExistsIntent,
 	WhereExistsSubqueryIntent,

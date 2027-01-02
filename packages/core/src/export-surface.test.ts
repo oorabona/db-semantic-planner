@@ -48,19 +48,24 @@ const names = (rows: Row[]) => rows.map((row) => row.name);
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
 // The errors of the automatic relation choice, removed with it (#1688).
 const relationChoice = ['AmbiguousPlanError', 'AmbiguousRelationError'];
-// The profiles of databases without an adapter, which nothing read (#2236).
+// The flags of a dialect: an adapter reports what it does not have (#2236).
+const dialectFlags = ['DialectCapabilities', 'POSTGRESQL_CAPABILITIES'];
 const unusedProfiles = [
 	'DUCKDB_CAPABILITIES',
 	'MSSQL_CAPABILITIES',
 	'MYSQL_CAPABILITIES',
+	'SQLITE_CAPABILITIES',
 ];
 const excluded = new Set([
 	...names(moved),
 	...names(removed),
 	...relationChoice,
+	...dialectFlags,
 ]);
 // Issue #929 adds a caller-visible read error and the shared CLI binding planner.
 const rootAdditions = [
+	// An adapter reports the features that it does not have with it (#2236).
+	'unsupportedSchemaFeatures',
 	'InvalidJsonAggPayloadError',
 	'manyToMany',
 	// The EXISTS filters over a structured subquery (#1730, #1140).
@@ -106,6 +111,7 @@ const inferredTypes = [
 	'SelectExpressionResult',
 	'StagedTransitionOrchestrator',
 	'TableRefBase',
+	'UnsupportedSchemaFeature',
 	'Uses',
 	'ValueExpression',
 	'WhereAnyIntent',
@@ -213,7 +219,6 @@ const internalAdditions = [
 	'withoutTemporalForeignKeys',
 	// Adapter schema admission shares the legacy feature detectors (#2257).
 	'DEFAULT_FEATURE_CHECKERS',
-	'unsupportedSchemaFeatures',
 	// The CSV rules that the adapters apply to the files of a table transfer.
 	'csvHeaderRecord',
 	'readCsvHeader',

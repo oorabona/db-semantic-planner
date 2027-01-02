@@ -1,5 +1,4 @@
 import type {
-	DialectCapabilities,
 	FeatureBehaviorConfig,
 	UnsupportedFeatureBehavior,
 } from '@dbsp/types';
@@ -7,7 +6,10 @@ import type { Adapter } from '../adapter.js';
 import { copyDefaultFilters } from '../default-filter-map.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
-import { refuseDialectCapabilities } from '../removed-options.js';
+import {
+	refuseDialectCapabilities,
+	refuseFlagsWithoutAdmission,
+} from '../removed-options.js';
 import {
 	type CompileCacheLimits,
 	compileCacheLimits,
@@ -23,10 +25,7 @@ import {
 	type ObserverErrorHandler,
 } from './hooks.js';
 import { stageModelSnapshots } from './model-snapshot.js';
-import {
-	applySchemaFeaturePolicy,
-	negotiateFeatures,
-} from './negotiate-features.js';
+import { applySchemaFeaturePolicy } from './negotiate-features.js';
 import { createOrmInstance } from './orm-instance.js';
 import type {
 	DefaultFilters,
@@ -38,11 +37,10 @@ import type {
 import { createTablesProxy } from './table-ref-factory.js';
 import type { OrmInstance } from './types.js';
 
-type OptionalProfile<Operations> = Omit<
+type OptionalStrategy<Operations> = Omit<
 	Operations,
-	'dialectCapabilities' | 'resolveIncludeStrategy'
+	'resolveIncludeStrategy'
 > & {
-	readonly dialectCapabilities?: DialectCapabilities | undefined;
 	/** Without it, includes are planned as by `plan()` without an adapter. */
 	readonly resolveIncludeStrategy?:
 		| Adapter['resolveIncludeStrategy']
@@ -57,10 +55,10 @@ type OrmConstructionOptions<T extends SchemaDefinition> = Omit<
 	SimplifiedOrmOptions<T>,
 	'adapter'
 > & {
-	readonly adapter: OptionalProfile<Omit<Adapter, 'captureCompiler'>> & {
+	readonly adapter: OptionalStrategy<Omit<Adapter, 'captureCompiler'>> & {
 		captureCompiler?(
 			captureModel: (source: ModelIR) => ModelIR | undefined,
-		): OptionalProfile<AdapterCompiler> | undefined;
+		): OptionalStrategy<AdapterCompiler> | undefined;
 	};
 };
 
@@ -105,7 +103,7 @@ export interface SimplifiedOrmOptions<
 	/**
 	 * Adapter for database operations.
 	 *
-	 * Required — provides dialect capabilities for planner strategy selection.
+	 * Required — it chooses the strategy of an include, and compiles the statements.
 	 * For compile-only usage (no DB), use `createMockAdapter()` from test-utils
 	 * or `createPgCompileOnlyAdapter()` from adapter-pgsql.
 	 */
@@ -280,7 +278,7 @@ export function createOrm<T extends SchemaDefinition>(
 		unsupportedFeatures,
 		compileCache,
 	} = options;
-	// The ORM already treats an absent live or captured profile as unavailable.
+	// An adapter in JavaScript can lack a method that the type requires.
 	const adapter = options.adapter as Adapter<unknown>;
 	const cacheLimits = compileCacheLimits(compileCache);
 
@@ -312,6 +310,7 @@ export function createOrm<T extends SchemaDefinition>(
 		);
 	}
 	if (!adapter) throw new TypeError('createOrm requires an adapter.');
+	refuseFlagsWithoutAdmission(adapter);
 	const sourceModel = model;
 	const staged = stageModelSnapshots();
 	try {
@@ -335,17 +334,13 @@ export function createOrm<T extends SchemaDefinition>(
 			}
 		}
 
-		const profile = executionAdapter?.dialectCapabilities;
-		const behavior = unsupportedFeatures ?? 'warning';
-		const admission = executionAdapter?.schemaFeatureAdmission?.(
-			model,
-			profile ?? (compiler ? adapter?.dialectCapabilities : undefined),
-		);
-		const negotiation = admission
-			? applySchemaFeaturePolicy(admission, behavior)
-			: profile && negotiateFeatures(model, profile, behavior);
-		for (const warning of negotiation?.warnings ?? []) {
-			console.warn(`[dbsp] ${warning.message}`);
+		const admission = executionAdapter.schemaFeatureAdmission?.(model);
+		if (admission) {
+			const { warnings } = applySchemaFeaturePolicy(
+				admission,
+				unsupportedFeatures ?? 'warning',
+			);
+			for (const { message } of warnings) console.warn(`[dbsp] ${message}`);
 		}
 
 		// E17b: Freeze hook manager on ORM creation — no hooks can be added after

@@ -477,7 +477,7 @@ describe('fluent compile cache', () => {
 	});
 
 	it('refuses a capture with accessor-backed compiler data without calling the getter', () => {
-		for (const property of ['dbCasing', 'dialectCapabilities']) {
+		for (const property of ['dbCasing', 'compile']) {
 			const { adapter } = createSpyAdapter([], true);
 			const getter = vi.fn(() => {
 				throw new Error('compiler field getter');

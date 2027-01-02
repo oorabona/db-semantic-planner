@@ -113,7 +113,7 @@ export interface IncludeIntent {
 	 *
 	 * This is an **output strategy** (flat vs nested), not an implementation strategy.
 	 * The planner decides the best implementation (join, json_agg, lateral, cte)
-	 * based on recursion, query shape, and dialect capabilities.
+	 * based on recursion, query shape, and the answer of the adapter.
 	 *
 	 * - 'auto': Let planner decide freely, including json_agg (default)
 	 * - 'flat': Honour join/lateral hints and defaults; refuse json_agg/cte hints.

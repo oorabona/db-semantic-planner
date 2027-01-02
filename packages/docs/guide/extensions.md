@@ -88,6 +88,42 @@ move it, because moving it changes names that other schemas use. Either run
 `ALTER EXTENSION "hstore" SET SCHEMA "managed"`, or declare the schema it is installed in, since some extensions cannot
 be moved. Until then `dbsp verify` reports an error, and `dbsp plan`, `dbsp apply --schema-file` and `migratePg` refuse.
 
+### Refuse a feature that your server does not allow
+
+dbsp does not know which extensions your server has, or what a hosted PostgreSQL lets you create. To be told when a
+schema uses a feature that you do not want, replace the report of the adapter:
+
+```typescript
+// doctest: typecheck
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+import { createOrm, schema, unsupportedSchemaFeatures } from '@dbsp/core';
+
+const db = schema(
+  { documents: { id: 'integer', embedding: { type: 'text', dbType: 'vector(768)' } } },
+  undefined,
+  undefined,
+  { extensions: [{ name: 'vector', schema: 'public' }] },
+);
+const adapter = createPgCompileOnlyAdapter(); // or createPgAdapter(pool)
+adapter.schemaFeatureAdmission = (model) => ({
+  adapter: 'hosted', unsupported: unsupportedSchemaFeatures(model, ['extension']),
+});
+
+let message = '';
+try {
+  createOrm({ schema: db, adapter, unsupportedFeatures: 'error' });
+} catch (error) {
+  message = String(error);
+}
+if (message !== 'UnsupportedFeatureError: Unsupported feature "extension" on adapter "hosted" for "vector"') {
+  throw new Error(`unexpected message: ${message}`);
+}
+```
+
+Without `unsupportedFeatures: 'error'`, `createOrm()` prints a warning. The report is read by `createOrm()` only:
+`generateDDL()` does not use it, and the commands of `dbsp` make their own adapter. The names of the features are in the type `DDLFeature` of
+`@dbsp/types`.
+
 ## When
 
 Use extensions when you need PostgreSQL-native capabilities beyond standard SQL:

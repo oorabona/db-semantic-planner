@@ -31,34 +31,21 @@ import {
 	ref,
 	schema,
 	subquery,
+	unsupportedSchemaFeatures,
 	wCount,
 } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from './pgsql-adapter.js';
 
-function createCompileOrm(
-	db,
-	options = {},
-	wrapAdapter = (adapter) => adapter,
-) {
+function createCompileOrm(db, options = {}) {
 	return createOrm({
 		schema: db,
-		adapter: wrapAdapter(
-			createPgCompileOnlyAdapter({ model: db.model, ...options }),
-		),
+		adapter: createPgCompileOnlyAdapter({ model: db.model, ...options }),
 	});
 }
 
-function withDialect(adapter, capabilities) {
-	const wrapped = Object.create(adapter);
-	Object.defineProperty(wrapped, 'dialectCapabilities', {
-		value: { ...adapter.dialectCapabilities, ...capabilities },
-	});
-	return wrapped;
-}
-
-it.each(['live', 'captured', 'live without a captured'])(
-	'uses the %s PostgreSQL profile for schema admission',
+it.each(['derived', 'captured', 'assigned'])(
+	'a wrapper can forbid a feature of a schema (%s)',
 	(mode) => {
 		const definition = schema(
 			{ employees: { id: 'integer' } },
@@ -70,37 +57,17 @@ it.each(['live', 'captured', 'live without a captured'])(
 			},
 		);
 		const original = createPgCompileOnlyAdapter({ model: definition.model });
-		const restricted = {
-			supportsDDLEnumTypes: false,
-			supportsDDLExtensions: false,
-			name: 'RestrictedPg',
-		};
-		const adapter =
-			mode === 'captured'
-				? Object.create(original)
-				: withDialect(original, restricted);
-		if (mode !== 'live') {
-			Object.assign(adapter, {
-				captureCompiler(captureModel) {
-					const compiler = original.captureCompiler(captureModel);
-					if (!compiler)
-						throw new Error(
-							'Expected the stock PostgreSQL compiler to capture.',
-						);
-					return Object.create(compiler, {
-						dialectCapabilities: {
-							value:
-								mode === 'captured'
-									? { ...compiler.dialectCapabilities, ...restricted }
-									: undefined,
-						},
-					});
-				},
-				schemaFeatureAdmission(model, profile) {
-					return original.schemaFeatureAdmission(model, profile);
-				},
-			});
-		}
+		const target = mode === 'assigned' ? original : Object.create(original);
+		const adapter = Object.assign(target, {
+			schemaFeatureAdmission: (model) => ({
+				adapter: 'RestrictedPg',
+				unsupported: unsupportedSchemaFeatures(model, ['extension', 'enum']),
+			}),
+			...(mode === 'captured' && {
+				captureCompiler: (captureModel) =>
+					original.captureCompiler(captureModel),
+			}),
+		});
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		onTestFinished(() => warn.mockRestore());
 		expect(() =>
@@ -123,45 +90,17 @@ it.each(['live', 'captured', 'live without a captured'])(
 				'[dbsp] Unsupported feature "extension" on adapter "RestrictedPg" for "hstore"',
 			],
 		]);
-		const { sql, params } = orm.select('employees').where(eq('id', 11)).dump();
+		const { sql, params, meta } = orm
+			.select('employees')
+			.where(eq('id', 11))
+			.dump();
 		expect([sql, params]).toStrictEqual([
 			'SELECT employees.* FROM employees WHERE employees.id = $1',
 			[11],
 		]);
+		expect(meta.compileCache.state === 'bypassed').toBe(mode === 'derived');
 	},
 );
-
-it('uses a permissive captured PostgreSQL profile over a restrictive live one', () => {
-	const definition = schema(
-		{ employees: { id: 'integer' } },
-		undefined,
-		undefined,
-		{
-			enums: { mood: ['ok'] },
-			extensions: [{ name: 'hstore', schema: 'public' }],
-		},
-	);
-	const original = createPgCompileOnlyAdapter({ model: definition.model });
-	const adapter = Object.assign(
-		withDialect(original, {
-			supportsDDLEnumTypes: false,
-			supportsDDLExtensions: false,
-		}),
-		{
-			captureCompiler: (captureModel) => original.captureCompiler(captureModel),
-		},
-	);
-	const orm = createOrm({
-		schema: definition,
-		adapter,
-		unsupportedFeatures: 'error',
-	});
-	const { sql, params } = orm.select('employees').where(eq('id', 11)).dump();
-	expect([sql, params]).toStrictEqual([
-		'SELECT employees.* FROM employees WHERE employees.id = $1',
-		[11],
-	]);
-});
 
 const coverageDb = schema({
 	jobs: { id: 'integer' },
@@ -427,23 +366,11 @@ describe('PlanCompiler - Coverage Tests', () => {
 				'users | select id | bind u\nu | select id, authored.title',
 				`WITH u AS (SELECT users.id FROM users) SELECT u.id, (SELECT COALESCE(json_agg(rc_0.title ORDER BY CAST(rc_0.title AS text) NULLS LAST), '[]'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS "authored.title" FROM u`,
 			],
-		])(
-			'writes a column of a relation without asking a flag: %s',
-			(program, sql) => {
-				for (const flag of [true, false]) {
-					const orm = createCompileOrm(bindingDb, {}, (adapter) =>
-						withDialect(adapter, {
-							supportsRecursiveCTE: flag,
-							supportsJsonAgg: flag,
-						}),
-					);
-					expect(orm.nql`${nqlRaw(program)}`.dump()).toMatchObject({
-						sql,
-						params: [],
-					});
-				}
-			},
-		);
+		])('writes a column of a relation: %s', (program, sql) => {
+			expect(
+				createCompileOrm(bindingDb).nql`${nqlRaw(program)}`.dump(),
+			).toMatchObject({ sql, params: [] });
+		});
 
 		it('resolves binding-final many-to-many junction keys by declared address', () => {
 			const orm = createCompileOrm(bindingDb, { dbCasing: 'snake_case' });

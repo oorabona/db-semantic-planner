@@ -1221,14 +1221,13 @@ describe('planner coverage', () => {
 	// NEW: selectNestedOutputStrategy fallback to join when no capabilities
 	// ==================================================================
 
-	it('should use join as fallback when no dialect capabilities and no limit', () => {
+	it('should use join as fallback without an adapter and without a limit', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'users',
 			include: [{ relation: 'posts', strategy: 'flat' }],
 		};
 
-		// No dialectCapabilities at all
 		const report = plan(intent, testSchema);
 		const includeDecision = report.decisions.find(
 			(d) => d.type === 'include-strategy',

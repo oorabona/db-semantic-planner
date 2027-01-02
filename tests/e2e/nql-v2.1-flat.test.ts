@@ -15,7 +15,7 @@ import { getResolvedIncludeNode } from '@dbsp/types/internal';
 
 // Compilation is done through the adapter's compile() method
 import type { PlanReport, QueryIntent } from '@dbsp/core';
-import { createOrm, POSTGRESQL_CAPABILITIES, plan } from '@dbsp/core';
+import { createOrm, plan } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -27,8 +27,6 @@ import {
 	getTestPool,
 	seedBlogData,
 } from './testkit/index.js';
-
-const dialectCapabilities = POSTGRESQL_CAPABILITIES;
 
 /**
  * Helper to extract include-strategy decision from plan report.
@@ -245,7 +243,7 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 				},
 			};
 
-			// Plan and compile (with dialectCapabilities for proper strategy selection)
+			// Plan and compile with the strategies of PostgreSQL
 			const planReport = plan(intent, blogModel, {
 				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
@@ -288,7 +286,7 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 				},
 			};
 
-			// Plan and compile (with dialectCapabilities for proper strategy selection)
+			// Plan and compile with the strategies of PostgreSQL
 			const planReport = plan(intent, blogModel, {
 				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
@@ -333,7 +331,7 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 				},
 			};
 
-			// Plan and compile to get SQL (with dialectCapabilities for json_agg strategy)
+			// Plan and compile to get SQL with the strategies of PostgreSQL
 			const planReport = plan(intent, blogModel, {
 				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
@@ -393,7 +391,7 @@ describe('E2E: NQL v2.1 Strategy Behavior', () => {
 				},
 			};
 
-			// Plan and compile (with dialectCapabilities for proper strategy selection)
+			// Plan and compile with the strategies of PostgreSQL
 			const planReport = plan(intent, blogModel, {
 				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});

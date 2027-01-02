@@ -151,7 +151,7 @@ export type Optionality = 'required' | 'optional';
  * - 'lateral': Use LATERAL JOIN (PostgreSQL/MSSQL CROSS APPLY, handles LIMIT);
  *   a to-many include with nested output refuses it
  * - 'json_agg': Use JSON aggregation (PostgreSQL/MySQL/DuckDB, single row per parent)
- * - 'auto': Planner decides based on relation type + dialect capabilities
+ * - 'auto': The adapter chooses, from the relation and the shape of the query
  */
 export type IncludeStrategy = 'join' | 'cte' | 'lateral' | 'json_agg' | 'auto';
 

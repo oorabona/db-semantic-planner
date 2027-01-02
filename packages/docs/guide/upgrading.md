@@ -1833,8 +1833,8 @@ To find the keys of a database that a past migration removed this way, run `dbsp
 
 You are concerned if you wrote an adapter for a database, if you build the capabilities of a dialect yourself, or if your
 application reads `adapter.capabilities` or `adapter.dialectCapabilities` of our adapters, also in JavaScript. The adapter now decides when it compiles a statement, and dbsp no longer decides from a flag. dbsp read none of the
-fields in the first five rows; the other rows replace fields and an option that had an effect. `createOrm()` also
-accepts an adapter without `dialectCapabilities`. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)).
+fields in the first five rows; the other rows replace fields and an option that had an effect. The property
+`dialectCapabilities` is gone with its type: nothing of a dialect is declared with flags. The names are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)).
 
 | Delete | In | What decides |
 |---|---|---|
@@ -1842,7 +1842,10 @@ accepts an adapter without `dialectCapabilities`. The fields are gone from `@dbs
 | `supportsReturning`, `supportsSchemas`, `supportsWindowFunctions`, `supportsJsonType`, `supportsTransactionTimeout` | `dialectCapabilities` of the adapter (`DialectCapabilities`) | the same |
 | `recursivePathStyle`, `stringConcatStyle`, `identifierQuote`, `parameterStyle`, `limitStyle`, `booleanStyle` | `dialectCapabilities` of the adapter | the SQL that the adapter writes |
 | imports of `FeatureTranslator`, `TranslationContext`, `DDLFeatureElementMap`, `DDLFeatureVersionRange` | `@dbsp/types` | nothing used them |
-| imports of `MYSQL_CAPABILITIES`, `DUCKDB_CAPABILITIES`, `MSSQL_CAPABILITIES` | `@dbsp/core/internal` | write the object in your adapter |
+| imports of `MYSQL_CAPABILITIES`, `DUCKDB_CAPABILITIES`, `MSSQL_CAPABILITIES` | `@dbsp/core/internal` | nothing reads such an object |
+| imports of `DialectCapabilities`, `POSTGRESQL_CAPABILITIES` and `SQLITE_CAPABILITIES` | `@dbsp/types`, `@dbsp/core`, `@dbsp/core/internal` | the same |
+| `dialectCapabilities`, with its flags `supportsDDL…` | the adapter | `schemaFeatureAdmission()` of the adapter (below) |
+| the second argument of `schemaFeatureAdmission()` | the adapter | the method, from the schema alone |
 | `supportsArrayType`, `supportsRangeTypes`, `supportsJsonOperators`, `supportsRowLevelLocks`, `supportsLockWaitPolicies` | `dialectCapabilities` of the adapter | the compile methods of the adapter |
 | `supportsSetOperationTail`, `supportsInsertMatchInput`, `supportsBatchDuplicateMatchCheck`, `nqlRefusal` | `capabilities` of the adapter | `answers` of the compiled statement (below); for `nqlRefusal`, the compile methods |
 | `supportsRecursiveCTE`, `supportsLateralJoin`, `supportsJsonAgg` | `dialectCapabilities` of the adapter | `resolveIncludeStrategy()` of the adapter (below) |
@@ -1860,8 +1863,8 @@ An application that reads one of these fields gets `undefined` now, so a test su
 from the adapter that you use: the PostgreSQL and the SQLite adapter both return the columns of a write with `.returning(['id'])`.
 
 Search for the names in an adapter too. TypeScript reports a leftover field only in an object literal written where the type
-is expected, and only the first one; it accepts a profile that comes from a variable or from a copy. An adapter in
-JavaScript keeps working: dbsp ignores the fields. If your adapter cannot do one of these operations, refuse it when it
+is expected, and only the first one; it accepts a profile that comes from a variable or from a copy. In JavaScript,
+dbsp ignores a leftover field, except `dialectCapabilities` on an adapter without `schemaFeatureAdmission()` (below). If your adapter cannot do one of these operations, refuse it when it
 compiles the statement.
 
 The option `dialectCapabilities` is refused with an `InvalidOperationError`: an ignored option would give you other SQL than
@@ -1876,6 +1879,35 @@ stays the fifth argument: pass `undefined` before it.
 
 `derivePgCapabilitiesForVersion(version)` is now `assertPostgresqlTargetVersion(version)`. It refuses the same texts and the same
 versions, with the same messages, and returns nothing: each version that dbsp supports gets the same SQL.
+
+**If you wrote an adapter, it needs `schemaFeatureAdmission()`.** A schema can use a feature that your database does not have,
+such as an enum or an extension. The flags `supportsDDL…` said which ones it has; the method says which uses it refuses:
+
+```typescript
+// doctest: typecheck
+import { type Adapter, unsupportedSchemaFeatures } from '@dbsp/core';
+
+// Before, in the adapter. A flag that is not there meant "no".
+//   dialectCapabilities: { name: 'mydb', supportsDDLCheckConstraints: true, … }
+
+// Now, in the adapter. Name what your database does not have.
+const schemaFeatureAdmission: Adapter['schemaFeatureAdmission'] = (model) => ({
+  adapter: 'mydb',
+  unsupported: unsupportedSchemaFeatures(model, ['enum', 'sequence', 'extension']),
+});
+```
+
+`unsupportedSchemaFeatures()` of `@dbsp/core` finds the uses. The type `DDLFeature` has the sixteen names. With an empty list,
+`unsupported: []`, your adapter accepts every schema. The warnings, their text and the option `unsupportedFeatures` of
+`createOrm()` do not change.
+
+The type `Adapter` requires the method. In JavaScript, `createOrm()` refuses an adapter that has `dialectCapabilities` and not
+the method, with an `InvalidOperationError`: without a report, `unsupportedFeatures: 'error'` would refuse nothing. An adapter
+with neither is accepted, and has no report, as before.
+
+**If you wrapped our PostgreSQL adapter to turn a flag off, replace its method.** The adapter has the method, so dbsp ignores
+your flags without an error: search for `supportsDDL`. [The guide of the extensions](./extensions.md#refuse-a-feature-that-your-server-does-not-allow)
+has the lines to write.
 
 **If you wrote an adapter, a compiled statement says what it does.** Three demands change the rows or the safety of a
 statement, and an older adapter may not know them: `returning(columns, { matchInput: true })`, `batchSet(…, {

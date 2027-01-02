@@ -6,7 +6,6 @@ import {
 	compileNqlRead,
 	hydratedResultColumns,
 	refuseDialectCapabilities,
-	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import type {
 	Adapter,
@@ -24,7 +23,6 @@ import type {
 	CsvSource,
 	CteQueryIntent,
 	DeleteIntent,
-	DialectCapabilities,
 	DropIndexOptions,
 	Dump,
 	DumpMeta,
@@ -41,6 +39,7 @@ import type {
 	PinnedConnectionOptions,
 	PlanReport,
 	RecursivePlanReport,
+	SchemaFeatureAdmission,
 	SetOperationIntent,
 	TransactionOptions,
 	TruncateOptions,
@@ -171,13 +170,12 @@ function snapshotBinding(value: unknown, raw = false): SqliteValue {
 class SqliteAdapter<DB> implements Adapter<DB> {
 	readonly dbCasing = 'preserve';
 	readonly capabilities = capabilities;
-	readonly dialectCapabilities = SQLITE_CAPABILITIES;
 	readonly schemaTranslation = sqliteSchemaTranslation;
 	private readonly issuer = Symbol();
 
-	schemaFeatureAdmission(model: ModelIR, profile?: DialectCapabilities) {
+	schemaFeatureAdmission(model: ModelIR): SchemaFeatureAdmission {
 		return {
-			adapter: profile?.name ?? SQLITE_CAPABILITIES.name,
+			adapter: 'sqlite',
 			unsupported: unsupportedSqliteSchemaFeatures(model),
 		};
 	}

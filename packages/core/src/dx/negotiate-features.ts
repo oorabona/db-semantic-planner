@@ -1,6 +1,5 @@
 import type {
 	DDLFeature,
-	DialectCapabilities,
 	FeatureBehaviorConfig,
 	FeatureWarning,
 	ModelIR,
@@ -23,13 +22,7 @@ export class UnsupportedFeatureError extends Error {
 	}
 }
 
-import {
-	DEFAULT_FEATURE_CHECKERS,
-	type FeatureChecker,
-} from './feature-checkers.js';
-
-export type { FeatureChecker, FeatureUsage } from './feature-checkers.js';
-export { DEFAULT_FEATURE_CHECKERS } from './feature-checkers.js';
+import { DEFAULT_FEATURE_CHECKERS } from './feature-checkers.js';
 
 export interface NegotiationResult {
 	readonly warnings: readonly FeatureWarning[];
@@ -45,73 +38,25 @@ function resolveBehavior(
 }
 
 /**
- * Cross-check ModelIR features against DialectCapabilities.
- * Emits warnings or throws based on UnsupportedFeatureBehavior.
+ * The uses of the given features in a schema, for `schemaFeatureAdmission()`
+ * of an adapter. The order is the one of dbsp, not the one of the list.
  *
- * INV-06: MUST NOT modify the ModelIR.
- * ERR-02: error mode throws on FIRST unsupported feature (fail-fast).
- * ERR-03: warning mode collects ALL warnings.
- *
- * OCP-001: extend by adding FeatureChecker entries to DEFAULT_FEATURE_CHECKERS
- * (or pass a custom checkers array) -- no edits to this function required.
+ * @example
+ * ```typescript
+ * schemaFeatureAdmission: (model) => ({
+ *   adapter: 'mydb',
+ *   unsupported: unsupportedSchemaFeatures(model, ['extension', 'sequence']),
+ * })
+ * ```
  */
-export function negotiateFeatures(
-	model: ModelIR,
-	capabilities: DialectCapabilities,
-	behavior: UnsupportedFeatureBehavior | FeatureBehaviorConfig = 'warning',
-	checkers: readonly FeatureChecker[] = DEFAULT_FEATURE_CHECKERS,
-): NegotiationResult {
-	const warnings: FeatureWarning[] = [];
-	for (const { feature, usages } of unsupportedFeatureUsages(
-		model,
-		capabilities,
-		checkers,
-	)) {
-		const effective = resolveBehavior(feature, behavior);
-		if (effective === 'ignore') continue;
-		for (const usage of usages) {
-			recordFeatureDiagnostic(
-				warnings,
-				capabilities.name,
-				feature,
-				usage.detail,
-				effective,
-			);
-		}
-	}
-	return { warnings };
-}
-
-function* unsupportedFeatureUsages(
-	model: ModelIR,
-	capabilities: DialectCapabilities,
-	checkers: readonly FeatureChecker[],
-) {
-	for (const checker of checkers) {
-		if (capabilities[checker.capability]) continue;
-		const usages = checker.detectUsage(model);
-		if (usages.length) yield { feature: checker.feature, usages };
-	}
-}
-
 export function* unsupportedSchemaFeatures(
 	model: ModelIR,
-	capabilities: DialectCapabilities,
+	features: readonly DDLFeature[],
 ): Iterable<UnsupportedSchemaFeature> {
-	for (const { feature, usages } of unsupportedFeatureUsages(
-		model,
-		capabilities,
-		DEFAULT_FEATURE_CHECKERS,
-	)) {
-		for (const usage of usages) {
-			yield {
-				feature,
-				get element() {
-					return usage.detail;
-				},
-			};
-		}
-	}
+	for (const { feature, detectUsage } of DEFAULT_FEATURE_CHECKERS)
+		if (features.includes(feature))
+			for (const { detail } of detectUsage(model))
+				yield { feature, element: detail };
 }
 
 function recordFeatureDiagnostic(

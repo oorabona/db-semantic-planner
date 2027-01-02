@@ -3,15 +3,13 @@
  *
  * Provides a configurable MockAdapter that satisfies the Adapter interface
  * without requiring a real database connection. Used by all core tests
- * that need createOrm() with controllable dialect capabilities.
+ * that need createOrm().
  */
 
+import type { DDLFeature } from '@dbsp/types';
 import type { Adapter, AdapterCapabilities, DbCasing } from '../adapter.js';
-import {
-	type DialectCapabilities,
-	POSTGRESQL_CAPABILITIES,
-} from '../dialects/index.js';
 import { selectIncludeStrategy } from '../planner.js';
+import { unsupportedSchemaFeatures } from './negotiate-features.js';
 
 // ============================================================================
 // MockAdapter Options
@@ -20,21 +18,21 @@ import { selectIncludeStrategy } from '../planner.js';
 /**
  * Options for creating a mock adapter.
  *
- * @example Default (PostgreSQL capabilities)
+ * @example Default (every feature of a schema)
  * ```typescript
  * const adapter = createMockAdapter();
  * ```
  *
- * @example Custom capabilities
+ * @example Without extensions
  * ```typescript
  * const adapter = createMockAdapter({
- *   dialectCapabilities: { ...POSTGRESQL_CAPABILITIES, supportsDDLExtensions: false },
+ *   unsupportedFeatures: ['extension'],
  * });
  * ```
  */
 export interface MockAdapterOptions {
-	/** Dialect capabilities (default: POSTGRESQL_CAPABILITIES) */
-	readonly dialectCapabilities?: DialectCapabilities;
+	/** The features of a schema that the adapter does not have (default: none) */
+	readonly unsupportedFeatures?: readonly DDLFeature[];
 	/** DB casing convention (default: 'preserve') */
 	readonly dbCasing?: DbCasing;
 }
@@ -52,7 +50,6 @@ export interface MockAdapterOptions {
  * It chooses the include strategies of the PostgreSQL adapter.
  */
 export function createMockAdapter(options?: MockAdapterOptions): Adapter {
-	const dialectCaps = options?.dialectCapabilities ?? POSTGRESQL_CAPABILITIES;
 	const dbCasing = options?.dbCasing ?? 'preserve';
 
 	const notImplemented = () => {
@@ -66,7 +63,13 @@ export function createMockAdapter(options?: MockAdapterOptions): Adapter {
 			supportsStreaming: false,
 			supportsTransactions: false,
 		} satisfies AdapterCapabilities,
-		dialectCapabilities: dialectCaps,
+		schemaFeatureAdmission: (model) => ({
+			adapter: 'postgresql',
+			unsupported: unsupportedSchemaFeatures(
+				model,
+				options?.unsupportedFeatures ?? [],
+			),
+		}),
 		resolveIncludeStrategy: selectIncludeStrategy,
 		dbCasing,
 		inTransaction: false,
