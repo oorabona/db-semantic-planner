@@ -1704,6 +1704,9 @@ only one of them can show a difference in `dbsp verify`.
 | `introspect({ unsaid: true })` | facts of the kinds `rowSecurity` and `forcedRowSecurity` | one kind, `accessControl`; `inModel` is true for a fact that the model has | `forcedRowSecurity` |
 | `PolicyIR` of `@dbsp/types` | the type of a policy | `PgPolicy` of `@dbsp/adapter-pgsql`, with `PgRowSecurity` and `PgTableIR` | `PolicyIR` |
 | `supportsDDLRowLevelSecurity`, and the DDL feature `rowLevelSecurity` | flags of a dialect | removed: only the PostgreSQL adapter has row-level security | custom dialects |
+| `generateMigrationSQL()` with `includeDestructive: false`, and the migration SQL of the desktop app | removed a policy, changed it and turned row-level security off | leaves these changes out; the comparison lists them with `destructive: true` | `includeDestructive: false` |
+| `hasDestructive` of a comparison and of `dbsp verify --json` | `false` for these changes | `true` | scripts that read it |
+| `dbsp apply` for a table with `replace: true` whose row-level security is on in the database and not declared in the schema | replaced the table when it had no policy, and the new one had row-level security off | refused: declare `enabled: false` to replace a table without a policy | `replace: true` |
 | The refusal of a change of row-level security by `migratePg()`, `dbsp migrate` and `dbsp apply` | named the change | also says what to execute instead | tests on the message |
 
 ### `@dbsp/core` 13.0.0
@@ -1824,6 +1827,36 @@ snapshots of this SQL.
 
 To find the keys of a database that a past migration removed this way, run `dbsp verify`: a missing primary key gives
 `primary_key_mismatch`, and a missing UNIQUE constraint `unique_mismatch` or `missing_unique_constraint`.
+
+### An adapter declares less
+
+You are concerned if you wrote an adapter for a database, if you build the capabilities of a dialect yourself, or if your
+application reads `adapter.capabilities` or `adapter.dialectCapabilities` of our adapters, also in JavaScript. The type `Adapter` asked for the fields below, and dbsp read none of them: your adapter already decides when it compiles a
+statement. `createOrm()` also accepts an adapter without `dialectCapabilities`; such an adapter has only the first row to
+read. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)).
+
+| Delete | In | What decides |
+|---|---|---|
+| `supportsReturning`, `supportsSchemas`, `supportsWindowFunctions`, `supportsArrayType`, `supportsRecursiveCTE` | `capabilities` of the adapter (`AdapterCapabilities`) | the compile methods of the adapter, and its `withSchema()` |
+| `supportsReturning`, `supportsSchemas`, `supportsWindowFunctions`, `supportsJsonType`, `supportsTransactionTimeout` | `dialectCapabilities` of the adapter (`DialectCapabilities`) | the same |
+| `recursivePathStyle`, `stringConcatStyle`, `identifierQuote`, `parameterStyle`, `limitStyle`, `booleanStyle` | `dialectCapabilities` of the adapter | the SQL that the adapter writes |
+| imports of `FeatureTranslator`, `TranslationContext`, `DDLFeatureElementMap`, `DDLFeatureVersionRange` | `@dbsp/types` | nothing used them |
+| imports of `MYSQL_CAPABILITIES`, `DUCKDB_CAPABILITIES`, `MSSQL_CAPABILITIES` | `@dbsp/core/internal` | write the object in your adapter |
+
+An application that reads one of these fields gets `undefined` now, so a test such as
+`if (adapter.capabilities.supportsReturning)` takes the other branch without an error. Search your code for the names. Decide
+from the adapter that you use: the PostgreSQL and the SQLite adapter both return the columns of a write with `.returning(['id'])`.
+
+Search for the names in an adapter too. TypeScript reports a leftover field only in an object literal written where the type
+is expected, and only the first one; it accepts a profile that comes from a variable or from a copy. An adapter in
+JavaScript keeps working: dbsp ignores the fields. If your adapter cannot do one of these operations, refuse it when it
+compiles the statement: these fields refused nothing.
+
+`supportsArrayType` and `supportsRecursiveCTE` stay in `dialectCapabilities`, and a `false` there still counts: dbsp refuses
+a recursive include without the second, and the PostgreSQL compiler refuses `ANY` without the first.
+
+`derivePgCapabilitiesForVersion()` of `@dbsp/adapter-pgsql` no longer returns `supportsTransactionTimeout`.
+`transactionTimeoutMs` still checks the version of the server.
 
 ### `exportCsv` and `importCsv` are reserved relation names
 

@@ -5919,22 +5919,12 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 		): DialectCapabilitiesWithForeignKeys {
 			return {
 				name: 'test',
-				supportsReturning: false,
 				supportsRecursiveCTE: false,
-				supportsWindowFunctions: false,
 				supportsArrayType: false,
 				supportsRangeTypes: false,
-				supportsJsonType: false,
 				supportsJsonOperators: false,
-				supportsSchemas: false,
 				supportsLateralJoin: false,
 				supportsJsonAgg: false,
-				recursivePathStyle: 'string',
-				stringConcatStyle: 'operator',
-				identifierQuote: '"',
-				parameterStyle: 'dollar',
-				limitStyle: 'limit-offset',
-				booleanStyle: 'native',
 				...overrides,
 			};
 		}

@@ -526,20 +526,13 @@ function changesAppliedByUp(
 			);
 	}
 	const includeDestructive = options?.includeDestructive ?? true;
-	// `disable_rls` is left out together with the policies of the same table.
-	const policyRolesUndeclared = new Set(
-		diff.changes
-			.filter(({ kind }) => kind === 'policy_roles_undeclared')
-			.map(({ table }) => table),
-	);
 	const filteredChanges = includeDestructive
 		? diff.changes
 		: diff.changes.filter(
 				(c) =>
 					!c.destructive &&
 					c.meta?.followsDestructiveChange !== true &&
-					c.kind !== 'policy_roles_undeclared' &&
-					!(c.kind === 'disable_rls' && policyRolesUndeclared.has(c.table)),
+					c.kind !== 'policy_roles_undeclared',
 			);
 
 	const caps = options?.dialectCapabilities;

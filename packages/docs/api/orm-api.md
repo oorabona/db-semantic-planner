@@ -1434,7 +1434,7 @@ const descendants = await orm.listDescendants('employees', 1, {
 orm.select('posts').withRelationHint('writer', 'author').include('writer')
 
 // Override plan options
-orm.select('users').withPlanOptions({ preferredStrategy: 'json_agg' })
+orm.select('users').withPlanOptions({ defaultIncludeStrategy: 'json_agg' })
 ```
 
 ### Raw SQL (Escape Hatch)
