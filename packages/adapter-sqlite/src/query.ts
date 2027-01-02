@@ -2567,10 +2567,12 @@ function rankedReadReferences(
 		const position = positions?.[0] ?? -1;
 		const selected = targets[position];
 		const named = sources.lookup(name, qualifier);
-		// A bare name is the output that has it, also where a joined table has the name.
+		// A selected column of the root keeps its bare name beside a joined table with that name.
 		const candidates =
-			bare !== undefined && named.some(({ key }) => key === selected?.key)
-				? named.filter(({ key }) => key === selected?.key)
+			bare !== undefined &&
+			selected?.range === sources.root &&
+			selected.name === bare
+				? [selected]
 				: named;
 		const dot = bare?.lastIndexOf('.') ?? -1;
 		const qualified =
