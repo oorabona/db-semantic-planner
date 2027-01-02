@@ -16,6 +16,7 @@ import {
 	referenceFields,
 	sqliteAggregate,
 	sqliteAggregateName,
+	sqliteKeyValue,
 } from './aggregate-read.js';
 import {
 	sqliteDecimalArithmetic,
@@ -137,10 +138,26 @@ export function calculatesFromAggregates(
 				return [];
 		}
 	};
-	return operands().some(
-		(operand) =>
-			isAggregateIntent(operand) || calculatesFromAggregates(operand),
+	return (
+		operands().some(
+			(operand) =>
+				isAggregateIntent(operand) || calculatesFromAggregates(operand),
+		) ||
+		(expression.kind === 'case' &&
+			expression.when.some(({ condition }) => readsAggregate(condition)))
 	);
+}
+
+/** Whether a condition reads an aggregate of this query, not of a subquery. */
+function readsAggregate(node: unknown): boolean {
+	if (Array.isArray(node)) return node.some(readsAggregate);
+	if (node === null || typeof node !== 'object') return false;
+	if ('type' in node && node.type === 'select') return false;
+	if ('kind' in node) {
+		if (node.kind === 'param' || node.kind === 'window') return false;
+		if (isAggregateIntent(node as ExpressionIntent)) return true;
+	}
+	return Object.values(node).some(readsAggregate);
 }
 
 export function isAggregateIntent(expression: ExpressionIntent): boolean {
@@ -619,9 +636,12 @@ export function sqliteComputedRead(
 			if (type === 'decimal' && unsupportedCollation(declaration.collation))
 				return refuse('Declare a binary collation for exact decimals.');
 			return {
-				node: sqlColumnRef(
-					queryLocal(declaration.name),
-					queryLocal(qualifier ?? rootQualifier),
+				node: sqliteKeyValue(
+					sqlColumnRef(
+						queryLocal(declaration.name),
+						queryLocal(qualifier ?? rootQualifier),
+					),
+					declaration,
 				),
 				type,
 			};

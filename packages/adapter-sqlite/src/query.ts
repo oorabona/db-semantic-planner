@@ -71,6 +71,8 @@ import {
 	sqliteAggregate,
 	sqliteAggregateName,
 	sqliteDecimalAggregateName,
+	sqliteKeyTargets,
+	sqliteKeyValue,
 } from './aggregate-read.js';
 import {
 	compileSqliteBatchRange,
@@ -2583,8 +2585,11 @@ function distinctOnPartitions(
 		}
 		remaining.delete(declaration);
 	}
-	return Array.from(groups, ({ name }) =>
-		sqlColumnRef(queryLocal(name), queryLocal(rootQualifier)),
+	return Array.from(groups, (declaration) =>
+		sqliteKeyValue(
+			sqlColumnRef(queryLocal(declaration.name), queryLocal(rootQualifier)),
+			declaration,
+		),
 	);
 }
 
@@ -3579,6 +3584,18 @@ function prepareSqliteRead(
 						{
 							...statement,
 							targetList,
+							...(statement.groupClause && {
+								groupClause: statement.groupClause.map((key) => {
+									const fields = referenceFields(key);
+									const name = outputName(fields?.at(-1));
+									return name === undefined
+										? key
+										: sqliteKeyValue(
+												key,
+												outputColumn(name, outputName(fields?.at(-2))).column,
+											);
+								}),
+							}),
 							...(typedWhere && {
 								whereClause:
 									fts5Predicate && resolveFts5Key
@@ -3634,6 +3651,12 @@ function prepareSqliteRead(
 				computed.bind();
 				if (whereComputed !== computed) whereComputed?.bind();
 				havingComputed?.bind();
+				// Equal rows are one row of the result.
+				if ((intent.distinct && !distinctOn) || recursiveArm)
+					ordered.targetList = sqliteKeyTargets(
+						ordered.targetList,
+						projection.outputs,
+					);
 				lowered = { SelectStmt: ordered };
 				if (privatePrefix) projection = { ...projection, privatePrefix };
 				if (partition) {

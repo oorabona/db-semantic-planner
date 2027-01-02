@@ -15035,6 +15035,16 @@ it('calculates with every numeric type and chooses between typed values on both 
 				.orderBy('price')
 				.all(),
 		).toStrictEqual([{ price: '10.50' }, { price: '99999999.99' }]);
+		expect(
+			await sales
+				.columns(['price'])
+				.groupBy(['price'])
+				.having(
+					gt(count(), caseWhen(gt('price', '9'), literal(0)).else(literal(1))),
+				)
+				.orderBy('price')
+				.all(),
+		).toStrictEqual([{ price: '10.50' }, { price: '99999999.99' }]);
 		// A CASE of NULLs is text for the read that uses it.
 		expect(
 			await orm
@@ -15274,7 +15284,13 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 	const definition = schema(
 		{
 			people: person,
-			archive: person,
+			// A copy goes by name, so the order of the declarations differs.
+			archive: Object.fromEntries(
+				Object.entries(person).reverse(),
+			) as unknown as typeof person,
+			wider: { ...person, extra: { type: 'text', nullable: true } },
+			tokens: { id: { type: 'integer', primaryKey: true } },
+			receipts: { person: 'integer' },
 			nodes: {
 				id: { type: 'uuid', primaryKey: true },
 				parentId: ref('nodes', {
@@ -15288,6 +15304,9 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 				primaryKey: { columns: ['id'], name: 'people_key' },
 				uniqueConstraints: [
 					{ columns: ['team', 'badge'], name: 'people_badge' },
+				],
+				indexes: [
+					{ columns: ['badge', 'email'], name: 'people_lookup', unique: true },
 				],
 			},
 		},
@@ -15303,6 +15322,12 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 		await client.query(statement);
 	for (const statement of generateDDL(definition.model))
 		database.exec(statement);
+	await client.query(`CREATE FUNCTION pg_temp.audit() RETURNS trigger LANGUAGE plpgsql
+		AS 'BEGIN INSERT INTO pg_temp.receipts VALUES (new.id); RETURN new; END';
+		CREATE TRIGGER audit AFTER UPDATE OF id ON pg_temp.people
+			FOR EACH ROW EXECUTE FUNCTION pg_temp.audit()`);
+	database.exec(`CREATE TRIGGER audit AFTER UPDATE OF id ON people
+		BEGIN INSERT INTO receipts VALUES (new.id); END`);
 	const postgres = createOrm({
 		schema: definition,
 		adapter: createPgAdapter(client, {
@@ -15338,7 +15363,7 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 	const named = (orm: typeof sqlite, constraint: string, team: string) =>
 		orm
 			.upsert('people')
-			.values({ id: 1, email: 'ada@x', team: 'sales', badge: 7 })
+			.values({ id: 1, email: 'free@x', team: 'free', badge: 99 })
 			.onConflictConstraint(constraint)
 			.doUpdate({ team })
 			.returning(['id', 'team']);
@@ -15371,6 +15396,54 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 			{ position: 1n, email: 'ada@x' },
 			{ position: 2n, email: 'bea@x' },
 		]);
+		expect(
+			await orm
+				.withCte('wanted')
+				.fromUnnest({ id: [] as number[] }, { id: 'int4' })
+				.withIndex('position')
+				.query((db) => db.select('wanted').columns(['position']))
+				.all(),
+		).toStrictEqual([]);
+		// The position is the badge that each write stores.
+		const placed = (team: string) =>
+			orm
+				.withCte('wanted')
+				.fromUnnest(
+					{ id: [21, 20], email: ['u@x', 't@x'], team: [team, team] },
+					{ id: 'int4', email: 'text', team: 'text' },
+				)
+				.withIndex('badge');
+		const fields = ['id', 'email', 'team', 'badge'] as const;
+		const byBadge = (rows: readonly { badge: number }[]) =>
+			[...rows].sort((a, b) => a.badge - b.badge);
+		expect(
+			byBadge(
+				await placed('temp')
+					.query((db) =>
+						db
+							.insert('people')
+							.from('wanted', { columns: [...fields] })
+							.returning(['id', 'badge']),
+					)
+					.execute(),
+			),
+		).toStrictEqual([
+			{ id: 21, badge: 0 },
+			{ id: 20, badge: 1 },
+		]);
+		const upserted = placed('moved').query((db) =>
+			db
+				.upsert('people')
+				.from('wanted', { columns: [...fields] })
+				.onConflictConstraint('people_key')
+				.doUpdate()
+				.returning(['id', 'team', 'badge']),
+		);
+		expect(byBadge(await upserted.execute())).toStrictEqual([
+			{ id: 21, team: 'moved', badge: 0 },
+			{ id: 20, team: 'moved', badge: 1 },
+		]);
+		await orm.delete('people').where(eq('team', 'moved')).execute();
 		// Each name is the only key in conflict, so another key would insert or fail.
 		expect(await named(orm, 'people_key', 'first').execute()).toStrictEqual([
 			{ id: 1, team: 'first' },
@@ -15393,14 +15466,71 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 				.returning(['id'])
 				.execute(),
 		).toStrictEqual([]);
+		for (const name of ['people_absent', 'people_lookup', 'pk_people'])
+			await expect(
+				(async () => named(orm, name, 'x').execute())(),
+				name,
+			).rejects.toThrow(name);
+		// The address is in conflict, and it is not the key that the write names.
 		await expect(
-			(async () => named(orm, 'people_absent', 'x').execute())(),
-		).rejects.toThrow('people_absent');
+			orm.transaction((tx) =>
+				tx
+					.upsert('people')
+					.values({ id: 9, email: 'ada@x', team: 'sales', badge: 9 })
+					.onConflictConstraint('people_badge')
+					.doNothing()
+					.execute(),
+			),
+		).rejects.toThrow(/unique/i);
+
+		// The assignment of the key that nobody wrote fires a trigger on that key.
+		const row = { id: 1, email: 'ada@x', team: 'second', badge: 7 };
+		await orm
+			.upsert('people')
+			.values(row)
+			.onConflictConstraint('people_key')
+			.doUpdate()
+			.execute();
+		const receipts = [21, 20, 1].map((person) => ({ person }));
+		expect(await orm.select('receipts').all()).toStrictEqual(receipts);
+		await orm
+			.withCte('same')
+			.as(
+				orm
+					.select('people')
+					.columns([...fields])
+					.where(eq('id', 1)),
+			)
+			.query((db) =>
+				db
+					.upsert('people')
+					.from('same', { columns: [...fields] })
+					.onConflictConstraint('people_key')
+					.doUpdate(),
+			)
+			.execute();
+		expect(await orm.select('receipts').all()).toStrictEqual([
+			...receipts,
+			{ person: 1 },
+		]);
+		await orm.insert('tokens').values({ id: 1 }).execute();
+		expect(
+			await orm
+				.upsert('tokens')
+				.values({ id: 1 })
+				.onConflictConstraint('pk_tokens')
+				.doUpdate()
+				.returning(['id'])
+				.execute(),
+		).toStrictEqual([{ id: 1 }]);
 
 		// The copy reads the table as a read does, with its default filter.
 		expect(
-			await orm.nql`insert into archive from people where id = ${2} | select id, email, note`.all(),
+			await orm.nql`insert into archive from people where id > ${1} | select id, email, note`.all(),
 		).toStrictEqual([{ id: 2, email: 'bea@x', note: 'b' }]);
+		expect(await orm.select('archive').all()).toStrictEqual([
+			{ id: 2, email: 'bea@x', team: 'sales', badge: 8, note: 'b' },
+		]);
 		await orm
 			.update('people')
 			.set({ note: 'changed' })
@@ -15414,11 +15544,20 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 			{ id: 1, team: 'second', note: null },
 			{ id: 2, team: 'sales', note: 'changed' },
 		]);
-		const [program] =
+		const program =
 			await orm.nql`update people set note = 'last' where id = 1 | select id | bind written
 			delete from archive where id in (written) | select id | bind removed
 			insert into archive from people where id in (written) | select id, note`.all();
-		expect(program).toStrictEqual({ id: 1, note: 'last' });
+		expect(program).toStrictEqual([{ id: 1, note: 'last' }]);
+		// The name of a binding may be the one that the copy would take.
+		expect(
+			await orm.nql`people | where id = 1 | select id | bind __DBSP_SOURCE
+			upsert into archive on id from people where id in (__DBSP_SOURCE) | select id | bind kept
+			update people set note = 'kept' where id in (kept) | select id, note`.all(),
+		).toStrictEqual([{ id: 1, note: 'kept' }]);
+		await expect(
+			orm.nql`insert into wider from people | select id`.all(),
+		).rejects.toThrow('Use a binding with an explicit projection.');
 		await expect(
 			orm.nql`insert into nodes from people | select id`.all(),
 		).rejects.toThrow('Use a binding with an explicit projection.');
@@ -15459,6 +15598,24 @@ it('numbers a named source, names a conflict key, copies a table and walks UUID 
 			await orm
 				.select('nodes')
 				.columns(['id'])
+				.where(eq('id', ids.root))
+				.include('children', {
+					...walk,
+					direction: 'descendants',
+					maxDepth: 1,
+				})
+				.first(),
+		).toStrictEqual({
+			id: ids.root,
+			children: [
+				{ id: ids.first, depth: 1 },
+				{ id: ids.second, depth: 1 },
+			],
+		});
+		expect(
+			await orm
+				.select('nodes')
+				.columns(['id'])
 				.where(eq('id', ids.leaf))
 				.include('parent', { ...walk, direction: 'ancestors' })
 				.all(),
@@ -15488,6 +15645,34 @@ it('groups by dates, times, timestamps and UUIDs on both databases', async () =>
 			civil: { type: 'timestamp', dbType: 'timestamp', nullable: true },
 			instant: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
 			token: { type: 'uuid', nullable: true },
+		},
+		// The default and the typed write below are the same value in two spellings.
+		stamps: {
+			id: { type: 'integer', primaryKey: true },
+			day: { type: 'date', default: { sql: "'2024-01-31'" } },
+			clock: { type: 'time', default: { sql: "'09:30'" } },
+			civil: {
+				type: 'timestamp',
+				dbType: 'timestamp',
+				default: { sql: "'2024-01-31 09:30:00'" },
+			},
+			instant: {
+				type: 'timestamp',
+				dbType: 'timestamptz',
+				default: { sql: "'2024-01-31 23:30:00-02:00'" },
+			},
+			token: {
+				type: 'uuid',
+				default: { sql: "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'" },
+			},
+		},
+		copies: {
+			id: { type: 'integer', primaryKey: true },
+			day: 'date',
+			clock: 'time',
+			civil: { type: 'timestamp', dbType: 'timestamp' },
+			instant: { type: 'timestamp', dbType: 'timestamptz' },
+			token: 'uuid',
 		},
 	});
 	for (const statement of generatePgDDL(
@@ -15549,8 +15734,49 @@ it('groups by dates, times, timestamps and UUIDs on both databases', async () =>
 		{ id: 4, ...none },
 		{ id: 5, ...none },
 	];
-	for (const orm of [postgres, sqlite])
+	for (const orm of [postgres, sqlite]) {
 		await orm.insert('visits').values(rows).execute();
+		await orm.insert('stamps').values({ id: 1 }).execute();
+		await orm
+			.insert('stamps')
+			.values({ ...rows[0], id: 2 })
+			.execute();
+		const stamps = orm.select('stamps');
+		for (const field of [
+			'day',
+			'clock',
+			'civil',
+			'instant',
+			'token',
+		] as const) {
+			expect(
+				await stamps
+					.columns([count().as('n')])
+					.groupBy([field])
+					.all(),
+				field,
+			).toStrictEqual([{ n: 2n }]);
+			const key = stamps.columns([field]);
+			expect(
+				await key
+					.where(eq('id', 2))
+					.except(key.where(eq('id', 1)))
+					.all(),
+				field,
+			).toStrictEqual([]);
+		}
+		await orm.nql`insert into copies from stamps | select id`.all();
+		expect(await orm.select('copies').orderBy('id').all()).toStrictEqual(
+			[1, 2].map((id) => ({
+				id,
+				day: new Date('2024-01-31'),
+				clock: '09:30:00',
+				civil: new Date('2024-01-31T09:30:00Z'),
+				instant: new Date('2024-02-01T01:30:00Z'),
+				token: first,
+			})),
+		);
+	}
 	for (const [field, same, next] of [
 		['day', new Date('2024-01-31'), new Date('2024-02-01')],
 		['clock', '09:30:00', '09:30:00.000001'],
@@ -15619,6 +15845,36 @@ it('groups by dates, times, timestamps and UUIDs on both databases', async () =>
 				{ [field]: next },
 				{ [field]: null },
 			]);
+			const two = keys.where(lt('id', 3));
+			const some = keys.where(inArray('id', [1, 2, 4]));
+			const few = keys.where(inArray('id', [2, 4]));
+			for (const [read, expected] of [
+				[keys.intersect(some), [same, null]],
+				[keys.intersectAll(some), [same, same, null]],
+				[keys.except(few), [next]],
+				[keys.exceptAll(few), [same, next, null]],
+				[two.except(few), []],
+			] as const)
+				expect(await read.orderBy(field).all(), field).toStrictEqual(
+					expected.map((value) => ({ [field]: value })),
+				);
+			// Each step finds the same key again, so only its equality ends the walk.
+			expect(
+				await orm
+					.recursive('walk', {
+						base: visits.where(eq('id', 1)).columns([field]),
+						step: orm
+							.select('visits')
+							.join('walk', {
+								on: eq(`visits.${field}`, exprRef(`walk.${field}`)),
+							})
+							.columns([exprRef(`visits.${field}`).as(field)]),
+						unionAll: false,
+					})
+					.columns([field])
+					.all(),
+				field,
+			).toStrictEqual([{ [field]: same }]);
 		}
 	}
 });
@@ -15642,6 +15898,11 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 				nullable: true,
 			},
 			day: { type: 'date', nullable: true },
+		},
+		ledger: {
+			id: { type: 'integer', primaryKey: true },
+			wide: 'bigint',
+			amount: { type: 'decimal', dbType: 'numeric(20,2)' },
 		},
 	});
 	for (const statement of generatePgDDL(
@@ -15675,7 +15936,22 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 		weight: number | null,
 		day: string | null,
 	) => ({ id, team, small, units, wide, price, weight, day });
-	for (const orm of [postgres, sqlite])
+	for (const orm of [postgres, sqlite]) {
+		// A double has one value for both amounts.
+		await orm
+			.insert('ledger')
+			.values([
+				{ id: 1, wide: 9007199254740993n, amount: '9007199254740992.00' },
+				{ id: 2, wide: 9007199254740993n, amount: '9007199254740993.00' },
+			])
+			.execute();
+		expect(
+			await orm
+				.select('ledger')
+				.columns(['id'])
+				.where(eq('amount', exprRef('wide')))
+				.all(),
+		).toStrictEqual([{ id: 2 }]);
 		await orm
 			.insert('sales')
 			.values([
@@ -15686,6 +15962,7 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 				sale(5, 'B', 6, null, null, null, null, null),
 			])
 			.execute();
+	}
 
 	const product = op('*', exprRef('price'), exprRef('units'));
 	const productSql = `"dbsp_decimal_arithmetic"("sales"."price", '*', CAST("sales"."units" AS text))`;
@@ -15733,6 +16010,16 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 			`"max"(COALESCE("sales"."day", $1))`,
 			[new Date('2024-01-31'), new Date('2020-02-29')],
 			['2020-02-29'],
+		],
+		[
+			fn('sum', fn('nullif', exprRef('units'), literal(7))),
+			`"sum"("nullif"("sales"."units", 7))`,
+			[1n, 0n],
+		],
+		[
+			fn('avg', exprRef('units')),
+			`"dbsp_integer_avg"("units")`,
+			['2.6666666666666667', '0.00000000000000000000'],
 		],
 		[
 			fn('sum', earned),
@@ -15822,6 +16109,18 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 			`"dbsp_float_value"("sales"."units") < "sales"."weight"`,
 			[1, 3, 4],
 		],
+		[
+			gt('weight', exprRef('price')),
+			`"sales"."weight" > "dbsp_float_value"("sales"."price")`,
+			[3],
+		],
+		[
+			caseWhen(gt('price', exprRef('units')), literal(1))
+				.else(literal(0))
+				.eq(1),
+			`CASE WHEN "dbsp_decimal_compare"("sales"."price", CAST("sales"."units" AS text)) > 0 THEN 1 ELSE 0 END = $1`,
+			[1, 3, 4],
+		],
 	] as const;
 	for (const [condition, sql, expected] of comparisons) {
 		const query = (orm: typeof sqlite) =>
@@ -15853,6 +16152,44 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 		expect(
 			await teams.having(fn('sum', product).gt(param('9.5'))).all(),
 		).toStrictEqual([{ team: 'A' }]);
+		// All the rows of the team give 62.52.
+		expect(
+			await teams
+				.having(fn('sum', product).filter(gt('units', 5)).gt(param('70')))
+				.all(),
+		).toStrictEqual([{ team: 'A' }]);
+		expect(
+			await orm
+				.select('sales')
+				.columns(['id'])
+				.groupBy(['id', 'price', 'units'])
+				.having(gt('price', exprRef('units')))
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([{ id: 1 }, { id: 3 }, { id: 4 }]);
+		// As text, 73.50 comes before 9.00.
+		const totals = orm
+			.select('sales')
+			.columns(['id', op('*', fn('sum', product), literal(1)).as('total')])
+			.groupBy(['id']);
+		for (const sorted of [
+			totals.orderBy('total'),
+			totals.orderBy(fn('sum', product)),
+		])
+			expect((await sorted.all()).map(({ id }) => id)).toStrictEqual([
+				3, 4, 2, 1, 5,
+			]);
+		// An aggregate in a condition alone makes one group of all the rows.
+		expect(
+			await orm
+				.select('sales')
+				.columns([
+					caseWhen(op('/', sum('units'), count()).gt(0), literal(7))
+						.else(literal(0))
+						.as('value'),
+				])
+				.all(),
+		).toStrictEqual([{ value: 7 }]);
 		expect(
 			await teams
 				.having(op('/', fn('sum', earned), count()).gt(literal(4.4)))

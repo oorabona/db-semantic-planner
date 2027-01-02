@@ -22,7 +22,10 @@ import type {
 	SetOperationIntent,
 } from '@dbsp/types';
 import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
-import { hasSqliteGroupingEquality } from './aggregate-read.js';
+import {
+	hasSqliteGroupingEquality,
+	sqliteKeyTargets,
+} from './aggregate-read.js';
 import { compoundOutput, matchingCompoundType } from './compound-output.js';
 import { orderSqliteDecimal } from './decimal-read.js';
 import { foldSqliteIdentifier } from './names.js';
@@ -403,7 +406,18 @@ export function compileSqliteSetOperation<T>(
 				});
 		const outputs = outputContracts(arm);
 		first ??= arm;
-		const ast = shiftParameters(arm.ast, parameters.length);
+		const ast = shiftParameters(
+			{
+				SelectStmt: {
+					...arm.ast.SelectStmt,
+					targetList: sqliteKeyTargets(
+						arm.ast.SelectStmt.targetList,
+						arm.projection.outputs,
+					),
+				},
+			},
+			parameters.length,
+		);
 		for (const value of arm.query.parameters) parameters.push(value);
 		const operand = { ast, outputs, flatUnionAll: true, hasTail: false };
 		const ordered = 'SelectStmt' in ast && !!ast.SelectStmt.sortClause?.length;

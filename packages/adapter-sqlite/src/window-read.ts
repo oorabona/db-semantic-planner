@@ -7,6 +7,7 @@ import {
 	referenceFields,
 	sqliteAggregate,
 	sqliteAggregateName,
+	sqliteKeyValue,
 } from './aggregate-read.js';
 import { checkSqliteExpressions } from './refusals.js';
 import { classifySqliteColumn } from './values/column-type.js';
@@ -154,7 +155,7 @@ export function lowerSqliteWindow(
 		checkGrouped?.(field, qualifier);
 		return lookup(field, qualifier);
 	};
-	for (const key of over.partitionClause ?? []) {
+	const partitionClause = over.partitionClause?.map((key) => {
 		const { column } = getColumn(key);
 		const type = classifySqliteColumn(column);
 		if (
@@ -167,13 +168,18 @@ export function lowerSqliteWindow(
 			invalidWindow(
 				`Partition by a scalar column with supported equality in place of "${column.name}".`,
 			);
-	}
+		return sqliteKeyValue(key, column);
+	});
 	const orderClause = over.orderClause?.flatMap((order) => {
 		if (!('SortBy' in order))
 			return invalidWindow('Use declared columns for window ordering.');
 		return orderKeys(order.SortBy, getColumn(order.SortBy.node).column);
 	});
-	const scope = orderClause ? { ...over, orderClause } : over;
+	const scope = {
+		...over,
+		...(partitionClause && { partitionClause }),
+		...(orderClause && { orderClause }),
+	};
 	const windowNode: SqlNode = { FuncCall: { ...call, over: scope } };
 	const input =
 		window.field === undefined ? undefined : getColumn(call.args?.[0]);
