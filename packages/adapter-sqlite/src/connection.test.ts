@@ -4069,6 +4069,22 @@ test.each(['direct', 'worker'] as const)(
 					await ids(pinned);
 				}),
 			).rejects.toMatchObject({ message: inPinned, cause: failure });
+			for (const around of ['transaction', 'withPinnedConnection'] as const)
+				for (const start of ['transaction', 'withPinnedConnection'] as const) {
+					const entered = latch();
+					await expect(
+						orm[around](async (on) => {
+							void on[start](async () => {
+								entered.release();
+								await setTimeout(5);
+								throw failure;
+							});
+							// The work fails after this callback has returned.
+							await entered.ready;
+						}),
+						`${start} in ${around}`,
+					).rejects.toMatchObject({ cause: failure });
+				}
 
 			// Inside a transaction, every statement of the callback belongs to it.
 			for (const forget of [
@@ -4302,7 +4318,8 @@ test.each(['direct', 'worker'] as const)(
 			expect((await isolated.next()).value).toEqual({ n: 1n });
 			if (mode === 'direct') expect(fixture.database.isTransaction).toBe(true);
 			await isolated.return?.();
-			expect(fixture.database.isTransaction).toBe(false);
+			if (mode === 'direct') expect(fixture.database.isTransaction).toBe(false);
+			// The connection serves the next read, in the worker too.
 			expect(await queryOnly()).toEqual([{ query_only: 0n }]);
 			await adapter.executeRaw('PRAGMA query_only = ON');
 			// An isolation level alone does not ask for the writer.
@@ -8923,20 +8940,24 @@ describe('reports the unknown outcome', () => {
 		const { orm } = await owned();
 		loseCommitAnswer();
 		let inner: Promise<Error & { outcomeUnknown?: true }> | undefined;
+		let middle: typeof inner;
 		let behind: Promise<Error> | undefined;
 		const outer = await transferError(
-			orm.withPinnedConnection((around) =>
-				around.withPinnedConnection(async (pinned) => {
+			orm.withPinnedConnection((around) => {
+				const nested = around.withPinnedConnection(async (pinned) => {
 					const work = pinned.transaction((tx) =>
 						tx.insert('notes').values({ id: 1 }).execute(),
 					);
 					inner = transferError(work);
 					behind = transferError(pinned.select('notes').all());
 					await work;
-				}),
-			),
+				});
+				middle = transferError(nested);
+				return nested;
+			}),
 		);
 		expect(outer.outcomeUnknown).toBe(true);
+		expect((await middle)?.outcomeUnknown).toBe(true);
 		expect((await inner)?.outcomeUnknown).toBe(true);
 		expect(await behind).not.toHaveProperty('outcomeUnknown');
 	});

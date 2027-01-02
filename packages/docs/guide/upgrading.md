@@ -1812,6 +1812,22 @@ the name of a table, write its new name with a cast, `orm.select('chain' as neve
 A relation that starts from a named query still works: `employees | where active = true | bind active_staff`, then
 `active_staff | select id, department.name`.
 
+### A migration that removes a column and what depends on it
+
+PostgreSQL removes a key, an index or a CHECK constraint with a column that it needs. The SQL of a migration now says what
+happens to them ([#2190](https://github.com/oorabona/db-semantic-planner/issues/2190),
+[#2191](https://github.com/oorabona/db-semantic-planner/issues/2191),
+[#1883](https://github.com/oorabona/db-semantic-planner/issues/1883)). Your code does not change. Look for stored copies and
+snapshots of this SQL.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `generateMigrationSQL()`, when the `INCLUDE` of a key that the schema keeps has the removed column | the column and the key were gone, and the table accepted duplicates until the next migration | the key is [added again without the column](./schema-versioning.md#a-removed-column-in-the-include-of-a-key) | `drop_column` for a column that an `INCLUDE` of the database has |
+| `generateDownSQL()`, for a key, a foreign key, an index or a CHECK constraint that needs a removed column or table | the statement that creates it, which PostgreSQL refused | a `-- WARNING: Cannot reverse …` line; [the guide](./schema-versioning.md#undoing-a-migration) has the cases where DOWN still stops | DOWN scripts that stop with the error `42703` or `42P01` |
+
+To find the keys of a database that a past migration removed this way, run `dbsp verify`: a missing primary key gives
+`primary_key_mismatch`, and a missing UNIQUE constraint `unique_mismatch` or `missing_unique_constraint`.
+
 ### An adapter declares less
 
 You are concerned if you wrote an adapter for a database, if you build the capabilities of a dialect yourself, or if your

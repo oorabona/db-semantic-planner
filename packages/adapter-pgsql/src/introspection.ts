@@ -67,6 +67,7 @@ import {
 	observedPgUniqueConstraintsByTable,
 	type PgObservedConstraints,
 	type PgObservedKeyOptions,
+	type PgObservedUniqueConstraint,
 	pgObservedConstraints,
 } from './physical-model/observed-constraints.js';
 import {
@@ -1256,6 +1257,9 @@ async function queryAllCatalogs(
 			            AND (a.attnum = ANY (c.conkey) OR 0 = ANY (c.conkey))
 			          ORDER BY a.attnum) AS columns,
 			   COALESCE(0 = ANY (c.conkey), false) AS whole_row,
+			   ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a
+			          WHERE a.attrelid = c.conrelid AND a.attnum > 0
+			            AND a.attnum = ANY (c.conkey)) AS named_columns,
 			   r.relname AS raw_table
 			 FROM pg_constraint c
 			 JOIN pg_class r ON r.oid = c.conrelid
@@ -1622,6 +1626,8 @@ interface RawCheck {
 	enforced: boolean;
 	columns: string[];
 	whole_row: boolean;
+	/** `columns` without those that only a whole-row reference reads. */
+	named_columns?: string[];
 }
 
 /** Build a Map<tableName, CheckConstraintIR[]> from raw check rows. */
@@ -1765,6 +1771,28 @@ function buildKeyOptions(rows: RawUniqueColumn[]): PgObservedKeyOptions[] {
 				]
 			: [],
 	);
+}
+
+/** The UNIQUE constraints on one column, in the form of those over several. */
+function buildColumnUnique(
+	rows: readonly RawUniqueColumn[],
+): PgObservedUniqueConstraint[] {
+	return rows.flatMap((row) => {
+		if (row.is_primary) return [];
+		const options = new Set(row.options?.split(', '));
+		const initiallyDeferred = options.has('DEFERRABLE INITIALLY DEFERRED');
+		return [
+			{
+				table: row.table_name,
+				name: row.constraint_name,
+				columns: [row.column_name],
+				include: row.include ?? [],
+				nullsNotDistinct: options.has('NULLS NOT DISTINCT'),
+				deferrable: initiallyDeferred || options.has('DEFERRABLE'),
+				initiallyDeferred,
+			},
+		];
+	});
 }
 
 /** Build a Map<tableName, Map<columnName, constraintName>> from raw unique constraint rows. */
@@ -2892,6 +2920,12 @@ function buildIntrospectedModel(
 		[pgIndexInventory]: raw.indexInventory,
 		[pgObservedConstraints]: {
 			keyOptions: buildKeyOptions(raw.uniqueColumns),
+			columnUnique: buildColumnUnique(raw.uniqueColumns),
+			checks: raw.checks.map((check) => ({
+				table: check.raw_table,
+				name: check.name,
+				columns: check.named_columns ?? [],
+			})),
 			unique: raw.compositeUniques
 				.filter((row) => !row.period)
 				.map((row) => ({
