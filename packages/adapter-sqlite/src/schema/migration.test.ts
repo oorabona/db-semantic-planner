@@ -3,7 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { constants, DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
-import { createOrm, eq, ModelIRImpl, ref, schema } from '@dbsp/core';
+import {
+	type ColumnDef,
+	createOrm,
+	eq,
+	ModelIRImpl,
+	ref,
+	type SchemaDefinition,
+	schema,
+} from '@dbsp/core';
 import {
 	describe,
 	expect,
@@ -282,6 +290,25 @@ function receipts(database: DatabaseSync) {
 		.map((row) => ({ ...row }));
 }
 
+/** Check, then apply with the digest of that check. */
+async function acceptAndApply<T extends SchemaDefinition>(
+	database: Parameters<typeof migrateSqlite>[0],
+	program: SqliteMigrateProgram<T>,
+	options: Pick<
+		SqliteMigrateOptions,
+		'allowDropTables' | 'allowDropColumns'
+	> = {},
+	migrate = migrateSqlite,
+) {
+	const plan = await migrate(database, program, { ...options, mode: 'check' });
+	if (plan.kind !== 'would-apply') throw new Error('Expected pending work.');
+	const { applied } = await migrate(database, program, {
+		...options,
+		acceptedPlanDigest: plan.planDigest,
+	});
+	return { steps: plan.steps, applied };
+}
+
 async function preview(
 	database: DatabaseSync,
 	options: {
@@ -519,9 +546,12 @@ describe('SQLite migration', () => {
 					},
 				},
 			);
-			expect((await migrateSqlite(database, { schema: target })).kind).toBe(
-				'applied',
-			);
+			expect(
+				(await acceptAndApply(database, { schema: target })).applied,
+			).toStrictEqual([
+				'rebuild_table:prices',
+				'create_index:prices.price_amount',
+			]);
 			expect(rows(database, 'prices')).toStrictEqual([
 				{ id: readBigInts ? 1n : 1, amount: '1.00' },
 				{ id: readBigInts ? 2n : 2, amount: '1.02' },
@@ -543,9 +573,9 @@ describe('SQLite migration', () => {
 		await orm.insert('prices').values({ id: 2, amount: '1.05' }).execute();
 		await orm.insert('prices').values({ id: 3, amount: '-1.05' }).execute();
 		expect(
-			(await migrateSqlite(database, { schema: pricesAt('numeric(4,1)') }))
-				.kind,
-		).toBe('applied');
+			(await acceptAndApply(database, { schema: pricesAt('numeric(4,1)') }))
+				.applied,
+		).toStrictEqual(['rebuild_table:prices']);
 		expect(rows(database, 'prices')).toStrictEqual([
 			{ id: 1, amount: '1.0' },
 			{ id: 2, amount: '1.1' },
@@ -898,7 +928,7 @@ describe('SQLite migration', () => {
 				},
 			},
 		);
-		await expect(migrateSqlite(database, { schema: target })).rejects.toThrow(
+		await expect(acceptAndApply(database, { schema: target })).rejects.toThrow(
 			'UNIQUE constraint failed',
 		);
 		expect(catalogue(database)).toStrictEqual(before);
@@ -1152,10 +1182,7 @@ describe('SQLite migration', () => {
 				),
 			};
 			if (rescales) {
-				expect(
-					(await migrateSqlite(database, program, { mode: 'check' })).kind,
-				).toBe('would-apply');
-				await expect(migrateSqlite(database, program)).rejects.toThrow(
+				await expect(acceptAndApply(database, program)).rejects.toThrow(
 					'UNIQUE constraint failed',
 				);
 			} else {
@@ -3016,6 +3043,15 @@ describe('SQLite table replacement', () => {
 			};
 			const model = (values: string[]) =>
 				schema(tables, undefined, undefined, { enums: { status: values } });
+			const unset = (values: string[]) =>
+				schema(
+					{ tasks: tables.tasks, history: { id, phase } },
+					undefined,
+					undefined,
+					{
+						enums: { status: values },
+					},
+				);
 			const initial = model(['queued', 'active', 'done']);
 			for (const sql of generateDDL(initial.model)) database.exec(sql);
 			database.exec(`
@@ -3042,9 +3078,16 @@ describe('SQLite table replacement', () => {
 			const partial = schema({ tasks: tables.tasks }, undefined, undefined, {
 				enums: { status: ['queued', 'active', 'held', 'done'] },
 			});
-			await expect(
-				migrate(target, { schema: partial }, { mode: 'check' }),
-			).rejects.toThrow('readable managed declaration for "history"');
+			const partialRemoval = schema(
+				{ tasks: tables.tasks },
+				undefined,
+				undefined,
+				{ enums: { status: ['queued', 'active'] } },
+			);
+			for (const definition of [partial, partialRemoval])
+				await expect(
+					migrate(target, { schema: definition }, { mode: 'check' }),
+				).rejects.toThrow('readable managed declaration for "history"');
 			database.exec(`CREATE TABLE ambiguous (phase TEXT,
 				CONSTRAINT "dbsp_enum:status:phase" CHECK ("phase" IN ('queued', 'active', 'done')),
 				CONSTRAINT "dbsp_enum:status:phase" CHECK ("phase" IN ('queued', 'active', 'done'))
@@ -3055,13 +3098,17 @@ describe('SQLite table replacement', () => {
 			database.exec('DROP TABLE ambiguous');
 			for (const labels of [
 				['active', 'queued', 'done'],
-				['queued', 'done'],
+				['done', 'active'],
+				['done'],
 				['queued', 'running', 'done'],
 				['held', 'queued', 'active', 'done'],
+				['queued', 'active', 'done', 'held', 'late'],
 			]) {
 				await expect(
-					migrate(target, { schema: model(labels) }),
-				).rejects.toThrow('only add one enum label after an existing label');
+					migrate(target, { schema: unset(labels) }, { mode: 'check' }),
+				).rejects.toThrow(
+					'SQLite can only add one enum label after an existing label, or remove one label',
+				);
 			}
 			const check = await migrate(target, { schema: next }, { mode: 'check' });
 			if (check.kind !== 'would-apply')
@@ -3867,36 +3914,604 @@ describe('SQLite table replacement', () => {
 		},
 	);
 
-	it('names the retired column when the same table needs an early and a late replacement', async (test) => {
-		const database = fixture(test, { empty: true });
-		const starting = schema({
-			employees: {
-				id,
-				name: 'text',
-				obsolete: { type: 'text', nullable: true, unique: true },
-			},
-		});
-		for (const sql of generateDDL(starting.model)) database.exec(sql);
-		database.exec("INSERT INTO employees VALUES(1,'Ada','legacy')");
-		const target = {
-			schema: schema({
-				employees: { id, name: { type: 'text', default: 'New' } },
-			}),
-		};
-		await expect(
-			migrateSqlite(database, target, {
-				mode: 'check',
+	it.each(['direct', 'worker'] as const)(
+		'needs two migrations for two replacements of one table only when the program declares a step on %s',
+		async (connection) => {
+			const {
+				database,
+				target: handle,
+				migrate,
+			} = await migrationFixture({ onTestFinished }, connection, {
+				empty: true,
+			});
+			const starting = schema({
+				employees: {
+					id,
+					name: 'text',
+					obsolete: { type: 'text', nullable: true, unique: true },
+				},
+			});
+			for (const sql of generateDDL(starting.model)) database.exec(sql);
+			database.exec("INSERT INTO employees VALUES(1,'Ada','legacy')");
+			const target = {
+				schema: schema({
+					employees: { id, name: { type: 'text', default: 'New' } },
+				}),
+			};
+			const removal = {
 				allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+			};
+			for (const phase of [
+				'before-generated-ddl',
+				'after-generated-ddl',
+			] as const)
+				for (const mode of ['check', 'apply'] as const)
+					await expect(
+						migrate(
+							handle,
+							{
+								...target,
+								steps: [
+									{
+										kind: 'once',
+										phase,
+										id: 'see',
+										digest: '1',
+										apply: () => {},
+									},
+								],
+							},
+							{ ...removal, mode },
+						),
+					).rejects.toMatchObject({
+						code: 'unsupported-dependency',
+						address: { table: 'employees', object: 'obsolete' },
+						message: expect.stringContaining('Use two migrations'),
+					});
+			await expect(migrate(handle, target, removal)).rejects.toMatchObject({
+				code: 'destructive-plan-not-accepted',
+			});
+			expect(rows(database)).toStrictEqual([
+				{ id: 1, name: 'Ada', obsolete: 'legacy' },
+			]);
+			const { steps, applied } = await acceptAndApply(
+				handle,
+				target,
+				removal,
+				migrate,
+			);
+			expect(steps).toMatchObject([
+				{
+					kind: 'rebuild_table',
+					table: 'employees',
+					changes: [
+						{ kind: 'alter_column_default', column: 'name' },
+						{ kind: 'drop_column', column: 'obsolete' },
+					],
+					losses: [
+						{
+							type: 'column',
+							name: 'obsolete',
+							definition: '"obsolete" TEXT UNIQUE',
+						},
+					],
+				},
+			]);
+			expect(steps).toHaveLength(1);
+			expect(applied).toStrictEqual(['rebuild_table:employees']);
+			database.exec('INSERT INTO employees (id) VALUES (2)');
+			expect(rows(database)).toStrictEqual([
+				{ id: 1, name: 'Ada' },
+				{ id: 2, name: 'New' },
+			]);
+		},
+	);
+
+	it.each(['direct', 'worker'] as const)(
+		'goes back from new tables and the references to them in one call on %s',
+		async (mode) => {
+			const { database, target, migrate } = await migrationFixture(
+				{ onTestFinished },
+				mode,
+				{ empty: true },
+			);
+			const badges = {
+				id,
+				employee_id: ref('employees', { onDelete: 'CASCADE' }),
+			};
+			const former = {
+				schema: schema({ employees: { id, name: 'text' }, badges }),
+			};
+			const next = {
+				schema: schema({
+					areas: { id },
+					desks: { id, area_id: ref('areas') },
+					employees: {
+						id,
+						name: { type: 'text', nullable: true },
+						area_id: ref('areas', { nullable: true }),
+						desk_id: ref('desks', { nullable: true }),
+					},
+					badges,
+				}),
+			};
+			await migrate(target, former);
+			database.exec(
+				"INSERT INTO employees VALUES (1, 'Ada'); INSERT INTO badges VALUES (5, 1)",
+			);
+			await migrate(target, next);
+			database.exec(`INSERT INTO areas VALUES (7); INSERT INTO desks VALUES (8, 7);
+				INSERT INTO employees VALUES (2, 'Bob', 7, 8); INSERT INTO badges VALUES (6, 2)`);
+			const { steps, applied } = await acceptAndApply(
+				target,
+				former,
+				{
+					allowDropTables: ['areas', 'desks'],
+					allowDropColumns: [
+						{ table: 'employees', column: 'area_id' },
+						{ table: 'employees', column: 'desk_id' },
+					],
+				},
+				migrate,
+			);
+			expect(
+				steps.map((step) => [
+					step.kind,
+					'losses' in step &&
+						step.losses?.map(({ type, name }) => `${type} ${name}`),
+				]),
+			).toStrictEqual([
+				['drop_index', ['index idx_employees_desk_id']],
+				['drop_index', ['index idx_employees_area_id']],
+				[
+					'rebuild_table',
+					[
+						'column area_id',
+						'constraint foreign',
+						'constraint dbsp_area_id_type',
+						'column desk_id',
+						'constraint foreign',
+						'constraint dbsp_desk_id_type',
+					],
+				],
+				[
+					'drop_table',
+					[
+						'index idx_desks_area_id',
+						'index sqlite_autoindex_desks_1',
+						'table desks',
+					],
+				],
+				['drop_table', ['index sqlite_autoindex_areas_1', 'table areas']],
+			]);
+			expect(applied).toStrictEqual([
+				'drop_index:employees.idx_employees_desk_id',
+				'drop_index:employees.idx_employees_area_id',
+				'rebuild_table:employees',
+				'drop_table:desks',
+				'drop_table:areas',
+			]);
+			expect(rows(database)).toStrictEqual([
+				{ id: 1, name: 'Ada' },
+				{ id: 2, name: 'Bob' },
+			]);
+			expect(rows(database, 'badges')).toStrictEqual([
+				{ id: 5, employee_id: 1 },
+				{ id: 6, employee_id: 2 },
+			]);
+			expect(() =>
+				database.exec('INSERT INTO employees VALUES (3, NULL)'),
+			).toThrow('NOT NULL constraint failed: employees.name');
+			expect(await migrate(target, former, { mode: 'check' })).toStrictEqual({
+				kind: 'no-drift',
+				unmanagedTables: [],
+			});
+		},
+	);
+
+	it('removes a table after the reference to it when a step reads the table', async (test) => {
+		const database = fixture(test, { empty: true });
+		const tables = {
+			employees: { id, name: 'text' },
+			areas: { id },
+		} as const;
+		await migrateSqlite(database, {
+			schema: schema({
+				...tables,
+				employees: {
+					...tables.employees,
+					area_id: ref('areas', { nullable: true }),
+				},
 			}),
-		).rejects.toMatchObject({
-			code: 'unsupported-dependency',
-			address: { table: 'employees', object: 'obsolete' },
-			message: expect.stringContaining('Use two migrations'),
 		});
-		expect(rows(database)).toStrictEqual([
-			{ id: 1, name: 'Ada', obsolete: 'legacy' },
+		database.exec(
+			"INSERT INTO areas VALUES (7); INSERT INTO employees VALUES (1, 'Ada', 7)",
+		);
+		const seen: unknown[] = [];
+		const { applied } = await acceptAndApply(
+			database,
+			{
+				schema: schema({ employees: tables.employees }),
+				steps: [
+					{
+						kind: 'once',
+						phase: 'after-generated-ddl',
+						id: 'see areas',
+						digest: '1',
+						apply: () => {
+							seen.push(rows(database, 'areas'));
+						},
+					},
+				],
+			},
+			{
+				allowDropTables: ['areas'],
+				allowDropColumns: [{ table: 'employees', column: 'area_id' }],
+			},
+		);
+		expect(seen).toStrictEqual([[{ id: 7 }]]);
+		expect(applied).toStrictEqual([
+			'drop_index:employees.idx_employees_area_id',
+			'application-step:see areas',
+			'rebuild_table:employees',
+			'drop_table:areas',
+		]);
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+	});
+
+	it('removes a table together with the key that it refers to', async (test) => {
+		const database = fixture(test, { empty: true });
+		database.exec(`CREATE TABLE employees (id INT NOT NULL PRIMARY KEY, name TEXT NOT NULL, code TEXT UNIQUE);
+			CREATE TABLE badges (id INT, code TEXT REFERENCES employees(code));
+			INSERT INTO employees VALUES (1, 'Ada', 'a'); INSERT INTO badges VALUES (5, 'a')`);
+		const { applied } = await acceptAndApply(
+			database,
+			{ schema: schema({ employees: { id, name: 'text' } }) },
+			{
+				allowDropTables: ['badges'],
+				allowDropColumns: [{ table: 'employees', column: 'code' }],
+			},
+		);
+		expect(applied).toStrictEqual([
+			'drop_table:badges',
+			'rebuild_table:employees',
+		]);
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+	});
+
+	it('keeps the values of a column that loses its reference to a removed table', async (test) => {
+		const database = fixture(test, { empty: true });
+		const employees = (area_id: ColumnDef | ReturnType<typeof ref>) => ({
+			employees: { id, area_id },
+		});
+		await migrateSqlite(database, {
+			schema: schema({ areas: { id }, ...employees(ref('areas')) }),
+		});
+		database.exec(
+			'INSERT INTO areas VALUES (7); INSERT INTO employees VALUES (1, 7)',
+		);
+		await acceptAndApply(
+			database,
+			{ schema: schema(employees('integer')) },
+			{ allowDropTables: ['areas'] },
+		);
+		expect(rows(database)).toStrictEqual([{ id: 1, area_id: 7 }]);
+		expect(
+			database.prepare('PRAGMA foreign_key_list(employees)').all(),
+		).toStrictEqual([]);
+	});
+
+	it('removes a table before the replacement of the table that it refers to', async (test) => {
+		const database = fixture(test, { empty: true });
+		database.exec(`CREATE TABLE employees (code TEXT PRIMARY KEY, name TEXT NOT NULL);
+			CREATE TABLE badges (id INT, code TEXT REFERENCES employees);
+			INSERT INTO employees VALUES ('a', 'Ada'); INSERT INTO badges VALUES (5, 'a')`);
+		const { applied } = await acceptAndApply(
+			database,
+			{ schema: schema({ employees: { name: 'text' } }) },
+			{
+				allowDropTables: ['badges'],
+				allowDropColumns: [{ table: 'employees', column: 'code' }],
+			},
+		);
+		expect(applied).toStrictEqual([
+			'drop_table:badges',
+			'rebuild_table:employees',
+		]);
+		expect(database.prepare('SELECT * FROM employees').all()).toEqual([
+			{ name: 'Ada' },
 		]);
 	});
+
+	it.each([false, true])(
+		'creates an index after the one replacement that adds its column, other change = %s',
+		async (otherChange) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			await migrateSqlite(database, {
+				schema: schema({
+					employees: {
+						id,
+						name: 'text',
+						obsolete: { type: 'text', nullable: true, unique: true },
+					},
+				}),
+			});
+			database.exec("INSERT INTO employees VALUES (1, 'Ada', 'legacy')");
+			const { steps, applied } = await acceptAndApply(
+				database,
+				{
+					schema: schema(
+						{
+							employees: {
+								id,
+								name: { type: 'text', ...(otherChange && { default: 'New' }) },
+								code: { type: 'text', default: 'none' },
+							},
+						},
+						{
+							employees: { indexes: [{ name: 'by_code', columns: ['code'] }] },
+						},
+					),
+				},
+				{ allowDropColumns: [{ table: 'employees', column: 'obsolete' }] },
+			);
+			expect(steps).toMatchObject([
+				{
+					kind: 'rebuild_table',
+					changes: [
+						{ kind: 'add_column', column: 'code' },
+						...(otherChange
+							? [{ kind: 'alter_column_default', column: 'name' }]
+							: []),
+						{ kind: 'drop_column', column: 'obsolete' },
+					],
+				},
+				{ kind: 'create_index', object: 'by_code' },
+			]);
+			expect(applied).toStrictEqual([
+				'rebuild_table:employees',
+				'create_index:employees.by_code',
+			]);
+			expect(
+				database
+					.prepare(
+						"SELECT id, name, code FROM employees INDEXED BY by_code WHERE code = 'none'",
+					)
+					.all(),
+			).toEqual([{ id: 1, name: 'Ada', code: 'none' }]);
+		},
+	);
+
+	it.each([
+		{
+			from: 'numeric(10,4)',
+			to: 'numeric(10,2)',
+			stored: '1.2345',
+			kept: '1.23',
+			definition: '"amount" decimal_text(10,4)',
+		},
+		{
+			from: undefined,
+			to: 'numeric(10,2)',
+			stored: '1.2345',
+			kept: '1.23',
+			definition: '"amount" decimal_text',
+		},
+		{
+			from: 'numeric(10,2)',
+			to: 'numeric(10,4)',
+			stored: '1.50',
+			kept: '1.5000',
+		},
+		{
+			from: 'numeric(10,2)',
+			to: 'numeric(10,0)',
+			stored: '1.50',
+			kept: '2',
+			definition: '"amount" decimal_text(10,2)',
+		},
+		{
+			from: 'numeric(10,0)',
+			to: 'numeric(10,-1)',
+			stored: '15',
+			kept: '20',
+			definition: '"amount" decimal_text(10,0)',
+		},
+		{ from: 'numeric(10,2)', to: undefined, stored: '1.50', kept: '1.50' },
+		{ from: 'numeric(10,2)', to: 'numeric(8,2)', stored: '1.50', kept: '1.50' },
+	])(
+		'asks before it rounds decimals, and only then: $from to $to',
+		async ({ from, to, stored, kept, definition }) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const pricesAt = (dbType: string | undefined) => ({
+				schema: schema({
+					prices: {
+						id,
+						amount: {
+							type: 'decimal',
+							nullable: true,
+							...(dbType && { dbType }),
+						},
+					},
+				}),
+			});
+			await migrateSqlite(database, pricesAt(from));
+			database.exec(`INSERT INTO prices VALUES (1, '${stored}')`);
+			if (definition === undefined) {
+				expect(await migrateSqlite(database, pricesAt(to))).toMatchObject({
+					applied: ['rebuild_table:prices'],
+				});
+			} else {
+				await expect(
+					migrateSqlite(database, pricesAt(to)),
+				).rejects.toMatchObject({
+					code: 'destructive-plan-not-accepted',
+					message:
+						'This SQLite migration rounds the decimals of "prices"."amount". Run in check mode and pass its current planDigest as acceptedPlanDigest.',
+				});
+				expect(rows(database, 'prices')).toStrictEqual([
+					{ id: 1, amount: stored },
+				]);
+				const { steps } = await acceptAndApply(database, pricesAt(to));
+				expect(steps).toMatchObject([
+					{
+						kind: 'rebuild_table',
+						losses: [
+							{ type: 'values', table: 'prices', name: 'amount', definition },
+						],
+					},
+				]);
+			}
+			expect(rows(database, 'prices')).toStrictEqual([{ id: 1, amount: kept }]);
+		},
+	);
+
+	it('refuses the digest of another plan for a migration that only rounds', async (test) => {
+		const database = fixture(test, { empty: true });
+		const at = (dbType: string) => ({
+			schema: schema({ prices: { id, amount: { type: 'decimal', dbType } } }),
+		});
+		await migrateSqlite(database, at('numeric(10,3)'));
+		database.exec("INSERT INTO prices VALUES (1, '1.235')");
+		const plan = await migrateSqlite(database, at('numeric(10,2)'), {
+			mode: 'check',
+		});
+		if (plan.kind !== 'would-apply') throw new Error('Expected a rounding.');
+		await migrateSqlite(database, at('numeric(10,4)'));
+		await expect(
+			migrateSqlite(database, at('numeric(10,2)'), {
+				acceptedPlanDigest: plan.planDigest,
+			}),
+		).rejects.toMatchObject({ code: 'destructive-plan-not-accepted' });
+		expect(rows(database, 'prices')).toStrictEqual([
+			{ id: 1, amount: '1.2350' },
+		]);
+	});
+
+	it('names every rounded column of a replacement that also removes one', async (test) => {
+		const database = fixture(test, { empty: true });
+		const at = (dbType: string, code = {}) => ({
+			schema: schema({
+				prices: {
+					id,
+					net: { type: 'decimal', dbType },
+					gross: { type: 'decimal', dbType },
+					...code,
+				},
+			}),
+		});
+		const removal = {
+			allowDropColumns: [{ table: 'prices', column: 'code' }],
+		};
+		await migrateSqlite(
+			database,
+			at('numeric(4,2)', {
+				code: { type: 'text', nullable: true, unique: true },
+			}),
+		);
+		await expect(
+			migrateSqlite(database, at('numeric(4,1)'), removal),
+		).rejects.toThrow(
+			'This SQLite migration removes data and rounds the decimals of "prices"."net", "prices"."gross". Run',
+		);
+		expect(
+			(await acceptAndApply(database, at('numeric(4,1)'), removal)).steps,
+		).toMatchObject([
+			{
+				kind: 'rebuild_table',
+				losses: [
+					{ type: 'column', name: 'code' },
+					{ type: 'values', name: 'net' },
+					{ type: 'values', name: 'gross' },
+				],
+			},
+		]);
+	});
+
+	it('names the rounded decimals beside a removal', async (test) => {
+		const database = fixture(test, { empty: true });
+		const prices = (dbType: string) => ({
+			prices: { id, amount: { type: 'decimal' as const, dbType } },
+		});
+		await migrateSqlite(database, {
+			schema: schema({ ...prices('numeric(4,2)'), retired: { id } }),
+		});
+		await expect(
+			migrateSqlite(
+				database,
+				{ schema: schema(prices('numeric(4,1)')) },
+				{ allowDropTables: ['retired'] },
+			),
+		).rejects.toThrow(
+			'This SQLite migration removes data and rounds the decimals of "prices"."amount". Run',
+		);
+	});
+
+	it.each([
+		{ label: 'queued', others: ['active', 'done'] },
+		{ label: 'active', others: ['queued', 'done'] },
+		{ label: 'done', others: ['queued', 'active'] },
+	])(
+		'removes the enum label $label once no row has it',
+		async ({ label, others }) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const phase = {
+				type: 'text',
+				dbType: { enum: 'status' },
+				nullable: true,
+			} as const;
+			const at = (status: string[]) => ({
+				schema: schema(
+					{ tasks: { id, phase }, history: { id, phase } },
+					undefined,
+					undefined,
+					{ enums: { status } },
+				),
+			});
+			await migrateSqlite(database, at(['queued', 'active', 'done']));
+			database.exec(`INSERT INTO tasks VALUES (1, '${others[0]}'), (2, NULL);
+				INSERT INTO history VALUES (10, '${others[1]}'), (11, '${label}')`);
+			const before = catalogue(database);
+			await expect(migrateSqlite(database, at(others))).rejects.toThrow(
+				'SQLite rebuild of "history" failed during copy and verify rows: CHECK constraint failed: dbsp_enum:status:phase',
+			);
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database, 'history')).toStrictEqual([
+				{ id: 10, phase: others[1] },
+				{ id: 11, phase: label },
+			]);
+			const diff = compareSchemata(
+				at(others).schema.model,
+				introspect(database),
+			);
+			expect(diff.refusals).toStrictEqual([]);
+			expect(
+				diff.changes.map(({ kind, table }) => [kind, table]),
+			).toStrictEqual([
+				['drop_check_constraint', 'tasks'],
+				['add_check_constraint', 'tasks'],
+				['drop_check_constraint', 'history'],
+				['add_check_constraint', 'history'],
+			]);
+			database.exec('DELETE FROM history WHERE id = 11');
+			expect(await migrateSqlite(database, at(others))).toMatchObject({
+				applied: ['rebuild_table:tasks', 'rebuild_table:history'],
+			});
+			expect(rows(database, 'tasks')).toStrictEqual([
+				{ id: 1, phase: others[0] },
+				{ id: 2, phase: null },
+			]);
+			expect(rows(database, 'history')).toStrictEqual([
+				{ id: 10, phase: others[1] },
+			]);
+			expect(introspect(database).enums?.get('status')?.values).toStrictEqual(
+				others,
+			);
+			expect(() =>
+				database.exec(`INSERT INTO tasks VALUES (3, '${label}')`),
+			).toThrow('CHECK constraint failed: dbsp_enum:status:phase');
+		},
+	);
 
 	const auto = { ...id, autoIncrement: true } as const;
 	const oldGuard = schema({

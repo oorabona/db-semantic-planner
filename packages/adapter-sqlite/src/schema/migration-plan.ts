@@ -8,6 +8,7 @@ import type {
 	UniqueConstraintIR,
 } from '@dbsp/types';
 import { prepareSqliteMetadata } from '../metadata-statement.js';
+import { classifySqliteColumn } from '../values/column-type.js';
 import { bindSqliteEnum } from '../values/enum.js';
 import { compareSqliteCatalogue, type SqliteSchemaDiff } from './compare.js';
 import { addColumnDefinition, type schemaStatements } from './ddl.js';
@@ -437,6 +438,7 @@ function orderedTableDrops(
 	dropping: ReadonlySet<string>,
 	live: ReadonlyMap<string, CatalogObject>,
 	observed: SqliteIntrospectedModel,
+	wanted: ReadonlyMap<string, TableIR>,
 ): string[] {
 	if (!dropping.size) return [];
 	const children = new Map(Array.from(dropping, (key) => [key, 0]));
@@ -449,6 +451,9 @@ function orderedTableDrops(
 				source,
 				`Cannot read foreign keys of SQLite table ${quoteIdentifier(source)} before removing tables.`,
 			);
+		// A schema cannot declare a reference to a table that it omits, so a
+		// declared table loses this one in its replacement, before the table goes.
+		if (wanted.has(key)) continue;
 		const targets = [...new Set(references.map(sqliteName))].filter(
 			(target) => target !== key && dropping.has(target),
 		);
@@ -580,6 +585,7 @@ export function planNativeMigration(
 	model: ModelIR,
 	ddl: ReturnType<typeof schemaStatements>,
 	options: SqliteMigrateOptions,
+	hasSteps: boolean,
 ): NativePlan {
 	const observed = introspect(database);
 	const objects = migrationObjects(database);
@@ -596,7 +602,7 @@ export function planNativeMigration(
 	const wanted = fromNames(model.tables.values());
 	const external = new Set(Array.from(model.externalTables ?? [], sqliteName));
 	const dropping = tableRemovals(options, wanted, external, live, observed);
-	const dropOrder = orderedTableDrops(dropping, live, observed);
+	const dropOrder = orderedTableDrops(dropping, live, observed, wanted);
 	const columns = columnRemovals(options, wanted, live, observed);
 	const unmanaged = [...live].filter(
 		([key]) =>
@@ -858,6 +864,14 @@ export function planNativeMigration(
 					...column.constraints,
 				])
 			: [];
+		const definitions = tableColumnDefinitions(facts.sql ?? '');
+		for (const column of roundedDecimals(current, declared, changes))
+			losses.push({
+				type: 'values',
+				table: name,
+				name: column,
+				definition: definitions.get(sqliteName(column)) ?? null,
+			});
 		return {
 			kind: 'rebuild_table',
 			table: name,
@@ -878,8 +892,20 @@ export function planNativeMigration(
 		if (change.kind === 'add_column' && late.has(key) && !early.has(key))
 			addRebuild(early, change);
 	}
+	// A step can read a retired column, so the changes before it and the removal
+	// need a replacement each. Without steps, one replacement makes them all.
+	const merged = new Set<string>();
+	if (!hasSteps)
+		for (const [key, changes] of late) {
+			const first = early.get(key);
+			if (!first) continue;
+			late.set(key, [...first, ...changes]);
+			early.delete(key);
+			merged.add(key);
+		}
 	const nativeAdditions = additions.filter(
-		({ table }) => !early.has(sqliteName(table)),
+		({ table }) =>
+			!early.has(sqliteName(table)) && !merged.has(sqliteName(table)),
 	);
 	for (const { table } of nativeAdditions)
 		verifyTableDependencies(objects, table, dropping);
@@ -905,7 +931,8 @@ export function planNativeMigration(
 				...diff.changes.filter(
 					(change) =>
 						sqliteName(change.table) === key &&
-						change.kind === 'drop_column' &&
+						(change.kind === 'drop_column' ||
+							(change.kind === 'add_column' && merged.has(key))) &&
 						!changes.includes(change),
 				),
 				...changes,
@@ -913,12 +940,15 @@ export function planNativeMigration(
 			true,
 		),
 	);
+	// Such an index can need a column that only the one replacement adds.
+	const waitsForReplacement = ({ table }: NativeStep) =>
+		merged.has(sqliteName(table));
 	const ordinary = [
 		...indexDrops,
 		...createTables,
 		...nativeAdditions,
 		...earlyRebuilds,
-		...createIndexes,
+		...createIndexes.filter((step) => !waitsForReplacement(step)),
 	];
 	for (const step of [...createTables, ...createIndexes]) {
 		const object = occupied.get(sqliteName(step.object ?? step.table));
@@ -930,6 +960,13 @@ export function planNativeMigration(
 			);
 	}
 	const removals: NativeStep[] = [];
+	// A declared table loses its reference to these in its replacement.
+	const referenced = new Set(
+		[...observed.foreignKeyReferences].flatMap(([source, references]) =>
+			wanted.has(sqliteName(source)) ? (references ?? []).map(sqliteName) : [],
+		),
+	);
+	const dropsAfterReplacement: NativeStep[] = [];
 	for (const key of dropOrder) {
 		const table = live.get(key)?.name;
 		if (table === undefined)
@@ -954,7 +991,7 @@ export function planNativeMigration(
 				(key) =>
 					`FOREIGN KEY (${key.columns.map(quoteIdentifier).join(', ')}) REFERENCES ${quoteIdentifier(table)} (${key.references.columns.map(quoteIdentifier).join(', ')}) ON DELETE RESTRICT`,
 			);
-		removals.push({
+		(referenced.has(key) ? dropsAfterReplacement : removals).push({
 			kind: 'drop_table',
 			table,
 			sql: `DROP TABLE ${mainAddress(table)};`,
@@ -988,7 +1025,11 @@ export function planNativeMigration(
 			...(early.has(sqliteName(table)) && { verifyRetirement: true }),
 		});
 	}
-	removals.push(...lateRebuilds);
+	removals.push(
+		...lateRebuilds,
+		...createIndexes.filter(waitsForReplacement),
+		...dropsAfterReplacement,
+	);
 	const needsRebuild = earlyRebuilds.length > 0 || lateRebuilds.length > 0;
 	if (needsRebuild) {
 		const selfRestricted = removals.find(
@@ -1008,6 +1049,29 @@ export function planNativeMigration(
 		needsRebuild,
 		plannedNames: new Set([...ddl.tables.keys(), ...ddl.indexes.keys()]),
 	};
+}
+
+/** The decimal columns whose stored values are rounded to a smaller scale. */
+function roundedDecimals(
+	current: TableIR,
+	declared: TableIR,
+	changes: readonly Change[],
+): string[] {
+	const scale = (table: TableIR, name: string) => {
+		const column = table.columns.find(
+			(field) => sqliteName(field.name) === sqliteName(name),
+		);
+		const type = column && classifySqliteColumn(column);
+		return type?.kind === 'decimal' ? (type.scale ?? Infinity) : undefined;
+	};
+	return changes.flatMap(({ kind, column }) => {
+		if (kind !== 'alter_column_type' || column === undefined) return [];
+		const before = scale(current, column);
+		const after = scale(declared, column);
+		return before !== undefined && after !== undefined && after < before
+			? [column]
+			: [];
+	});
 }
 
 function isEmpty(database: DatabaseSync, table: string): boolean {

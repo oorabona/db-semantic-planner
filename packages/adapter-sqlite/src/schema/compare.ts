@@ -474,6 +474,19 @@ function changedEnumIdentity(
 	}
 }
 
+function removesOneLabel(
+	previous: readonly string[],
+	next: readonly string[],
+): boolean {
+	const removed = previous.findIndex((label, index) => label !== next[index]);
+	return (
+		previous.length === next.length + 1 &&
+		previous
+			.filter((_, index) => index !== removed)
+			.every((label, index) => label === next[index])
+	);
+}
+
 function refuseEnumChanges(
 	desired: ModelIR,
 	observed: SqliteIntrospectedModel,
@@ -502,8 +515,13 @@ function refuseEnumChanges(
 		let reason: string | undefined;
 		if (previous === undefined && copies.length > 0) {
 			reason = 'SQLite enum CHECKs disagree on the ordered label list';
-		} else if (delta?.kind === 'unsupported') {
-			reason = 'SQLite can only add one enum label after an existing label';
+		} else if (
+			previous &&
+			delta?.kind === 'unsupported' &&
+			!removesOneLabel(previous.values, next.values)
+		) {
+			reason =
+				'SQLite can only add one enum label after an existing label, or remove one label';
 		} else {
 			const inaccessible = copies.find(([table, facts]) => {
 				const key = sqliteName(table);
