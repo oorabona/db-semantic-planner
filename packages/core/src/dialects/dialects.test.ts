@@ -14,6 +14,20 @@ describe('Dialect Capabilities', () => {
 			expect(SQLITE_CAPABILITIES.name).toBe('sqlite');
 		});
 
+		it.each([
+			'supportsArrayType',
+			'supportsRangeTypes',
+			'supportsJsonOperators',
+			'supportsRowLevelLocks',
+			'supportsLockWaitPolicies',
+			'supportsRecursiveCTE',
+			'supportsLateralJoin',
+			'supportsJsonAgg',
+		])('no profile declares %s, which the adapters decide', (name) => {
+			expect(POSTGRESQL_CAPABILITIES).not.toHaveProperty(name);
+			expect(SQLITE_CAPABILITIES).not.toHaveProperty(name);
+		});
+
 		it('a change of a copy leaves the capabilities as they are', () => {
 			// Note: TypeScript readonly prevents compile-time mutation
 			// For runtime immutability, users should use Object.freeze() if needed

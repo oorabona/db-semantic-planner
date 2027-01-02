@@ -17,8 +17,10 @@ import { NotYetSupportedError } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { InvalidOperationError } from './dx/errors.js';
 import { eq, inSubquery, not } from './dx/filters.js';
+import { createOrm } from './dx/orm.js';
 import { ref, schema } from './dx/schema.js';
 import { subquery } from './dx/subquery-builder.js';
+import { createMockAdapter } from './dx/test-utils.js';
 import type { QueryIntent } from './index.js';
 import {
 	plan,
@@ -1318,4 +1320,51 @@ describe('#900 flat strategy precedence', () => {
 			),
 		);
 	});
+});
+
+describe('the removed option dialectCapabilities', () => {
+	const db = schema({ users: { id: { type: 'integer', primaryKey: true } } });
+	const query = { type: 'select', from: 'users' } as const;
+	const useDefault =
+		'Use defaultIncludeStrategy to choose how to read the includes.';
+	const entries: [string, string, (options: object) => unknown][] = [
+		[
+			'plan',
+			'Pass { adapter }: it chooses how to read each include.',
+			(options) => plan(query, db.model, options),
+		],
+		[
+			'createOrm planOptions',
+			useDefault,
+			(planOptions) =>
+				createOrm({ schema: db, adapter: createMockAdapter(), planOptions }),
+		],
+		[
+			'withPlanOptions',
+			useDefault,
+			(options) =>
+				createOrm({ schema: db, adapter: createMockAdapter() })
+					.select('users')
+					.withPlanOptions(options),
+		],
+	];
+
+	it.each(entries)(
+		'%s() refuses it in every form',
+		(operation, instead, call) => {
+			for (const options of [
+				{ dialectCapabilities: {} },
+				{ dialectCapabilities: false },
+				Object.create({ dialectCapabilities: {} }),
+				Object.assign(() => {}, { dialectCapabilities: {} }),
+			])
+				expect(() => call(options)).toThrow(
+					new InvalidOperationError(
+						operation,
+						`the option dialectCapabilities no longer exists. ${instead}`,
+					),
+				);
+			expect(() => call({ dialectCapabilities: undefined })).not.toThrow();
+		},
+	);
 });

@@ -1206,6 +1206,23 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		);
 	});
 
+	it('keeps the answer of a set operation inside an NQL bundle', () => {
+		const ids = () => marks(['id']);
+		const tailed = ids().limit(1).unionAll(ids()) as unknown as {
+			intent: SetOperationIntent;
+		};
+		const bundle = { setOperation: tailed.intent };
+		const alone = adapter.compile(bundle, { model: db.model });
+		expect(alone.answers).toEqual(['setOperationTail']);
+		expect(alone.sql).toBe(
+			adapter.compileSetOperation(tailed.intent, db.model).sql,
+		);
+		// With CTEs, and after the filters of a write in the same statement.
+		const program = orm.nql`marks | select id | bind picked
+marks | where id in (picked | select id) | select id | union all (marks | select id | limit 1)`;
+		expect(program.dump().sql).toMatch(/^WITH picked AS .* LIMIT 1\)?$/);
+	});
+
 	it('refuses a key the first query does not write (RF-1)', () => {
 		const star = () => orm.select('marks');
 		const joined = (cols?: unknown[]) => {

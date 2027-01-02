@@ -5,6 +5,7 @@ import {
 	assertNqlDefaultFilters,
 	compileNqlRead,
 	hydratedResultColumns,
+	refuseDialectCapabilities,
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import type {
@@ -27,17 +28,21 @@ import type {
 	Dump,
 	DumpMeta,
 	ExplainReadOptions,
+	ExpressionIntent,
 	IncludeStrategyDecision,
 	IncludeStrategyRequest,
 	IndexInfo,
+	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
 	ModelIR,
 	PlanReport,
+	RecursivePlanReport,
 	SetOperationIntent,
 	TransactionOptions,
 	TruncateOptions,
 	UpdateIntent,
+	UpsertFromIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
 } from '@dbsp/types';
@@ -75,7 +80,7 @@ import {
 	type SqliteReadProjection,
 	sqliteWildcardGuard,
 } from './read.js';
-import { checkSqliteCompileOptions, refuseSqliteSchema } from './refusals.js';
+import { refuseSqliteSchema } from './refusals.js';
 import { generateTableIndex } from './schema/ddl.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { requireMain } from './schema/sql.js';
@@ -280,6 +285,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		bundle: CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledNqlQuery {
+		refuseDialectCapabilities(options);
 		return validateSqliteNqlProgram(bundle, options?.model);
 	}
 
@@ -287,6 +293,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		original: CompiledNqlQuery,
 		options: CompileOptions,
 	): void {
+		refuseDialectCapabilities(options);
 		const model = requireSqliteModel(options);
 		const bundle = prepareSqliteNqlBundle(original, model);
 		const { mutation } = bundle;
@@ -311,7 +318,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		plan: PlanReport | CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
-		checkSqliteCompileOptions(options);
+		refuseDialectCapabilities(options);
 		if (!('rootTable' in plan)) {
 			const model = requireSqliteModel(options);
 			const bundle = prepareSqliteNqlBundle(plan, model);
@@ -405,6 +412,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 		scope?: SqliteWriteScope,
 	): CompiledQuery {
+		refuseDialectCapabilities(options);
 		const { query, projection, mixedInsert } = compileSqliteWrite(
 			intent,
 			options,
@@ -451,19 +459,39 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	): CompiledQuery {
 		return this.compileWrite(intent, options);
 	}
-	compileInsertFrom = () => deferredWrite('INSERT from a query');
+	compileInsertFrom(
+		_intent: InsertFromIntent,
+		options?: CompileOptions,
+	): CompiledQuery {
+		refuseDialectCapabilities(options);
+		return deferredWrite('INSERT from a query');
+	}
 	compileBatchUpdate(
 		intent: BatchUpdateIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
 		return this.compileWrite(intent, options);
 	}
-	compileUpsertFrom = () => deferredWrite('UPSERT from a query');
-	compileRecursive = () => deferredRead('Recursive query');
+	compileUpsertFrom(
+		_intent: UpsertFromIntent,
+		options?: CompileOptions,
+	): CompiledQuery {
+		refuseDialectCapabilities(options);
+		return deferredWrite('UPSERT from a query');
+	}
+	compileRecursive<T>(
+		_report: RecursivePlanReport,
+		_model: ModelIR,
+		options?: CompileOptions,
+	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
+		return deferredRead('Recursive query');
+	}
 	compileCteQuery<T>(
 		intent: CteQueryIntent,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
 		const { query, projection } = compileSqliteCteRead<T>(
 			intent,
 			this,
@@ -476,7 +504,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
-		checkSqliteCompileOptions(options);
+		refuseDialectCapabilities(options);
 		const { query, projection } = compileSqliteSetOperation<T>(
 			intent,
 			model,
@@ -485,7 +513,13 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 		return this.capture(query, { kind: 'read', projection });
 	}
-	compileSelectExpression = () => deferredRead('Standalone SQL expression');
+	compileSelectExpression<T>(
+		_expression: ExpressionIntent,
+		options?: CompileOptions,
+	): CompiledQuery<T> {
+		refuseDialectCapabilities(options);
+		return deferredRead('Standalone SQL expression');
+	}
 
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {
 		return {

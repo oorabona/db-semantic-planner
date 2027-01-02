@@ -2,6 +2,7 @@ import { isProxy } from 'node:util/types';
 import type { Adapter, CompileOptions } from '@dbsp/types';
 import type { ModelIR } from '../model-ir.js';
 import { includeStrategyOf } from '../planner.js';
+import { refuseDialectCapabilities } from '../removed-options.js';
 import type { CapturedCompiler } from './compile-cache.js';
 import { cacheCounters } from './compile-cache-observation.js';
 
@@ -111,6 +112,7 @@ export function withCapturedCompiler<DB>(
 	schemaName?: string,
 ): Adapter<DB> {
 	const scope = (options?: CompileOptions): CompileOptions | undefined => {
+		refuseDialectCapabilities(options);
 		const counters = cacheCounters();
 		if (counters) counters.compiles++;
 		return schemaName && !options?.schemaName

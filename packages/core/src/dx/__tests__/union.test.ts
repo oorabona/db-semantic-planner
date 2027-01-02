@@ -13,6 +13,7 @@ import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { ExecutionError, InvalidOperationError } from '../errors.js';
+import { createHookManager } from '../hooks.js';
 import { createOrm } from '../orm.js';
 import { QueryBuilderImpl } from '../query-builder.js';
 import { ref, schema, schemaToModelIR } from '../schema.js';
@@ -326,58 +327,91 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		throw new Error('expected a refusal');
 	};
 
-	it('refuses a tail that the compiled statement does not answer, before it runs', async () => {
-		const reason =
-			'ordering, limiting or offsetting a set operation is not supported by this adapter; its compiled statement does not say that it does it';
-		const execute = vi.fn(async () => []);
-		const explain = vi.fn(async () => '');
-		const silent = () =>
-			projectionlessCompiledQuery<never>(
-				{ sql: 'SELECT 1', parameters: [] },
-				'set operation tail test',
-			);
-		const compileSetOperation = vi.fn(silent);
-		const o = createOrm({
-			schema: testSchema,
-			adapter: {
+	it.each([undefined, ['matchInput']] as const)(
+		'refuses a tail that the compiled statement does not answer, before it runs (answers: %s)',
+		async (answers) => {
+			const reason =
+				'ordering, limiting or offsetting a set operation is not supported by this adapter; its compiled statement does not say that it does it';
+			const execute = vi.fn(async () => [{ id: 1 }, { id: 2 }]);
+			const explain = vi.fn(async () => '');
+			const silent = () =>
+				projectionlessCompiledQuery<never>(
+					{ sql: 'SELECT 1', parameters: [], ...(answers && { answers }) },
+					'set operation tail test',
+				);
+			const compileSetOperation = vi.fn((intent: object) => {
+				// The demand is read before the adapter gets the intent.
+				for (const name of ['orderBy', 'limit', 'offset'])
+					Reflect.deleteProperty(intent, name);
+				return silent();
+			});
+			const adapter = {
 				...createMockAdapter(),
-				compileSetOperation,
-				execute,
+				compileSetOperation: compileSetOperation as never,
+				execute: execute as never,
 				explain,
-			},
-		});
-		const arm = () => o.select('employees').columns(['id']);
-		const s = () => arm().unionAll(arm());
-		for (const [operation, tailed] of [
-			['orderBy', s().orderBy('id')],
-			['limit', s().limit(1)],
-			['offset', s().offset(1)],
-			// The tail of an operand changes the rows as much as its own.
-			['limit', s().limit(1).unionAll(arm())],
-		] as const) {
-			expect(refusal(() => tailed.dump())).toEqual({ operation, reason });
-			for (const run of [
-				() => tailed.all(),
-				() => tailed.first(),
-				() => tailed.explain(),
-			])
-				await expect(run()).rejects.toMatchObject({
-					name: 'InvalidOperationError',
-					reason,
-				});
-		}
-		// first() asks for one row, and never cuts the rows in memory.
-		await expect(s().first()).rejects.toMatchObject({ operation: 'limit' });
-		expect(compileSetOperation).toHaveBeenCalled();
-		expect(execute).not.toHaveBeenCalled();
-		expect(explain).not.toHaveBeenCalled();
-		await s().all();
-		expect(execute).toHaveBeenCalledOnce();
-	});
+			};
+			const o = createOrm({ schema: testSchema, adapter });
+			const arm = () => o.select('employees').columns(['id']);
+			const s = () => arm().unionAll(arm());
+			// Each tail alone, at each place of the tree.
+			for (const operation of ['orderBy', 'limit', 'offset'] as const) {
+				const tail = <T>(read: T): T => {
+					const r = read as unknown as Record<string, (value: unknown) => T>;
+					const call = r[operation] as (value: unknown) => T;
+					return call.call(r, operation === 'orderBy' ? 'id' : 0);
+				};
+				for (const [place, tailed] of Object.entries({
+					root: () => tail(s()),
+					'left set': () => tail(s()).unionAll(arm()),
+					'left SELECT': () => tail(arm()).unionAll(arm()),
+					'right SELECT': () => arm().unionAll(tail(arm())),
+				})) {
+					expect(
+						refusal(() => tailed().dump()),
+						place,
+					).toEqual({ operation, reason });
+					for (const run of [
+						() => tailed().all(),
+						() => tailed().first(),
+						() => tailed().explain(),
+					])
+						await expect(run(), place).rejects.toMatchObject({
+							name: 'InvalidOperationError',
+							reason,
+						});
+				}
+			}
+			// first() asks for one row, and never cuts the rows in memory.
+			await expect(s().first()).rejects.toMatchObject({ operation: 'limit' });
+			expect(execute).not.toHaveBeenCalled();
+			expect(explain).not.toHaveBeenCalled();
+			await s().all();
+			expect(execute).toHaveBeenCalledOnce();
+			// An afterQuery hook sees every row, so first() then asks for no limit.
+			const hooks = createHookManager().afterQuery((_ctx, rows) => rows);
+			const hooked = createOrm({ schema: testSchema, adapter, hooks });
+			const ids = () => hooked.select('employees').columns(['id']);
+			expect(await ids().unionAll(ids()).first()).toEqual({ id: 1 });
+			await expect(ids().unionAll(ids()).limit(2).first()).rejects.toThrow(
+				reason,
+			);
+		},
+	);
 
 	it('refuses invalid builder input (RF-3)', () => {
 		const s = () => arm().unionAll(arm());
 		const cases: [() => unknown, string, string][] = [
+			[
+				() => s().orderBy('id', 'ascending' as never),
+				'orderBy',
+				"direction of 'id' must be 'asc' or 'desc'",
+			],
+			[
+				() => s().orderBy([{ column: 'id', nulls: 'middle' as never }]),
+				'orderBy',
+				"nulls of 'id' must be 'first' or 'last'",
+			],
 			[
 				() => s().orderBy(Array(1)),
 				'orderBy',
@@ -443,13 +477,8 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 			expect(refused.operation).toBe(operation);
 			expect(refused.reason).toBe(reason);
 		}
-		// A direction outside the domain reaches the compiler, which refuses it.
-		expect(() =>
-			s()
-				.orderBy('id', null as never)
-				.dump(),
-		).toThrow(
-			"Invalid set operation orderBy: 'id' has direction of type object; use 'asc' or 'desc'.",
+		expect(() => s().orderBy('id', null as never)).toThrow(
+			"Invalid orderBy: direction of 'id' must be 'asc' or 'desc'",
 		);
 	});
 });

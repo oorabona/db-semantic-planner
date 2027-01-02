@@ -1046,6 +1046,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	}
 
 	dump(meta?: DumpMetaInput): Dump {
+		refuseDialectCapabilities(meta);
 		return isolateCompileWarnings(() => this.compileDump(meta));
 	}
 

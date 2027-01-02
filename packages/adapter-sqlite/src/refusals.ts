@@ -1,10 +1,7 @@
 import { declaresPostgresArray } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
-import {
-	forEachIntentNode,
-	refuseDialectCapabilities,
-} from '@dbsp/core/internal';
-import { type CompileOptions, EXPRESSION_BRAND } from '@dbsp/types';
+import { forEachIntentNode } from '@dbsp/core/internal';
+import { EXPRESSION_BRAND } from '@dbsp/types';
 import {
 	issuedValueMark,
 	SUBQUERY_EXPRESSION_BRAND,
@@ -164,14 +161,6 @@ export function refuseSqliteSchema(): never {
 	);
 }
 
-export function checkSqliteCompileOptions(
-	options: CompileOptions | undefined,
-): void {
-	refuseDialectCapabilities(
-		options,
-		'compile',
-		'The adapter decides what it can compile.',
-	);
-	const schemaName = options?.schemaName;
+export function checkSqliteCompileSchema(schemaName: string | undefined): void {
 	if (schemaName !== undefined && schemaName !== 'main') refuseSqliteSchema();
 }

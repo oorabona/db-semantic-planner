@@ -1858,12 +1858,13 @@ return compiledQueryFromProjection({
 });
 ```
 
-`setOperationTail` covers the whole set operation: its own `orderBy`, `limit` and `offset`, and those of its operands. Without
+`setOperationTail` covers the whole set operation: its own `orderBy`, `limit` and `offset`, and those of its operands, a
+`SELECT` with a `limit` included. It is asked for in NQL too. Without
 the answer, dbsp throws an `InvalidOperationError` after your adapter compiled the statement and before it runs; `dump()`
 throws too. It used to throw at `.limit()` or `.orderBy()`.
 
 `first()` on a set operation asks for one row, so it needs the answer `setOperationTail` too, also when the query has no
-`limit`. On an adapter that did not declare `supportsSetOperationTail`, `first()` read every row and kept the first one; it
+`limit`. With an `afterQuery` hook or observer it does not: the hook sees every row, and `first()` adds no limit. On an adapter that did not declare `supportsSetOperationTail`, `first()` read every row and kept the first one; it
 now throws. Give the answer, or read with `all()`. The PostgreSQL and the SQLite adapter give it.
 
 **If you chose how to read includes with the option, name the strategy:**
@@ -1896,8 +1897,9 @@ include always has the strategy `cte`: refuse it when you compile, if you cannot
 
 ### The warning of a locking read has another text
 
-A read with a lock, such as `.forUpdate()`, prints a warning when it runs outside `orm.transaction()`. The warning now
-says: `[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.`
+A read with a lock, such as `.forUpdate()`, prints a warning when dbsp plans it outside `orm.transaction()`. It is printed
+by `plan()`, `dump()`, `explain()`, `all()`, `first()` and a stream. When the ORM has query hooks, only `plan()` and
+`dump()` print it, and an NQL read never does: this did not change. The warning now says: `[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.`
 
 - On SQLite, it is printed too. It was not before.
 - It is no longer printed on an adapter that is itself in a transaction, such as one that you gave a client after `BEGIN`.

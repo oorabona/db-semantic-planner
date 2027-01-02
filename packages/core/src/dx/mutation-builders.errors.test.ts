@@ -61,7 +61,7 @@ const orm = createOrm({
 
 describe('returning matchInput adapter requirements', () => {
 	function setup(
-		supportsMatchInput: boolean,
+		supportsMatchInput: boolean | 'another demand',
 		withMeta: boolean,
 		hooks = createHookManager(),
 	) {
@@ -74,7 +74,11 @@ describe('returning matchInput adapter requirements', () => {
 				{
 					sql: 'SELECT 1 AS id',
 					parameters: [],
-					...(supportsMatchInput && { answers: ['matchInput'] }),
+					...(supportsMatchInput && {
+						answers: [
+							supportsMatchInput === true ? 'matchInput' : 'setOperationTail',
+						],
+					}),
 				},
 				'mutation builder capability test',
 			),
@@ -118,19 +122,42 @@ describe('returning matchInput adapter requirements', () => {
 		expect(compileInsert).not.toHaveBeenCalled();
 	});
 
-	it('refuses a compiled statement that does not answer, before it runs', async () => {
-		const { insert, upsert, compileInsert, execute, executeWithMeta } = setup(
-			false,
-			true,
-		);
-		const reason =
-			'returning({ matchInput }) is not supported by this adapter; its compiled statement does not say that it does it';
-		expect(() => insert.dump()).toThrow(`Invalid insert: ${reason}`);
-		await expect(insert.execute()).rejects.toThrow(`Invalid insert: ${reason}`);
-		expect(() => upsert.dump()).toThrow(`Invalid upsert: ${reason}`);
-		await expect(upsert.execute()).rejects.toThrow(`Invalid upsert: ${reason}`);
-		expect(compileInsert).toHaveBeenCalledTimes(4);
-		expect(execute).not.toHaveBeenCalled();
+	it.each([false, 'another demand'] as const)(
+		'refuses a compiled statement that does not answer, before it runs (%s)',
+		async (answers) => {
+			const { insert, upsert, compileInsert, execute, executeWithMeta } = setup(
+				answers,
+				true,
+			);
+			for (const [operation, write] of [
+				['insert', insert],
+				['upsert', upsert],
+			] as const) {
+				const refusal = new InvalidOperationError(
+					operation,
+					'returning({ matchInput }) is not supported by this adapter; its compiled statement does not say that it does it',
+				);
+				compileInsert.mockClear();
+				expect(() => write.dump()).toThrow(refusal);
+				expect(compileInsert).toHaveBeenCalledTimes(1);
+				await expect(write.execute()).rejects.toThrow(refusal);
+				expect(compileInsert).toHaveBeenCalledTimes(2);
+			}
+			expect(execute).not.toHaveBeenCalled();
+			expect(executeWithMeta).not.toHaveBeenCalled();
+		},
+	);
+
+	it('reads the demand before the adapter can change the intent', async () => {
+		const { insert, compileInsert, executeWithMeta } = setup(false, true);
+		compileInsert.mockImplementation(((intent: { matchInput?: true }) => {
+			delete intent.matchInput;
+			return projectionlessCompiledQuery(
+				{ sql: 'SELECT 1', parameters: [] },
+				'an adapter that drops the demand',
+			);
+		}) as never);
+		await expect(insert.execute()).rejects.toThrow('matchInput');
 		expect(executeWithMeta).not.toHaveBeenCalled();
 	});
 
@@ -688,14 +715,18 @@ describe('Mutation hook error chains', () => {
 });
 
 describe('batchSet duplicateMatchCheck (#1178)', () => {
-	const spyOrm = (supported: boolean) => {
+	const spyOrm = (supported: boolean | 'another demand') => {
 		const mock = createMockAdapter();
 		const compileBatchUpdate = vi.fn(
 			() =>
 				({
 					sql: 'UPDATE',
 					parameters: [],
-					...(supported && { answers: ['duplicateMatchCheck'] }),
+					...(supported && {
+						answers: [
+							supported === true ? 'duplicateMatchCheck' : 'matchInput',
+						],
+					}),
 				}) as never,
 		);
 		const execute = vi.fn();
@@ -718,38 +749,31 @@ describe('batchSet duplicateMatchCheck (#1178)', () => {
 	};
 	const rows = [{ id: 1, name: 'a' }];
 
-	it('refuses duplicateMatchCheck that the compiled statement does not answer, before it runs', async () => {
-		const {
-			orm: unsupported,
-			compileBatchUpdate,
-			execute,
-			executeWithMeta,
-		} = spyOrm(false);
-
-		expect(() =>
-			unsupported
+	it.each([false, 'another demand'] as const)(
+		'refuses duplicateMatchCheck that the compiled statement does not answer, before it runs (%s)',
+		async (answers) => {
+			const { orm, compileBatchUpdate, execute, executeWithMeta } =
+				spyOrm(answers);
+			const checked = orm
 				.update('users')
-				.batchSet('id', rows, { duplicateMatchCheck: true })
-				.dump(),
-		).toThrow(
-			new InvalidOperationError(
+				.batchSet('id', rows, { duplicateMatchCheck: true });
+			const refusal = new InvalidOperationError(
 				'update',
 				'batchSet duplicateMatchCheck is not supported by this adapter; its compiled statement does not say that it does it',
-			),
-		);
-		expect(compileBatchUpdate).toHaveBeenCalledTimes(1);
-		const checked = unsupported
-			.update('users')
-			.batchSet('id', rows, { duplicateMatchCheck: true });
-		await expect(checked.execute()).rejects.toThrow('duplicateMatchCheck');
-		await expect(checked.affectedRows()).rejects.toThrow('duplicateMatchCheck');
-		expect(execute).not.toHaveBeenCalled();
-		expect(executeWithMeta).not.toHaveBeenCalled();
+			);
+			expect(() => checked.dump()).toThrow(refusal);
+			expect(compileBatchUpdate).toHaveBeenCalledTimes(1);
+			await expect(checked.execute()).rejects.toThrow(refusal);
+			expect(compileBatchUpdate).toHaveBeenCalledTimes(2);
+			await expect(checked.affectedRows()).rejects.toThrow(refusal);
+			expect(compileBatchUpdate).toHaveBeenCalledTimes(3);
+			expect(execute).not.toHaveBeenCalled();
+			expect(executeWithMeta).not.toHaveBeenCalled();
 
-		compileBatchUpdate.mockClear();
-		unsupported.update('users').batchSet('id', rows).dump();
-		expect(compileBatchUpdate).toHaveBeenCalledTimes(1);
-	});
+			orm.update('users').batchSet('id', rows).dump();
+			expect(compileBatchUpdate).toHaveBeenCalledTimes(4);
+		},
+	);
 
 	it('carries duplicateMatchCheck in the intent only when it is true', () => {
 		const { orm: supported, compileBatchUpdate } = spyOrm(true);
