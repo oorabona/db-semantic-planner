@@ -1704,6 +1704,9 @@ only one of them can show a difference in `dbsp verify`.
 | `introspect({ unsaid: true })` | facts of the kinds `rowSecurity` and `forcedRowSecurity` | one kind, `accessControl`; `inModel` is true for a fact that the model has | `forcedRowSecurity` |
 | `PolicyIR` of `@dbsp/types` | the type of a policy | `PgPolicy` of `@dbsp/adapter-pgsql`, with `PgRowSecurity` and `PgTableIR` | `PolicyIR` |
 | `supportsDDLRowLevelSecurity`, and the DDL feature `rowLevelSecurity` | flags of a dialect | removed: only the PostgreSQL adapter has row-level security | custom dialects |
+| `generateMigrationSQL()` with `includeDestructive: false`, and the migration SQL of the desktop app | removed a policy, changed it and turned row-level security off | leaves these changes out; the comparison lists them with `destructive: true` | `includeDestructive: false` |
+| `hasDestructive` of a comparison and of `dbsp verify --json` | `false` for these changes | `true` | scripts that read it |
+| `dbsp apply` for a table with `replace: true` whose row-level security is on in the database and not declared in the schema | replaced the table when it had no policy, and the new one had row-level security off | refused: declare `enabled: false` to replace a table without a policy | `replace: true` |
 | The refusal of a change of row-level security by `migratePg()`, `dbsp migrate` and `dbsp apply` | named the change | also says what to execute instead | tests on the message |
 
 ### `@dbsp/core` 13.0.0
@@ -1891,3 +1894,46 @@ options.
 | A schema file that the adapter does not accept as a whole for the `--casing` in use, such as one with a table `user-tags` | both commands worked for the other tables | both refuse every table, as NQL does; take the table out of the schema file | table names that are not SQL identifiers |
 | The messages | `Loaded 4 rows into notes (separator: ',', header: yes)` | `Loaded 4 rows into public.notes`, `Dumped 4 rows, 2 columns from public.notes to notes.csv` | `output.contains` in assertion files |
 | A `DbConnection` that a program gives to `processDotCommand` of `@dbsp/cli/batch` | no `runTransfer()` | a new operation, `runTransfer()`, which both commands need: without it, they refuse | objects typed `DbConnection` |
+
+### The intents of `fullTextSearch()`, `textScore()` and a range tuple
+
+The helpers, their imports and their calls are the same, and so is the SQL of the PostgreSQL adapter, except for the two
+refusals in the table. What changes is the intent that the helpers build
+([#1692](https://github.com/oorabona/db-semantic-planner/issues/1692)): it says what you ask, and no longer holds the
+PostgreSQL functions that answer it. You are concerned if a hook, or other code, reads these intents, or if you
+wrote an adapter.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| `fullTextSearch({ query, tableAlias, fields })` | a `customOp` `@@@` between the row and the calls `paradedb.boolean`, `paradedb.boost` and `paradedb.parse` | `{ kind: 'operation', name: 'textSearch', row, fields }`; `row` is the reference `<tableAlias>.*`, and each field has its `name`, its `boost` and its `words`, the query as an expression | `'@@@'`, `'paradedb.` in hooks |
+| `textScore(keyField)` | a `customFn` named `paradedb.score` | `{ kind: 'operation', name: 'textScore', keyField }` | `'paradedb.score'` in hooks |
+| The tuple of `rangeOverlaps()`, `rangeContains()` and `rangeContainedBy()` | a `customFn` named like the range type, on the right of the operator | `{ kind: 'operation', name: 'range', rangeType, lower, upper }`, at the same place. The object form is unchanged | `'daterange'` and the other range types in hooks |
+| The type `ExpressionIntent` | | has one more kind, `operation`: a `switch` that must cover every kind needs a case for it | `ExpressionIntent` |
+| `fullTextSearch()` with `fields: []` | `ARRAY[]` in the SQL | refused: `Operation 'textSearch' has no field to search.` | `fields` built by a program |
+| `fullTextSearch()` with an array that has a hole | refused with another message | refused: `Operation 'textSearch' has no field at index 0.`, with the index of the hole | the same |
+| `star()` as the key of `textScore()` or as a bound of a tuple, in `orm.selectExpression()` | `paradedb.score(*)`, or `*` as a bound of the range, in the SQL | refused: `selectExpression() cannot read column '*'` | `star()` in `selectExpression(` |
+| `op('@@@', ...)` and `fn('paradedb.score', ...)` with `@dbsp/adapter-sqlite` | refused, with the advice to use `fts5Match()` or `fts5Score()` | refused like any other expression that SQLite does not compute; `fullTextSearch()` and `textScore()` keep the advice | tests on the message |
+
+A hook that looked for a search now reads its name:
+
+```typescript
+import { createHookManager } from '@dbsp/core';
+
+const searches: string[] = [];
+const hooks = createHookManager().beforeQuery(({ intent }) => {
+  const where = intent.where;
+  if (
+    where?.kind === 'expression' &&
+    where.expr.kind === 'operation' &&
+    where.expr.name === 'textSearch'
+  ) {
+    searches.push(where.expr.fields.map((field) => field.name).join(', '));
+  }
+  return undefined;
+});
+```
+
+An adapter compiles an operation with the functions of its database, or refuses it before it runs any SQL. If you wrote an
+adapter, its compiler must check each operation that it compiles, and refuse a `name` that it does not know and an operation
+that lacks a part. Core makes these checks on some paths only, such as a condition, so an operation can reach the adapter
+unchecked.

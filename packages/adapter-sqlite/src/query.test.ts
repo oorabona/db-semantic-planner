@@ -14,6 +14,7 @@ import {
 	createOrm,
 	denseRank,
 	distinct,
+	type ExpressionRef,
 	eq,
 	exists,
 	existsSubquery,
@@ -35,6 +36,7 @@ import {
 	ModelIRImpl,
 	max,
 	min,
+	NotYetSupportedError,
 	not,
 	nqlRaw,
 	op,
@@ -42,6 +44,9 @@ import {
 	outerRef,
 	param,
 	plan,
+	rangeContainedBy,
+	rangeContains,
+	rangeOverlaps,
 	rank,
 	ref,
 	rowNumber,
@@ -1034,6 +1039,362 @@ test('refuses invalid FTS5 inputs and legacy search expressions before preparing
 		documents.columns(['*', fts5Score(options).as('BODY')]).all(),
 	).rejects.toThrow('Use a distinct output alias');
 });
+
+const operationTables = {
+	users: { id: { type: 'integer', primaryKey: true } },
+	posts: {
+		id: { type: 'integer', primaryKey: true },
+		body: { type: 'text', nullable: true },
+		span: { type: 'text', nullable: true },
+		hit: { type: 'integer', nullable: true },
+		authorId: ref('users', { as: 'author', inverse: 'posts' }),
+	},
+} as const;
+const operationDb = schema(operationTables);
+const operationOrm = (database: DatabaseSync) =>
+	createOrm({
+		schema: operationDb,
+		adapter: createSqliteAdapter(database),
+	});
+const is = (expression: ExpressionRef) => expression.eq(1);
+
+// The refusal of a range is that of any expression SQLite does not compute there.
+test.each<
+	[
+		string,
+		(
+			orm: ReturnType<typeof operationOrm>,
+			expression: ExpressionRef,
+		) => { dump(): unknown },
+		new (...args: never[]) => Error,
+		string,
+	]
+>([
+	[
+		'where',
+		(orm, x) => orm.select('posts').columns(['id']).where(is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'where, under not() and or()',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id'])
+				.where(or(eq('id', 1), not(is(x)))),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'select list',
+		(orm, x) => orm.select('posts').columns(['id', x.as('m')]),
+		NotYetSupportedError,
+		'Computed projection in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'order by',
+		(orm, x) => orm.select('posts').columns(['id']).orderBy(x),
+		NotYetSupportedError,
+		'Expression ordering in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'CASE condition',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id', caseWhen(is(x), literal(1)).else(literal(0)).as('m')]),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'CASE result',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id', caseWhen(eq('id', 1), x).else(literal(null)).as('m')]),
+		InvalidOperationError,
+		'Invalid SQLite computed read: Read the input columns and compute this expression in your application. Apply any resulting filters or sorting before pagination.',
+	],
+	[
+		'FILTER of an aggregate',
+		(orm, x) =>
+			orm.select('posts').columns([fn('count', star()).filter(is(x)).as('m')]),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'HAVING',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id'])
+				.groupBy(['id', 'span'])
+				.count('*', 'n')
+				.having(is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'argument of a function',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id', fn('coalesce', x, literal(0)).as('m')]),
+		InvalidOperationError,
+		'Invalid SQLite computed read: Read the input columns and compute this expression in your application. Apply any resulting filters or sorting before pagination.',
+	],
+	[
+		'ON of a join',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id'])
+				.join('users', {
+					as: 'u',
+					on: and(eq('posts.authorId', exprRef('u.id')), is(x)),
+				}),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'exists() over a relation',
+		(orm, x) =>
+			orm
+				.select('users')
+				.columns(['id'])
+				.where(exists('posts', { where: is(x) })),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'inSubquery()',
+		(orm, x) =>
+			orm
+				.select('users')
+				.columns(['id'])
+				.where(
+					inSubquery(
+						'id',
+						orm.select('posts').columns(['authorId']).where(is(x)),
+					),
+				),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'scalar subquery',
+		(orm, x) =>
+			orm
+				.select('users')
+				.columns([
+					'id',
+					orm.select('posts').columns(['id']).where(is(x)).limit(1).asExpr('m'),
+				]),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'CTE',
+		(orm, x) =>
+			orm
+				.withCte('c')
+				.as(orm.select('posts').columns(['id']).where(is(x)))
+				.query(orm.select('c' as never)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'set operation',
+		(orm, x) =>
+			orm
+				.select('posts')
+				.columns(['id'])
+				.unionAll(orm.select('posts').columns(['id']).where(is(x))),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'where of an update',
+		(orm, x) => orm.update('posts').set({ body: 'a' }).where(is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'value of an update',
+		(orm, x) => orm.update('posts').set({ hit: x }).where(eq('id', 1)),
+		InvalidOperationError,
+		'Invalid SQLite computed read: Read the input columns and compute this expression in your application. Apply any resulting filters or sorting before pagination.',
+	],
+	[
+		'where of a delete',
+		(orm, x) => orm.delete('posts').where(is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'value of an upsert',
+		(orm, x) =>
+			orm
+				.upsert('posts')
+				.values({ id: 1 })
+				.onConflict(['id'])
+				.doUpdate({ hit: x }),
+		InvalidOperationError,
+		"Invalid SQLite assignment: Supply a value or use fn('now') for a timestamp column.",
+	],
+	[
+		'condition of an upsert',
+		(orm, x) =>
+			orm
+				.upsert('posts')
+				.values({ id: 1 })
+				.onConflict(['id'])
+				.doUpdate({ body: 'b' }, is(x)),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+])(
+	'refuses a text search, a score and a range in %s',
+	(_position, build, rangeRefusal, rangeMessage) => {
+		using database = openSqliteDatabase();
+		const orm = operationOrm(database);
+		const refusal = (expression: ExpressionRef): unknown => {
+			try {
+				build(orm, expression).dump();
+			} catch (error) {
+				return error;
+			}
+			return undefined;
+		};
+		const search = refusal(
+			fullTextSearch({
+				query: 'trail',
+				tableAlias: 'posts',
+				fields: [{ name: 'body', boost: 1 }],
+			}),
+		);
+		expect(search).toBeInstanceOf(InvalidOperationError);
+		expect(search).toHaveProperty(
+			'message',
+			'Invalid fullTextSearch(): Use fts5Match() with a SQLite FTS5 table.',
+		);
+		const score = refusal(textScore());
+		expect(score).toBeInstanceOf(InvalidOperationError);
+		expect(score).toHaveProperty(
+			'message',
+			'Invalid textScore(): Use fts5Score() with a SQLite FTS5 table.',
+		);
+		const range = refusal(rangeOverlaps('span', ['a', 'b']));
+		expect(range).toBeInstanceOf(rangeRefusal);
+		expect(range).toHaveProperty('message', rangeMessage);
+	},
+);
+
+test('refuses the PostgreSQL spelling of a search like any other unknown expression', () => {
+	using database = openSqliteDatabase();
+	const orm = operationOrm(database);
+	for (const condition of [
+		op('@@@', exprRef('posts.*'), param('trail')),
+		fn('paradedb.score', exprRef('id')).gt(0),
+	]) {
+		let refusal: unknown;
+		try {
+			orm.select('posts').where(condition).dump();
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(NotYetSupportedError);
+		expect(refusal).toHaveProperty(
+			'message',
+			'expression condition in a SQLite read is not supported yet (#2341).',
+		);
+	}
+});
+
+test.each([
+	[
+		'a text search',
+		fullTextSearch({
+			query: 'trail',
+			tableAlias: 'posts',
+			fields: [{ name: 'body', boost: 1 }],
+		}),
+		InvalidOperationError,
+		'Invalid fullTextSearch(): Use fts5Match() with a SQLite FTS5 table.',
+	],
+	[
+		'a score',
+		textScore().gt(0),
+		InvalidOperationError,
+		'Invalid textScore(): Use fts5Score() with a SQLite FTS5 table.',
+	],
+	[
+		'@@@',
+		op('@@@', exprRef('posts.*'), param('trail')),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+	[
+		'paradedb.score',
+		fn('paradedb.score', exprRef('id')).gt(0),
+		NotYetSupportedError,
+		'expression condition in a SQLite read is not supported yet (#2341).',
+	],
+])(
+	'refuses %s in a default filter before preparing SQLite',
+	async (_name, condition, refusal, message) => {
+		using database = openSqliteDatabase();
+		const prepare = vi.spyOn(database, 'prepare');
+		const orm = createOrm({
+			schema: schema(operationTables, undefined, {
+				defaultFilters: { posts: and(condition) },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		prepare.mockClear();
+		const error = await orm
+			.select('posts')
+			.all()
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(refusal);
+		expect(error).toHaveProperty('message', message);
+		expect(prepare).not.toHaveBeenCalled();
+	},
+);
+
+test.each([
+	['rangeOverlaps', rangeOverlaps],
+	['rangeContains', rangeContains],
+	['rangeContainedBy', rangeContainedBy],
+] as const)(
+	'reads a bound list and refuses a tuple on a list column with %s',
+	async (_name, helper) => {
+		using database = openSqliteDatabase();
+		database.exec(
+			`CREATE TABLE notes (id INTEGER PRIMARY KEY, tags TEXT); INSERT INTO notes VALUES (1, '["a","b"]'), (2, '["c"]')`,
+		);
+		const orm = createOrm({
+			schema: schema({
+				notes: {
+					id: { type: 'integer', primaryKey: true },
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const notes = orm.select('notes').columns(['id']);
+		expect(
+			await notes.where(and(helper('tags', param(['a', 'b'])))).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(() => notes.where(helper('tags', ['a', 'b'])).dump()).toThrow(
+			new InvalidOperationError(
+				'SQLite list predicate',
+				'Use a related table for predicates on stored lists.',
+			),
+		);
+	},
+);
 
 test('rejects a physical wildcard column that would shadow an FTS5 score alias', async (test) => {
 	const database = fts5Fixture(test);

@@ -19,16 +19,7 @@ import {
 } from './coerce.js';
 import { InvalidOperationError } from './errors.js';
 import type { PredicateExpressionRef } from './expressions.js';
-import {
-	array,
-	ExpressionRef,
-	fn,
-	literal,
-	namedArg,
-	op,
-	param,
-	ref,
-} from './expressions.js';
+import { ExpressionRef, operationPredicate, param } from './expressions.js';
 
 // ============================================================================
 // Types
@@ -75,9 +66,8 @@ export type FullTextSearchOptions = {
 // ============================================================================
 
 /**
- * High-level full-text search filter for ParadeDB BM25 index.
- *
- * Produces:
+ * High-level full-text search filter. It says what to search; the adapter writes
+ * it or refuses it. The PostgreSQL adapter reads a ParadeDB BM25 index:
  * ```sql
  * tableAlias.* @@@ paradedb.boolean(
  *   should => ARRAY[
@@ -122,26 +112,16 @@ export function fullTextSearch({
 			`tableAlias must be the name of a table or alias in the FROM clause; got ${leafKind(tableAlias)}`,
 		);
 	const coerced = coerceValue(query, 'fullTextSearch', 'expression argument');
-	const queryParam = isValueExpression(coerced)
-		? new ExpressionRef(coerceReference(coerced, 'fullTextSearch'))
-		: param(coerced);
-	const boostExprs = fields.map(({ name: fieldName, boost: weight }) =>
-		fn(
-			'paradedb.boost',
-			literal(weight),
-			fn(
-				'paradedb.parse',
-				namedArg('field', literal(fieldName)),
-				namedArg('query_string', queryParam),
-			),
-		),
-	);
-	const booleanExpr = fn(
-		'paradedb.boolean',
-		namedArg('should', array(...boostExprs)),
-	);
+	const words = isValueExpression(coerced)
+		? coerceReference(coerced, 'fullTextSearch')
+		: param(coerced).intent;
 	// `tableAlias.*` names the range, never a same-named HAVING alias.
-	return op('@@@', ref(`${tableAlias}.*`), booleanExpr);
+	return operationPredicate({
+		kind: 'operation',
+		name: 'textSearch',
+		row: { kind: 'ref', column: `${tableAlias}.*` },
+		fields: fields.map(({ name, boost }) => ({ name, boost, words })),
+	});
 }
 
 // ============================================================================
@@ -151,7 +131,7 @@ export function fullTextSearch({
 /**
  * BM25 relevance score expression for ParadeDB.
  *
- * Produces: paradedb.score("keyField")
+ * On PostgreSQL: paradedb.score("keyField")
  *
  * Use in .columns() to include the score in results, and in .orderBy() to rank
  * results by relevance. Requires a BM25 index with the given key field on the table.
@@ -174,8 +154,9 @@ export function textScore<const L extends ReferenceLeaf>(
 	keyField: L,
 ): ExpressionRef & LeafUses<L>;
 export function textScore(keyField: ReferenceLeaf = 'id'): ExpressionRef {
-	return fn(
-		'paradedb.score',
-		new ExpressionRef(coerceReference(keyField, 'textScore')),
-	);
+	return new ExpressionRef({
+		kind: 'operation',
+		name: 'textScore',
+		keyField: coerceReference(keyField, 'textScore'),
+	});
 }
