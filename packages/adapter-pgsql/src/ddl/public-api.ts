@@ -106,6 +106,11 @@ export function generateDDL(
 	physical: PgPhysicalModel,
 	options: GenerateDDLOptions = {},
 ): string[] {
+	refuseDialectCapabilities(
+		options,
+		'generateDDL',
+		'Remove the option: the whole schema is written. generateDDL() returns a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.',
+	);
 	assertPgComputedNamesAreFree(physical, () => true);
 	return generateDDLForPhysicalModel(physical.model, {
 		...options,

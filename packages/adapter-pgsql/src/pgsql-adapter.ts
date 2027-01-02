@@ -305,10 +305,7 @@ import {
 } from './native-array-input.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
-import {
-	getPostgresqlCapabilitiesTargetVersion,
-	supportsPgTransactionTimeout,
-} from './postgresql-capabilities.js';
+import { supportsPgTransactionTimeout } from './postgresql-capabilities.js';
 import {
 	derivePreparedStatementFingerprint,
 	normalizeMaxPreparedStatements,
@@ -9895,12 +9892,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		physical: PgPhysicalModel,
 		overrideOptions?: GenerateDDLOptions,
 	): string[] {
-		const options: GenerateDDLOptions = {
-			...overrideOptions,
-			dialectCapabilities:
-				overrideOptions?.dialectCapabilities ?? this.dialectCapabilities,
-		};
-		return generateDDLStatements(physical, options);
+		return generateDDLStatements(physical, overrideOptions);
 	}
 
 	/**
@@ -11610,12 +11602,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			this.helperTableName(table, schemaName, model),
 			schemaName ?? this.schemaName,
 			physicalOptions,
-			{
-				caps: this.dialectCapabilities,
-				targetVersion: getPostgresqlCapabilitiesTargetVersion(
-					this.dialectCapabilities,
-				),
-			},
 		);
 	}
 

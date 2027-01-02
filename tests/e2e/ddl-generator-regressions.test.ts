@@ -11,11 +11,9 @@ import {
 	createPgGeneratedManagedStep,
 	createPgPhysicalModel,
 	DataMigrationRequiredError,
-	derivePgCapabilitiesForVersion,
 	generateDDL as generatePhysicalDDL,
 	generateDownSQL as generatePhysicalDownSQL,
 	generateMigrationSQL as generatePhysicalMigrationSQL,
-	IndexFeatureUnsupportedError,
 	migratePg,
 	type PgPolicy,
 	type PgRowSecurity,
@@ -2964,36 +2962,13 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 			schema: INDEX_SCHEMA,
 		});
 		const added = comparePhysicalSchemata(physical, withoutIndex);
-		const capabilities = derivePgCapabilitiesForVersion('18');
 		expect(generatePhysicalDownSQL(added)).toStrictEqual([
 			`DROP INDEX IF EXISTS ${quoteIdent(INDEX_SCHEMA)}."uq_accounts_email_covering";`,
 		]);
 
-		for (const [flag, feature] of [
-			['supportsDDLIndexInclude', 'INCLUDE'],
-			['supportsDDLIndexNullsNotDistinct', 'NULLS NOT DISTINCT'],
-		] as const) {
-			expect(() =>
-				generatePhysicalDDL(physical, {
-					dialectCapabilities: { ...capabilities, [flag]: false },
-				}),
-			).toThrow(
-				expect.objectContaining({
-					name: IndexFeatureUnsupportedError.name,
-					unsupportedFeatures: [feature],
-					message: `index \`uq_accounts_email_covering\`: ${feature} is not enabled in the supplied dialect capabilities`,
-				}),
-			);
-		}
-
 		const defaultDdl = generateDDL(desired.model, {
 			schemaName: INDEX_SCHEMA,
 		});
-		const latestDdl = generateDDL(desired.model, {
-			schemaName: INDEX_SCHEMA,
-			dialectCapabilities: capabilities,
-		});
-		expect(defaultDdl).toEqual(latestDdl);
 		expect(defaultDdl.join('\n')).toContain('INCLUDE ("displayName")');
 		expect(defaultDdl.join('\n')).toContain('NULLS NOT DISTINCT');
 
@@ -3004,7 +2979,7 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 		expect(Number(version.rows[0]?.server_version_num)).toBeGreaterThanOrEqual(
 			150000,
 		);
-		await executeDdl(latestDdl);
+		await executeDdl(defaultDdl);
 		await expect(
 			pool.query<{ definition: string; nulls_not_distinct: boolean }>(
 				`SELECT pg_catalog.pg_get_indexdef(index_meta.indexrelid) AS definition, index_meta.indnullsnotdistinct AS nulls_not_distinct FROM pg_catalog.pg_index index_meta JOIN pg_catalog.pg_class index_relation ON index_relation.oid = index_meta.indexrelid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = index_relation.relnamespace WHERE namespace.nspname = $1 AND index_relation.relname = $2`,

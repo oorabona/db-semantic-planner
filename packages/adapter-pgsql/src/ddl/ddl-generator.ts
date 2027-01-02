@@ -10,7 +10,6 @@
 import { readForeignKeyName } from '@dbsp/core/internal';
 import type {
 	ColumnIR,
-	DialectCapabilities,
 	ForeignKeyIR,
 	IndexIR,
 	ModelIR,
@@ -29,7 +28,6 @@ import {
 	observedPgConstraints,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
-import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import { checkedRowSecurity, type PgPolicy } from '../row-security.js';
 import { assertModelTarget } from '../schema-binding.js';
 import {
@@ -44,8 +42,8 @@ import {
 import { quoteCatalogIdentifier } from './index-operations.js';
 import {
 	assertCreateIndexesSupported,
-	type IndexCapabilityContext,
 	type IndexRenderSpec,
+	refuseIndexCapabilities,
 	renderCreateIndex,
 } from './index-render.js';
 import { generateCommentsPhase } from './phases/comments.js';
@@ -57,7 +55,7 @@ import { generateIndexesPhase } from './phases/indexes.js';
 import { generateRlsPhase } from './phases/rls.js';
 import { generateSequencesPhase } from './phases/sequences.js';
 import { generateTablesPhase } from './phases/tables.js';
-import { type PhaseContext, sup } from './phases/types.js';
+import type { PhaseContext } from './phases/types.js';
 import {
 	formatSqlDefault,
 	quoteCollation,
@@ -97,8 +95,6 @@ export interface GenerateDDLOptions {
 	readonly automaticIndexes?: readonly PgAutomaticIndex[];
 	/** Naming plugin for logical-model callers. Physical models omit this option. */
 	readonly naming?: NamingPlugin;
-	/** Dialect capabilities — unsupported index features throw during DDL generation */
-	readonly dialectCapabilities?: DialectCapabilities;
 }
 
 // ============================================================================
@@ -207,7 +203,6 @@ export function generateDDL(
 		includeDropStatements = false,
 		schemaName,
 		fkAutoIndex: resolvedFkAutoIndex = true,
-		dialectCapabilities: caps,
 	} = renderOptions;
 
 	const tables = Array.from(schema.tables.values());
@@ -222,9 +217,7 @@ export function generateDDL(
 		automaticIndexes = physical.automaticIndexes;
 	}
 	automaticIndexes ??= [];
-	const scope = collectModelScopeEvidence(schema, {
-		includeEnums: sup(caps, caps?.supportsDDLEnumTypes),
-	});
+	const scope = collectModelScopeEvidence(schema);
 	assertSchemaName(scope, schemaName, MODEL_SCHEMA_SCOPE_SUBJECT);
 
 	const observed = observedPgConstraints(schema);
@@ -243,19 +236,15 @@ export function generateDDL(
 		schema,
 		tables,
 		schemaName,
-		caps,
 		fkAutoIndex: resolvedFkAutoIndex,
 		automaticIndexes,
 		uniqueConstraints,
 		includeDropStatements,
 	};
-	assertCreateIndexesSupported(
-		[
-			...collectGeneratedCreateIndexSpecs(tables, schemaName, automaticIndexes),
-			...uniqueConstraints.map(uniqueConstraintIndexSpec),
-		],
-		indexContextFromCaps(caps),
-	);
+	assertCreateIndexesSupported([
+		...collectGeneratedCreateIndexSpecs(tables, schemaName, automaticIndexes),
+		...uniqueConstraints.map(uniqueConstraintIndexSpec),
+	]);
 
 	const statements = [
 		...generateExtensionsPhase(ctx), // PASS -1: CREATE EXTENSION
@@ -380,14 +369,6 @@ function collectGeneratedCreateIndexSpecs(
 			buildIndexRenderSpec(table, index, schemaName),
 		),
 	];
-}
-
-function indexContextFromCaps(
-	caps: DialectCapabilities | undefined,
-): IndexCapabilityContext | undefined {
-	return caps
-		? { caps, targetVersion: getPostgresqlCapabilitiesTargetVersion(caps) }
-		: undefined;
 }
 
 // ============================================================================
@@ -597,13 +578,13 @@ export function generateCreateIndex(
 	tableName: string,
 	idx: IndexIR,
 	schemaName: string | undefined,
-	context?: IndexCapabilityContext,
+	removed?: undefined,
 	ifNotExists?: boolean,
 ): string {
+	refuseIndexCapabilities(removed, 'generateCreateIndex');
 	const spec = buildIndexRenderSpec(tableName, idx, schemaName);
 	return `${renderCreateIndex(
 		ifNotExists === undefined ? spec : { ...spec, ifNotExists },
-		context,
 	)};`;
 }
 

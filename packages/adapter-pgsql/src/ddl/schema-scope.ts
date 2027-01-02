@@ -53,10 +53,6 @@ type EnumScopeFields = {
 	readonly schema?: unknown;
 };
 
-type ModelScopeCollectionOptions = {
-	readonly includeEnums?: boolean;
-};
-
 /** Names the entry point and the emitted artifact, so the error points at the right call. */
 export type SchemaScopeSubject = {
 	readonly entryPoint: string;
@@ -110,14 +106,13 @@ function enumScopeSchema(
 
 export function collectModelScopeEvidence(
 	model: ModelIR,
-	options: ModelScopeCollectionOptions = {},
 ): SchemaScopeAccumulator {
 	const accumulator = createSchemaScopeAccumulator();
 	accumulator.hasTableSql = model.tables.size > 0;
 	for (const table of model.tables.values()) {
 		collectTableScopeSchemas(table, accumulator.schemas);
 	}
-	if (options.includeEnums !== false && model.enums) {
+	if (model.enums) {
 		for (const enumDef of model.enums.values()) {
 			addScopeSchema(accumulator.schemas, enumScopeSchema(enumDef));
 		}

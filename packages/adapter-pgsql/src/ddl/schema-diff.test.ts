@@ -22,6 +22,7 @@ import {
 	canonicalizeCheckConstraints,
 	comparePgDatabaseSchema,
 	compareSchemata as comparePhysicalSchemata,
+	createPgCompileOnlyAdapter,
 	createPgPhysicalModel,
 	generateDDL,
 	generateDownSQL as generatePublicDownSQL,
@@ -5891,6 +5892,8 @@ describe('the removed option dialectCapabilities', () => {
 			},
 		},
 	) as never;
+	const wholeSchema =
+		'Remove the option: the whole schema is written. generateDDL() returns a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.';
 	const everyChange =
 		'Remove the option: every change is compared and written. generateMigrationSQL() and generateDownSQL() return a list of statements; to leave something out, read the list and keep the statements that you want to run. dbsp does not check what is left.';
 	const empty = physicalOf([]);
@@ -5906,6 +5909,20 @@ describe('the removed option dialectCapabilities', () => {
 		(options: object) => unknown,
 		unknown,
 	][] = [
+		[
+			'generateDDL',
+			wholeSchema,
+			(options) => generateDDL(unread, options),
+			(options) => generateDDL(empty, options),
+			[],
+		],
+		[
+			'generateDDL',
+			wholeSchema,
+			(options) => createPgCompileOnlyAdapter().generateDDL(unread, options),
+			(options) => createPgCompileOnlyAdapter().generateDDL(empty, options),
+			[],
+		],
 		[
 			'compareSchemata',
 			everyChange,
@@ -7213,41 +7230,24 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 
 	it.each([
 		{
-			capability: 'supportsDDLIndexInclude',
 			option: { include: ['note'] },
 			feature: 'INCLUDE',
 			clause: '("area", "code") INCLUDE ("note")',
 		},
 		{
-			capability: 'supportsDDLIndexNullsNotDistinct',
 			option: { nullsNotDistinct: true },
 			feature: 'NULLS NOT DISTINCT',
 			clause: 'NULLS NOT DISTINCT ("area", "code")',
 		},
-	])(
-		'writes $feature, and refuses it in fresh SQL for a target without it',
-		({ capability, option, feature, clause }) => {
-			const declared = physicalWith([
-				{ ...named('employees_pair')[0]!, ...option },
-			]);
-			const diff = comparePhysicalSchemata(declared, physicalWith(undefined));
-			const statement = `ALTER TABLE "app"."employees" ADD CONSTRAINT "employees_pair" UNIQUE ${clause};`;
-			const supported = {
-				...POSTGRESQL_CAPABILITIES,
-				supportsDDLIndexInclude: true,
-				supportsDDLIndexNullsNotDistinct: true,
-			};
-			expect(generatePublicMigrationSQL(diff)).toEqual([statement]);
-			expect(
-				generateDDL(declared, { dialectCapabilities: supported }).at(-1),
-			).toBe(statement);
-			const missing = { ...supported, [capability]: false };
-			const refusal = `index \`employees_pair\`: ${feature} is not enabled in the supplied dialect capabilities`;
-			expect(() =>
-				generateDDL(declared, { dialectCapabilities: missing }),
-			).toThrow(refusal);
-		},
-	);
+	])('writes $feature, in fresh and in migration SQL', ({ option, clause }) => {
+		const declared = physicalWith([
+			{ ...named('employees_pair')[0]!, ...option },
+		]);
+		const diff = comparePhysicalSchemata(declared, physicalWith(undefined));
+		const statement = `ALTER TABLE "app"."employees" ADD CONSTRAINT "employees_pair" UNIQUE ${clause};`;
+		expect(generatePublicMigrationSQL(diff)).toEqual([statement]);
+		expect(generateDDL(declared).at(-1)).toBe(statement);
+	});
 });
 
 describe('declared column types, through the physical model', () => {

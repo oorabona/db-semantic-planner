@@ -139,12 +139,6 @@ const renamedExports = [
 		internal: false,
 	},
 	{
-		old: 'derivePost' + 'gresqlCapabilitiesForVersion',
-		name: 'derivePgCapabilitiesForVersion',
-		root: true,
-		internal: false,
-	},
-	{
 		old: 'pg' + 'sqlDeclaredAdoptionDeclaration',
 		name: 'pgDeclaredAdoptionDeclaration',
 		root: false,

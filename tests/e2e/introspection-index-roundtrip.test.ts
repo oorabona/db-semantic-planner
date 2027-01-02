@@ -12,7 +12,6 @@ import {
 	compareSchemata,
 	createPgAdapter,
 	createPgPhysicalModel,
-	derivePgCapabilitiesForVersion,
 	generateDDL,
 	generateDownSQL,
 	generateMigrationSQL,
@@ -668,53 +667,31 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 
 	it.each([
 		{
-			capability: 'supportsDDLIndexNullsNotDistinct',
 			clause: 'UNIQUE NULLS NOT DISTINCT (area, code)',
 			removed: 'code',
-			feature: 'NULLS NOT DISTINCT',
 		},
 		{
-			capability: 'supportsDDLIndexNullsNotDistinct',
 			clause: 'UNIQUE NULLS NOT DISTINCT (area, code) INCLUDE (note)',
 			removed: 'code',
-			feature: 'NULLS NOT DISTINCT',
 		},
 		{
-			capability: 'supportsDDLIndexInclude',
 			clause: 'UNIQUE NULLS NOT DISTINCT (area, code) INCLUDE (note)',
 			removed: 'note',
-			feature: 'INCLUDE',
 		},
 		{
-			capability: 'supportsDDLIndexInclude',
 			clause: 'UNIQUE (area, code) INCLUDE (note)',
 			removed: 'note',
-			feature: 'INCLUDE',
 		},
 	])(
-		'refuses $feature of $clause when the target lacks it',
-		async ({ capability, clause, removed, feature }) => {
+		'leaves out $clause when $removed is gone from the model',
+		async ({ clause, removed }) => {
 			await createSource(
 				`CREATE TABLE $s.employees (area integer, code integer, note text, CONSTRAINT employees_pair ${clause});
 			 CREATE TABLE $s.offices (code integer, area integer, CONSTRAINT offices_pair UNIQUE (code, area))`,
 			);
-			const renderFor = (model: IntrospectedModelIR) =>
-				generateDDL(
-					createPgPhysicalModel({ mode: 'physical', model, schema: COPY }),
-					{
-						dialectCapabilities: {
-							...derivePgCapabilitiesForVersion('18'),
-							[capability]: false,
-						},
-					},
-				);
-			const model = await introspectSource();
-			expect(() => renderFor(model)).toThrow(
-				`index \`employees_pair\`: ${feature} is not enabled in the supplied dialect capabilities`,
-			);
 			expect(
 				uniqueStatements(
-					renderFor(without(await introspectSource(), 'employees', removed)),
+					render(without(await introspectSource(), 'employees', removed)),
 				),
 			).toEqual([
 				`ALTER TABLE "${COPY}"."offices" ADD CONSTRAINT "offices_pair" UNIQUE ("code", "area");`,

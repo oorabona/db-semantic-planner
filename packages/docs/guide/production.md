@@ -15,7 +15,7 @@ dbsp supports PostgreSQL 15, 16, 17, and 18. The hosted catalogue jobs run again
 and check the connected server's major before creating fixtures. The minimum follows the oldest major still
 supported upstream. [PostgreSQL versioning policy](https://www.postgresql.org/support/versioning/)
 
-`derivePgCapabilitiesForVersion()` and `dbsp generate ddl --postgresql-version` reject explicit
+`assertSupportedPostgresqlVersion()` and `dbsp generate ddl --postgresql-version` reject explicit
 targets below PostgreSQL 15. Upgrade PostgreSQL to a supported major before upgrading dbsp.
 PostgreSQL 19 support is pending. [PostgreSQL 19 migration ledger support](https://github.com/oorabona/db-semantic-planner/issues/1646)
 

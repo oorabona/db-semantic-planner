@@ -19,6 +19,7 @@ import type {
 import {
 	type canonicalizeCheckConstraints,
 	type compareSchemata,
+	type generateDDL,
 	type generateDownSQL,
 	type generateMigrationSQL,
 	type comparePgDatabaseSchema as publicComparePgDatabaseSchema,
@@ -120,14 +121,15 @@ void readWithoutTarget;
 
 type HasCapabilities<Options> =
 	'dialectCapabilities' extends keyof NonNullable<Options> ? true : false;
-const comparisonsWithoutCapabilities: [
+const ddlWithoutCapabilities: [
 	HasCapabilities<Parameters<typeof compareSchemata>[2]>,
 	HasCapabilities<Parameters<typeof publicComparePgDatabaseSchema>[2]>,
+	HasCapabilities<Parameters<typeof generateDDL>[1]>,
 	HasCapabilities<Parameters<typeof generateMigrationSQL>[1]>,
 	HasCapabilities<Parameters<typeof generateDownSQL>[1]>,
 	HasCapabilities<Parameters<typeof canonicalizeCheckConstraints>[3]>,
-] = [false, false, false, false, false];
-void comparisonsWithoutCapabilities;
+] = [false, false, false, false, false, false];
+void ddlWithoutCapabilities;
 
 const compileOnlyOptions: PgCompileOnlyAdapterOptions = {};
 void compileOnlyOptions;

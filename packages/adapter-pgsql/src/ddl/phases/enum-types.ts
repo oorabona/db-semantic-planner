@@ -10,20 +10,17 @@
 import { assertDeclaredEnumMapIdentity } from '@dbsp/core/internal';
 import type { EnumIR } from '@dbsp/types';
 import { sqlStringLiteral } from '../../sql-string-literal.js';
-import { type PhaseContext, sup } from './types.js';
+import type { PhaseContext } from './types.js';
 import { qualifyEnumType, validateEnumLabel } from './utils.js';
 
 /**
  * Generate CREATE TYPE ... AS ENUM statements for all enum types in the schema.
  *
  * @param ctx - Phase context with schema, schemaName, and capabilities
- * @returns Array of DDL statements, or empty if enum types are unsupported / absent
+ * @returns Array of DDL statements, or empty if the model has no enum type
  */
 export function generateEnumTypesPhase(ctx: PhaseContext): string[] {
-	const { schema, schemaName, caps } = ctx;
-	if (!sup(caps, caps?.supportsDDLEnumTypes)) {
-		return [];
-	}
+	const { schema, schemaName } = ctx;
 	if (!schema.enums) {
 		return [];
 	}

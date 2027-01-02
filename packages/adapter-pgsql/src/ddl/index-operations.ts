@@ -13,11 +13,7 @@ import type {
 	DropIndexOptions,
 	IndexColumnDef,
 } from '@dbsp/types';
-import {
-	type IndexCapabilityContext,
-	type IndexRenderSpec,
-	renderCreateIndex,
-} from './index-render.js';
+import { type IndexRenderSpec, renderCreateIndex } from './index-render.js';
 import { quoteIdent } from './phases/utils.js';
 
 export type PgIndexMethod =
@@ -257,7 +253,6 @@ export function generateCreateIndexSQL(
 	table: string,
 	schemaName: string,
 	options: PgCreateIndexSqlOptions,
-	context?: IndexCapabilityContext,
 ): string {
 	const validatedSchemaName = validateSchemaName(schemaName);
 	const keys: IndexRenderSpec['keys'] = options.columns.map(
@@ -270,23 +265,20 @@ export function generateCreateIndexSQL(
 		},
 	);
 
-	return renderCreateIndex(
-		{
-			name: options.name,
-			table,
-			schema: validatedSchemaName,
-			unique: options.unique === true,
-			method: options.method,
-			keys,
-			include: options.include,
-			nullsNotDistinct: options.nullsNotDistinct,
-			with: options.with,
-			where: options.where,
-			concurrently: options.concurrently,
-			ifNotExists: options.ifNotExists,
-		},
-		context,
-	);
+	return renderCreateIndex({
+		name: options.name,
+		table,
+		schema: validatedSchemaName,
+		unique: options.unique === true,
+		method: options.method,
+		keys,
+		include: options.include,
+		nullsNotDistinct: options.nullsNotDistinct,
+		with: options.with,
+		where: options.where,
+		concurrently: options.concurrently,
+		ifNotExists: options.ifNotExists,
+	});
 }
 
 // ---------------------------------------------------------------------------
