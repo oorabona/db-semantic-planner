@@ -1310,36 +1310,92 @@ export default withRowSecurity(
 			expect((await diffOf([declare(policy)])).changes).toEqual([]);
 		});
 
-		it('finds no change for a list that PostgreSQL writes in two ways', async () => {
-			await executeDdl([
-				`CREATE TABLE ${namespace}.badges (kind varchar(9))`,
-				`ALTER TABLE ${namespace}.badges ENABLE ROW LEVEL SECURITY`,
-			]);
-			await live("USING (kind IN ('x', 'y'))", 'badges');
-			const text = async () =>
-				(
-					await (
-						await getTestPool()
-					).query(
-						"SELECT qual FROM pg_policies WHERE schemaname = $1 AND tablename = 'badges'",
-						[target],
-					)
-				).rows[0].qual as string;
-			const first = await text();
-			// As a dump and its restoration store it.
-			await executeDdl([`DROP POLICY p ON ${namespace}.badges`]);
-			await live(`USING (${first})`, 'badges');
-			expect(await text()).not.toBe(first);
-			const badges = table('badges', {
-				columns: [{ ...column('kind', 'text'), originalDbType: 'varchar(9)' }],
-				rowSecurity: {
-					policies: [{ name: 'p', using: "kind in ('x', 'y')" }],
-				},
+		describe('a list that PostgreSQL writes in two ways', () => {
+			/** The changes of a policy with the list and `rest`, stored as after a dump and its restoration. */
+			const changesWith = async (rest: string, pool = session()) => {
+				await executeDdl([
+					`CREATE TABLE ${namespace}.badges (kind varchar(9), owner_id integer)`,
+					`ALTER TABLE ${namespace}.badges ENABLE ROW LEVEL SECURITY`,
+				]);
+				await live(`USING (kind IN ('x', 'y')${rest})`, 'badges');
+				const text = async () =>
+					(
+						await (
+							await getTestPool()
+						).query(
+							"SELECT qual FROM pg_policies WHERE schemaname = $1 AND tablename = 'badges'",
+							[target],
+						)
+					).rows[0].qual as string;
+				const first = await text();
+				await executeDdl([`DROP POLICY p ON ${namespace}.badges`]);
+				await live(`USING (${first})`, 'badges');
+				expect(await text()).not.toBe(first);
+				const badges = table('badges', {
+					columns: [
+						{ ...column('kind', 'text'), originalDbType: 'varchar(9)' },
+						column('owner_id', 'integer'),
+					],
+					rowSecurity: {
+						policies: [{ name: 'p', using: `kind in ('x', 'y')${rest}` }],
+					},
+				});
+				return (await kinds([badges], pool)).filter((kind) =>
+					kind.endsWith('_policy'),
+				);
+			};
+
+			it('finds no change', async () => {
+				expect(await changesWith('')).toEqual([]);
 			});
-			const policyChanges = (await kinds([badges])).filter((kind) =>
-				kind.endsWith('_policy'),
-			);
-			expect(policyChanges).toEqual([]);
+
+			it('reports another operator that the text does not name', async () => {
+				await executeDdl([
+					`CREATE OPERATOR ${lib}.= (LEFTARG = integer, RIGHTARG = integer, FUNCTION = pg_catalog.int4eq)`,
+				]);
+				const rest = ` and owner_id is distinct from 2 and owner_id operator(${lib}.=) 1`;
+				expect(
+					await changesWith(
+						rest,
+						session(`search_path=${lib},pg_catalog,${target}`),
+					),
+				).toEqual(changed);
+			});
+		});
+
+		it('finds no change on a table whose name is not a plain identifier', async () => {
+			await executeDdl([
+				`CREATE TABLE ${namespace}."café ""1""" (id integer)`,
+				`ALTER TABLE ${namespace}."café ""1""" ENABLE ROW LEVEL SECURITY`,
+				`CREATE POLICY p ON ${namespace}."café ""1""" USING (id = 1)`,
+			]);
+			const answer = async (using: string) =>
+				(
+					await comparePgDatabaseSchema(
+						createPgAdapter(session()),
+						createPgPhysicalModel({
+							mode: 'physical',
+							schema: target,
+							model: new ModelIRImpl(
+								new Map([
+									[
+										'café "1"',
+										table('café "1"', {
+											columns: [column('id', 'integer')],
+											rowSecurity: { policies: [{ name: 'p', using }] },
+										}),
+									],
+								]),
+								new Map(),
+							),
+						}),
+					)
+				).changes
+					// The table that every test of this block has is not declared here.
+					.filter(({ table: name }) => name !== 'employees')
+					.map(({ kind }) => kind);
+			expect(await answer('id=1')).toEqual([]);
+			expect(await answer('id=2')).toEqual(changed);
 		});
 
 		it('finds no change on a partitioned table and its partition', async () => {

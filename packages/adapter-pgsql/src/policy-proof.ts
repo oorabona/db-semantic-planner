@@ -6,7 +6,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { ModelIR, TableIR } from '@dbsp/types';
-import { quoteIdent } from './ddl/phases/utils.js';
+import { quoteCatalogIdentifier } from './ddl/index-operations.js';
 import { readConformingSql, writableSql } from './ddl/rendered-sql.js';
 import {
 	canonicalizationScope,
@@ -163,12 +163,13 @@ async function hasDeclaredSql(
 	};
 	const wanted = await readView(storedView);
 	let given = await readView(declaredView);
+	if (callsOf(given.tree) !== calls) return false;
 	// PostgreSQL can write a text that it writes in another way once it has read it.
 	if (given.sql !== wanted.sql)
 		given = await readView(
 			await createView(pinned, given.sql.replace(/;\s*$/u, '')),
 		);
-	return given.sql === wanted.sql && callsOf(given.tree) === calls;
+	return given.sql === wanted.sql;
 }
 
 /** Whether dbsp writes the SQL of a policy in a statement. */
@@ -210,7 +211,7 @@ export async function withProvenPolicies(
 				const same = await scratch.withScratchScope((scope) =>
 					hasDeclaredSql(
 						scope,
-						`${quoteIdent(schema, 'schema')}.${quoteIdent(pair.table, 'table')}`,
+						`${quoteCatalogIdentifier(schema)}.${quoteCatalogIdentifier(pair.table)}`,
 						pair.declared,
 						pair.live,
 					),
