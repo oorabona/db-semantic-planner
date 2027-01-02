@@ -4,7 +4,7 @@
  * Generates ALTER TABLE ADD CONSTRAINT statements for:
  * 1. Multi-column UNIQUE constraints, declared or of an introspected snapshot
  * 2. Foreign keys (always included — no capability flag, FKs are core SQL)
- * 3. Check constraints (guarded by supportsDDLCheckConstraints)
+ * 3. Check constraints
  *
  * Runs after CREATE TABLE to handle circular FK dependencies.
  *
@@ -21,7 +21,7 @@ import { validateCheckExpression } from '../../validate.js';
 import { generateAlterTableAddFK } from '../ddl-generator.js';
 import { escapeCanonicalSqlLiterals } from '../rendered-sql.js';
 import { addUniqueConstraintSQL } from '../unique-constraint.js';
-import { type PhaseContext, sup } from './types.js';
+import type { PhaseContext } from './types.js';
 import {
 	qualifyTableIdent as qualifyTable,
 	quoteIdent as quoteId,
@@ -34,7 +34,7 @@ import {
  * @returns Array of DDL statements
  */
 export function generateConstraintsPhase(ctx: PhaseContext): string[] {
-	const { tables, schemaName, caps } = ctx;
+	const { tables, schemaName } = ctx;
 	const statements: string[] = [];
 
 	// A foreign key can reference one of these keys, so they come first.
@@ -50,21 +50,19 @@ export function generateConstraintsPhase(ctx: PhaseContext): string[] {
 	}
 
 	// Check constraints
-	if (sup(caps, caps?.supportsDDLCheckConstraints)) {
-		for (const table of tables) {
-			assertNoCheckConstraintNameCollisions(table);
-			for (const check of table.checkConstraints ?? []) {
-				const qualifiedTable = qualifyTable(table.name, schemaName);
-				const constraintName = quoteId(getCheckConstraintDatabaseName(check));
-				const canonicalCheck = isEngineCanonicalCheck(check);
-				const expression = renderCheckConstraintClause(check);
-				if (!canonicalCheck) {
-					validateCheckExpression(expression, 'check constraint expression');
-				}
-				statements.push(
-					`ALTER TABLE ${qualifiedTable} ADD CONSTRAINT ${constraintName} ${canonicalCheck ? escapeCanonicalSqlLiterals(expression) : expression};`,
-				);
+	for (const table of tables) {
+		assertNoCheckConstraintNameCollisions(table);
+		for (const check of table.checkConstraints ?? []) {
+			const qualifiedTable = qualifyTable(table.name, schemaName);
+			const constraintName = quoteId(getCheckConstraintDatabaseName(check));
+			const canonicalCheck = isEngineCanonicalCheck(check);
+			const expression = renderCheckConstraintClause(check);
+			if (!canonicalCheck) {
+				validateCheckExpression(expression, 'check constraint expression');
 			}
+			statements.push(
+				`ALTER TABLE ${qualifiedTable} ADD CONSTRAINT ${constraintName} ${canonicalCheck ? escapeCanonicalSqlLiterals(expression) : expression};`,
+			);
 		}
 	}
 

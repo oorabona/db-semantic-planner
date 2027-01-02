@@ -1,6 +1,4 @@
-import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import { serverVersionNum } from '@dbsp/core/internal';
-import type { DialectCapabilities } from '@dbsp/types';
 
 const MINIMUM_POSTGRESQL_MAJOR = 15;
 const POSTGRESQL_CAPABILITY_FLOOR = serverVersionNum(
@@ -8,14 +6,12 @@ const POSTGRESQL_CAPABILITY_FLOOR = serverVersionNum(
 )!;
 const TRANSACTION_TIMEOUT_MIN_VERSION = serverVersionNum('17')!;
 const STRICT_POSTGRESQL_VERSION_RE = /^\d+(\.\d+){0,2}$/;
-const POSTGRESQL_CAPABILITY_TARGET_VERSIONS = new WeakMap<
-	DialectCapabilities,
-	string
->();
 
-export function derivePgCapabilitiesForVersion(
-	version: string,
-): DialectCapabilities {
+/**
+ * Check the target version of a script: its form, such as `15` or `15.20`, and
+ * the minimum, 15. A version above those that dbsp supports is not refused.
+ */
+export function assertPostgresqlTargetVersion(version: string): void {
 	const trimmed = version.trim();
 	if (!STRICT_POSTGRESQL_VERSION_RE.test(trimmed)) {
 		throw new Error(`Invalid PostgreSQL version "${version}"`);
@@ -47,18 +43,8 @@ export function derivePgCapabilitiesForVersion(
 			`Unsupported PostgreSQL version "${version}"; minimum supported major version is ${MINIMUM_POSTGRESQL_MAJOR}`,
 		);
 	}
-
-	const caps = { ...POSTGRESQL_CAPABILITIES };
-	POSTGRESQL_CAPABILITY_TARGET_VERSIONS.set(caps, trimmed);
-	return caps;
 }
 
 export function supportsPgTransactionTimeout(versionNum: number): boolean {
 	return versionNum >= TRANSACTION_TIMEOUT_MIN_VERSION;
-}
-
-export function getPostgresqlCapabilitiesTargetVersion(
-	caps: DialectCapabilities,
-): string | undefined {
-	return POSTGRESQL_CAPABILITY_TARGET_VERSIONS.get(caps);
 }

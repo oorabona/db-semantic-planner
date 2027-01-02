@@ -139,12 +139,6 @@ const renamedExports = [
 		internal: false,
 	},
 	{
-		old: 'derivePost' + 'gresqlCapabilitiesForVersion',
-		name: 'derivePgCapabilitiesForVersion',
-		root: true,
-		internal: false,
-	},
-	{
 		old: 'pg' + 'sqlDeclaredAdoptionDeclaration',
 		name: 'pgDeclaredAdoptionDeclaration',
 		root: false,
@@ -178,7 +172,9 @@ it.each([
 	'isJoinDecision',
 	'isPrecompiledJoinDecision',
 	'isBatchValuesJoinDecision',
-])('the decision compiler export %s is exported from neither entry', (name) => {
+	'derivePgCapabilitiesForVersion',
+	'IndexFeatureUnsupportedError',
+])('the removed export %s is exported from neither entry', (name) => {
 	expect(root).not.toHaveProperty(name);
 	expect(internal).not.toHaveProperty(name);
 });
@@ -191,6 +187,10 @@ it.each(['compileSetOperation', 'createLeafCompileFn'])(
 		expect(internal).not.toHaveProperty(name);
 	},
 );
+
+export type RemovedIndexContext =
+	// @ts-expect-error An index takes no capabilities.
+	import('@dbsp/adapter-pgsql').IndexCapabilityContext;
 
 // @ts-expect-error LeafCompileFn composed CompiledQuery callbacks and is removed (ADR 0012).
 export type RemovedLeafCompileFn = import('@dbsp/adapter-pgsql').LeafCompileFn;

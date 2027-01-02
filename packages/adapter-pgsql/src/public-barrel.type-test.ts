@@ -17,13 +17,18 @@ import type {
 	PgMigrateResult,
 } from '@dbsp/adapter-pgsql';
 import {
+	type assertCreateIndexesSupported,
+	type assertCreateIndexSupported,
 	type canonicalizeCheckConstraints,
 	type compareSchemata,
+	type generateCreateIndex,
+	type generateDDL,
 	type generateDownSQL,
 	type generateMigrationSQL,
 	type comparePgDatabaseSchema as publicComparePgDatabaseSchema,
 	readPgObservationContextFromClient,
 	readPgObservationContextFromLessor,
+	type renderCreateIndex,
 } from '@dbsp/adapter-pgsql';
 import {
 	comparePgDatabaseSchema,
@@ -120,14 +125,23 @@ void readWithoutTarget;
 
 type HasCapabilities<Options> =
 	'dialectCapabilities' extends keyof NonNullable<Options> ? true : false;
-const comparisonsWithoutCapabilities: [
+const ddlWithoutCapabilities: [
 	HasCapabilities<Parameters<typeof compareSchemata>[2]>,
 	HasCapabilities<Parameters<typeof publicComparePgDatabaseSchema>[2]>,
+	HasCapabilities<Parameters<typeof generateDDL>[1]>,
 	HasCapabilities<Parameters<typeof generateMigrationSQL>[1]>,
 	HasCapabilities<Parameters<typeof generateDownSQL>[1]>,
 	HasCapabilities<Parameters<typeof canonicalizeCheckConstraints>[3]>,
-] = [false, false, false, false, false];
-void comparisonsWithoutCapabilities;
+] = [false, false, false, false, false, false];
+void ddlWithoutCapabilities;
+type OnlyUndefined<Argument> = [Argument] extends [undefined] ? true : false;
+const indexWithoutCapabilities: [
+	OnlyUndefined<Parameters<typeof generateCreateIndex>[3]>,
+	OnlyUndefined<Parameters<typeof renderCreateIndex>[1]>,
+	OnlyUndefined<Parameters<typeof assertCreateIndexSupported>[1]>,
+	OnlyUndefined<Parameters<typeof assertCreateIndexesSupported>[1]>,
+] = [true, true, true, true];
+void indexWithoutCapabilities;
 
 const compileOnlyOptions: PgCompileOnlyAdapterOptions = {};
 void compileOnlyOptions;

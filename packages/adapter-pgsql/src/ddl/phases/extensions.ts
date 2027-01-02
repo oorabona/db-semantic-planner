@@ -8,7 +8,7 @@
  */
 
 import { quoteCatalogIdentifier } from '../index-operations.js';
-import { type PhaseContext, sup } from './types.js';
+import type { PhaseContext } from './types.js';
 import { quoteExtensionName } from './utils.js';
 
 /**
@@ -31,12 +31,12 @@ export function renderCreateExtension(name: string, schema: unknown): string {
 /**
  * Generate CREATE EXTENSION statements for all extensions in the schema.
  *
- * @param ctx - Phase context with schema and capabilities
- * @returns Array of DDL statements, or empty if extensions are unsupported / absent
+ * @param ctx - Phase context with the schema
+ * @returns Array of DDL statements, or empty if the model has no extension
  */
 export function generateExtensionsPhase(ctx: PhaseContext): string[] {
-	const { schema, caps } = ctx;
-	if (!schema.extensions || !sup(caps, caps?.supportsDDLExtensions)) {
+	const { schema } = ctx;
+	if (!schema.extensions) {
 		return [];
 	}
 	return schema.extensions.map((ext) =>

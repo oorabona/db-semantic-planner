@@ -1,5 +1,5 @@
-import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
-import type { DialectCapabilities, IndexIR } from '@dbsp/types';
+import { InvalidOperationError } from '@dbsp/core';
+import type { IndexIR } from '@dbsp/types';
 import { isEngineCanonicalIndex } from '../expression-provenance.js';
 import {
 	formatStorageParameterValue,
@@ -7,10 +7,6 @@ import {
 	validateIdentifier,
 	validateSchemaExpression,
 } from '../validate.js';
-import {
-	INDEX_INCLUDE_CAPABILITY,
-	INDEX_NULLS_NOT_DISTINCT_CAPABILITY,
-} from './index-feature-capabilities.js';
 import { quoteIdent, validateIndexMethod } from './phases/utils.js';
 import { escapeCanonicalSqlLiterals } from './rendered-sql.js';
 
@@ -38,78 +34,6 @@ export type IndexRenderSpec = {
 	readonly ifNotExists?: boolean | undefined;
 };
 
-export type IndexCapabilityContext = {
-	readonly caps: DialectCapabilities;
-	readonly targetVersion?: string | undefined;
-};
-
-type IndexFeature =
-	| 'INCLUDE'
-	| 'PARTIAL INDEX'
-	| 'EXPRESSION INDEX'
-	| 'INDEX METHOD'
-	| 'OPCLASS'
-	| 'NULLS NOT DISTINCT';
-
-type FeatureDeclaration = {
-	readonly feature: IndexFeature;
-	readonly capability: keyof DialectCapabilities;
-	readonly present: (spec: IndexRenderSpec) => boolean;
-	readonly minServerVersionNum?: number;
-};
-
-const INDEX_FEATURE_DECLARATIONS: readonly FeatureDeclaration[] = [
-	{
-		feature: 'INCLUDE',
-		capability: 'supportsDDLIndexInclude',
-		present: (spec) => (spec.include?.length ?? 0) > 0,
-		minServerVersionNum: INDEX_INCLUDE_CAPABILITY.predicate.minServerVersionNum,
-	},
-	{
-		feature: 'PARTIAL INDEX',
-		capability: 'supportsDDLPartialIndexes',
-		present: (spec) => spec.where !== undefined,
-	},
-	{
-		feature: 'EXPRESSION INDEX',
-		capability: 'supportsDDLExpressionIndexes',
-		present: (spec) => spec.keys.some((key) => key.expression !== undefined),
-	},
-	{
-		feature: 'INDEX METHOD',
-		capability: 'supportsDDLIndexMethods',
-		present: (spec) => spec.method !== undefined && spec.method.length > 0,
-	},
-	{
-		feature: 'OPCLASS',
-		capability: 'supportsDDLIndexOpclass',
-		present: (spec) => spec.keys.some((key) => key.opclass !== undefined),
-	},
-	{
-		feature: 'NULLS NOT DISTINCT',
-		capability: 'supportsDDLIndexNullsNotDistinct',
-		present: (spec) => spec.nullsNotDistinct === true,
-		minServerVersionNum:
-			INDEX_NULLS_NOT_DISTINCT_CAPABILITY.predicate.minServerVersionNum,
-	},
-];
-
-export class IndexFeatureUnsupportedError extends Error {
-	readonly indexName: string;
-	readonly unsupportedFeatures: readonly IndexFeature[];
-
-	constructor(
-		indexName: string,
-		unsupportedFeatures: readonly IndexFeature[],
-		message: string,
-	) {
-		super(message);
-		this.name = 'IndexFeatureUnsupportedError';
-		this.indexName = indexName;
-		this.unsupportedFeatures = unsupportedFeatures;
-	}
-}
-
 export class AutoIncrementTransitionUnsupportedError extends Error {
 	readonly table: string;
 	readonly column: string;
@@ -130,21 +54,16 @@ export class AutoIncrementTransitionUnsupportedError extends Error {
 	}
 }
 
-function formatServerVersion(versionNum: number): string {
-	const major = Math.trunc(versionNum / 10_000);
-	const minor = Math.trunc((versionNum % 10_000) / 100);
-	return minor === 0 ? String(major) : `${major}.${minor}`;
-}
-
-function unsupportedMessage(
-	spec: IndexRenderSpec,
-	feature: FeatureDeclaration,
-	ctx: IndexCapabilityContext,
-): string {
-	if (ctx.targetVersion && feature.minServerVersionNum !== undefined) {
-		return `index \`${spec.name}\`: ${feature.feature} requires PostgreSQL >= ${formatServerVersion(feature.minServerVersionNum)} (target ${ctx.targetVersion})`;
-	}
-	return `index \`${spec.name}\`: ${feature.feature} is not enabled in the supplied dialect capabilities`;
+/** Refuse the argument that turned features of an index off. A caller in JavaScript would believe that it still does. */
+export function refuseIndexCapabilities(
+	removed: unknown,
+	operation: string,
+): void {
+	if (removed !== undefined)
+		throw new InvalidOperationError(
+			operation,
+			'the argument with the capabilities of the target no longer exists. Remove it.',
+		);
 }
 
 function hasNonEmptyColumn(key: IndexRenderKey): boolean {
@@ -157,8 +76,9 @@ function hasNonEmptyExpression(key: IndexRenderKey): boolean {
 
 export function assertCreateIndexSupported(
 	spec: IndexRenderSpec,
-	ctx: IndexCapabilityContext = { caps: POSTGRESQL_CAPABILITIES },
+	removed?: undefined,
 ): void {
+	refuseIndexCapabilities(removed, 'assertCreateIndexSupported');
 	if (spec.keys.length === 0) {
 		throw new Error(
 			`index \`${spec.name}\`: CREATE INDEX requires at least one key`,
@@ -183,48 +103,14 @@ export function assertCreateIndexSupported(
 			`index \`${spec.name}\`: NULLS NOT DISTINCT is only valid for UNIQUE indexes`,
 		);
 	}
-
-	const unsupported = INDEX_FEATURE_DECLARATIONS.filter(
-		(feature) => feature.present(spec) && ctx.caps[feature.capability] !== true,
-	);
-	if (unsupported.length === 0) {
-		return;
-	}
-
-	throw new IndexFeatureUnsupportedError(
-		spec.name,
-		unsupported.map((feature) => feature.feature),
-		unsupported
-			.map((feature) => unsupportedMessage(spec, feature, ctx))
-			.join('; '),
-	);
 }
 
 export function assertCreateIndexesSupported(
 	specs: readonly IndexRenderSpec[],
-	ctx: IndexCapabilityContext = { caps: POSTGRESQL_CAPABILITIES },
+	removed?: undefined,
 ): void {
-	const unsupportedErrors: IndexFeatureUnsupportedError[] = [];
-	for (const spec of specs) {
-		try {
-			assertCreateIndexSupported(spec, ctx);
-		} catch (error) {
-			if (error instanceof IndexFeatureUnsupportedError) {
-				unsupportedErrors.push(error);
-				continue;
-			}
-			throw error;
-		}
-	}
-	if (unsupportedErrors.length === 0) {
-		return;
-	}
-
-	throw new IndexFeatureUnsupportedError(
-		unsupportedErrors[0]!.indexName,
-		unsupportedErrors.flatMap((error) => error.unsupportedFeatures),
-		unsupportedErrors.map((error) => error.message).join('; '),
-	);
+	refuseIndexCapabilities(removed, 'assertCreateIndexesSupported');
+	for (const spec of specs) assertCreateIndexSupported(spec);
 }
 
 function qualifyTable(table: string, schema?: string): string {
@@ -257,9 +143,10 @@ function renderKey(key: IndexRenderKey): string {
 
 export function renderCreateIndex(
 	spec: IndexRenderSpec,
-	ctx: IndexCapabilityContext = { caps: POSTGRESQL_CAPABILITIES },
+	removed?: undefined,
 ): string {
-	assertCreateIndexSupported(spec, ctx);
+	refuseIndexCapabilities(removed, 'renderCreateIndex');
+	assertCreateIndexSupported(spec);
 
 	if (spec.method !== undefined) {
 		validateIndexMethod(spec.method, 'index method');

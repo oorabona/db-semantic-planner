@@ -52,8 +52,6 @@ export {
 	AutoIncrementTransitionUnsupportedError,
 	assertCreateIndexesSupported,
 	assertCreateIndexSupported,
-	type IndexCapabilityContext,
-	IndexFeatureUnsupportedError,
 	type IndexRenderSpec,
 	renderCreateIndex,
 } from './index-render.js';
