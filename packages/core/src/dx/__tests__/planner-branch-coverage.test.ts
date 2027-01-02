@@ -91,6 +91,12 @@ const deepSchema = schema({
 	},
 }).model;
 
+/** The author asks for joins, and an adapter that prefers JSON answers. */
+const joins = {
+	defaultIncludeStrategy: 'join',
+	adapter: { resolveIncludeStrategy: selectIncludeStrategy },
+} as const;
+
 // ============================================================================
 // determineJoinType branch coverage
 // ============================================================================
@@ -103,6 +109,7 @@ describe('planner: determineJoinType branches', () => {
 			include: [{ relation: 'author' }],
 		};
 		const report = plan(intent, simpleSchema, {
+			...joins,
 			forceJoinType: 'left',
 		});
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
@@ -116,6 +123,7 @@ describe('planner: determineJoinType branches', () => {
 			include: [{ relation: 'editor' }],
 		};
 		const report = plan(intent, simpleSchema, {
+			...joins,
 			forceJoinType: 'inner',
 		});
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
@@ -128,7 +136,7 @@ describe('planner: determineJoinType branches', () => {
 			from: 'posts',
 			include: [{ relation: 'author' }],
 		};
-		const report = plan(intent, simpleSchema, {});
+		const report = plan(intent, simpleSchema, joins);
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
 	});
@@ -139,7 +147,7 @@ describe('planner: determineJoinType branches', () => {
 			from: 'posts',
 			include: [{ relation: 'editor' }],
 		};
-		const report = plan(intent, simpleSchema, {});
+		const report = plan(intent, simpleSchema, joins);
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('left');
 	});
@@ -160,7 +168,7 @@ describe('planner: determineJoinType branches', () => {
 				},
 			],
 		};
-		const report = plan(intent, simpleSchema, {});
+		const report = plan(intent, simpleSchema, joins);
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
 	});
@@ -171,7 +179,7 @@ describe('planner: determineJoinType branches', () => {
 			from: 'posts',
 			include: [{ relation: 'editor', join: 'inner' }],
 		};
-		const report = plan(intent, simpleSchema, {});
+		const report = plan(intent, simpleSchema, joins);
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
 	});
@@ -474,7 +482,7 @@ describe('planner: LEFT JOIN ancestor cascade', () => {
 				},
 			],
 		};
-		const report = plan(intent, simpleSchema, {});
+		const report = plan(intent, simpleSchema, joins);
 		const joinDecisions = report.decisions.filter(
 			(d) => d.type === 'join-type',
 		);
@@ -496,7 +504,7 @@ describe('planner: LEFT JOIN ancestor cascade', () => {
 				},
 			],
 		};
-		const report = plan(intent, simpleSchema, {});
+		const report = plan(intent, simpleSchema, joins);
 		const joinDecisions = report.decisions.filter(
 			(d) => d.type === 'join-type',
 		);

@@ -15,6 +15,7 @@
 import type { IncludeIntent } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
+import type { Adapter } from './adapter.js';
 import { InvalidOperationError } from './dx/errors.js';
 import { eq, inSubquery, not } from './dx/filters.js';
 import { createOrm } from './dx/orm.js';
@@ -1367,4 +1368,58 @@ describe('the removed option dialectCapabilities', () => {
 			expect(() => call({ dialectCapabilities: undefined })).not.toThrow();
 		},
 	);
+});
+
+describe('the adapter chooses how to read an include', () => {
+	const db = schema({
+		users: { id: { type: 'integer', primaryKey: true } },
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('users', { as: 'author', inverse: 'posts' }),
+		},
+	});
+	const choice = (report: ReturnType<typeof plan>) =>
+		report.decisions.find((d) => d.type === 'include-strategy')?.choice;
+	const author = {
+		type: 'select',
+		from: 'posts',
+		include: [{ relation: 'author' }],
+	} as const;
+	const own = () => ({
+		strategy: 'lateral' as const,
+		reason: 'its own answer',
+		alternatives: [],
+	});
+
+	it('plan() gives its answer, and a join without an adapter', () => {
+		const adapter = { resolveIncludeStrategy: own };
+		expect(choice(plan(author, db.model, { adapter }))).toBe('lateral');
+		expect(choice(plan(author, db.model))).toBe('join');
+		expect(() =>
+			plan(
+				{ type: 'select', from: 'users', include: [{ relation: 'posts' }] },
+				db.model,
+			),
+		).toThrow(InvalidOperationError);
+	});
+
+	it('the ORM asks it with or without a profile, and plans a join without the method', () => {
+		const mock = createMockAdapter();
+		const { resolveIncludeStrategy: _method, ...without } = mock;
+		const { dialectCapabilities: _profile, ...bare } = without;
+		const planned = (adapter: Parameters<typeof createOrm>[0]['adapter']) =>
+			choice(
+				createOrm({ schema: db, adapter })
+					.select('posts')
+					.include('author')
+					.plan(),
+			);
+		expect(planned({ ...mock, resolveIncludeStrategy: own })).toBe('lateral');
+		expect(planned({ ...bare, resolveIncludeStrategy: own })).toBe('lateral');
+		expect(planned(without)).toBe('join');
+		expect(planned(bare)).toBe('join');
+		// @ts-expect-error The type of an adapter requires the method.
+		const typed: Adapter = without;
+		expect(typed).toBe(without);
+	});
 });

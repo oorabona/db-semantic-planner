@@ -3,13 +3,19 @@ import {
 	funcCall,
 	queryLocal,
 	sqlColumnRef,
+	sqlResTarget,
+	stringConstNode,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
 import { compareSqliteDecimals } from './decimal-read.js';
+import { sqliteStoredValue } from './dialect.js';
+import type { SqliteReadOutput } from './read.js';
+import { hasUnprovenDefault } from './schema/defaults.js';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
+	sqliteColumnDeclaration,
 } from './values/column-type.js';
 import { sqliteDecimalAggregates } from './values/decimal-aggregates.js';
 import { sqliteIntegerAggregates } from './values/integer-aggregates.js';
@@ -79,14 +85,51 @@ export function sqliteDecimalAggregateName(node: SqlNode): string | undefined {
 	);
 }
 
+/** Whether equal values have one stored spelling, so that SQLite groups them as PostgreSQL does. */
 export function hasSqliteGroupingEquality(type: SqliteColumnType): boolean {
 	return (
+		// Each instant is stored in UTC with six fractional digits.
+		type.kind === 'date' ||
+		type.kind === 'time' ||
+		type.kind === 'timestamp' ||
+		type.kind === 'timestamptz' ||
+		type.kind === 'uuid' ||
 		type.kind === 'integer' ||
 		type.kind === 'boolean' ||
 		type.kind === 'text' ||
 		type.kind === 'enum' ||
 		(type.kind === 'decimal' && type.scale !== undefined)
 	);
+}
+
+/**
+ * A value that is compared as a key. Where a SQL default can store another
+ * spelling of a value, stop on a text that the reader would refuse.
+ */
+export function sqliteKeyValue(node: SqlNode, column: ColumnIR): SqlNode {
+	return hasUnprovenDefault(column)
+		? funcCall(sqliteStoredValue, [
+				node,
+				stringConstNode(column.name),
+				stringConstNode(sqliteColumnDeclaration(column)),
+			])
+		: node;
+}
+
+/** The targets of a read whose rows are compared with each other. */
+export function sqliteKeyTargets(
+	targets: readonly SqlNode[] | undefined,
+	outputs: readonly SqliteReadOutput[],
+): SqlNode[] {
+	return (targets ?? []).map((target, index) => {
+		const output = outputs[index];
+		const value = 'ResTarget' in target ? target.ResTarget.val : undefined;
+		if (output?.kind !== 'value' || !value) return target;
+		const key = sqliteKeyValue(value, output.column);
+		return key === value
+			? target
+			: sqlResTarget(key, queryLocal(output.output));
+	});
 }
 
 export function requireSqliteGrouping(column: ColumnIR): void {
@@ -97,9 +140,21 @@ export function requireSqliteGrouping(column: ColumnIR): void {
 	);
 }
 
+/** Whether an aggregate reads rows or one column, and no calculation. */
+export function hasDirectAggregateInput(call: SqlNode): boolean {
+	const [input] = ('FuncCall' in call && call.FuncCall.args) || [];
+	return input === undefined || referenceFields(input) !== undefined;
+}
+
+/** A calculated aggregate input with the column type of its result. */
+export type CalculateInput = (
+	input: SqlNode,
+) => { node: SqlNode; column: Pick<ColumnIR, 'type'> } | undefined;
+
 export function sqliteAggregate(
 	node: SqlNode | undefined,
 	lookup: ColumnLookup,
+	calculate?: CalculateInput,
 ): { result: ColumnIR; node: SqlNode } | undefined {
 	if (!node || !('FuncCall' in node)) return;
 	const call = node.FuncCall;
@@ -107,8 +162,13 @@ export function sqliteAggregate(
 		call.funcname?.length === 1 &&
 		sqliteAggregateName(outputName(call.funcname[0]));
 	if (!name) return;
-	const args = call.args ?? [];
-	const fields = referenceFields(args[0]);
+	let args = call.args ?? [];
+	const [input] = args;
+	const calculated =
+		args.length === 1 && input && !referenceFields(input)
+			? calculate?.(input)
+			: undefined;
+	const fields = referenceFields(input);
 	const field = fields?.at(-1);
 	const star =
 		call.agg_star || (fields?.length === 1 && field && 'A_Star' in field);
@@ -120,14 +180,22 @@ export function sqliteAggregate(
 			? name !== 'count' ||
 				call.agg_distinct ||
 				args.length !== (call.agg_star ? 0 : 1)
-			: args.length !== 1 || columnName === undefined)
+			: args.length !== 1 || (columnName === undefined && !calculated))
 	)
 		throw new InvalidOperationError(
 			'SQLite aggregate',
 			'Use one declared column, or COUNT(*) for a row count.',
 		);
-	const column = star ? undefined : referencedColumn(args[0], lookup);
-	if (call.agg_distinct && column) requireSqliteGrouping(column);
+	const column: ColumnIR | undefined = calculated
+		? { name, nullable: true, ...calculated.column }
+		: star
+			? undefined
+			: referencedColumn(input, lookup);
+	if (calculated) args = [calculated.node];
+	if (call.agg_distinct && column) {
+		requireSqliteGrouping(column);
+		args = args.map((arg) => sqliteKeyValue(arg, column));
+	}
 	let resultType: ColumnIR['type'] = 'bigint';
 	let originalDbType: string | undefined;
 	let sqlName: string = name;
@@ -184,9 +252,10 @@ export function lowerSqliteAggregateCondition(
 	node: SqlNode,
 	lookup: ColumnLookup,
 	decimalReads: boolean,
+	calculate?: CalculateInput,
 ): SqlNode {
 	const admit = (value: SqlNode | undefined) => {
-		const aggregate = sqliteAggregate(value, lookup);
+		const aggregate = sqliteAggregate(value, lookup, calculate);
 		if (
 			!decimalReads &&
 			aggregate &&
@@ -253,7 +322,7 @@ export function lowerSqliteAggregateCondition(
 			BoolExpr: {
 				...node.BoolExpr,
 				args: node.BoolExpr.args.map((arg) =>
-					lowerSqliteAggregateCondition(arg, lookup, decimalReads),
+					lowerSqliteAggregateCondition(arg, lookup, decimalReads, calculate),
 				),
 			},
 		};

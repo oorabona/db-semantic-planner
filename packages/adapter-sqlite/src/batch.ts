@@ -139,6 +139,7 @@ export function sqliteJsonBatchSelect(
 	rows: readonly (readonly SqliteValue[])[],
 	parameter: number,
 	ordinalColumn?: string,
+	firstOrdinal: 0 | 1 = 1,
 ): { statement: SqlNode; params: readonly unknown[] } {
 	const input = queryLocal('__dbsp_batch_rows');
 	const row = sqlColumnRef(queryLocal('value'), input);
@@ -156,9 +157,10 @@ export function sqliteJsonBatchSelect(
 		return sqlResTarget(value, queryLocal(column.name));
 	});
 	if (ordinalColumn !== undefined) {
+		const key = sqlColumnRef(queryLocal('key'), input);
 		targets.push(
 			sqlResTarget(
-				binaryExpr('+', sqlColumnRef(queryLocal('key'), input), integerNode(1)),
+				firstOrdinal === 0 ? key : binaryExpr('+', key, integerNode(1)),
 				queryLocal(ordinalColumn),
 			),
 		);
@@ -185,12 +187,25 @@ export function sqliteJsonBatchSelect(
 	};
 }
 
+/** `indexColumn` numbers the rows from zero, after the columns of the batch. */
 export function compileSqliteBatchSelect(
 	batch: BatchValuesJoinPayload,
 	parameter: number,
+	indexColumn?: string,
 ) {
 	const fields = sqliteBatchFields(batch);
 	const valueFields = fields.slice(0, batch.columns.length);
+	if (indexColumn !== undefined) {
+		requireSqliteNestedOutputName(indexColumn);
+		const folded = foldSqliteIdentifier(indexColumn);
+		if (
+			fields.some(({ column }) => foldSqliteIdentifier(column.name) === folded)
+		)
+			throw new InvalidOperationError(
+				'batchValues',
+				`Index column "${indexColumn}" collides with another output of "${batch.alias}". Use distinct column names.`,
+			);
+	}
 	const length = batchRowCount(batch);
 	const rows = Array.from({ length }, (_, row) =>
 		valueFields.map((field, column) =>
@@ -202,9 +217,13 @@ export function compileSqliteBatchSelect(
 			valueFields,
 			rows,
 			parameter,
-			batch.ordinality ? 'ord' : undefined,
+			indexColumn ?? (batch.ordinality ? 'ord' : undefined),
+			indexColumn === undefined ? 1 : 0,
 		),
-		fields,
+		fields:
+			indexColumn === undefined
+				? fields
+				: [...fields, batchField(indexColumn, 'bigint', false)],
 	};
 }
 

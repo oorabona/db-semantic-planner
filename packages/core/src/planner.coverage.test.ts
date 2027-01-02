@@ -32,6 +32,12 @@ const testSchema = schema({
 	},
 }).model;
 
+/** The author asks for joins, and an adapter that prefers JSON answers. */
+const joins = {
+	defaultIncludeStrategy: 'join',
+	adapter: { resolveIncludeStrategy: selectIncludeStrategy },
+} as const;
+
 describe('planner coverage', () => {
 	it('should select json_agg for hasMany when supported', () => {
 		const intent: QueryIntent = {
@@ -527,6 +533,7 @@ describe('planner coverage', () => {
 		};
 
 		const report = plan(intent, testSchema, {
+			...joins,
 			forceJoinType: 'inner',
 		});
 
@@ -1051,7 +1058,7 @@ describe('planner coverage', () => {
 			include: [{ strategy: 'flat', relation: 'posts' }],
 		};
 
-		const report = plan(intent, testSchema, {});
+		const report = plan(intent, testSchema, joins);
 
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('left');
@@ -1075,7 +1082,7 @@ describe('planner coverage', () => {
 			],
 		};
 
-		const report = plan(intent, testSchema, {});
+		const report = plan(intent, testSchema, joins);
 
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');

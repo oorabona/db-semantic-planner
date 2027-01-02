@@ -17,6 +17,7 @@ import type {
 	ResolvedCondition,
 	ResolvedRange,
 	UnnestCteIntent,
+	UpsertConflictTarget,
 } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import type { FkColumnDerivation } from './assert-field.js';
@@ -64,6 +65,11 @@ export interface AdapterCompilerDeps {
 		condition: ResolvedCondition,
 		root: ResolvedRange,
 	) => void;
+	/** The columns that stand for a named conflict target, where a dialect has no names for it. */
+	readonly conflictColumns?: (
+		table: string,
+		target: UpsertConflictTarget,
+	) => readonly string[];
 	readonly mutationCtes?: {
 		readonly nodes: readonly Node[];
 		readonly parameters: readonly unknown[];
