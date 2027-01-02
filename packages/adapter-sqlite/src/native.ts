@@ -233,7 +233,29 @@ export class SqliteNative {
 			this.checkRoot();
 		}
 		if (Atomics.load(request.cancellation, 0) !== 0) return;
-		this.readStream = prepareNativeStream(this.database, request);
+		if (!request.raw) {
+			this.readStream = prepareNativeStream(this.database, request);
+			return;
+		}
+		// The caller's SELECT can hold a write, such as WITH ... INSERT ... RETURNING.
+		const queryOnly = this.getFlag('query_only');
+		this.setFlag('query_only', 1);
+		try {
+			const stream = prepareNativeStream(this.database, request);
+			this.readStream = {
+				pull: stream.pull,
+				close: () => {
+					try {
+						stream.close();
+					} finally {
+						this.setFlag('query_only', queryOnly);
+					}
+				},
+			};
+		} catch (error) {
+			this.setFlag('query_only', queryOnly);
+			throw error;
+		}
 	}
 
 	pullReadStream(size: number) {

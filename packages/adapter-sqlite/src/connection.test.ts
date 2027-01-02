@@ -3669,6 +3669,240 @@ test.each(['direct', 'worker'] as const)(
 	},
 );
 
+test.each(['direct', 'worker'] as const)(
+	'keeps a %s connection for a pinned callback, whose statements commit by themselves',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, createTable);
+		const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+		const add = (on: typeof orm, id: number) =>
+			on
+				.insert('employees')
+				.values({ id, name: `n${id}` })
+				.execute();
+		const ids = async (on: typeof orm) =>
+			(await on.select('employees').orderBy('id').all()).map(({ id }) => id);
+		const entered = latch();
+		const proceed = latch();
+		try {
+			const order: string[] = [];
+			const pinnedWork = orm.withPinnedConnection(async (pinned) => {
+				expect(pinned.inTransaction).toBe(false);
+				entered.release();
+				await proceed.ready;
+				await add(pinned, 1);
+				await expect(orm.select('employees').all()).rejects.toThrow(
+					'Use the ORM that the SQLite withPinnedConnection() gives its callback for this connection.',
+				);
+				if (fixture.owned)
+					await expect(fixture.owned.close()).rejects.toThrow(
+						'Use the ORM that the SQLite withPinnedConnection() gives its callback',
+					);
+				await expect(
+					pinned.transaction(async (tx) => {
+						expect(tx.inTransaction).toBe(true);
+						await add(tx, 2);
+						await expect(pinned.select('employees').all()).rejects.toThrow(
+							'Use the current SQLite transaction callback’s tx.',
+						);
+						throw new Error('undo');
+					}),
+				).rejects.toThrow('undo');
+				await pinned.withPinnedConnection((inner) => add(inner, 3));
+				await pinned.transaction(async (tx) => {
+					await add(tx, 4);
+					await tx.withPinnedConnection(async (inner) => {
+						expect(inner.inTransaction).toBe(true);
+						await add(inner, 5);
+					});
+				});
+				// What outlives a transaction still runs in the callback, and would wait for it.
+				const ended = latch();
+				let late: Promise<unknown> | undefined;
+				await pinned.transaction(async () => {
+					late = ended.ready.then(() => orm.select('employees').all());
+				});
+				ended.release();
+				await expect(late).rejects.toThrow(
+					'Use the SQLite transaction callback’s tx for this connection.',
+				);
+				const streamed: number[] = [];
+				for await (const { id } of pinned
+					.select('employees')
+					.orderBy('id')
+					.stream())
+					streamed.push(id);
+				expect(streamed).toStrictEqual([1, 3, 4, 5]);
+				order.push('pinned');
+				return 'done';
+			});
+			await entered.ready;
+			// What comes from elsewhere waits for the end of the callback.
+			const outside = ids(orm).then((found) => {
+				order.push('outside');
+				return found;
+			});
+			await setImmediate();
+			proceed.release();
+			expect(await pinnedWork).toBe('done');
+			expect(await outside).toStrictEqual([1, 3, 4, 5]);
+			expect(order).toStrictEqual(['pinned', 'outside']);
+
+			// An error keeps what each statement did, and gives the connection back.
+			const failure = new Error('stop');
+			let kept: typeof orm | undefined;
+			await expect(
+				orm.withPinnedConnection(async (pinned) => {
+					kept = pinned;
+					await add(pinned, 6);
+					throw failure;
+				}),
+			).rejects.toBe(failure);
+			expect(await ids(orm)).toStrictEqual([1, 3, 4, 5, 6]);
+			await expect(kept?.select('employees').all()).rejects.toThrow(
+				'This SQLite pinned connection has ended.',
+			);
+
+			let forgotten: Promise<unknown> | undefined;
+			await expect(
+				orm.withPinnedConnection(async (pinned) => {
+					forgotten = pinned.transaction((tx) => add(tx, 7)).catch(() => {});
+				}),
+			).rejects.toThrow(
+				'Await the transactions of a SQLite pinned connection before returning from its callback.',
+			);
+			await forgotten;
+			await expect(
+				orm.withPinnedConnection(async () => {}, {
+					signal: new AbortController().signal,
+				}),
+			).rejects.toThrow('check the signal in the callback');
+			await expect(
+				orm.transaction(async (tx) => {
+					await tx.withPinnedConnection((inner) => add(inner, 8));
+					throw failure;
+				}),
+			).rejects.toBe(failure);
+			// The forgotten transaction ended by itself. The last one undid its row.
+			expect(await ids(orm)).toStrictEqual([1, 3, 4, 5, 6, 7]);
+		} finally {
+			proceed.release();
+			await fixture.dispose();
+		}
+	},
+);
+
+test('closes an owned connection after the pinned callback that holds it', async () => {
+	const fixture = await connectionFixture('worker', createTable);
+	const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+	const entered = latch();
+	const proceed = latch();
+	try {
+		const held = orm.withPinnedConnection(async (pinned) => {
+			entered.release();
+			await proceed.ready;
+			await pinned.insert('employees').values({ id: 1, name: 'Ada' }).execute();
+			return pinned.select('employees').all();
+		});
+		await entered.ready;
+		const closed = fixture.owned?.close();
+		proceed.release();
+		expect(await held).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		await closed;
+		await expect(orm.withPinnedConnection(async () => {})).rejects.toThrow(
+			'This SQLite adapter is closing or closed.',
+		);
+	} finally {
+		proceed.release();
+		await fixture.dispose();
+	}
+});
+
+test.each(['direct', 'worker'] as const)(
+	'streams the rows of a raw read on a %s connection as a raw read gives them',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) =>
+			database.exec(`CREATE TABLE employees(id INTEGER PRIMARY KEY, name TEXT, photo BLOB);
+				INSERT INTO employees VALUES (1, 'Ada', x'01'), (2, NULL, NULL), (9007199254740993, 'Cid', x'')`),
+		);
+		const { adapter } = fixture;
+		const read =
+			'SELECT id, name, photo, id / 2.0 AS half FROM employees WHERE id > ? ORDER BY id';
+		const collect = async (
+			...call: Parameters<typeof adapter.streamRaw>
+		): Promise<unknown[]> => {
+			const rows = [];
+			for await (const row of adapter.streamRaw(...call)) rows.push(row);
+			return rows;
+		};
+		try {
+			const expected = [
+				{ id: 2n, name: null, photo: null, half: 1 },
+				{
+					id: 9007199254740993n,
+					name: 'Cid',
+					photo: new Uint8Array(),
+					half: 4503599627370496,
+				},
+			];
+			expect(await collect(read, [1], { chunkSize: 1 })).toEqual(expected);
+			expect(await collect(read, [1])).toEqual(
+				await adapter.executeRaw(read, [1]),
+			);
+			// A loop that stops early gives the connection back.
+			for await (const row of adapter.streamRaw(read, [0], { chunkSize: 1 })) {
+				expect(row).toMatchObject({ id: 1n });
+				await expect(adapter.executeRaw(read, [0])).rejects.toThrow(
+					'Finish or close the active SQLite stream',
+				);
+				break;
+			}
+			expect(
+				await collect(
+					'/* note */ WITH one AS (SELECT 1 AS n) SELECT n FROM one',
+				),
+			).toEqual([{ n: 1n }]);
+			await adapter.transaction(async (tx) => {
+				await tx.executeRaw("UPDATE employees SET name = 'Bea' WHERE id = 2");
+				const names = [];
+				for await (const row of (tx as typeof adapter).streamRaw<{
+					name: string;
+				}>('SELECT name FROM employees ORDER BY id'))
+					names.push(row.name);
+				expect(names).toStrictEqual(['Ada', 'Bea', 'Cid']);
+			});
+			for (const [sql, message] of [
+				[
+					'DELETE FROM employees RETURNING id',
+					'SQLite streamRaw() reads one SELECT, VALUES or WITH.',
+				],
+				[
+					'SELECT 1; SELECT 2',
+					'SQLite raw SQL accepts one statement at a time.',
+				],
+				[
+					'WITH one AS (SELECT 1 AS n) DELETE FROM employees WHERE id IN (SELECT n FROM one) RETURNING id',
+					'attempt to write a readonly database',
+				],
+				['SELECT absent FROM employees', 'no such column: absent'],
+			] as const)
+				await expect(collect(sql), sql).rejects.toThrow(message);
+			// The connection still writes after each of them.
+			await adapter.executeRaw(
+				"UPDATE employees SET name = 'Dan' WHERE id = 1",
+			);
+			expect(
+				await collect('SELECT id, name FROM employees ORDER BY id'),
+			).toEqual([
+				{ id: 1n, name: 'Dan' },
+				{ id: 2n, name: 'Bea' },
+				{ id: 9007199254740993n, name: 'Cid' },
+			]);
+		} finally {
+			await fixture.dispose();
+		}
+	},
+);
+
 test('rejects native transactions from the owner and expired ORM submissions', async () => {
 	const database = openSqliteDatabase();
 	try {

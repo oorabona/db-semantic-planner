@@ -5219,6 +5219,37 @@ test('refuses recursive includes with unsupported keys or a sibling JOIN before 
 	expect(prepare).not.toHaveBeenCalled();
 });
 
+test('refuses a standalone expression whose value or name would differ', () => {
+	const database = openSqliteDatabase();
+	try {
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		const otherCast =
+			'Cast a value to its own type, or a number to a wider one.';
+		for (const [expression, message] of [
+			[param(5).as('v'), 'Cast a bound value to its type to select it.'],
+			[cast(literal(1.5), 'int').as('v'), otherCast],
+			[
+				cast(literal(1), 'text').as('v'),
+				'Select the typed value and format it in the application.',
+			],
+			[cast(param('{}'), 'jsonb').as('v'), otherCast],
+			[cast(param('2024-02-30'), 'date').as('v'), 'Use a valid date value'],
+			[cast(param(5), 'int'), 'Name the cast with .as().'],
+			[fn('now').as('v'), 'not supported yet'],
+		] as const)
+			expect(() => orm.selectExpression(expression).sql, message).toThrow(
+				message,
+			);
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
 test('refuses unsupported grouped reads before preparing SQL', async () => {
 	const database = openSqliteDatabase();
 	try {

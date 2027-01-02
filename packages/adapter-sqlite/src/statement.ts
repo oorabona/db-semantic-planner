@@ -96,6 +96,24 @@ function executeDdl(database: DatabaseSync, sql: string): void {
 	statement.run();
 }
 
+/** Prepare one statement of the caller, whose integers are read as bigints. */
+export function prepareRawStatement(
+	database: DatabaseSync,
+	sql: string,
+): StatementSync {
+	const tailError = 'SQLite raw SQL accepts one statement at a time.';
+	if (configurationHasStatementTail(sql)) throw new Error(tailError);
+	const statement = prepareSqliteStatement(database, sql);
+	const source = statement.sourceSQL;
+	if (
+		!sql.startsWith(source) ||
+		afterStatementTrivia(sql, source.length) !== sql.length
+	)
+		throw new Error(tailError);
+	statement.setReadBigInts(true);
+	return statement;
+}
+
 function stepStatement(
 	database: DatabaseSync,
 	request: SqliteSingleStatement,
@@ -112,22 +130,8 @@ function stepStatement(
 		);
 		return { kind: 'rows', rows: statement.all(request.parameters) };
 	}
-	const rawTailError = 'SQLite raw SQL accepts one statement at a time.';
-	if (request.kind === 'raw' && configurationHasStatementTail(request.sql))
-		throw new Error(rawTailError);
-	const statement = prepareSqliteStatement(
-		database,
-		request.sql,
-		request.kind === 'compiled' && request.usesVectorDistances,
-	);
 	if (request.kind === 'raw') {
-		const source = statement.sourceSQL;
-		if (
-			!request.sql.startsWith(source) ||
-			afterStatementTrivia(request.sql, source.length) !== request.sql.length
-		)
-			throw new Error(rawTailError);
-		statement.setReadBigInts(true);
+		const statement = prepareRawStatement(database, request.sql);
 		if (request.describe) {
 			statement.setReturnArrays(true);
 			const rows = statement.all(
@@ -142,6 +146,11 @@ function stepStatement(
 		statement.setReturnArrays(false);
 		return { kind: 'rows', rows: statement.all(...request.parameters) };
 	}
+	const statement = prepareSqliteStatement(
+		database,
+		request.sql,
+		request.usesVectorDistances,
+	);
 	if (!request.rows) {
 		const { changes } = statement.run(request.parameters);
 		return { kind: 'count', count: Number(changes) };
