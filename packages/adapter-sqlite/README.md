@@ -604,12 +604,21 @@ that transaction: its statements commit or roll back with it.
 - In the callback, use `pinned`. The outer ORM would wait for the callback, so it is
   refused. Other work of this adapter waits for the end of the callback. While a stream
   or a transfer is open, that work is refused, as it always is.
-- `close()` stops an open stream, whose reader then gets an error, and waits for the end
-  of the callback. So the callback must not wait for work that waits behind it, and a
-  callback that never ends keeps the connection and `close()` waiting.
+- The callback must not wait for work that waits behind it, such as the promise of a read
+  that another request started on the same adapter: neither would end.
+- `close()` stops an open stream, whose reader then gets an error, and opens no other
+  one. Then it waits for the end of the callback. A callback that never ends keeps the
+  connection and `close()` waiting.
 - Await each `transaction()` and `withPinnedConnection()` that a callback starts, in a
-  `transaction()` too. One that the callback leaves behind does not start, or is rolled
-  back, and the outer call rejects. If it has already committed, the error says so.
+  `transaction()` too. When the callback ends before one of them, or when nothing waits
+  for its promise, the outer call rejects. Such a transaction does not start, or is
+  rolled back. If it has already committed, the error says so. A pinned callback that has
+  begun goes on, and its statements commit by themselves. The outer call, the connection
+  and `close()` wait for the end of what has begun.
+- A handler on the promise, such as `.catch()`, counts as waiting. To keep all of the
+  work or none of it, open a `transaction()` around it.
+- Await each statement too. One that fails and that nobody awaits is an unhandled
+  rejection, as with any promise.
 - A setting that you change with raw SQL stays after the callback. Run `exportCsv()` and
   `importCsv()` inside a `pinned.transaction()`.
 
@@ -1437,7 +1446,8 @@ in `op('/', literal(1.5), param(2))`.
 A cast goes to the same type or to a wider number type. To `float8`, it can round, as on
 PostgreSQL. It takes the JavaScript values that an assignment takes: `param(true)` for a
 Boolean and `param(1.5)` for a `float8`, and not `'true'` or `'1.5'`. A text for
-`timestamptz` must have its offset. Select a scalar subquery directly, with a name:
+`timestamptz` must have its offset. `time` and `timestamp` leave an offset out. Use casts
+in a projection, a sort or an assignment. A filter compares with the value itself. Select a scalar subquery directly, with a name:
 `subquery('employees').count().asExpr('n')`.
 
 ## Compare rows with an aggregate scalar

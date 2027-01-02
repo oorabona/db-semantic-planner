@@ -73,7 +73,7 @@ export function prepareNativeStream(
 			);
 	assertNativeStreamClose(statement);
 	try {
-		statement.setReadBigInts(true);
+		if (!raw) statement.setReadBigInts(true);
 		statement.setReturnArrays(raw === undefined);
 		checkSqliteWildcard(statement, request.wildcardGuard);
 		const iterator = raw

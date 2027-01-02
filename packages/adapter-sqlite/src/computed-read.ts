@@ -703,7 +703,9 @@ export function sqliteComputedRead(
 			return keepsValue
 				? { node: convert(value, type), type }
 				: refuse(
-						'Cast a value to its own type, or a number to a wider one. Use a number, text, Boolean, UUID, date or time type without a length.',
+						type === 'text'
+							? 'Select the typed value and format it in the application. Use a separate revision for an exact temporal version.'
+							: 'Cast a value to its own type, or a number to a wider one. Use a number, text, Boolean, UUID, date or time type without a length.',
 					);
 		}
 		if ('CaseExpr' in node) {
