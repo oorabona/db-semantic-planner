@@ -1,4 +1,9 @@
-import type { SchemaDiff } from '@dbsp/adapter-pgsql';
+import {
+	createPgPhysicalModel,
+	type PgRowSecurity,
+	type SchemaDiff,
+	withRowSecurity,
+} from '@dbsp/adapter-pgsql';
 import { ModelIRImpl } from '@dbsp/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SchemaDiffComparisonOperation } from './schema-diff-handler.js';
@@ -411,6 +416,88 @@ describe('handleSchemaDiff', () => {
 			expect.objectContaining({ meta: { anotherMeta: 42 } }),
 		]);
 		expect(result.hasDestructive).toBe(true);
+	});
+
+	/** The real comparison and SQL, for "users" with the given row-level security. */
+	const givenRowSecurity = async () => {
+		givenLoadedSchema();
+		const actual = await vi.importActual<typeof import('@dbsp/adapter-pgsql')>(
+			'@dbsp/adapter-pgsql',
+		);
+		vi.mocked(generateMigrationSQL).mockImplementation(
+			actual.generateMigrationSQL,
+		);
+		vi.mocked(generateDownSQL).mockImplementation(actual.generateDownSQL);
+		const users = (rowSecurity: PgRowSecurity) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: withRowSecurity(
+					{ definition: { users: { id: 'integer' } }, model: minimalModel },
+					{ users: rowSecurity },
+				).model,
+				schema: 'public',
+			});
+		return { compareSchemata: actual.compareSchemata, users };
+	};
+
+	it('leaves row-level security as it is in the SQL, and lists what it leaves out', async () => {
+		const { compareSchemata, users } = await givenRowSecurity();
+		const diff = compareSchemata(
+			users({
+				enabled: false,
+				policies: [
+					{ name: 'changed', using: 'id > 1' },
+					{ name: 'added', using: 'id > 2' },
+				],
+			}),
+			users({
+				policies: [
+					{ name: 'changed', using: 'id > 0' },
+					{ name: 'removed', using: 'true' },
+				],
+			}),
+		);
+
+		const result = await handleSchemaDiff(
+			{ connectionId: 'test-conn', schemaPath: '/project' },
+			comparisonReturning(diff),
+		);
+
+		expect(result.upSQL).toEqual([
+			'CREATE POLICY "added" ON "public"."users" AS PERMISSIVE FOR ALL USING (id > 2);',
+		]);
+		expect(result.downSQL).toEqual([
+			'DROP POLICY IF EXISTS "added" ON "public"."users";',
+		]);
+		expect(
+			result.changes.map(({ details, destructive }) => [details, destructive]),
+		).toEqual([
+			['Disable RLS on table "users"', true],
+			['Drop policy "changed" on "users" (changed)', true],
+			['Create policy "changed" on "users"', true],
+			['Create policy "added" on "users"', false],
+			['Drop policy "removed" on "users"', true],
+		]);
+		expect(result.hasDestructive).toBe(true);
+	});
+
+	it('turns row-level security on in the SQL with a new policy', async () => {
+		const { compareSchemata, users } = await givenRowSecurity();
+		const diff = compareSchemata(
+			users({ policies: [{ name: 'own', using: 'id > 2' }] }),
+			users({ enabled: false, policies: [] }),
+		);
+
+		const result = await handleSchemaDiff(
+			{ connectionId: 'test-conn', schemaPath: '/project' },
+			comparisonReturning(diff),
+		);
+
+		expect(result.upSQL).toEqual([
+			'ALTER TABLE "public"."users" ENABLE ROW LEVEL SECURITY;',
+			'CREATE POLICY "own" ON "public"."users" AS PERMISSIVE FOR ALL USING (id > 2);',
+		]);
+		expect(result.hasDestructive).toBe(false);
 	});
 
 	it('rejects a missing schema path before it starts a comparison', async () => {

@@ -2437,6 +2437,218 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 		},
 	);
 
+	describe('the replacement of a table with row-level security', () => {
+		/** A managed table with one row, and an apply of its declared replacement. */
+		const replaceable = async (entry?: string, secured = 'replace_me') => {
+			const other = unique('unit13_other');
+			const {
+				pool,
+				database: databaseId,
+				schemas: names,
+			} = await fixture(unique('unit13'), other);
+			const schema = names[0]!;
+			// A replaced table without row-level security comes first, and a table of
+			// the same name in another schema has it.
+			const first = `${quote(schema)}.${quote('first_one')}`;
+			await pool.query(`CREATE TABLE ${first} (id integer)`);
+			await pool.query(`INSERT INTO ${first} VALUES (1)`);
+			await adopt(address(schema, databaseId, 'first_one'));
+			await pool.query(`CREATE TABLE ${quote(other)}.replace_me (id integer)`);
+			await pool.query(
+				`ALTER TABLE ${quote(other)}.replace_me ENABLE ROW LEVEL SECURITY`,
+			);
+			const table = `${quote(schema)}.${quote('replace_me')}`;
+			await pool.query(`CREATE TABLE ${table} (id integer)`);
+			await pool.query(`INSERT INTO ${table} VALUES (1)`);
+			await adopt(address(schema, databaseId, 'replace_me'));
+			const file = `${process.cwd()}/.unit13-${unique('replace-secured')}.mjs`;
+			schemaFiles.push(file);
+			const declared =
+				"schema({ added: { id: 'integer' }, first_one: { id: 'integer' }, replace_me: { id: 'integer' } }, { first_one: { replace: true }, replace_me: { replace: true } })";
+			await writeFile(
+				file,
+				`import { schema } from '@dbsp/core';\nimport { withRowSecurity } from '@dbsp/adapter-pgsql';\nexport default ${entry === undefined ? declared : `withRowSecurity(${declared}, { ${secured}: ${entry} })`};\n`,
+			);
+			const input = { db: process.env.DATABASE_URL!, schemaFile: file, schema };
+			const enable = () =>
+				pool.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
+			return {
+				schema,
+				enable,
+				policy: () =>
+					pool.query(`CREATE POLICY tenant_rows ON ${table} USING (id = 1)`),
+				disable: () =>
+					pool.query(`ALTER TABLE ${table} DISABLE ROW LEVEL SECURITY`),
+				preview: () => runGeneratorPlan({ ...input, dryRun: true }),
+				apply: (beforeExecution?: () => Promise<unknown>) =>
+					runNoArgumentApply(
+						{ ...input, yes: true, replace: ['first_one', 'replace_me'] },
+						async () => true,
+						async (runId, options) => {
+							await beforeExecution?.();
+							return runApply(
+								runId,
+								{
+									...options,
+									accept: [
+										...(options.accept ?? []),
+										`destructive-plan-accepted:${options.planDigest}`,
+									],
+								},
+								pool,
+							);
+						},
+					),
+				state: async () =>
+					(
+						await pool.query(
+							`SELECT relrowsecurity AS secured, (SELECT count(*)::int FROM ${table}) AS rows,
+							        (SELECT count(*)::int FROM ${first}) AS "firstRows", to_regclass($1) IS NOT NULL AS added,
+							        ARRAY(SELECT polname || ' ' || pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid = pg_class.oid) AS policies
+							   FROM pg_class WHERE oid = $2::regclass`,
+							[`${quote(schema)}.added`, table],
+						)
+					).rows[0],
+				detail: `table ${table} cannot be replaced: its row-level security is on in the database and the schema does not declare it, and the replacement would create the table again with row-level security off. Remove replace: true to keep the table, or, if it has no policy and every row may be open, declare its row-level security with enabled: false`,
+			};
+		};
+		const refused = (detail: string, outcome: string) => ({
+			result: {
+				result: {
+					outcome,
+					detail,
+					refusal: {
+						withheldAuthority: 'destructive containment authority',
+						address: { kind: 'table', name: 'replace_me' },
+					},
+				},
+			},
+		});
+
+		// A table declared off does not answer for another one.
+		const undeclared = [
+			{ other: 'not declared', entry: undefined },
+			{ other: 'declared off', entry: '{ enabled: false, policies: [] }' },
+		];
+
+		it.each(undeclared)(
+			'is refused by the plan when the schema does not declare it, the first table $other',
+			async ({ entry }) => {
+				const table = await replaceable(entry, 'first_one');
+				await table.enable();
+				const message = `generator planning refuses replacement replace_me: ${table.detail}`;
+				await expect(table.preview()).rejects.toThrow(new Error(message));
+				await expect(table.apply()).rejects.toThrow(new Error(message));
+				expect(await table.state()).toEqual({
+					secured: true,
+					rows: 1,
+					firstRows: 1,
+					added: false,
+					policies: [],
+				});
+			},
+		);
+
+		it('goes on when the schema declares it off', async () => {
+			const table = await replaceable('{ enabled: false, policies: [] }');
+			await table.enable();
+			await expect(table.apply()).resolves.toMatchObject({
+				result: { result: { outcome: 'completed' } },
+			});
+			expect(await table.state()).toEqual({
+				secured: false,
+				rows: 0,
+				firstRows: 0,
+				added: true,
+				policies: [],
+			});
+		});
+
+		it.each([true, false])(
+			'is refused when the schema declares it off and the table has a policy, on in the database: %s',
+			async (secured) => {
+				const table = await replaceable('{ enabled: false, policies: [] }');
+				if (secured) await table.enable();
+				await table.policy();
+				await expect(table.apply()).resolves.toMatchObject({
+					result: {
+						result: {
+							outcome: 'partially-applied',
+							detail: `containment closure is undecidable: undecidable: unhandled catalogue class pg_policy for policy tenant_rows on table ${table.schema}.replace_me`,
+							refusal: {
+								withheldAuthority: 'destructive containment authority',
+							},
+						},
+					},
+				});
+				expect(await table.state()).toEqual({
+					secured,
+					rows: 1,
+					firstRows: 0,
+					added: true,
+					policies: ['tenant_rows (id = 1)'],
+				});
+			},
+		);
+
+		it.each(undeclared)(
+			'is refused before the first step when it was turned on after the plan, the first table $other',
+			async ({ entry }) => {
+				const table = await replaceable(entry, 'first_one');
+				await expect(table.apply(table.enable)).resolves.toMatchObject(
+					refused(table.detail, 'destructive-authority-refused'),
+				);
+				expect(await table.state()).toEqual({
+					secured: true,
+					rows: 1,
+					firstRows: 1,
+					added: false,
+					policies: [],
+				});
+			},
+		);
+
+		it('is refused when it is turned on during the run', async () => {
+			const table = await replaceable();
+			let reached = 0;
+			reviewedRunObserver = async (point) => {
+				if (point !== 'post-lock-integrity-before-append') return;
+				reached += 1;
+				if (reached === 2) await table.enable();
+			};
+			try {
+				await expect(table.apply()).resolves.toMatchObject(
+					refused(table.detail, 'partially-applied'),
+				);
+			} finally {
+				reviewedRunObserver = undefined;
+			}
+			expect(await table.state()).toEqual({
+				secured: true,
+				rows: 1,
+				firstRows: 0,
+				added: true,
+				policies: [],
+			});
+		});
+
+		it('goes on once row-level security is off', async () => {
+			const table = await replaceable();
+			await table.enable();
+			await table.disable();
+			await expect(table.apply()).resolves.toMatchObject({
+				result: { result: { outcome: 'completed' } },
+			});
+			expect(await table.state()).toEqual({
+				secured: false,
+				rows: 0,
+				firstRows: 0,
+				added: true,
+				policies: [],
+			});
+		});
+	});
+
 	it('creates a replaced table again with a default that takes its numbers from the declared sequence', async () => {
 		const { pool, database: databaseId, schemas: names } = await fixture();
 		const schema = names[0]!;

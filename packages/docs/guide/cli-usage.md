@@ -61,8 +61,10 @@ row-level security or policies, which that `CREATE TABLE` does not create, and
 names each one: remove `replace: true` and let the plan change the table (to re-create it, drop the
 table first). It also refuses a replacement whose columns `dbCasing` renames,
 and one of a table another declared table has a foreign key to, since
-`DROP TABLE` would break it. `apply` does not create comments, row-level
-security or policies on any table. Its refusal of a change of row-level security says what to do instead, and
+`DROP TABLE` would break it. It also refuses to replace a table whose row-level
+security is on in the database and that the schema does not declare with
+`enabled: false`, because the new table would have row-level security off.
+`apply` does not create comments, row-level security or policies on any table. Its refusal of a change of row-level security says what to do instead, and
 [the guide](/guide/rls-policies#_2-create-the-tables) gives the commands.
 
 A table declared with `readdress: { from: { name: 'employees' }, to: { name: 'staff' } }`

@@ -91,7 +91,10 @@ describe('generated managed-step dependencies', () => {
 	it('refuses a replacement plan with an empty primary key before replacement-create material exists', async () => {
 		const pool = {
 			end: vi.fn(),
-			query: vi.fn().mockResolvedValue({ rows: [{ database_id: 'app' }] }),
+			query: vi.fn(async (sql: string) => ({
+				// No table to replace has row-level security.
+				rows: sql.includes('relrowsecurity') ? [] : [{ database_id: 'app' }],
+			})),
 		};
 		generator.loadSchema.mockResolvedValue({
 			model: {

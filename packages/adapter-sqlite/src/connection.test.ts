@@ -8423,16 +8423,23 @@ describe('reports the unknown outcome', () => {
 	);
 });
 
-test('runs the CSV example of the README', () => {
+test.each([
+	[
+		'Transfer a table as CSV',
+		'id,body\n1,"a,b"\n2,\n\n2\n2\nimportCsv notes, record 2, column id\n',
+	],
+	[
+		'Calculate with numbers',
+		'[{"id":1,"total":"31.50","share":"3.5000000000000000"},{"id":2,"total":"0.00","share":null}]\n{"total":"31.50"}\n',
+	],
+])('runs the README example of "%s"', (heading, expected) => {
 	const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
-	const section = readme.slice(readme.indexOf('## Transfer a table as CSV'));
+	const section = readme.slice(readme.indexOf(`## ${heading}`));
 	const example = /```js\n([\s\S]*?)```/.exec(section)?.[1] ?? '';
 	const output = execFileSync(
 		process.execPath,
 		['--input-type=module', '--eval', example],
 		{ cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' },
 	);
-	expect(output).toBe(
-		'id,body\n1,"a,b"\n2,\n\n2\n2\nimportCsv notes, record 2, column id\n',
-	);
+	expect(output).toBe(expected);
 });
