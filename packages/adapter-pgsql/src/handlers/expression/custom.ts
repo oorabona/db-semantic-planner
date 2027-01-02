@@ -20,7 +20,10 @@ import type {
 	RefExpressionIntent,
 	UnaryExpressionIntent,
 } from '@dbsp/types';
-import type { SubqueryExpressionIntent } from '@dbsp/types/internal';
+import {
+	mapOperation,
+	type SubqueryExpressionIntent,
+} from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import {
 	booleanConstNode,
@@ -39,6 +42,7 @@ import {
 } from '../../column-array-null-guard.js';
 import { arrayAssignmentBaseType } from '../../db-type.js';
 import { bindJsonCastDocument } from '../../json-array-cells.js';
+import { compileOperation } from '../../operations.js';
 import { createParamRef } from '../../param-ref.js';
 import { escapeDiagnosticText, validateIdentifier } from '../../validate.js';
 import type {
@@ -147,7 +151,7 @@ function writtenColumnRef(name: string, ctx: ExpressionCompilerContext): Node {
 /**
  * Recursively compile an ExpressionIntent into a PostgreSQL AST Node.
  *
- * Handles all custom expression kinds: customOp, customFn, ref, param, cast, literal, unary.
+ * Handles all custom expression kinds: customOp, customFn, operation, ref, param, cast, literal, unary.
  * This function is shared by SELECT operands, WHERE, and ORDER BY compilation
  * paths. None of them is an output, so a read type there is refused.
  */
@@ -178,8 +182,8 @@ export function compileSelectedExpression(
 			assertSafeOperator(operator);
 			assertNoOperandReadType(i.left);
 			// ParadeDB's `relation @@@ query` takes a whole-row relation reference
-			// on its left: a bare range name or `qualifier.*` (the form
-			// fullTextSearch() emits). A qualified column stays a column.
+			// on its left: a bare range name or `qualifier.*`. A qualified
+			// column stays a column.
 			const leftColumn =
 				operator === '@@@' && i.left.kind === 'ref'
 					? (i.left as RefExpressionIntent).column
@@ -229,6 +233,24 @@ export function compileSelectedExpression(
 				},
 			};
 		}
+
+		case 'operation':
+			return compileOperation(
+				mapOperation(
+					intent,
+					(row) => {
+						assertNoOperandReadType(row);
+						return expressionWholeRowRef(
+							row.column.replace(/\.\*$/, ''),
+							ctx,
+							true,
+						);
+					},
+					(operand) => compileExpressionIntent(operand, ctx, state),
+				),
+				(value) =>
+					compileExpressionIntent({ kind: 'literal', value }, ctx, state),
+			);
 
 		case 'customFn': {
 			const i = intent as CustomFnExpressionIntent;

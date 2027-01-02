@@ -1506,6 +1506,7 @@ function expressionOutputColumn(expr: ExpressionIntent): string | undefined {
 		case 'jsonPathExtract':
 		case 'customOp':
 		case 'customFn':
+		case 'operation':
 		case 'array':
 		case 'unary':
 		case 'param':
