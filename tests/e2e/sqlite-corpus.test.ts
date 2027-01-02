@@ -15563,6 +15563,19 @@ it('aggregates calculations, calculates from aggregates and compares mixed numbe
 
 	for (const orm of [postgres, sqlite]) {
 		const teams = orm.select('sales').columns(['team']).groupBy(['team']);
+		// As text, 10.50 is smaller than 9.99.
+		expect(
+			await orm
+				.select('sales')
+				.columns(['price', count().as('n')])
+				.groupBy(['price'])
+				.having(gt('price', '9.985'))
+				.orderBy('price')
+				.all(),
+		).toStrictEqual([
+			{ price: '9.99', n: 1n },
+			{ price: '10.50', n: 1n },
+		]);
 		expect(
 			await teams.having(fn('sum', product).gt(param('9.5'))).all(),
 		).toStrictEqual([{ team: 'A' }]);
