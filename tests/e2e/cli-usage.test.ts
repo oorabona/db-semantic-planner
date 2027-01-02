@@ -3334,10 +3334,9 @@ CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
 		).toStrictEqual([
 			0,
 			`CREATE TABLE "main"."Catalog" (
-  "id" INT NOT NULL,
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
   "label" TEXT NOT NULL,
   "payload" BLOB,
-  PRIMARY KEY ("id"),
   CONSTRAINT "nonempty" CHECK (label <> ''),
   CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
   CONSTRAINT "dbsp_payload_type" CHECK ("payload" IS NULL OR (typeof("payload") = 'blob'))
