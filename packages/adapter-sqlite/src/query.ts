@@ -26,7 +26,6 @@ import {
 	planInScope,
 	resolveFromlessExpression,
 	resolveReadWhereColumn,
-	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import {
 	type Adapter,
@@ -255,7 +254,6 @@ function compilerDeps(
 		dbCasing: 'preserve',
 		defaultPk: 'id',
 		deriveFk: defaultFkDerivation,
-		dialectCapabilities: SQLITE_CAPABILITIES,
 		compilerDialect: sqliteCompilerDialect,
 	};
 }
@@ -3847,7 +3845,7 @@ export function compileSqliteExpression<T>(
 			select: { type: 'expressions', columns: [expression] },
 		},
 		model,
-		{ dialectCapabilities: SQLITE_CAPABILITIES, ...filters },
+		{ ...filters },
 		{},
 	);
 	const { query, projection, ast } = compileSqliteRead<T>(plan, options, true);
@@ -3947,9 +3945,7 @@ export function compileSqliteCteRead<T>(
 	plan: PlanReport;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
-	const resolveIncludeStrategy = bindingSchemas
-		? includeStrategyOf(adapter)
-		: undefined;
+	const resolveIncludeStrategy = includeStrategyOf(adapter);
 	const deps = {
 		...compilerDeps(options),
 		...(bindingSchemas && { nqlBindingOutputSchemas: bindingSchemas }),
@@ -3983,6 +3979,7 @@ export function compileSqliteCteRead<T>(
 
 export function prepareSqliteNqlSetSources<T>(
 	ctes: CteQueryIntent['ctes'],
+	adapter: Adapter,
 	options: CompileOptions,
 ): {
 	ctes: readonly SqlNode[];
@@ -3995,9 +3992,15 @@ export function prepareSqliteNqlSetSources<T>(
 	) => ReturnType<typeof compileSqliteRead<T>>;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
-	const prepared = prepareSqliteNamedReads(compilerDeps(options), ctes, {
-		nql: true,
-	});
+	const resolveIncludeStrategy = includeStrategyOf(adapter);
+	const prepared = prepareSqliteNamedReads(
+		{
+			...compilerDeps(options),
+			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
+		},
+		ctes,
+		{ nql: true },
+	);
 	const { cteNodes, allCteParams, visibleCteDeps, cteProjectionByName } =
 		compileCteDefinitions(
 			{ ctes },

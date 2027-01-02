@@ -105,6 +105,36 @@ describe('splitQueries', () => {
 // ── handleRunAssertions — nominal ────────────────────────────────
 
 describe('handleRunAssertions', () => {
+	it('reads an include as its adapter chooses', async (test) => {
+		const { ref, schema } = await import('@dbsp/core');
+		const { createPgCompileOnlyAdapter } = await import('@dbsp/adapter-pgsql');
+		const model = schema({
+			shops: { id: { type: 'integer', primaryKey: true } },
+			sales: { id: 'integer', shopId: ref('shops', { as: 'shop' }) },
+		}).model;
+		const choose = vi
+			.spyOn(
+				Object.getPrototypeOf(createPgCompileOnlyAdapter()),
+				'resolveIncludeStrategy',
+			)
+			.mockReturnValue({ strategy: 'join', reason: 'own', alternatives: [] });
+		test.onTestFinished(() => choose.mockRestore());
+		const result = await handleRunAssertions(
+			{
+				connectionId: 'c1',
+				dbspContent: 'sales | select id, shop.id',
+				assertContent: '--- query: 0\nsql.matches: SELECT',
+				execute: false,
+			},
+			async () => model,
+			mockGetPoolThrows(),
+		);
+		expect(result.queryResults[0]?.sql).toBe(
+			'SELECT sales.id, shop.id AS "shop.id", shop.id AS __dbsp_presence_shop FROM sales JOIN shops AS shop ON sales."shopId" = shop.id',
+		);
+		expect(choose).toHaveBeenCalledTimes(1);
+	});
+
 	describe('nominal (compile-only)', () => {
 		it('compiles NQL and runs sql.equals assertion', async () => {
 			const dbspContent = 'users';

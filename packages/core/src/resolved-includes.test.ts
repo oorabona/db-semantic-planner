@@ -1,8 +1,8 @@
 import { NotYetSupportedError } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { ref, schema } from './dx/schema.js';
-import { eq, exists, outerRef, POSTGRESQL_CAPABILITIES } from './index.js';
-import { plan } from './planner.js';
+import { eq, exists, outerRef } from './index.js';
+import { plan, selectIncludeStrategy } from './planner.js';
 import { resolveReportIncludes } from './resolved-includes.js';
 
 const model = schema({
@@ -120,7 +120,7 @@ describe('include predicate report construction', () => {
 					include: [{ relation: 'authored', where: exists('author') }],
 				},
 				broken,
-				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+				{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 			),
 		).toThrow(
 			new Error(
@@ -178,7 +178,7 @@ describe('the source recorded on each range', () => {
 				where: exists('author'),
 			},
 			model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const execution = report.execution!;
 		expect(execution.rootRange.source).toBe('declared');
@@ -220,7 +220,7 @@ describe('the source recorded on each range', () => {
 			model,
 			{
 				defaultIncludeStrategy: 'lateral',
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			},
 		).execution!.includes[0]!;
 		expect([lateral.targetRange.source, lateral.outputRange.source]).toEqual([
@@ -236,7 +236,7 @@ describe('the source recorded on each range', () => {
 				include: [{ relation: 'children', recursive: true, maxDepth: 2 }],
 			} as never,
 			nodes,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		).execution!.includes[0]!;
 		expect([
 			node.recursiveRanges?.walk.source,

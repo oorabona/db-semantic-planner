@@ -1833,7 +1833,7 @@ To find the keys of a database that a past migration removed this way, run `dbsp
 
 You are concerned if you wrote an adapter for a database, if you build the capabilities of a dialect yourself, or if your
 application reads `adapter.capabilities` or `adapter.dialectCapabilities` of our adapters, also in JavaScript. The adapter now decides when it compiles a statement, and dbsp no longer decides from a flag. dbsp read none of the
-fields in the first five rows; the last three rows replace fields and an option that had an effect. `createOrm()` also
+fields in the first five rows; the other rows replace fields and an option that had an effect. `createOrm()` also
 accepts an adapter without `dialectCapabilities`. The fields are gone from `@dbsp/types` and `@dbsp/core` ([#2236](https://github.com/oorabona/db-semantic-planner/issues/2236)).
 
 | Delete | In | What decides |
@@ -1845,7 +1845,9 @@ accepts an adapter without `dialectCapabilities`. The fields are gone from `@dbs
 | imports of `MYSQL_CAPABILITIES`, `DUCKDB_CAPABILITIES`, `MSSQL_CAPABILITIES` | `@dbsp/core/internal` | write the object in your adapter |
 | `supportsArrayType`, `supportsRangeTypes`, `supportsJsonOperators`, `supportsRowLevelLocks`, `supportsLockWaitPolicies` | `dialectCapabilities` of the adapter | the compile methods of the adapter |
 | `supportsSetOperationTail`, `supportsInsertMatchInput`, `supportsBatchDuplicateMatchCheck`, `nqlRefusal` | `capabilities` of the adapter | `answers` of the compiled statement (below); for `nqlRefusal`, the compile methods |
+| `supportsRecursiveCTE`, `supportsLateralJoin`, `supportsJsonAgg` | `dialectCapabilities` of the adapter | `resolveIncludeStrategy()` of the adapter (below) |
 | the option `dialectCapabilities` | every compile method, such as `adapter.compile(plan, options)` | the adapter |
+| the option `dialectCapabilities` | `createOrm({ planOptions })`, `withPlanOptions()` and `plan()` | `defaultIncludeStrategy`, or the adapter given to `plan()` (below) |
 
 An application that reads one of these fields gets `undefined` now, so a test such as
 `if (adapter.capabilities.supportsReturning)` takes the other branch without an error. Search your code for the names. Decide
@@ -1856,8 +1858,8 @@ is expected, and only the first one; it accepts a profile that comes from a vari
 JavaScript keeps working: dbsp ignores the fields. If your adapter cannot do one of these operations, refuse it when it
 compiles the statement.
 
-The compile methods of our adapters refuse the option `dialectCapabilities`, with an `InvalidOperationError`: an ignored
-option would give you other SQL than you asked for. Delete it. Nothing replaces `supportsArrayType: false`, which made the
+The option `dialectCapabilities` is refused with an `InvalidOperationError`: an ignored option would give you other SQL than
+you asked for. Delete it. Nothing replaces `supportsArrayType: false`, which made the
 PostgreSQL adapter write `IN ($1, $2)` in place of `= ANY ($1)`.
 
 **If you wrote an adapter, a compiled statement says what it does.** Three demands change the rows or the safety of a
@@ -1884,8 +1886,34 @@ offset or an order that you wrote still needs the answer. In NQL, `first()` take
 no limit. On an adapter that did not declare `supportsSetOperationTail`, `first()` read every row and kept the first one; it
 now throws. Give the answer, or read with `all()`. The PostgreSQL and the SQLite adapter give it.
 
-`supportsRecursiveCTE`, `supportsLateralJoin` and `supportsJsonAgg` stay in `dialectCapabilities`, and a `false` there still
-counts when dbsp plans an include.
+**If you chose how to read includes with the option, name the strategy:**
+
+```typescript
+// doctest: skip — two versions of the same call
+// Before
+orm.select('posts').withPlanOptions({
+  dialectCapabilities: { ...adapter.dialectCapabilities, supportsJsonAgg: false },
+}).include('author');
+
+// Now
+orm.select('posts').withPlanOptions({ defaultIncludeStrategy: 'join' }).include('author');
+```
+
+A `join` written on the include and the hint of the relation still come first.
+
+**If you call `plan()` yourself, give it the adapter that compiles the plan:** `plan(query, model, { adapter })` in place of
+`plan(query, model, { dialectCapabilities: adapter.dialectCapabilities })`. Without an adapter, a recursive include is
+refused. Where you chose no strategy, a nested to-one include is planned as a join, and a nested to-many include and a flat
+one with a limit are refused.
+
+**If you wrote an adapter, it needs `resolveIncludeStrategy()`.** dbsp asks it how to read an include, also in an NQL program
+with a `bind`, and no longer asks a flag in its place. It does not ask for a relation read from a bound name
+(`posts | bind p`, then `p | select id, author.*`): that one is always `json_agg`, unless your adapter has
+`preflightNqlProgramStep()`. The type `Adapter` requires `resolveIncludeStrategy()`. `createOrm()` accepts
+an adapter without it, and then plans as `plan()` without an adapter: an adapter with `supportsJsonAgg: true` and no method
+read a to-one include with a JSON aggregate, and now reads it with a join. A nested to-many include is refused where the
+application chose no strategy, and a recursive one in all cases. With the method, a recursive include always has the
+strategy `cte`, and dbsp does not ask: refuse it when you compile, if you cannot write it.
 
 `derivePgCapabilitiesForVersion()` of `@dbsp/adapter-pgsql` no longer returns `supportsTransactionTimeout`.
 `transactionTimeoutMs` still checks the version of the server.

@@ -10,6 +10,7 @@ import { ModelIRImpl } from '../model-impl.js';
 import type { TableIR } from '../model-ir.js';
 import { InvalidOperationError } from './errors.js';
 import { createOrmInstance } from './orm-instance.js';
+import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
 
 // `orm.transaction()` is deliberately NOT an async method: an async method awaits
@@ -203,13 +204,7 @@ describe('orm-instance coverage', () => {
 
 		it('should create ORM with dialectCapabilities', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(model, {}, adapter, undefined, {
-				supportsRecursiveCTE: true,
-				supportsLateralJoin: true,
-				supportsJsonAgg: true,
-				supportsForUpdate: true,
-				supportsForUpdateSkipLocked: true,
-			});
+			const orm = createOrmInstance(model, {}, adapter, undefined);
 			expect(orm).toBeDefined();
 		});
 
@@ -221,7 +216,6 @@ describe('orm-instance coverage', () => {
 				{},
 				adapter,
 				undefined,
-				undefined,
 				schemaDefinition,
 			);
 			expect(orm).toBeDefined();
@@ -229,15 +223,9 @@ describe('orm-instance coverage', () => {
 
 		it('should create ORM with globalPlanOptions', () => {
 			const adapter = createMockAdapter();
-			const orm = createOrmInstance(
-				model,
-				{},
-				adapter,
-				undefined,
-				undefined,
-				undefined,
-				{ maxDepth: 5 },
-			);
+			const orm = createOrmInstance(model, {}, adapter, undefined, undefined, {
+				maxDepth: 5,
+			});
 			expect(orm).toBeDefined();
 		});
 
@@ -247,7 +235,6 @@ describe('orm-instance coverage', () => {
 				model,
 				{},
 				adapter,
-				undefined,
 				undefined,
 				undefined,
 				undefined,
@@ -263,7 +250,6 @@ describe('orm-instance coverage', () => {
 				model,
 				{},
 				adapter,
-				undefined,
 				undefined,
 				undefined,
 				undefined,
@@ -285,7 +271,6 @@ describe('orm-instance coverage', () => {
 				undefined,
 				undefined,
 				undefined,
-				undefined,
 				onHookError,
 			);
 			expect(orm).toBeDefined();
@@ -297,7 +282,6 @@ describe('orm-instance coverage', () => {
 				model,
 				{},
 				adapter,
-				undefined,
 				undefined,
 				undefined,
 				undefined,
@@ -342,7 +326,6 @@ describe('orm-instance coverage', () => {
 				model,
 				{},
 				adapter,
-				undefined,
 				undefined,
 				{ users: { id: 'uuid' } },
 				{ maxDepth: 5 },
@@ -564,19 +547,55 @@ describe('orm-instance coverage', () => {
 			expect(txOrm).toBeDefined();
 		});
 
+		it('asks the adapter of each scope how to read an include', async () => {
+			const db = schema({
+				users: { id: 'integer' },
+				posts: { id: 'integer', authorId: ref('users', { as: 'author' }) },
+			});
+			const answering = (strategy: 'join' | 'lateral' | 'json_agg') => ({
+				...createTransactionalMockAdapter(),
+				resolveIncludeStrategy: () => ({
+					strategy,
+					reason: 'its own answer',
+					alternatives: [],
+				}),
+			});
+			const choice = (orm: ReturnType<typeof createOrmInstance>) =>
+				orm
+					.select('posts')
+					.include('author')
+					.plan()
+					.decisions.find((d) => d.type === 'include-strategy')?.choice;
+			const root = answering('json_agg');
+			const scoped = answering('lateral');
+			const orm = createOrmInstance(db.model, {}, {
+				...root,
+				capabilities: {
+					...root.capabilities,
+					supportsPinnedConnections: true,
+				},
+				withSchema: () => scoped,
+				transaction: (run: (adapter: typeof scoped) => unknown) =>
+					run(answering('join')),
+				withPinnedConnection: (run: (adapter: typeof scoped) => unknown) =>
+					run(scoped),
+			} as never);
+			expect([
+				choice(orm),
+				choice(orm.withSchema('tenant')),
+				await orm.transaction(async (tx) => choice(tx as never)),
+				await orm.withPinnedConnection(async (pin) => choice(pin as never)),
+			]).toEqual(['json_agg', 'lateral', 'join', 'lateral']);
+		});
+
 		it('should propagate all options to transaction ORM', async () => {
 			const adapter = createTransactionalMockAdapter();
 			adapter.transaction = vi.fn().mockImplementation(async (fn) => {
 				return fn(adapter);
 			});
-			const orm = createOrmInstance(
-				model,
-				{},
-				adapter,
-				'tenant_123',
-				undefined,
-				{ users: { id: 'uuid' } },
-			);
+			const orm = createOrmInstance(model, {}, adapter, 'tenant_123', {
+				users: { id: 'uuid' },
+			});
 			let txOrm: unknown;
 			await orm.transaction(async (tx) => {
 				txOrm = tx;
@@ -898,13 +917,6 @@ describe('orm-instance coverage', () => {
 				{},
 				adapter,
 				'tenant_123',
-				{
-					supportsRecursiveCTE: true,
-					supportsLateralJoin: true,
-					supportsJsonAgg: true,
-					supportsForUpdate: true,
-					supportsForUpdateSkipLocked: true,
-				},
 				{ maxDepth: 5 },
 				{ users: { field: 'deletedAt', op: 'isNull' } },
 			);

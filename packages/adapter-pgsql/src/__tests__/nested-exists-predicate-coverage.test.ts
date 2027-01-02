@@ -20,12 +20,12 @@ import {
 	inArray,
 	notExistsSubquery,
 	or,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ref,
 	SubqueryExpression,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -215,7 +215,7 @@ describe('jsonContains / jsonExists / any nested inside exists() where clause', 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql } = adapter.compile(planReport, { model: testSchema.model });
 		const normalized = ws(sql);
@@ -241,7 +241,7 @@ describe('jsonContains / jsonExists / any nested inside exists() where clause', 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql } = adapter.compile(planReport, { model: testSchema.model });
 		const normalized = ws(sql);
@@ -339,7 +339,7 @@ describe('nested IN value-list: not flag honoured in exists() where clause', () 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -376,7 +376,7 @@ describe('nested IN value-list: not flag honoured in exists() where clause', () 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -431,7 +431,7 @@ describe('nested IN value-list: not flag honoured in exists() where clause', () 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql, parameters } = adapter.compile(planReport, {
 			model: testSchema.model,
@@ -462,7 +462,7 @@ describe('nested IN value-list: not flag honoured in exists() where clause', () 
 				},
 			},
 			testSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const { sql } = adapter.compile(planReport, { model: testSchema.model });
 		const normalized = ws(sql);

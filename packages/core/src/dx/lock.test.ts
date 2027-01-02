@@ -11,7 +11,6 @@
 
 import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
 import { describe, expect, it, vi } from 'vitest';
-import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
 import { InvalidOperationError } from './errors.js';
 import { resetLogger, setLogger } from './logger.js';
 import { createOrm } from './orm.js';
@@ -48,7 +47,6 @@ const orm = createOrm({ schema: testSchema, adapter: createMockAdapter() });
 function makeBuilder(inTx: boolean) {
 	const ctx: QueryBuilderContext = {
 		model,
-		dialectCapabilities: POSTGRESQL_CAPABILITIES,
 		inTransaction: inTx,
 	};
 	return new QueryBuilderImpl(ctx, 'jobs', {});

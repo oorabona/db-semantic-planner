@@ -16,7 +16,6 @@ import {
 	notExists,
 	op,
 	outerRef,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	planRecursive,
 	rangeOverlaps,
@@ -26,6 +25,7 @@ import {
 	some,
 	subquery,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { PlanReport, WhereIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -143,7 +143,7 @@ for (const dbCasing of ['snake_case', 'camelCase', 'preserve'] as const)
 				),
 			},
 			db.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const snake = dbCasing === 'snake_case';
 		expect(local.compile(report).sql).toBe(

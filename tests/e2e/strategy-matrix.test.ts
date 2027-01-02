@@ -4,13 +4,10 @@ import { getResolvedIncludeNode } from '@dbsp/types/internal';
  *
  * Tests that the planner selects optimal include strategy based on:
  * - Relation cardinality (to-one vs to-many)
- * - Dialect capabilities (json_agg, lateral, CTE)
+ * - The choice of the adapter
  * - Explicit overrides (relation hints, planner options)
  *
- * Uses PostgreSQL which supports all features:
- * - supportsRecursiveCTE: true
- * - supportsLateralJoin: true
- * - supportsJsonAgg: true
+ * Uses PostgreSQL, whose adapter writes every strategy.
  */
 
 import type { PlanReport } from '@dbsp/core';

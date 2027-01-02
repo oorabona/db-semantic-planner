@@ -3,7 +3,7 @@
  *
  * Covers:
  * - FIND-012: NOT IN on nullable FK preserves NOT IN semantics (no NOT EXISTS rewrite)
- * - FIND-013: Recursive includes on dialect without supportsRecursiveCTE throw
+ * - FIND-013: Recursive includes without an adapter throw
  * - FIND-014: include.limit with join strategy throws InvalidOperationError
  * - FIND-130 (item 1): IN→EXISTS optimization aligns report.intent with plan.decisions
  * - FIND-015: Lenient ambiguity resolution is alphabetically deterministic
@@ -14,38 +14,28 @@
 
 import type { IncludeIntent } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
-import { describe, expect, it } from 'vitest';
-import {
-	POSTGRESQL_CAPABILITIES,
-	SQLITE_CAPABILITIES,
-} from './dialects/index.js';
+import { describe, expect, it, vi } from 'vitest';
+import type { Adapter } from './adapter.js';
 import { InvalidOperationError } from './dx/errors.js';
 import { eq, inSubquery, not } from './dx/filters.js';
+import { createOrm } from './dx/orm.js';
 import { ref, schema } from './dx/schema.js';
 import { subquery } from './dx/subquery-builder.js';
+import { createMockAdapter } from './dx/test-utils.js';
 import type { QueryIntent } from './index.js';
 import {
 	plan,
+	selectIncludeStrategy,
 	UnsupportedStrategyError,
 	validateIncludeStrategy,
-	validateResolvedIncludeStrategy,
 } from './planner.js';
 
 // ============================================================================
 // Dialect fixtures
 // ============================================================================
 
-/** Dialect that declares NO strategy support — forces auto → join */
-const NO_CTE_CAPS = {
-	...POSTGRESQL_CAPABILITIES,
-	name: 'test-no-cte',
-	supportsLateralJoin: false,
-	supportsJsonAgg: false,
-	supportsRecursiveCTE: false,
-};
-
-/** Dialect with full support including recursive CTE */
-const FULL_CAPS = POSTGRESQL_CAPABILITIES;
+/** The choices of an adapter that can write every strategy. */
+const COMPILER = { resolveIncludeStrategy: selectIncludeStrategy };
 
 // ============================================================================
 // FIND-012 — NOT IN on nullable FK must NOT be rewritten to NOT EXISTS
@@ -154,10 +144,10 @@ describe('FIND-012: NOT IN on nullable FK preserves NOT IN semantics', () => {
 });
 
 // ============================================================================
-// FIND-013 — Recursive includes gate on supportsRecursiveCTE capability
+// FIND-013 — A recursive include needs an adapter
 // ============================================================================
 
-describe('FIND-013: Recursive includes gate on supportsRecursiveCTE capability', () => {
+describe('FIND-013: a recursive include needs an adapter', () => {
 	const categoriesSchema = schema({
 		categories: {
 			id: { type: 'integer', primaryKey: true },
@@ -169,43 +159,25 @@ describe('FIND-013: Recursive includes gate on supportsRecursiveCTE capability',
 		},
 	});
 
-	it('recursive include on dialect with supportsRecursiveCTE=false throws UnsupportedStrategyError', () => {
-		// Regression gate: before FIND-013 fix, the planner silently emitted a
-		// CTE-based plan even when the dialect declared supportsRecursiveCTE=false.
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'categories',
-			include: [{ relation: 'children', recursive: { maxDepth: 5 } }],
-		};
-		expect(() =>
-			plan(intent, categoriesSchema.model, {
-				dialectCapabilities: NO_CTE_CAPS,
-			}),
-		).toThrow(UnsupportedStrategyError);
-	});
-
 	it('thrown error message mentions recursive', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'categories',
 			include: [{ relation: 'children', recursive: { maxDepth: 5 } }],
 		};
-		expect(() =>
-			plan(intent, categoriesSchema.model, {
-				dialectCapabilities: NO_CTE_CAPS,
-			}),
-		).toThrow(/recursive/i);
+		expect(() => plan(intent, categoriesSchema.model, {})).toThrow(
+			/recursive/i,
+		);
 	});
 
-	it('recursive include on dialect with supportsRecursiveCTE=true succeeds with cte strategy', () => {
-		// Regression gate: a valid dialect must not throw.
+	it('recursive include with an adapter succeeds with cte strategy', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'categories',
 			include: [{ relation: 'children', recursive: { maxDepth: 5 } }],
 		};
 		const result = plan(intent, categoriesSchema.model, {
-			dialectCapabilities: FULL_CAPS,
+			adapter: COMPILER,
 		});
 		expect(result).toBeDefined();
 		const stratDecision = result.decisions.find(
@@ -214,15 +186,14 @@ describe('FIND-013: Recursive includes gate on supportsRecursiveCTE capability',
 		expect(stratDecision?.choice).toBe('cte');
 	});
 
-	it('recursive include with no dialectCapabilities (undefined) refuses explicitly', () => {
-		// Unknown dialect → refuse recursion without explicit CTE capability.
+	it('recursive include without an adapter refuses explicitly', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'categories',
 			include: [{ relation: 'children', recursive: { maxDepth: 5 } }],
 		};
 		expect(() => plan(intent, categoriesSchema.model)).toThrow(
-			'Recursive include at include[0](children) requires a dialect with supportsRecursiveCTE; current dialect (no capabilities) does not support it.',
+			'Recursive include at include[0](children) needs an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.',
 		);
 	});
 });
@@ -289,7 +260,7 @@ describe('FIND-014: include.limit with join strategy throws InvalidOperationErro
 		};
 		expect(() =>
 			plan(intent, simpleSchema.model, {
-				dialectCapabilities: NO_CTE_CAPS, // forces join fallback
+				// forces join fallback
 			}),
 		).toThrow(InvalidOperationError);
 	});
@@ -302,7 +273,7 @@ describe('FIND-014: include.limit with join strategy throws InvalidOperationErro
 			include: [{ relation: 'posts', strategy: 'flat', limit: 5 }],
 		};
 		const result = plan(intent, simpleSchema.model, {
-			dialectCapabilities: FULL_CAPS,
+			adapter: COMPILER,
 		});
 		expect(result).toBeDefined();
 		const stratDecision = result.decisions.find(
@@ -902,49 +873,18 @@ describe('#894 strategy error alternatives', () => {
 		from: 'users',
 		include: [{ relation: 'posts' }],
 	};
-	it('lists all accepted strategies without capabilities', () => {
+	it('lists every strategy name', () => {
 		expect(() =>
 			plan(intent, db.model, { defaultIncludeStrategy: 'subquery' as never }),
 		).toThrow(
 			"Unknown strategy 'subquery'. Valid strategies: 'join', 'json_agg', 'lateral', 'cte', 'auto'.",
 		);
-		expect(validateIncludeStrategy('auto', undefined)).toBe('join');
-		for (const strategy of ['join', 'json_agg', 'lateral', 'cte']) {
-			expect(validateIncludeStrategy(strategy, undefined)).toBe(strategy);
-		}
-	});
-	it('lists only accepted strategies when lateral and json_agg are unavailable', () => {
-		expect(() =>
-			plan(intent, db.model, {
-				defaultIncludeStrategy: 'lateral',
-				dialectCapabilities: NO_CTE_CAPS,
-			}),
-		).toThrow(
-			"Strategy 'lateral' is not supported by test-no-cte. Supported strategies: 'join', 'auto'.",
-		);
-		expect(validateIncludeStrategy('join', NO_CTE_CAPS)).toBe('join');
+		for (const strategy of ['auto', 'join', 'json_agg', 'lateral', 'cte'])
+			expect(() => validateIncludeStrategy(strategy)).not.toThrow();
 	});
 });
 
-describe('#900 resolved validator accepted lists', () => {
-	it('accepts exactly the resolved list with no capabilities', () => {
-		for (const s of ['join', 'json_agg', 'lateral', 'cte'])
-			expect(validateResolvedIncludeStrategy(s, undefined)).toBe(s);
-		expect(() => validateResolvedIncludeStrategy('auto', undefined)).toThrow(
-			"Strategy 'auto' is not supported by a dialect without capabilities. Supported strategies: 'join', 'json_agg', 'lateral', 'cte'.",
-		);
-	});
-	it('lists only join with restricted capabilities', () => {
-		expect(validateResolvedIncludeStrategy('join', NO_CTE_CAPS)).toBe('join');
-		expect(validateIncludeStrategy('auto', NO_CTE_CAPS)).toBe('join');
-		for (const s of ['auto', 'json_agg', 'lateral', 'cte'])
-			expect(() => validateResolvedIncludeStrategy(s, NO_CTE_CAPS)).toThrow(
-				`Strategy '${s}' is not supported by test-no-cte. Supported strategies: 'join'.`,
-			);
-	});
-});
-
-describe('#900 default capability validation at the include consumer', () => {
+describe('#900 the default strategy at the include consumer', () => {
 	const db = schema({
 		categories: {
 			id: { type: 'integer', primaryKey: true },
@@ -956,7 +896,7 @@ describe('#900 default capability validation at the include consumer', () => {
 	});
 
 	for (const defaultIncludeStrategy of ['json_agg', 'lateral'] as const) {
-		it(`plans recursive children as cte with unsupported ${defaultIncludeStrategy} default`, () => {
+		it(`plans recursive children as cte with a ${defaultIncludeStrategy} default`, () => {
 			const report = plan(
 				{
 					type: 'select',
@@ -964,7 +904,7 @@ describe('#900 default capability validation at the include consumer', () => {
 					include: [{ relation: 'children', recursive: { maxDepth: 5 } }],
 				},
 				db.model,
-				{ defaultIncludeStrategy, dialectCapabilities: SQLITE_CAPABILITIES },
+				{ defaultIncludeStrategy, adapter: COMPILER },
 			);
 			const decision = report.decisions.find(
 				(d) => d.type === 'include-strategy',
@@ -972,30 +912,12 @@ describe('#900 default capability validation at the include consumer', () => {
 			expect(decision?.choice).toBe('cte');
 			expect(decision?.alternatives).toEqual([]);
 		});
-
-		it(`refuses a non-recursive consumer of unsupported ${defaultIncludeStrategy} default`, () => {
-			const consumeDefault = () =>
-				plan(
-					{
-						type: 'select',
-						from: 'categories',
-						include: [{ relation: 'children' }],
-					},
-					db.model,
-					{ defaultIncludeStrategy, dialectCapabilities: SQLITE_CAPABILITIES },
-				);
-			expect(consumeDefault).toThrow(UnsupportedStrategyError);
-			expect(consumeDefault).toThrow(
-				`Strategy '${defaultIncludeStrategy}' is not supported by sqlite. Supported strategies: 'join', 'cte', 'auto'.`,
-			);
-		});
 	}
 
 	it('refuses an unknown default at entry even without includes', () => {
 		const unknownDefault = () =>
 			plan({ type: 'select', from: 'categories' }, db.model, {
 				defaultIncludeStrategy: 'subquery' as never,
-				dialectCapabilities: SQLITE_CAPABILITIES,
 			});
 		expect(unknownDefault).toThrow(UnsupportedStrategyError);
 		expect(unknownDefault).toThrow(
@@ -1038,7 +960,7 @@ describe('#900 flat strategy precedence', () => {
 							include: [{ relation: 'posts', strategy, join: 'left' }],
 						},
 						fixture(hint),
-						{ dialectCapabilities: FULL_CAPS },
+						{ adapter: COMPILER },
 					),
 				).toThrow(
 					new UnsupportedStrategyError(
@@ -1056,7 +978,10 @@ describe('#900 flat strategy precedence', () => {
 						include: [{ relation: 'posts', strategy, join: 'left' }],
 					},
 					fixture(hint),
-					{ defaultIncludeStrategy: 'lateral', dialectCapabilities: FULL_CAPS },
+					{
+						defaultIncludeStrategy: 'lateral',
+						adapter: COMPILER,
+					},
 				);
 				const decision = report.decisions.find(
 					(d) => d.type === 'include-strategy',
@@ -1096,7 +1021,7 @@ describe('#900 flat strategy precedence', () => {
 				include: [{ relation: 'posts', limit: 2 }],
 			},
 			fixture(),
-			{ dialectCapabilities: FULL_CAPS },
+			{ adapter: COMPILER },
 		).decisions.find((d) => d.type === 'include-strategy')!;
 		expect(decision.alternatives).toEqual(['lateral']);
 	});
@@ -1115,7 +1040,7 @@ describe('#900 flat strategy precedence', () => {
 					],
 				},
 				fixture(),
-				{ dialectCapabilities: FULL_CAPS },
+				{ adapter: COMPILER },
 			),
 		).toThrowError(
 			"Invalid include: Include include[0](posts) select is not supported by 'join' strategy. Received select form: future.",
@@ -1137,7 +1062,7 @@ describe('#900 flat strategy precedence', () => {
 				},
 				fixture(),
 				{
-					dialectCapabilities: FULL_CAPS,
+					adapter: COMPILER,
 					defaultIncludeStrategy: 'where' in extra ? 'join' : 'json_agg',
 				},
 			);
@@ -1156,7 +1081,10 @@ describe('#900 flat strategy precedence', () => {
 					include: [{ relation: 'posts', include: [{ relation: 'comments' }] }],
 				},
 				fixture(),
-				{ dialectCapabilities: FULL_CAPS, defaultIncludeStrategy: strategy },
+				{
+					adapter: COMPILER,
+					defaultIncludeStrategy: strategy,
+				},
 			);
 			for (const decision of report.decisions.filter(
 				(d) => d.type === 'include-strategy',
@@ -1164,21 +1092,6 @@ describe('#900 flat strategy precedence', () => {
 				expect(decision.alternatives).toEqual([]);
 		});
 	}
-	it('flat capability refusal excludes nested strategies even when CTE is supported', () => {
-		expect(() =>
-			resolve(
-				'auto',
-				'lateral',
-				{},
-				{ ...FULL_CAPS, supportsLateralJoin: false },
-			),
-		).toThrow(
-			new UnsupportedStrategyError(
-				`Flat output for relation 'posts' requires a dialect with supportsLateralJoin; current dialect (${FULL_CAPS.name}) does not support it. Accepted strategies for flat output: 'join', 'lateral'.`,
-			),
-		);
-	});
-
 	for (const [hint, fallback, extra, expected, source] of [
 		['auto', 'auto', {}, 'join', 'flat output'],
 		['auto', 'auto', { limit: 0 }, 'lateral', 'per-parent limit'],
@@ -1205,15 +1118,15 @@ describe('#900 flat strategy precedence', () => {
 		const decision = plan(
 			{ type: 'select', from: 'users', include: [{ relation: 'posts' }] },
 			fixture(),
-			{ dialectCapabilities: FULL_CAPS },
+			{ adapter: COMPILER },
 		).decisions.find((d) => d.type === 'include-strategy')!;
 		expect(decision.reasoning).toBe(
 			'Relation users.posts (hasOne, cardinality: one) - using json_agg selected by nested output',
 		);
 		expect(decision.alternatives).toEqual(['join', 'lateral']);
 	});
-	it('flat alternatives respect dialect capabilities', () => {
-		const decision = resolve('auto', 'auto', {}, NO_CTE_CAPS).decisions.find(
+	it('flat alternatives without an adapter are empty', () => {
+		const decision = resolve('auto', 'auto', {}, null).decisions.find(
 			(d) => d.type === 'include-strategy',
 		)!;
 		expect(decision.alternatives).toEqual([]);
@@ -1248,7 +1161,7 @@ describe('#900 flat strategy precedence', () => {
 						],
 					},
 					model,
-					{ dialectCapabilities: FULL_CAPS },
+					{ adapter: COMPILER },
 				),
 			).toThrow(
 				new UnsupportedStrategyError(
@@ -1272,7 +1185,7 @@ describe('#900 flat strategy precedence', () => {
 			| 'json_agg'
 			| 'cte' = 'auto',
 		extra = {},
-		dialectCapabilities = FULL_CAPS,
+		adapter: typeof COMPILER | null = COMPILER,
 	) {
 		return plan(
 			{
@@ -1281,7 +1194,7 @@ describe('#900 flat strategy precedence', () => {
 				include: [{ relation: 'posts', strategy: 'flat', ...extra }],
 			},
 			fixture(hint),
-			{ defaultIncludeStrategy, dialectCapabilities },
+			{ defaultIncludeStrategy, ...(adapter && { adapter }) },
 		);
 	}
 	function choices(report: ReturnType<typeof plan>) {
@@ -1341,23 +1254,21 @@ describe('#900 flat strategy precedence', () => {
 		['lateral', 'join', {}],
 		['auto', 'lateral', {}],
 	] as const) {
-		it(`refuses required lateral without capability (${hint}/${fallback})`, () =>
-			expect(() => resolve(hint, fallback, extra, NO_CTE_CAPS)).toThrow(
+		it(`refuses required lateral without an adapter (${hint}/${fallback})`, () =>
+			expect(() => resolve(hint, fallback, extra, null)).toThrow(
 				new UnsupportedStrategyError(
-					"Flat output for relation 'posts' requires a dialect with supportsLateralJoin; current dialect (test-no-cte) does not support it. Accepted strategies for flat output: 'join', 'lateral'.",
+					"Flat output for relation 'posts' needs a lateral join, and so an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.",
 				),
 			));
 	}
-	it('refuses a nested limit without lateral support', () =>
-		expect(() => resolve('auto', 'auto', limited[1], NO_CTE_CAPS)).toThrow(
+	it('refuses a nested limit without an adapter', () =>
+		expect(() => resolve('auto', 'auto', limited[1], null)).toThrow(
 			new UnsupportedStrategyError(
-				"Flat output for relation 'posts' requires a dialect with supportsLateralJoin; current dialect (test-no-cte) does not support it. Accepted strategies for flat output: 'join', 'lateral'.",
+				"Flat output for relation 'posts' needs a lateral join, and so an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.",
 			),
 		));
-	it('skips json_agg default on a non-JSON dialect', () =>
-		expect(choices(resolve('auto', 'json_agg', {}, NO_CTE_CAPS))).toEqual([
-			'join',
-		]));
+	it('skips json_agg default without an adapter', () =>
+		expect(choices(resolve('auto', 'json_agg', {}, null))).toEqual(['join']));
 	it('honours lateral default throughout nested flat chain', () =>
 		expect(
 			choices(
@@ -1366,7 +1277,7 @@ describe('#900 flat strategy precedence', () => {
 				}),
 			),
 		).toEqual(['lateral', 'lateral']));
-	it('refuses a limit when no dialect capabilities are supplied', () => {
+	it('refuses a limit when no adapter is supplied', () => {
 		expect(() =>
 			plan(
 				{
@@ -1378,7 +1289,7 @@ describe('#900 flat strategy precedence', () => {
 			),
 		).toThrow(
 			new UnsupportedStrategyError(
-				"Flat output for relation 'posts' requires a dialect with supportsLateralJoin; current dialect (no capabilities) does not support it. Accepted strategies for flat output: 'join', 'lateral'.",
+				"Flat output for relation 'posts' needs a lateral join, and so an adapter with resolveIncludeStrategy(). Give it to createOrm(), or to plan() as { adapter }.",
 			),
 		);
 	});
@@ -1402,12 +1313,187 @@ describe('#900 flat strategy precedence', () => {
 					include: [{ relation: 'children', recursive: {} }],
 				},
 				db.model,
-				{ dialectCapabilities: FULL_CAPS },
+				{ adapter: COMPILER },
 			),
 		).toThrow(
 			new UnsupportedStrategyError(
 				"Recursive include at include[0](children) requires strategy 'cte', but relation 'children' declares includeStrategy 'subquery'. Use 'auto' or 'cte'.",
 			),
 		);
+	});
+});
+
+describe('the removed option dialectCapabilities', () => {
+	const db = schema({ users: { id: { type: 'integer', primaryKey: true } } });
+	const query = { type: 'select', from: 'users' } as const;
+	const useDefault =
+		'Use defaultIncludeStrategy to choose how to read the includes.';
+	const entries: [string, string, (options: object) => unknown][] = [
+		[
+			'plan',
+			'Pass { adapter }: it chooses how to read the includes.',
+			(options) => plan(query, db.model, options),
+		],
+		[
+			'createOrm planOptions',
+			useDefault,
+			(planOptions) =>
+				createOrm({ schema: db, adapter: createMockAdapter(), planOptions }),
+		],
+		[
+			'withPlanOptions',
+			useDefault,
+			(options) =>
+				createOrm({ schema: db, adapter: createMockAdapter() })
+					.select('users')
+					.withPlanOptions(options),
+		],
+	];
+
+	it.each(entries)(
+		'%s() refuses it in every form',
+		(operation, instead, call) => {
+			for (const options of [
+				{ dialectCapabilities: {} },
+				{ dialectCapabilities: false },
+				{ dialectCapabilities: null },
+				Object.create({ dialectCapabilities: {} }),
+				Object.assign(() => {}, { dialectCapabilities: {} }),
+			])
+				expect(() => call(options)).toThrow(
+					new InvalidOperationError(
+						operation,
+						`the option dialectCapabilities no longer exists. ${instead}`,
+					),
+				);
+			expect(() => call({ dialectCapabilities: undefined })).not.toThrow();
+			expect(() =>
+				call(Object.create({ dialectCapabilities: undefined })),
+			).not.toThrow();
+		},
+	);
+
+	it('is refused before anything else is read', () => {
+		const unread = (what: string) =>
+			new Proxy(
+				{},
+				{
+					get(_target, key) {
+						throw new Error(`read ${what}.${String(key)}`);
+					},
+				},
+			) as never;
+		const removed = /the option dialectCapabilities no longer exists/;
+		const planOptions = {
+			dialectCapabilities: {},
+			get defaultFilters(): never {
+				throw new Error('read the other options');
+			},
+		};
+		expect(() => plan(unread('intent'), db.model, planOptions)).toThrow(
+			removed,
+		);
+		const ormOptions = new Proxy({} as Parameters<typeof createOrm>[0], {
+			get(_target, key) {
+				if (key === 'planOptions') return planOptions;
+				throw new Error(`read options.${String(key)}`);
+			},
+		});
+		expect(() => createOrm(ormOptions)).toThrow(removed);
+		const read = createOrm({
+			schema: db,
+			adapter: createMockAdapter(),
+		}).select('users');
+		expect(() => read.withPlanOptions(planOptions)).toThrow(removed);
+	});
+});
+
+describe('the adapter chooses how to read an include', () => {
+	const db = schema({
+		users: { id: { type: 'integer', primaryKey: true } },
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('users', { as: 'author', inverse: 'posts' }),
+		},
+	});
+	const choice = (report: ReturnType<typeof plan>) =>
+		report.decisions.find((d) => d.type === 'include-strategy')?.choice;
+	const author = {
+		type: 'select',
+		from: 'posts',
+		include: [{ relation: 'author' }],
+	} as const;
+	const own = () => ({
+		strategy: 'lateral' as const,
+		reason: 'its own answer',
+		alternatives: [],
+	});
+
+	it('plan() gives its answer, and a join without an adapter', () => {
+		const adapter = { resolveIncludeStrategy: own };
+		expect(choice(plan(author, db.model, { adapter }))).toBe('lateral');
+		expect(choice(plan(author, db.model))).toBe('join');
+		expect(() =>
+			plan(
+				{ type: 'select', from: 'users', include: [{ relation: 'posts' }] },
+				db.model,
+			),
+		).toThrow(InvalidOperationError);
+	});
+
+	it('shares no list of strategies that a reader can change', () => {
+		const { alternatives } = selectIncludeStrategy({
+			include: { relation: 'author' },
+		} as Parameters<typeof selectIncludeStrategy>[0]);
+		expect(() => (alternatives as string[]).pop()).toThrow(TypeError);
+	});
+
+	it('puts the hint of a relation before the default of a nested include', () => {
+		const hinted = schema(db.definition);
+		for (const relation of hinted.model.relations.values())
+			Object.assign(relation, { includeStrategy: 'join' });
+		const resolveIncludeStrategy = vi.fn(selectIncludeStrategy);
+		const requested = () => resolveIncludeStrategy.mock.lastCall?.[0].requested;
+		expect(
+			choice(
+				plan(author, hinted.model, {
+					adapter: { resolveIncludeStrategy },
+					defaultIncludeStrategy: 'json_agg',
+				}),
+			),
+		).toBe('join');
+		expect(requested()).toEqual({ strategy: 'join', reason: 'relation hint' });
+		createOrm({
+			schema: db,
+			adapter: { ...createMockAdapter(), resolveIncludeStrategy },
+		})
+			.select('posts')
+			.withPlanOptions({ defaultIncludeStrategy: 'join' })
+			.include('author')
+			.plan();
+		expect(requested()).toEqual({
+			strategy: 'join',
+			reason: 'defaultIncludeStrategy',
+		});
+	});
+
+	it('the ORM asks it with or without a profile, and plans a join without the method', () => {
+		const mock = createMockAdapter();
+		const { resolveIncludeStrategy: _method, ...without } = mock;
+		const { dialectCapabilities: _profile, ...bare } = without;
+		const planned = (adapter: Parameters<typeof createOrm>[0]['adapter']) =>
+			choice(
+				createOrm({ schema: db, adapter })
+					.select('posts')
+					.include('author')
+					.plan(),
+			);
+		expect(planned({ ...mock, resolveIncludeStrategy: own })).toBe('lateral');
+		expect(planned({ ...bare, resolveIncludeStrategy: own })).toBe('lateral');
+		expect(planned(without)).toBe('join');
+		expect(planned(bare)).toBe('join');
+		// @ts-expect-error The type of an adapter requires the method.
+		const typed: Adapter = without;
+		expect(typed).toBe(without);
 	});
 });

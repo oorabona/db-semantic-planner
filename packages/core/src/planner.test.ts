@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { POSTGRESQL_CAPABILITIES } from './dialects/index.js';
 import { exists } from './dx/filters.js';
 import { ref, schema } from './dx/schema.js';
 import type { QueryIntent } from './index.js';
@@ -9,6 +8,7 @@ import {
 	plan,
 	planRecursive,
 	RecursiveShapeMismatchError,
+	selectIncludeStrategy,
 	validateRecursiveShape,
 } from './planner.js';
 
@@ -689,7 +689,7 @@ describe('Semantic Planner', () => {
 			};
 
 			const report = plan(intent, q2Schema, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
 
 			const includeDecision = report.decisions.find(
@@ -755,7 +755,7 @@ describe('Semantic Planner', () => {
 			};
 
 			const report = plan(intent, noPkModel, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
 
 			const includeDecision = report.decisions.find(
@@ -783,7 +783,7 @@ describe('Semantic Planner', () => {
 			};
 
 			const report = plan(intent, q2Schema, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
 
 			const includeDecision = report.decisions.find(
@@ -802,7 +802,7 @@ describe('Semantic Planner', () => {
 			};
 
 			const report = plan(intent, q2Schema, {
-				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 			});
 
 			const includeDecision = report.decisions.find(
@@ -813,20 +813,14 @@ describe('Semantic Planner', () => {
 			expect(includeDecision?.choice).toBe('lateral');
 		});
 
-		it('should fallback to join when flat is used and no lateral support', () => {
+		it('should fallback to join when flat is used without an adapter', () => {
 			const intent: QueryIntent = {
 				type: 'select',
 				from: 'categories',
 				include: [{ relation: 'products', strategy: 'flat' }],
 			};
 
-			const report = plan(intent, q2Schema, {
-				dialectCapabilities: {
-					...POSTGRESQL_CAPABILITIES,
-					name: 'test-no-lateral',
-					supportsLateralJoin: false,
-				},
-			});
+			const report = plan(intent, q2Schema);
 
 			const includeDecision = report.decisions.find(
 				(d) => d.type === 'include-strategy',

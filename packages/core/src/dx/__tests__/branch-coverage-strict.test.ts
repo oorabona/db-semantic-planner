@@ -1098,7 +1098,6 @@ describe('buildIndexAPI.list() requires an adapter listIndexes()', () => {
 			undefined,
 			undefined,
 			undefined,
-			undefined,
 			testSchema.tables as object,
 		);
 		await expect(orm.tables.users!.indexes.list()).rejects.toThrow(

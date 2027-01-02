@@ -1,4 +1,5 @@
-import { POSTGRESQL_CAPABILITIES, plan, ref, schema } from '@dbsp/core';
+import { plan, ref, schema } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import { deparseSync } from 'pgsql-deparser';
 import { expect, it } from 'vitest';
 import { selectStmt, sqlJsonAggSubquery } from '../ast-helpers.js';
@@ -53,7 +54,7 @@ it('compiles 51 nested child includes in bounded objects', () => {
 			],
 		},
 		wide,
-		{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 	);
 	const result = createPgCompileOnlyAdapter({ model: wide }).compile(report, {
 		model: wide,

@@ -41,6 +41,7 @@ import {
 	validateIncludeStrategy,
 } from '../planner.js';
 import {
+	type IncludeCompiler,
 	issuingReadContext,
 	registerRelationalReadPlan,
 	registerRelationalReadPolicy,
@@ -204,9 +205,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		relation: string,
 		options?: IncludeOptionsWithRecursive,
 	): QueryBuilder<TResult> {
-		const capabilities =
-			this.ctx.planOptionsOverride?.dialectCapabilities ??
-			this.ctx.dialectCapabilities;
 		// Runtime callers may still pass an obsolete strategy outside the typed API.
 		const validateOptions = (value: unknown): void => {
 			if (!value || typeof value !== 'object') return;
@@ -215,7 +213,7 @@ export class QueryBuilderImpl<TResult = unknown>
 				typeof value.strategy === 'string' &&
 				value.strategy !== 'flat'
 			) {
-				validateIncludeStrategy(value.strategy, capabilities);
+				validateIncludeStrategy(value.strategy);
 			}
 			if ('include' in value && Array.isArray(value.include)) {
 				for (const nested of value.include) validateOptions(nested);
@@ -231,13 +229,7 @@ export class QueryBuilderImpl<TResult = unknown>
 
 		// Validate recursive includes (DX-017); the planner refuses a nested one.
 		if (!nested && isRecursiveIncludeOptions(options)) {
-			validateRecursiveInclude(
-				this.ctx.model,
-				this.from,
-				relation,
-				options,
-				capabilities,
-			);
+			validateRecursiveInclude(this.ctx.model, this.from, relation, options);
 			// DX-017: No longer store separately - let includeOptionsToIntent handle conversion
 		}
 
@@ -749,6 +741,11 @@ export class QueryBuilderImpl<TResult = unknown>
 	}
 
 	withPlanOptions(options: PlanOptions): QueryBuilder<TResult> {
+		refuseDialectCapabilities(
+			options,
+			'withPlanOptions',
+			'Use defaultIncludeStrategy to choose how to read the includes.',
+		);
 		return this.cloneWithCtxOverride({
 			planOptionsOverride: {
 				...this.ctx.planOptionsOverride,
@@ -784,7 +781,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		classifySource: SourceClassifier | undefined,
 		warnOnLock = false,
 		builtIntent?: QueryIntent,
-		compiler?: Pick<Adapter, 'resolveIncludeStrategy'>,
+		compiler?: IncludeCompiler,
 	): PlanReport {
 		const localRoot =
 			!this.batchValuesSource && classifySource?.(this.from) === 'local';
@@ -810,11 +807,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		// Apply relation hints to includes before planning
 		const intentWithHints = this.applyRelationHints(intent);
 
-		// Build plan options: dialectCapabilities + per-query overrides
 		const planOptions = this.withDefaultFilterPlanOptions({
-			...(this.ctx.dialectCapabilities && {
-				dialectCapabilities: this.ctx.dialectCapabilities,
-			}),
 			// planOptions (global + per-query) take highest precedence
 			...this.ctx.planOptionsOverride,
 		});
@@ -822,8 +815,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		return planInScope(intentWithHints, this.ctx.model, planOptions, {
 			classifySource,
 			resolveIncludeStrategy: includeStrategyOf(compiler ?? this.ctx.adapter),
-			dialectCapabilitiesOverride:
-				this.ctx.planOptionsOverride?.dialectCapabilities,
 		});
 	}
 
@@ -1149,9 +1140,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		const intentWithHints = this.applyRelationHints(existsIntent);
 
 		const planOptions: PlanOptions = {
-			...(this.ctx.dialectCapabilities && {
-				dialectCapabilities: this.ctx.dialectCapabilities,
-			}),
 			...this.ctx.planOptionsOverride,
 		};
 
@@ -1197,9 +1185,6 @@ export class QueryBuilderImpl<TResult = unknown>
 				const planReport = this.planBuiltIntent(
 					this.applyRelationHints(this.buildExistsIntentFromIntent(intent)),
 					{
-						...(this.ctx.dialectCapabilities && {
-							dialectCapabilities: this.ctx.dialectCapabilities,
-						}),
 						...this.ctx.planOptionsOverride,
 					},
 				);
@@ -1232,9 +1217,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		const intentWithHints = this.applyRelationHints(existsIntent);
 
 		const planOptions: PlanOptions = {
-			...(this.ctx.dialectCapabilities && {
-				dialectCapabilities: this.ctx.dialectCapabilities,
-			}),
 			...this.ctx.planOptionsOverride,
 		};
 
@@ -1591,9 +1573,6 @@ export class QueryBuilderImpl<TResult = unknown>
 	): PreparedRead<unknown> {
 		const intent = paginationImpl.countIntent(filtered);
 		const planReport = this.planBuiltIntent(this.applyRelationHints(intent), {
-			...(this.ctx.dialectCapabilities && {
-				dialectCapabilities: this.ctx.dialectCapabilities,
-			}),
 			...this.ctx.planOptionsOverride,
 		});
 		const compiled = adapter.compile(planReport, this.compileOptions());
@@ -1639,9 +1618,6 @@ export class QueryBuilderImpl<TResult = unknown>
 					? this.capFirstRead(filtered)
 					: filtered;
 		const planOptions: PlanOptions = {
-			...(this.ctx.dialectCapabilities && {
-				dialectCapabilities: this.ctx.dialectCapabilities,
-			}),
 			...this.ctx.planOptionsOverride,
 		};
 		const planReport =
@@ -1744,8 +1720,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		planOptions = this.withDefaultFilterPlanOptions(planOptions);
 		return planInScope(intent, this.ctx.model, planOptions, {
 			resolveIncludeStrategy: includeStrategyOf(this.ctx.adapter),
-			dialectCapabilitiesOverride:
-				this.ctx.planOptionsOverride?.dialectCapabilities,
 		});
 	}
 
@@ -1845,7 +1819,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		);
 		const planIn = (
 			classifySource: SourceClassifier,
-			compiler?: Pick<Adapter, 'resolveIncludeStrategy'>,
+			compiler?: IncludeCompiler,
 		) => this.planWith(classifySource, false, undefined, compiler);
 		// A root that names no model table, or a VALUES occurrence, has no plan of
 		// its own here: the compile scope that declares it plans it.

@@ -5,13 +5,12 @@ import {
 	exists,
 	existsSubquery,
 	outerRef,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ref,
 	SubqueryExpression,
 	schema,
 } from '@dbsp/core';
-import { resolveSelectWhere } from '@dbsp/core/internal';
+import { resolveSelectWhere, selectIncludeStrategy } from '@dbsp/core/internal';
 import {
 	type ModelIR,
 	NotYetSupportedError,
@@ -322,7 +321,9 @@ describe('resolved root WHERE refusal proofs (#891)', () => {
 			where: eq('id', 7),
 		};
 		const reports = [
-			plan(query, db.model, { dialectCapabilities: POSTGRESQL_CAPABILITIES }),
+			plan(query, db.model, {
+				adapter: { resolveIncludeStrategy: selectIncludeStrategy },
+			}),
 			orm.select('users').where(eq('id', 7)).plan(),
 			orm.nql`users | where id = ${7}`.plan(),
 			createPlanReportForQuery(query, db.model),

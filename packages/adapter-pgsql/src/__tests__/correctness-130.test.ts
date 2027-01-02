@@ -32,13 +32,13 @@ import {
 	not,
 	or,
 	outerRef,
-	POSTGRESQL_CAPABILITIES,
 	param,
 	plan,
 	ref,
 	schema,
 	unsafeAsPredicate,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type { Node } from '@pgsql/types';
 import { deparseSync } from 'pgsql-deparser';
 import { describe, expect, it } from 'vitest';
@@ -497,7 +497,7 @@ describe('FIX 3 (nested multi-hop enrichExistsStubs): mode:every vacuous → TRU
 				} as any,
 			},
 			everySchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 		const adapter = createPgCompileOnlyAdapter({ model: everySchema.model });
 		const { sql } = adapter.compile(planReport, { model: everySchema.model });
@@ -570,7 +570,7 @@ describe('FIX 4 (suppression key): nested multi-hop — no extra root-level EXIS
 				} as any,
 			},
 			nestedMultiHopSchema.model,
-			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 		);
 
 		const adapter = createPgCompileOnlyAdapter({

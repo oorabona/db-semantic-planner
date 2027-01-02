@@ -34,7 +34,7 @@ function inspect(report: PlanReport): void {
 - **`IntentAST`** — Declarative query intent: selections, filters, includes, ordering
 - **`PlanReport`** — Planner output: decisions, warnings, simplified plan used by adapters
 - **`Adapter`** — Port interface every adapter must implement (`compile`, `execute`, `withSchema`)
-- **`DialectCapabilities`** — Feature flags negotiated between core and an adapter
+- **`DialectCapabilities`** — Which schema features (DDL) an adapter has
 
 ## Notes
 

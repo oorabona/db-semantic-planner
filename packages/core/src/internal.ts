@@ -154,14 +154,13 @@ export {
 	type PlanScope,
 	planInScope,
 	type RecursivePlanReport,
-	selectDeclaredIncludeStrategy,
+	selectIncludeStrategy,
 	validateIncludeInput,
 	validateIncludeOptions,
 	validateIncludeOrdering,
 	validateIncludeStrategy,
 	validateRecursiveIncludeStrategy,
 	validateRecursiveSetOperation,
-	validateResolvedIncludeStrategy,
 } from './planner.js';
 export {
 	ambiguousQualifierMessage,

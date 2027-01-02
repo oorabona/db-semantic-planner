@@ -585,8 +585,6 @@ export interface IncludeStrategyDecision {
 	readonly alternatives: readonly ResolvedIncludeStrategy[];
 	/** The requested strategy whose validation and result shape this decision preserves. */
 	readonly equivalentTo?: ResolvedIncludeStrategy;
-	/** The author's capability override changed which strategy the compiler chose. */
-	readonly chosenByCapabilityOverride?: true;
 }
 
 /**
@@ -607,12 +605,12 @@ export interface CompilingAdapter extends BaseAdapter {
 
 	/**
 	 * Choose how to realize an ordinary include. The compiler emits the chosen
-	 * strategy. A free choice for nested output must preserve root cardinality.
+	 * strategy. A relation read from a bound name of an NQL program is `json_agg`
+	 * without this call, unless the adapter has `preflightNqlProgramStep`. A free choice for nested output must preserve root cardinality.
 	 * An explicit author choice retains its semantics.
 	 */
-	resolveIncludeStrategy?(
+	resolveIncludeStrategy(
 		request: IncludeStrategyRequest,
-		dialectCapabilitiesOverride?: DialectCapabilities,
 	): IncludeStrategyDecision;
 
 	/** Compile a plan to executable SQL. */

@@ -8690,6 +8690,96 @@ function removedOptions(): object[] {
 	];
 }
 
+test('refuses in its own words an include of an NQL program with a bind', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const orm = createOrm({
+		schema: schema({
+			categories: {
+				id: { type: 'integer', primaryKey: true },
+				name: 'text',
+				parentId: ref('categories', {
+					nullable: true,
+					roles: {
+						parent: 'parent',
+						children: 'children',
+						ancestors: 'ancestors',
+					},
+				}),
+			},
+			users: { id: { type: 'integer', primaryKey: true } },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const [root, columns] of [
+		['posts', 'author.*'],
+		['users', 'posts.*'],
+	]) {
+		const program = `${root} | select id | bind picked
+${root} | where id in (picked | select id) | select id, ${columns}`;
+		expect(() => orm.nql`${nqlRaw(program)}`.dump(), columns).toThrow(
+			'Include in a named read in a SQLite read is not supported yet (#2341). Read the relation in a separate typed SELECT.',
+		);
+		// A program that writes is checked before its first write.
+		await expect(
+			orm.nql`${nqlRaw(`insert into users set id = 9 | select id | bind picked
+${root} | where id in (picked | select id) | select id, ${columns}`)}`.all(),
+			columns,
+		).rejects.toThrow(
+			'Include in a named read in a SQLite read is not supported yet (#2341).',
+		);
+	}
+	const limited = 'users | select id, posts.id | limit posts 1 | flat';
+	expect(() =>
+		orm.nql`${nqlRaw(`users | select id | bind picked
+${limited.replace('users', 'users | where id in (picked | select id)')}`)}`.dump(),
+	).toThrow(
+		'Include in a named read in a SQLite read is not supported yet (#2341).',
+	);
+	expect(() =>
+		orm.nql`${nqlRaw(`${limited} | union all (users | select id, posts.id | flat)`)}`.dump(),
+	).toThrow(
+		'Flat include in a set-operation arm in a SQLite read is not supported yet (#2341). Read the relation in a separate typed SELECT.',
+	);
+	expect(() =>
+		orm
+			.withCte('picked')
+			.as(orm.select('users').columns(['id']))
+			.query(
+				orm
+					.select('categories')
+					.include('children', { recursive: true, direction: 'descendants' }),
+			)
+			.dump(),
+	).toThrow(
+		'Include in a named read in a SQLite read is not supported yet (#2341). Read the relation in a separate typed SELECT.',
+	);
+	expect(() =>
+		orm.nql`users | bind u
+u | select id, posts.*`.dump(),
+	).toThrow(
+		'This relation output from an NQL binding in a SQLite read is not supported yet (#2341). Read the relation in a separate call.',
+	);
+	// A column of a relation is a scalar read: it has no include to choose.
+	for (const [root, column] of [
+		['posts', 'author.id'],
+		['categories', 'ancestors.name'],
+	])
+		expect(
+			orm.nql`${nqlRaw(`${root} | bind p
+p | select id, ${column}`)}`
+				.plan()
+				.decisions.filter(({ type }) => type === 'include-strategy'),
+			column,
+		).toEqual([]);
+	expect(prepare).not.toHaveBeenCalled();
+});
+
 test('refuses the removed option dialectCapabilities first, at every compile entry', (test) => {
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());

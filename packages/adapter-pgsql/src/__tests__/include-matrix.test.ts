@@ -1,4 +1,5 @@
 /** Main-code include oracle. Rewriting is explicit; normal runs never write shards. */
+
 import {
 	mkdirSync,
 	readdirSync,
@@ -13,12 +14,12 @@ import {
 	exprRef,
 	fn,
 	outerRef,
-	POSTGRESQL_CAPABILITIES,
 	plan,
 	ResultHydrator,
 	ref,
 	schema,
 } from '@dbsp/core';
+import { selectIncludeStrategy } from '@dbsp/core/internal';
 import type {
 	IncludeIntent,
 	IncludePayloadShape,
@@ -340,7 +341,7 @@ for (const strategy of strategies)
 						record(`external/${key}`, model, () => {
 							const p = plan(intent, model, {
 								defaultIncludeStrategy: strategy,
-								dialectCapabilities: POSTGRESQL_CAPABILITIES,
+								adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 							});
 							// Legacy wire report is characterized separately from native planner reports.
 							return JSON.parse(JSON.stringify(p)) as PlanReport;
@@ -359,7 +360,7 @@ for (const strategy of strategies)
 								.toIntentIR() as QueryIntent;
 							return plan({ ...nqlIntent, include: [include] }, model, {
 								defaultIncludeStrategy: strategy,
-								dialectCapabilities: POSTGRESQL_CAPABILITIES,
+								adapter: { resolveIncludeStrategy: selectIncludeStrategy },
 							});
 						});
 					}
@@ -425,7 +426,9 @@ for (const direction of ['ancestors', 'descendants'] as const)
 										{ ...parsed, select: { type: 'all' }, include: includes },
 										model,
 										{
-											dialectCapabilities: POSTGRESQL_CAPABILITIES,
+											adapter: {
+												resolveIncludeStrategy: selectIncludeStrategy,
+											},
 										},
 									);
 								})(),

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { POSTGRESQL_CAPABILITIES } from './dialects/index.js';
 import { ref, schema } from './dx/schema.js';
-import { plan } from './planner.js';
+import { plan, selectIncludeStrategy } from './planner.js';
 
 const model = schema({
 	users: { id: { type: 'integer', primaryKey: true } },
@@ -65,7 +64,7 @@ describe('include validation regressions', () => {
 						],
 					},
 					collisionModel,
-					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+					{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 				),
 			"include('posts.comments.fooBAr'): 'fooBAr' is not a relation of table 'comments'. One of its relations may be meant: 'foo_b_ar' (authorId -> profiles), 'foo_bAr' (editorId -> profiles).",
 		);
@@ -102,7 +101,7 @@ describe('include validation regressions', () => {
 						],
 					},
 					model,
-					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+					{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 				),
 			'Include posts.comments orderBy field "missing" is not a column of target table "comments"',
 		);
@@ -127,7 +126,7 @@ describe('include validation regressions', () => {
 						],
 					},
 					model,
-					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+					{ adapter: { resolveIncludeStrategy: selectIncludeStrategy } },
 				),
 			"include('posts.comments.profiles'): 'profiles' is not a relation of table 'comments'. One of its relations may be meant: 'author' (authorId -> profiles), 'editor' (editorId -> profiles), 'post' (postId -> posts).",
 		);
