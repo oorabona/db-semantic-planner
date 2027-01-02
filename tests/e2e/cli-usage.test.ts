@@ -6785,7 +6785,8 @@ describe('.dump and .load on SQLite', () => {
 	])(
 		'dumps and loads a SQLite table, in a batch, with %s',
 		async (_case, options, expected, expectedNotes) => {
-			// A batch has one connection, in the main thread.
+			// A batch has one connection to the file, in the main thread. An import
+			// also asks SQLite about the types in a database in memory.
 			const { native, command, read, stored, temporary } = await project(
 				`${words}; CREATE TABLE words_copy (word TEXT);
 				CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
@@ -6796,7 +6797,7 @@ describe('.dump and .load on SQLite', () => {
 				for (const name of ['prepare', 'exec']) {
 					const call = sqlite.DatabaseSync.prototype[name];
 					sqlite.DatabaseSync.prototype[name] = function (sql) {
-						connections.add(this);
+						if (this.location() !== null) connections.add(this);
 						fs.writeFileSync('connections.log', String(connections.size));
 						return call.call(this, sql);
 					};
