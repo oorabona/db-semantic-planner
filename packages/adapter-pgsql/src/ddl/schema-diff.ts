@@ -37,9 +37,9 @@ import {
 	dbTypesEqual,
 	emitsLiveBuiltInType,
 	enumReferenceKind,
-	isPgSerialPseudoType,
 	pgBuiltInTypeFamily,
 	renderColumnDbType,
+	spellingAdvice,
 } from '../db-type.js';
 import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
 import {
@@ -2372,6 +2372,9 @@ function compareColumns(
 	}
 }
 
+const MISSING_SEQUENCE =
+	': its default is not the one of a serial column on a sequence that the column owns. Write an integer type without autoIncrement and without a serial word, or give the column that default';
+
 function compareColumnDetails(
 	tableName: string,
 	schema: ColumnIR,
@@ -2383,13 +2386,7 @@ function compareColumnDetails(
 	const changeStart = changes.length;
 	const liveGeneratedSequence = db.autoIncrement === true;
 	const declaredGeneratedSequence =
-		schema.default === undefined &&
-		(schema.autoIncrement === true ||
-			// dbType: 'serial' creates its sequence too, and a NOT NULL column.
-			(liveGeneratedSequence &&
-				!schema.nullable &&
-				schema.originalDbType !== undefined &&
-				isPgSerialPseudoType(renderColumnDbType(schema))));
+		schema.default === undefined && schema.autoIncrement === true;
 	const generatedSequenceChanged =
 		declaredGeneratedSequence !== liveGeneratedSequence &&
 		!liveGeneratedDefault;
@@ -2400,7 +2397,7 @@ function compareColumnDetails(
 			table: tableName,
 			column: schema.name,
 			destructive: true,
-			details: `${direction} generated auto-increment for "${schema.name}"`,
+			details: `${direction} generated auto-increment for "${schema.name}"${declaredGeneratedSequence ? MISSING_SEQUENCE : ''}`,
 			meta: {
 				column: schema,
 				fromColumn: db,
@@ -2460,7 +2457,7 @@ function compareColumnDetails(
 			destructive: true,
 			// Render with the schema so a schema-only change reads e.g.
 			// `"tenant_1".status` to `"public".status`, not `status` to `status`.
-			details: `Change type of "${schema.name}" from ${renderColumnDbType(db)} to ${renderColumnDbType(schema)}`,
+			details: `Change type of "${schema.name}" from ${renderColumnDbType(db)} to ${renderColumnDbType(schema)}${spellingAdvice(schema.originalDbType)}`,
 			meta: {
 				fromType: db.originalDbType,
 				toType: schema.originalDbType,
