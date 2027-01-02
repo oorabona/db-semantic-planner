@@ -2842,15 +2842,11 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 		[read.columns([lead('units').as('following')]), 'Add .orderBy() to lead()'],
 		[
 			read.columns([wAvg('price').as('mean')]),
-			'Use an integer or decimal column for SUM or AVG',
-		],
-		[
-			read.columns([wMax('amount').as('highest')]),
-			'Use an integer, finite double, binary text, date, time or timestamp',
+			'Add .orderBy() with the primary key of its table to wAvg() of a double column',
 		],
 		[
 			read.columns([wMin('active').as('lowest')]),
-			'Use an integer, finite double, binary text, date, time or timestamp',
+			'Use an integer, decimal, finite double, binary text, date, time or timestamp',
 		],
 		[
 			read.columns([rank().partitionBy('amount').as('n')]),
@@ -3039,6 +3035,8 @@ test('reuses the exact callbacks across windows, grouped reads and borrowed hand
 		['dbsp_decimal_avg', true],
 		['dbsp_decimal_min', true],
 		['dbsp_decimal_max', true],
+		['dbsp_float_sum', true],
+		['dbsp_float_avg', true],
 	]);
 	const native = database.prepare(`SELECT id,
 		dbsp_integer_sum(units) OVER step AS total, dbsp_integer_avg(units) OVER step AS mean
@@ -6126,7 +6124,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				(fold) =>
 					[
 						read.columns([fold]),
-						'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
+						'Add aggOrderBy() with the primary key of its table to ',
 					] as const,
 			),
 			[
@@ -8721,11 +8719,12 @@ test('refuses the removed option dialectCapabilities first, at every compile ent
 		compileSetOperation: (o) => adapter.compileSetOperation(both, model, o),
 	};
 	const never = undefined as never;
+	written.compileSelectExpression = (o) =>
+		adapter.compileSelectExpression(literal(1).as('value').intent, o);
 	const deferred: Record<string, Call> = {
 		compileInsertFrom: (o) => adapter.compileInsertFrom(never, o),
 		compileUpsertFrom: (o) => adapter.compileUpsertFrom(never, o),
 		compileRecursive: (o) => adapter.compileRecursive(never, model, o),
-		compileSelectExpression: (o) => adapter.compileSelectExpression(never, o),
 	};
 	const absent = { model, dialectCapabilities: undefined };
 	for (const [name, call] of Object.entries(written))

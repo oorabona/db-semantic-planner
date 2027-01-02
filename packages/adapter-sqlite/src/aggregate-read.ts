@@ -7,17 +7,20 @@ import {
 	stringConstNode,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
-import type { ColumnIR } from '@dbsp/types';
+import type { ColumnIR, TableIR } from '@dbsp/types';
 import { compareSqliteDecimals } from './decimal-read.js';
 import { sqliteStoredValue } from './dialect.js';
+import { readOrderKeys } from './query.js';
 import type { SqliteReadOutput } from './read.js';
 import { hasUnprovenDefault } from './schema/defaults.js';
+import { primaryColumns } from './schema/introspect.js';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
 	sqliteColumnDeclaration,
 } from './values/column-type.js';
 import { sqliteDecimalAggregates } from './values/decimal-aggregates.js';
+import { sqliteFloatAggregates } from './values/float-aggregates.js';
 import { sqliteIntegerAggregates } from './values/integer-aggregates.js';
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
@@ -30,7 +33,56 @@ export type ColumnLookup = (
 	sourceTable?: string;
 	js?: ColumnIR['js'];
 	inlineJsonb?: true;
+	/** The declared row that the column is from, and the keys that identify it. */
+	row?: RowIdentity;
 };
+
+type RowIdentity = {
+	readonly range: string;
+	readonly keys: readonly (readonly string[])[];
+};
+
+export function rowIdentity(range: string, table: TableIR): RowIdentity {
+	const required = (names: readonly string[]) =>
+		names.every(
+			(name) =>
+				table.columns.find((column) => column.name === name)?.nullable ===
+				false,
+		);
+	return {
+		range,
+		keys: [
+			primaryColumns(table),
+			...[
+				...table.columns.flatMap(({ name, unique }) =>
+					unique ? [[name]] : [],
+				),
+				...(table.uniqueConstraints ?? []).map(({ columns }) => columns),
+			].filter(required),
+		].filter((key) => key.length > 0),
+	};
+}
+
+/**
+ * Whether these columns give the values of `input` one order. Rows that are
+ * equal in all of them are then copies of one row, with one value.
+ */
+export function ordersValues(
+	input: ReturnType<ColumnLookup>,
+	order: readonly ReturnType<ColumnLookup>[],
+): boolean {
+	const { row } = input;
+	return (row?.keys ?? []).some((key) =>
+		key.every((name) =>
+			order.some(
+				(item) => item.row?.range === row?.range && item.column.name === name,
+			),
+		),
+	);
+}
+
+export const floatOrderHint =
+	'The digits of a sum of doubles depend on the order of the rows, and a database gives rows in no fixed order without one.';
 
 export function referenceFields(
 	node: SqlNode | undefined,
@@ -151,6 +203,15 @@ export type CalculateInput = (
 	input: SqlNode,
 ) => { node: SqlNode; column: Pick<ColumnIR, 'type'> } | undefined;
 
+export function floatResult(name: string): ColumnIR {
+	return {
+		name,
+		type: 'number',
+		originalDbType: 'double precision',
+		nullable: true,
+	};
+}
+
 export function sqliteAggregate(
 	node: SqlNode | undefined,
 	lookup: ColumnLookup,
@@ -173,8 +234,16 @@ export function sqliteAggregate(
 	const star =
 		call.agg_star || (fields?.length === 1 && field && 'A_Star' in field);
 	const columnName = outputName(field);
+	const source =
+		columnName === undefined
+			? undefined
+			: lookup(columnName, outputName(fields?.at(-2)));
+	const ordered =
+		(name === 'sum' || name === 'avg') &&
+		source !== undefined &&
+		classifySqliteColumn(source.column).kind === 'float';
 	if (
-		call.agg_order?.length ||
+		(call.agg_order?.length && !ordered) ||
 		call.over ||
 		(star
 			? name !== 'count' ||
@@ -195,6 +264,39 @@ export function sqliteAggregate(
 	if (call.agg_distinct && column) {
 		requireSqliteGrouping(column);
 		args = args.map((arg) => sqliteKeyValue(arg, column));
+	}
+	if (ordered) {
+		const order = (call.agg_order ?? []).map((node) => {
+			const sort = 'SortBy' in node ? node.SortBy : undefined;
+			const key = referenceFields(sort?.node);
+			const keyName = outputName(key?.at(-1));
+			if (!sort || keyName === undefined)
+				throw new InvalidOperationError(
+					'SQLite aggregate',
+					'Order the values of an aggregate by declared columns.',
+				);
+			return { sort, column: lookup(keyName, outputName(key?.at(-2))) };
+		});
+		if (
+			call.agg_distinct ||
+			!ordersValues(
+				source,
+				order.map(({ column }) => column),
+			)
+		)
+			throw new InvalidOperationError(
+				'SQLite aggregate',
+				`Add aggOrderBy() with the primary key of its table to ${name}() of a double column, as in fn('${name}', exprRef('${source.column.name}'), aggOrderBy('id')). ${floatOrderHint}`,
+			);
+		return {
+			result: floatResult(name),
+			node: funcCall(sqliteFloatAggregates[name], args, {
+				orderBy: order.flatMap(({ sort, column: key }) =>
+					readOrderKeys(sort, key.column, true),
+				),
+				...(call.agg_filter && { filter: call.agg_filter }),
+			}),
+		};
 	}
 	let resultType: ColumnIR['type'] = 'bigint';
 	let originalDbType: string | undefined;

@@ -73,6 +73,7 @@ import {
 	qualifySqliteAggregateArgument,
 	referenceFields,
 	requireSqliteGrouping,
+	rowIdentity,
 	sqliteAggregate,
 	sqliteAggregateName,
 	sqliteDecimalAggregateName,
@@ -1733,7 +1734,7 @@ type SqlNode = Parameters<CompilerDialect['render']>[0];
 type SelectStatement = Extract<SqlNode, { SelectStmt: unknown }>['SelectStmt'];
 type Sort = Extract<SqlNode, { SortBy: unknown }>['SortBy'];
 
-function readOrderKeys(
+export function readOrderKeys(
 	sort: Sort,
 	column: ColumnIR,
 	decimalReads: boolean,
@@ -3084,6 +3085,8 @@ function prepareSqliteRead(
 	};
 	const closedReceiverStar =
 		expandReceiverWildcard && binding !== undefined && !execution?.joins.length;
+	const rootRange = foldSqliteIdentifier(rootQualifier);
+	const declaredRoot = local ? undefined : deps.model.getTable(plan.rootTable);
 	const outputColumn: ColumnLookup = (field, qualifier) => {
 		if (qualifier === undefined) checkUnqualifiedOutput(field);
 		if (qualifier === undefined || qualifier === rootQualifier) {
@@ -3094,7 +3097,11 @@ function prepareSqliteRead(
 					...(output.js && { js: output.js }),
 					...(output.inlineJsonb && { inlineJsonb: true }),
 				};
-			return { column: columnFromTable(field, table) };
+			const column = columnFromTable(field, table);
+			return {
+				column,
+				...(declaredRoot && { row: rowIdentity(rootRange, declaredRoot) }),
+			};
 		}
 		const range = ranges.get(foldSqliteIdentifier(qualifier));
 		if (!range)
@@ -3102,9 +3109,14 @@ function prepareSqliteRead(
 		const output = bindingOutput(range, field);
 		const source =
 			output?.column ?? resolveColumn({ kind: 'column', column: field, range });
+		const declared =
+			range.source === 'declared' && deps.model.getTable(range.table);
 		return {
 			column: source,
 			sourceTable: range.table,
+			...(declared && {
+				row: rowIdentity(foldSqliteIdentifier(qualifier), declared),
+			}),
 			...(output?.js && { js: output.js }),
 			...(output?.inlineJsonb && { inlineJsonb: true }),
 		};

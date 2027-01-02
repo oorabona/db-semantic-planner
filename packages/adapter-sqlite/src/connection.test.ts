@@ -6056,7 +6056,9 @@ test.each(['direct', 'worker'] as const)(
 		const matched = { matchInput: true } as const;
 		const stored = () =>
 			database
-				.prepare('SELECT id, code, CAST(seen AS TEXT), fixed FROM members ORDER BY id')
+				.prepare(
+					'SELECT id, code, CAST(seen AS TEXT), fixed FROM members ORDER BY id',
+				)
 				.all()
 				.map((row) => Object.values(row));
 		// The rows can set the key, and can set different columns.
