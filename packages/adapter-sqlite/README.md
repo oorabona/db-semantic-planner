@@ -611,10 +611,13 @@ that transaction: its statements commit or roll back with it.
   connection and `close()` waiting.
 - Await each `transaction()` and `withPinnedConnection()` that a callback starts, in a
   `transaction()` too. When the callback ends before one of them, or when nothing waits
-  for its promise, the outer call rejects. Such a transaction does not start, or is
-  rolled back. If it has already committed, the error says so. A pinned callback that has
-  begun goes on, and its statements commit by themselves. The outer call, the connection
-  and `close()` wait for the end of what has begun.
+  for its promise, the outer call rejects. The writes of such a transaction are rolled
+  back, although its callback can have begun. If it has already committed, the error says
+  so. A pinned callback that has begun goes on. Its statements commit by themselves
+  outside a transaction, and follow the transaction inside one. The outer call, the
+  connection and `close()` wait for the end of what has begun.
+- A call that the connection refuses at once, as while a stream is open, is an ordinary
+  rejection of its own promise. Handle it in the callback.
 - A handler on the promise, such as `.catch()`, counts as waiting. To keep all of the
   work or none of it, open a `transaction()` around it.
 - Await each statement too. One that fails and that nobody awaits is an unhandled
@@ -1447,7 +1450,9 @@ A cast goes to the same type or to a wider number type. To `float8`, it can roun
 PostgreSQL. It takes the JavaScript values that an assignment takes: `param(true)` for a
 Boolean and `param(1.5)` for a `float8`, and not `'true'` or `'1.5'`. A text for
 `timestamptz` must have its offset. `time` and `timestamp` leave an offset out. Use casts
-in a projection, a sort or an assignment. A filter compares with the value itself. Select a scalar subquery directly, with a name:
+in a projection, a sort or an assignment. A filter does not compare with a cast: compare
+with the value itself. A function in a filter can hold one, as in
+`fn('upper', cast(exprRef('name'), 'text'))`. Select a scalar subquery directly, with a name:
 `subquery('employees').count().asExpr('n')`.
 
 ## Compare rows with an aggregate scalar
