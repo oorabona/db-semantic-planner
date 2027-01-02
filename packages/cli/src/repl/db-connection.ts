@@ -23,7 +23,7 @@ import { createNqlProgram } from '@dbsp/core/internal';
 import pg from 'pg';
 import { showIncluded } from './exact-values.js';
 import type { NqlCompileOptions } from './nql-executor.js';
-import { FileFailure, TransferFailure } from './transfer.js';
+import { FileFailure, firstFailure, TransferFailure } from './transfer.js';
 
 const { Pool } = pg;
 
@@ -48,7 +48,12 @@ export interface TransferSession {
 	): Promise<T>;
 	/** Refuse what would start once the session is being closed. */
 	assertOpen(): void;
+	/** Refuse a path that is a file of the database, without opening it. */
+	refuseOwnFile?(path: string, file: string): Promise<void>;
 }
+
+/** The part of a session that `.dump` and `.load` use. */
+export type TransferConnection = Pick<DbConnection, 'runTransfer'>;
 
 export interface DbConnection {
 	/** Execute a raw SQL query */
@@ -163,17 +168,6 @@ function failedExecution(startTime: number, error: unknown): ExecutionResult {
 		executionTimeMs: Math.round(performance.now() - startTime),
 		error: error instanceof Error ? error.message : String(error),
 	};
-}
-
-/**
- * The failure that ended the transfer. The adapter adds the one of the recovery
- * that follows, and keeps an error of the source of an import apart.
- */
-function firstFailure(error: unknown): unknown {
-	let first = error;
-	while (first instanceof AggregateError) first = first.errors[0];
-	const { reason } = (first ?? {}) as { readonly reason?: unknown };
-	return reason instanceof FileFailure ? reason : first;
 }
 
 /**

@@ -55,7 +55,7 @@ dbsp repl --dialect sqlite --schema dbsp.schema.ts
 ```
 
 Use `--input` for a batch file and `--assert` to check its results. Batch input
-takes NQL and the `.exit` or `.quit` commands. For a confirmed NQL write,
+takes NQL and the `.dump`, `.load`, `.exit` and `.quit` commands. For a confirmed NQL write,
 `affectedRows` counts the changes and `rowCount` counts the final returned rows.
 Batch JSON keeps projected column names when the last statement returns no
 rows and writes typed `bigint` values as decimal strings. Use physical table
@@ -77,11 +77,13 @@ Native SQL reports completion and shows the returned rows. The inspection
 views label NQL program SQL and parameters from the compiler as a preview.
 
 Use `.quit` or Ctrl-C to leave. While a statement runs, the first Ctrl-C discards
-queued input and waits for the statement. A second Ctrl-C restores the
+queued input and waits for the statement; during a `.dump` or a `.load`, it stops
+the transfer and closes the session, but lets the last copy of a `.dump` into its
+target end. A second Ctrl-C restores the
 terminal and ends the process. Reopen the database to check the outcome before
 retrying a write that had no result. SQLite runs each supported NQL program in
-the adapter's own transaction. Use the native SQLite shell for manual
-transactions or file import and export.
+the adapter's own transaction. Use `.dump` and `.load` to write a table to a CSV
+file and back, and the native SQLite shell for manual transactions.
 
 ### Generate and inspect schema from the CLI
 
@@ -2217,7 +2219,7 @@ try {
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
 | CLI generation, drift checks and migration commands | PostgreSQL-oriented dbsp CLI using public adapter/schema APIs | `generate ddl --dialect sqlite`, `verify --db sqlite:<path>`, `introspect --db sqlite:<path>` and `migrate --db sqlite:<path>` use the linked private adapter. | Generation, verification, introspection and migration available |
-| CLI export/import and REPL `COPY` | PostgreSQL `COPY`, CLI export and REPL execution | Use the native SQLite shell for file import and export. | No SQLite `COPY` command |
+| CLI export/import and REPL `COPY` | PostgreSQL `COPY`, CLI export and REPL execution | `.dump` and `.load` of `dbsp repl` | CSV files available, no SQL `COPY` |
 
 ### PostgreSQL features and SQLite alternatives
 
