@@ -87,6 +87,7 @@ import {
 	indexComparisonKey,
 	isManagedIndex,
 	type LiveForeignKeyState,
+	type NeededColumn,
 	needsDataMigration,
 	orderPartitionTrees,
 	PolicyRolesUndeclaredError,
@@ -605,10 +606,16 @@ function changesAppliedByUp(
 	const pairedDrops = new Set(
 		[...indexReplacementPairs(supportedChanges).values()].flat(),
 	);
-	return supportedChanges.filter(
+	const applied = supportedChanges.filter(
 		(change) =>
 			change.meta?.lookupReplacement === undefined || pairedDrops.has(change),
 	);
+	// The keys that go with a removed column and stay in the schema, before any new key:
+	// PostgreSQL then ties no new key of a partition to the one of its parent.
+	const keys = applied.flatMap(
+		({ meta }) => (meta?.keysAddedAgain ?? []) as readonly SchemaChange[],
+	);
+	return keys.length === 0 ? applied : [...keys, ...applied];
 }
 
 function assertNoRetainedLookupAddressReuse(
@@ -816,7 +823,9 @@ export function generateMigrationSQL(
 						? upAlterColumnDefault(change, schemaName, 'ONLY ')
 						: changeToUpSQL(change, schemaName, indexContext)
 					: replacementSQL(change, drops, schemaName, indexContext, 'up');
-			if (sql) {
+			if (sql && change.meta?.leftToUser === true)
+				statements.push(keyLeftToUser(change, sql));
+			else if (sql) {
 				const preconditions = options?.managedStep
 					? []
 					: (drops ?? [change]).flatMap((drop) => {
@@ -1303,14 +1312,58 @@ function removedKeyOptions(
 	return change.meta?.keyOptions as PgObservedKeyOptions | undefined;
 }
 
-/** A key cannot be added back once the migration also removes a column of its INCLUDE. */
-function irreversibleKey(change: SchemaChange): DownChangeSQL | undefined {
-	const lost = change.meta?.droppedColumns;
-	if (!Array.isArray(lost)) return undefined;
+/** The name of the object that a change adds or removes. */
+function changedObjectName(change: SchemaChange): string {
+	const { meta } = change;
+	const named = (meta?.index ?? meta?.check ?? meta?.uniqueConstraint) as
+		| { readonly name?: string }
+		| undefined;
+	const fk = meta?.fk as ForeignKeyIR | undefined;
+	return (
+		named?.name ??
+		liveForeignKey(change)?.name ??
+		(fk && foreignKeyLabel(fk)) ??
+		removedKeyOptions(change)?.name ??
+		(meta?.name as string | undefined) ??
+		pgPrimaryKeyName(change.table)
+	);
+}
+
+function lostList(table: string, lost: readonly NeededColumn[]): string {
+	const quoted = (name: string) => `"${sanitizeCommentText(name)}"`;
+	const label = (needed: NeededColumn) =>
+		needed.column === undefined
+			? `table ${quoted(needed.table)}`
+			: needed.table === table
+				? quoted(needed.column)
+				: `${quoted(needed.table)}.${quoted(needed.column)}`;
+	return `this migration also removes ${lost.map(label).join(', ')}`;
+}
+
+/**
+ * What DOWN says instead of a statement, when the migration also removes a column or a
+ * table that the former object needs. A key that UP added again stays: without it, the
+ * table would have none.
+ */
+function irreversibleChange(change: SchemaChange): DownChangeSQL | undefined {
+	const lost = change.meta?.lostNeeds as readonly NeededColumn[] | undefined;
+	if (lost === undefined) return undefined;
+	const { formerIndex, addedAgain } = change.meta!;
+	const subject =
+		formerIndex !== undefined
+			? 'create again the index'
+			: addedAgain === true
+				? 'restore the former definition of key'
+				: `reverse ${change.kind}`;
 	return {
-		sql: `-- WARNING: Cannot reverse ${change.kind} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(removedKeyOptions(change)?.name)}" -- this migration also removes ${lost.map((column) => `"${sanitizeCommentText(String(column))}"`).join(', ')}`,
+		sql: `-- WARNING: Cannot ${subject} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(formerIndex ?? changedObjectName(change))}" -- ${lostList(change.table, lost)}`,
 		destructive: true,
 	};
+}
+
+/** UP says what to run for a key of a partition: it must not depend on the keys of the parent. */
+function keyLeftToUser(change: SchemaChange, sql: string): string {
+	return `-- WARNING: Key "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(changedObjectName(change))}" goes with a removed column and is not added again. Run after this migration: ${sanitizeCommentText(sql)}`;
 }
 
 function addColumnUniqueSQL(
@@ -1376,13 +1429,17 @@ function primaryKeyConstraint(table: string, name: string | undefined): string {
 }
 
 function upAddPrimaryKey(change: SchemaChange, schemaName?: string): string {
-	const columns = change.meta?.columns as string[];
-	const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
+	const key = keyClause(
+		'PRIMARY KEY',
+		change.meta?.columns as string[],
+		// Only a key that UP adds again has options.
+		removedKeyOptions(change),
+	);
 	const name = primaryKeyConstraint(
 		change.table,
 		change.meta?.name as string | undefined,
 	);
-	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${name} PRIMARY KEY (${pkCols});`;
+	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${name} ${key};`;
 }
 
 function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
@@ -1949,8 +2006,6 @@ function changeToDownSQL(
 					destructive: true,
 				};
 			}
-			const irreversible = irreversibleKey(change);
-			if (irreversible) return irreversible;
 			const constraintName = change.meta?.constraintName as string | undefined;
 			return {
 				sql: unique
@@ -1982,8 +2037,6 @@ function changeToDownSQL(
 		case 'drop_primary_key': {
 			const columns = change.meta?.columns as readonly string[] | undefined;
 			if (Array.isArray(columns) && columns.length > 0) {
-				const irreversible = irreversibleKey(change);
-				if (irreversible) return irreversible;
 				return {
 					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)} ${keyClause('PRIMARY KEY', columns, removedKeyOptions(change))};`,
 					// Allowlisted: re-adds the dropped primary-key constraint from metadata.
@@ -2128,12 +2181,6 @@ function changeToDownSQL(
 		}
 		case 'drop_unique_constraint': {
 			const constraint = uniqueConstraintForChange(change);
-			const lost = change.meta?.droppedColumns;
-			if (constraint && Array.isArray(lost))
-				return {
-					sql: `-- WARNING: Cannot reverse drop_unique_constraint "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(constraint.name)}" -- this migration also removes ${lost.map((column) => `"${sanitizeCommentText(String(column))}"`).join(', ')}`,
-					destructive: true,
-				};
 			return {
 				sql: constraint && addUniqueConstraintSQL(constraint, schemaName),
 				// Allowlisted: re-adds the dropped constraint from metadata.
@@ -2526,7 +2573,9 @@ export function generateDownMigrationSQL(
 			const down = grouped.has(change)
 				? { sql: grouped.get(change), destructive: true }
 				: drops === undefined
-					? changeToDownSQL(change, schemaName, indexContext)
+					? // Without the destructive changes, UP removed no column and no table.
+						((includeDestructive ? irreversibleChange(change) : undefined) ??
+						changeToDownSQL(change, schemaName, indexContext))
 					: {
 							sql: replacementSQL(
 								change,
