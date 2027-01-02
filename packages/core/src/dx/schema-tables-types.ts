@@ -330,7 +330,11 @@ type InheritedRefDbType<
 		: never
 	: never;
 
-type DbTypesRead<D> = D extends string ? DbTypeReadType<D, never> : never;
+type DbTypesRead<D, ForInput extends boolean = false> = D extends string
+	? ForInput extends true
+		? WritableReadType<DbTypeReadType<D, never>>
+		: DbTypeReadType<D, never>
+	: never;
 
 /** The schema type of a ref, or why it is not known. */
 export type RefTypeFromSchema<
@@ -401,6 +405,7 @@ type ReadOfRefOptions<
 	Target,
 	Options,
 	Json,
+	ForInput extends boolean,
 > = Options extends unknown
 	? JsReadOr<
 			Options,
@@ -414,7 +419,7 @@ type ReadOfRefOptions<
 							Json
 						>
 				  >
-				| DbTypesRead<InheritedRefDbType<S, Target, Options, []>>,
+				| DbTypesRead<InheritedRefDbType<S, Target, Options, []>, ForInput>,
 				Json
 			>
 		>
@@ -425,8 +430,9 @@ type InferRefNonNullReadType<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
 	Json = JsonValue,
+	ForInput extends boolean = false,
 > = R extends RefDefinition
-	? ReadOfRefOptions<S, R['target'], R['options'], Json>
+	? ReadOfRefOptions<S, R['target'], R['options'], Json, ForInput>
 	: never;
 
 export type InferRefReadTypeFromSchema<
@@ -454,9 +460,7 @@ export type InferRefSqlTypeFromSchema<
 	?
 			| SqlOfType<ResolveRef<S, R['target'], R['options'], []>>
 			| TextInputOfType<ResolveRef<S, R['target'], R['options'], []>>
-			| WritableReadType<
-					DbTypesRead<InheritedRefDbType<S, R['target'], R['options'], []>>
-			  >
+			| DbTypesRead<InheritedRefDbType<S, R['target'], R['options'], []>, true>
 	: never;
 
 /**
@@ -468,12 +472,12 @@ export type InferRefInputFromSchema<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
 > =
-	unknown extends InferRefNonNullReadType<S, R, number | string>
+	unknown extends InferRefNonNullReadType<S, R, number | string, true>
 		? [ResolveRef<S, R['target'], R['options'], []>] extends ['unresolved']
 			? unknown
 			: NonNullable<unknown>
 		:
-				| InferRefNonNullReadType<S, R, number | string>
+				| InferRefNonNullReadType<S, R, number | string, true>
 				| NumericSqlOfType<ResolveRef<S, R['target'], R['options'], []>>
 				| TextInputOfType<ResolveRef<S, R['target'], R['options'], []>>;
 

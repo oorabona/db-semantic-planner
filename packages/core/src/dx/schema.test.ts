@@ -932,6 +932,22 @@ describe('bigint js schema validation', () => {
 		]);
 	});
 
+	it('accepts JSON text for a logical string ref that inherits JSONB', () => {
+		const db = schema({
+			departments: {
+				id: { type: 'string', dbType: 'jsonb', primaryKey: true },
+			},
+			employees: { id: 'integer', department_id: ref('departments') },
+		});
+		const orm = createOrm({ schema: db, adapter: createMockAdapter() });
+		expectTypeOf(
+			db.tables.employees.department_id._type,
+		).toEqualTypeOf<JsonValue>();
+		orm.insert('employees').values({ id: 1, department_id: '[]' });
+		// @ts-expect-error A logical string column accepts JSON text rather than a raw array.
+		orm.insert('employees').values({ id: 2, department_id: [] });
+	});
+
 	it('compares a column with the bytes, dates and arrays that it reads', () => {
 		const maybe = { type: 'integer', dbType: 'int4[]', nullable: false } as {
 			type: 'integer';
