@@ -12,6 +12,7 @@ import type {
 	NqlOrderItem,
 	NqlWindowExpression,
 } from '../parser/ast.js';
+import { checkFunctionArguments } from './function-arguments.js';
 import type { CstContext, VisitFn, WindowSpec } from './helpers.js';
 import { asCstNode } from './helpers.js';
 
@@ -36,6 +37,7 @@ export function visitFuncCall(
 
 	const args: NqlExpression[] = [];
 	let distinct = false;
+	let star = false;
 
 	if (ctx.Star) {
 		args.push({ type: 'path', segments: ['*'] });
@@ -44,9 +46,17 @@ export function visitFuncCall(
 		if (argListCtx.children?.Distinct) {
 			distinct = true;
 		}
+		star = argListCtx.children?.Star !== undefined;
 		const argList = visit(argListCtx) as NqlExpression[];
 		args.push(...argList);
 	}
+
+	checkFunctionArguments(name, {
+		count: args.length,
+		star,
+		distinct,
+		over: ctx.windowClause !== undefined,
+	});
 
 	if (ctx.windowClause) {
 		const windowSpec = visit(asCstNode(ctx.windowClause[0]!)) as WindowSpec;

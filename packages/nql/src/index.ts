@@ -141,7 +141,10 @@ export function parse(
 			success: false,
 			errors: [
 				{
-					code: NqlErrorCodes.PARSE_UNEXPECTED_TOKEN,
+					code:
+						err instanceof NqlSemanticException
+							? err.code
+							: NqlErrorCodes.PARSE_UNEXPECTED_TOKEN,
 					message: err instanceof Error ? err.message : String(err),
 					location:
 						err instanceof NqlSemanticException ? err.location : undefined,

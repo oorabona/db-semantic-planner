@@ -916,6 +916,26 @@ SELECT count(DISTINCT comments.author_name)
 
 *(1 row)*
 
+`count(distinct ...)` takes one column. To count the distinct rows of several columns, select them, bind the result and
+count its rows:
+
+```nql
+comments | select distinct postId, authorName | bind pairs
+pairs | select count(*) as total
+```
+
+<details><summary>SQL</summary>
+
+```sql
+WITH pairs AS (
+  SELECT DISTINCT comments.post_id, comments.author_name FROM ch2_blog.comments
+)
+SELECT count(*) AS total FROM pairs
+```
+</details>
+
+A row with a null counts here, as one row per combination. `count(distinct col)` leaves the nulls out.
+
 ---
 
 ## Window Functions
@@ -2532,6 +2552,24 @@ table                              -- table scan
 | `avg(col)` | `select avg(price)` |
 | `min(col)` | `select min(created_at)` |
 | `max(col)` | `select max(salary)` |
+
+### What Each Function Takes
+
+NQL refuses an argument that a function does not take, and `distinct` where the function does not take it. It never
+leaves it out. The message names the function, what it takes and what is given: `sum() takes 1 argument, and 2 are given.`
+
+| Function | Takes | `distinct` |
+|----------|-------|------------|
+| `count` | `*`, nothing (the same as `*`) or 1 argument | 1 column, without `over (...)` |
+| `sum`, `avg`, `min`, `max` | 1 argument | 1 column, without `over (...)` |
+| `row_number`, `rank`, `dense_rank` | no argument | no |
+| `lag`, `lead` | 1 to 3 arguments: the column, the offset, the default | no |
+| `lower`, `upper` | 1 argument | no |
+| `round` | 1 or 2 arguments: the number, the decimal places | no |
+| `coalesce` | 1 or more arguments | no |
+| `now` | no argument | no |
+| `json_extract`, `json_extract_text`, `json_path`, `json_path_text` | 2 or more arguments: the column, then the keys | no |
+| `json_contains`, `json_contained_by`, `json_exists` | 2 arguments: the column, and the value or the key | no |
 
 ### Mutations
 
