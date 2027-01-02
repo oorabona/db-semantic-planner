@@ -63,8 +63,11 @@ import {
 } from '../physical-model/index.js';
 import {
 	declaredPgUniqueConstraints,
+	observedPgCheckColumns,
+	observedPgColumnUnique,
 	observedPgConstraints,
 	observedPgKeyOptions,
+	type PgObservedCheckColumns,
 	type PgObservedKeyOptions,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
@@ -305,6 +308,10 @@ export interface CompareSchemataOptions {
 	readonly liveKeyOptions?: readonly PgObservedKeyOptions[];
 	/** The same for `schema`, when it is a copy of an introspected model. */
 	readonly desiredKeyOptions?: readonly PgObservedKeyOptions[];
+	/** The columns of the live CHECK constraints, when `db` is a copy that lost those of its introspection. */
+	readonly liveCheckColumns?: readonly PgObservedCheckColumns[];
+	/** The live UNIQUE constraints on one column, for the same reason. */
+	readonly liveColumnUnique?: readonly PgObservedUniqueConstraint[];
 	/** Internal callers must already pass physical names; this value is ignored. */
 	dbCasing?: DbCasing;
 	/** Authored standalone-sequence names retained by the physical-model boundary. */
@@ -612,6 +619,11 @@ export function compareSchemata(
 		options?.liveKeyOptions ?? observedPgKeyOptions(db),
 		(key) => key.table,
 	);
+	const liveColumnUnique = groupFacts(
+		options?.liveColumnUnique ?? observedPgColumnUnique(db),
+		(constraint) => constraint.table,
+	);
+	const keysAddedAgain: SchemaChange[] = [];
 	const desiredKeyOptions = groupFacts(
 		options?.desiredKeyOptions ?? observedPgKeyOptions(schema),
 		(key) => key.table,
@@ -764,17 +776,30 @@ export function compareSchemata(
 
 		// Table exists in both → compare columns, constraints, indexes
 		const dbTable = dbTables.get(name)!;
+		const firstChange = changes.length;
 		compareColumns(schemaTable, dbTable, changes, {
 			schema: defaultFactsOf(schema)?.get(name),
 			db: defaultFactsOf(db)?.get(name),
 		});
+		const removedColumns = new Set<string>();
+		for (const { kind, column } of changes.slice(firstChange))
+			if (kind === 'drop_column') removedColumns.add(column!);
 		comparePrimaryKeys(schemaTable, dbTable, changes);
+		const keysLost = keysLostWithColumns(
+			schemaTable,
+			dbTable,
+			liveKeyOptions.get(name) ?? [],
+			liveColumnUnique.get(name) ?? [],
+			removedColumns,
+		);
+		keysAddedAgain.push(...keysLost.values());
 		compareKeyOptions(
 			schemaTable,
 			dbTable,
 			desiredKeyOptions.get(name) ?? [],
 			liveKeyOptions.get(name) ?? [],
 			changes,
+			keysLost,
 		);
 		compareForeignKeys(
 			schemaTable,
@@ -786,12 +811,23 @@ export function compareSchemata(
 				? undefined
 				: (liveFactsByTable.get(name) ?? []),
 		);
+		const liveUnique = liveUniqueByTable.get(name) ?? [];
 		const uniqueConstraints = compareUniqueConstraints(
 			desiredUniqueByTable.get(name) ?? [],
-			liveUniqueByTable.get(name) ?? [],
+			liveUnique,
 		);
 		changes.push(
-			...uniqueConstraints.mismatches,
+			...uniqueConstraints.mismatches.map((mismatch) => {
+				const declared = mismatch.meta.uniqueConstraint;
+				const namesake = liveUnique.find(({ name }) => name === declared.name);
+				const lost = [
+					...(namesake?.columns ?? []),
+					...(namesake?.include ?? []),
+				].filter((column) => removedColumns.has(column));
+				if (lost.length === 0) return mismatch;
+				keysAddedAgain.push(constraintAddedAgain(declared, lost));
+				return declaredAgain(mismatch, lost, dbTable);
+			}),
 			...uniqueConstraints.undeclared.map((removal) => {
 				const { uniqueConstraint } = removal.meta;
 				return (
@@ -825,6 +861,8 @@ export function compareSchemata(
 			)
 				? undefined
 				: options?.provenIndexNames,
+			removedColumns,
+			keysAddedAgain,
 		);
 		if (supportsCheckConstraints) {
 			compareCheckConstraints(schemaTable, dbTable, changes);
@@ -875,11 +913,10 @@ export function compareSchemata(
 		});
 	}
 
-	const plannedChanges = planPartitionTrees(
-		changes,
-		schema,
+	const plannedChanges = attachKeysAddedAgain(
+		planPartitionTrees(changes, schema, dbTables, options?.schema),
+		keysAddedAgain,
 		dbTables,
-		options?.schema,
 	);
 
 	if (options?.physicalIndexModel?.computedNameCollisions.length)
@@ -930,10 +967,15 @@ export function compareSchemata(
 	];
 	const annotatedChanges = annotateLookupDependentColumnRemovals(
 		annotateReferencedKeyRemovals(
-			annotateKeyOptionRemovals(
-				annotateUniqueConstraintRemovals(classifiedChanges, changes),
-				liveKeyOptions,
+			annotateLostNeeds(
+				annotateKeyOptionRemovals(
+					annotateUniqueConstraintRemovals(classifiedChanges),
+					liveKeyOptions,
+				),
 				changes,
+				options?.schema,
+				namespace,
+				options?.liveCheckColumns ?? observedPgCheckColumns(db),
 			),
 			db,
 			options?.schema,
@@ -1196,18 +1238,11 @@ function hasKeyOn(
 	);
 }
 
-/**
- * What depends on the removal of a UNIQUE constraint: a creation that takes its
- * name exists only if the removal runs, and the constraint cannot be added back
- * once one of its columns is removed too.
- */
+/** A creation that takes the name of a removed UNIQUE constraint exists only if the removal runs. */
 function annotateUniqueConstraintRemovals(
 	changes: readonly SchemaChange[],
-	/** Before a partition leaves the removal of a column to its parent. */
-	perTable: readonly SchemaChange[],
 ): readonly SchemaChange[] {
 	const released = new Set<string>();
-	const droppedColumns = new Map<string, Set<string>>();
 	for (const change of changes) {
 		if (change.kind === 'drop_unique_constraint') {
 			const constraint = uniqueConstraintForChange(change);
@@ -1215,23 +1250,7 @@ function annotateUniqueConstraintRemovals(
 		}
 	}
 	if (released.size === 0) return changes;
-	for (const change of perTable) {
-		if (change.kind === 'drop_column' && change.column !== undefined) {
-			const columns = droppedColumns.get(change.table) ?? new Set();
-			droppedColumns.set(change.table, columns.add(change.column));
-		}
-	}
 	return changes.map((change) => {
-		if (change.kind === 'drop_unique_constraint') {
-			const constraint = uniqueConstraintForChange(change);
-			const lost = [
-				...(constraint?.columns ?? []),
-				...(constraint?.include ?? []),
-			].filter((column) => droppedColumns.get(change.table)?.has(column));
-			return lost.length === 0
-				? change
-				: { ...change, meta: { ...change.meta, droppedColumns: lost } };
-		}
 		const index =
 			change.kind === 'create_index' ? indexForChange(change) : undefined;
 		const name =
@@ -1250,17 +1269,8 @@ function annotateUniqueConstraintRemovals(
 function annotateKeyOptionRemovals(
 	changes: readonly SchemaChange[],
 	liveKeyOptions: ReadonlyMap<string, readonly PgObservedKeyOptions[]>,
-	/** Before a partition leaves the removal of a column to its parent. */
-	perTable: readonly SchemaChange[],
 ): readonly SchemaChange[] {
 	if (liveKeyOptions.size === 0) return changes;
-	const columnKey = (table: string, column?: string) =>
-		JSON.stringify([table, column]);
-	const dropped = new Set(
-		perTable
-			.filter(({ kind }) => kind === 'drop_column')
-			.map(({ table, column }) => columnKey(table, column)),
-	);
 	return changes.map((change) => {
 		const removesUnique =
 			change.kind === 'alter_column_unique' && change.meta?.unique === false;
@@ -1272,18 +1282,327 @@ function annotateKeyOptionRemovals(
 					key.column === (removesUnique ? change.column : undefined) &&
 					(!removesUnique || key.name === change.meta?.constraintName),
 			);
-		if (keyOptions === undefined) return change;
-		const lost = keyOptions.include.filter((column) =>
-			dropped.has(columnKey(change.table, column)),
+		return keyOptions === undefined
+			? change
+			: { ...change, meta: { ...change.meta, keyOptions } };
+	});
+}
+
+/** A column that an object needs, or a table that a foreign key refers to. */
+export interface NeededColumn {
+	readonly table: string;
+	readonly column?: string;
+}
+
+/**
+ * The columns without which the object that a change removes cannot be added back.
+ * A policy is not one of them: DOWN has to stop at it, because a table whose
+ * policy is left out can show more rows than before the migration.
+ */
+function neededColumns(
+	change: SchemaChange,
+	comparedSchema: string | undefined,
+	indexes: PgIndexInventory | undefined,
+	checks: ReadonlyMap<string, readonly string[]>,
+): readonly NeededColumn[] {
+	const { kind, table, meta } = change;
+	const own = (columns: readonly string[] | undefined) =>
+		(columns ?? []).map((column) => ({ table, column }));
+	const keyInclude = (meta?.keyOptions as PgObservedKeyOptions | undefined)
+		?.include;
+	switch (kind) {
+		case 'drop_primary_key':
+			return [
+				...own(meta?.columns as readonly string[] | undefined),
+				...own(keyInclude),
+			];
+		case 'alter_column_unique':
+			return own(keyInclude);
+		case 'drop_unique_constraint': {
+			const constraint = uniqueConstraintForChange(change);
+			return [...own(constraint?.columns), ...own(constraint?.include)];
+		}
+		case 'drop_foreign_key': {
+			const fk = meta?.fk as ForeignKeyIR | undefined;
+			if (fk === undefined) return [];
+			const { references } = fk;
+			return [
+				...own(fk.columns),
+				...(isLocalReference(references, comparedSchema)
+					? references.columns.map((column) => ({
+							table: references.table,
+							column,
+						}))
+					: []),
+			];
+		}
+		case 'drop_index': {
+			const index = indexForChange(change);
+			return own(index && indexColumns(table, index, indexes));
+		}
+		case 'drop_check_constraint': {
+			const name = (meta?.check as CheckConstraintIR | undefined)?.name;
+			return own(checks.get(JSON.stringify([table, name])));
+		}
+		default:
+			return [];
+	}
+}
+
+/** The columns that an index needs: those of the catalogue, else the ones that the model shows. */
+function indexColumns(
+	table: string,
+	index: IndexIR,
+	indexes: PgIndexInventory | undefined,
+): readonly string[] {
+	const observed = indexes?.indexes.get(index.name ?? '');
+	return observed?.table === table
+		? observed.dependencyColumns
+		: [...index.columns, ...(index.include ?? [])];
+}
+
+/** Marks the removals that DOWN cannot reverse, because UP also removes what the object needs. */
+function annotateLostNeeds(
+	changes: readonly SchemaChange[],
+	/** Before a partition leaves the removal of a column to its parent. */
+	perTable: readonly SchemaChange[],
+	comparedSchema: string | undefined,
+	indexes: PgIndexInventory | undefined,
+	checks: readonly PgObservedCheckColumns[],
+): readonly SchemaChange[] {
+	const columnKey = (table: string, column?: string) =>
+		JSON.stringify([table, column]);
+	const columns = new Set<string>();
+	const tables = new Set<string>();
+	for (const { kind, table, column } of perTable) {
+		if (kind === 'drop_table') tables.add(table);
+		if (kind === 'drop_column') columns.add(columnKey(table, column));
+	}
+	if (columns.size === 0 && tables.size === 0) return changes;
+	const checkColumns = new Map(
+		checks.map(({ table, name, columns }) => [
+			JSON.stringify([table, name]),
+			columns,
+		]),
+	);
+	return changes.map((change) => {
+		const lost = new Map<string, NeededColumn>();
+		for (const needed of neededColumns(
+			change,
+			comparedSchema,
+			indexes,
+			checkColumns,
+		)) {
+			const { table, column } = needed;
+			if (tables.has(table)) lost.set(table, { table });
+			else if (columns.has(columnKey(table, column)))
+				lost.set(columnKey(table, column), needed);
+		}
+		return lost.size === 0
+			? change
+			: { ...change, meta: { ...change.meta, lostNeeds: [...lost.values()] } };
+	});
+}
+
+/**
+ * The addition of a key that PostgreSQL removes with a column, for the change that
+ * removes this column: the key is not a difference, so it is not in the list of changes.
+ */
+function keyAddition(
+	addition: Pick<SchemaChange, 'kind' | 'table' | 'details'>,
+	meta: Record<string, unknown>,
+	lost: readonly string[],
+): SchemaChange {
+	return {
+		...addition,
+		destructive: true,
+		meta: {
+			...meta,
+			lostNeeds: lost.map(
+				(column): NeededColumn => ({ table: addition.table, column }),
+			),
+			addedAgain: true,
+		},
+	};
+}
+
+function constraintAddedAgain(
+	constraint: PgObservedUniqueConstraint,
+	lost: readonly string[],
+	/** The index that stood for a constraint that the database did not have. */
+	formerIndex?: string,
+): SchemaChange {
+	return keyAddition(
+		{
+			kind: 'add_unique_constraint',
+			table: constraint.table,
+			details: `Add UNIQUE constraint ${quoteAny(constraint.name)} again`,
+		},
+		{ uniqueConstraint: constraint, formerIndex },
+		lost,
+	);
+}
+
+/** What the migration does for a key that goes with a column, for the details of a change. */
+const keyOutcome = (db: TableIR, done: string) =>
+	db.catalog?.ancestors.length
+		? 'the key of the parent gives it back, or the SQL of the migration has the statement to run'
+		: `the migration ${done}`;
+
+const quotedList = (columns: readonly string[]) =>
+	columns.map(quoteAny).join(', ');
+
+/** Says that the constraint goes with the columns, and what the migration does. */
+function declaredAgain(
+	mismatch: SchemaChange,
+	lost: readonly string[],
+	db: TableIR,
+): SchemaChange {
+	return {
+		...mismatch,
+		details: `${mismatch.details}. The removal of ${quotedList(lost)} removes it too: ${keyOutcome(db, 'adds the declared constraint')}`,
+	};
+}
+
+/**
+ * The keys that both sides have and that go with a column of their `INCLUDE`, by name,
+ * each with the change that adds it again without this column. A UNIQUE constraint is
+ * left out when another one of the same column stays and gives the same guarantee.
+ */
+function keysLostWithColumns(
+	schema: TableIR,
+	db: TableIR,
+	keys: readonly PgObservedKeyOptions[],
+	unique: readonly PgObservedUniqueConstraint[],
+	removed: ReadonlySet<string>,
+): ReadonlyMap<string, SchemaChange> {
+	const again = new Map<string, SchemaChange>();
+	if (removed.size === 0) return again;
+	const lostOf = (include: readonly string[]) =>
+		include.filter((column) => removed.has(column));
+	const keptOf = (include: readonly string[]) =>
+		include.filter((column) => !removed.has(column));
+	for (const constraint of unique) {
+		const lost = lostOf(constraint.include);
+		const [column] = constraint.columns;
+		if (
+			lost.length === 0 ||
+			!hasUniqueColumn(schema, column!) ||
+			unique.some(
+				(other) =>
+					other.columns[0] === column &&
+					other.nullsNotDistinct === constraint.nullsNotDistinct &&
+					other.deferrable === constraint.deferrable &&
+					other.initiallyDeferred === constraint.initiallyDeferred &&
+					lostOf(other.include).length === 0,
+			)
+		)
+			continue;
+		again.set(
+			constraint.name,
+			constraintAddedAgain(
+				{ ...constraint, include: keptOf(constraint.include) },
+				lost,
+			),
 		);
-		return {
-			...change,
-			meta: {
-				...change.meta,
-				keyOptions,
-				...(lost.length > 0 && { droppedColumns: lost }),
-			},
-		};
+	}
+	const primary = keys.find(({ column }) => column === undefined);
+	const lost = lostOf(primary?.include ?? []);
+	if (primary !== undefined && lost.length > 0 && samePrimaryKey(schema, db)) {
+		const include = keptOf(primary.include);
+		const options = primary.options
+			.split(', ')
+			.filter((option) => option !== 'INCLUDE' || include.length > 0)
+			.join(', ');
+		again.set(
+			primary.name,
+			keyAddition(
+				{
+					kind: 'add_primary_key',
+					table: schema.name,
+					details: `Add primary key ${quoteAny(primary.name)} again`,
+				},
+				{
+					columns: normalizePK(db.primaryKey),
+					name: primary.name,
+					...(options !== '' && {
+						keyOptions: { ...primary, include, options },
+					}),
+				},
+				lost,
+			),
+		);
+	}
+	return again;
+}
+
+/** What a key guarantees, whatever its name and its `INCLUDE` are. */
+function guaranteeOf({ meta }: SchemaChange): string {
+	const unique = meta?.uniqueConstraint as
+		| PgObservedUniqueConstraint
+		| undefined;
+	const options = (meta?.keyOptions as PgObservedKeyOptions | undefined)
+		?.options;
+	return JSON.stringify(
+		unique === undefined
+			? [meta?.columns, options?.replace(/^INCLUDE(, )?/, '') ?? '']
+			: [
+					unique.columns,
+					unique.nullsNotDistinct,
+					unique.deferrable,
+					unique.initiallyDeferred,
+				],
+	);
+}
+
+/**
+ * Gives each key to the planned change that removes the last of its lost columns: the
+ * one of its table, or of the parent that a partition left it to. PostgreSQL makes the
+ * copies of a parent's key. Any other key of a partition is left to the user: the order
+ * between the keys of the two tables decides which of them PostgreSQL ties together.
+ */
+function attachKeysAddedAgain(
+	changes: readonly SchemaChange[],
+	keys: readonly SchemaChange[],
+	dbTables: ReadonlyMap<string, TableIR>,
+): readonly SchemaChange[] {
+	if (keys.length === 0) return changes;
+	const removals = new Map<string, SchemaChange>();
+	for (const change of changes)
+		if (change.kind === 'drop_column')
+			removals.set(JSON.stringify([change.table, change.column]), change);
+	const given = new Set(
+		keys.map((key) => JSON.stringify([key.table, guaranteeOf(key)])),
+	);
+	const keysOf = new Map<SchemaChange, SchemaChange[]>();
+	for (const key of keys) {
+		const catalog = dbTables.get(key.table)?.catalog;
+		const parents = (catalog?.ancestors ?? [])
+			.filter(({ schema }) => schema === catalog?.schema)
+			.map(({ name }) => name);
+		const guarantee = guaranteeOf(key);
+		if (parents.some((name) => given.has(JSON.stringify([name, guarantee]))))
+			continue;
+		const lost = key.meta?.lostNeeds as readonly NeededColumn[];
+		const removal = [key.table, ...parents]
+			.map((table) =>
+				removals.get(JSON.stringify([table, lost.at(-1)?.column])),
+			)
+			.find((change) => change !== undefined);
+		if (removal === undefined) continue;
+		const planned = keysOf.get(removal) ?? [];
+		planned.push(
+			catalog?.ancestors.length
+				? { ...key, meta: { ...key.meta, leftToUser: true } }
+				: key,
+		);
+		keysOf.set(removal, planned);
+	}
+	return changes.map((change) => {
+		const keysAddedAgain = keysOf.get(change);
+		return keysAddedAgain === undefined
+			? change
+			: { ...change, meta: { ...change.meta, keysAddedAgain } };
 	});
 }
 
@@ -2347,13 +2666,12 @@ function compareKeyOptions(
 	desired: readonly PgObservedKeyOptions[],
 	live: readonly PgObservedKeyOptions[],
 	changes: SchemaChange[],
+	lost: ReadonlyMap<string, SchemaChange>,
 ): void {
-	const isUnique = (table: TableIR, name: string) =>
-		table.columns.some((column) => column.name === name && column.unique);
 	const inBoth = ({ column }: PgObservedKeyOptions) =>
 		column === undefined
 			? normalizePK(db.primaryKey).length > 0 && samePrimaryKey(schema, db)
-			: isUnique(schema, column) && isUnique(db, column);
+			: hasUniqueColumn(schema, column) && hasUniqueColumn(db, column);
 	const optionsOf = ({ options, include }: PgObservedKeyOptions) =>
 		options.replace(
 			'INCLUDE',
@@ -2362,7 +2680,7 @@ function compareKeyOptions(
 	const report = (
 		keys: readonly PgObservedKeyOptions[],
 		others: readonly PgObservedKeyOptions[],
-		sentence: (key: string) => string,
+		sentence: (key: string, fact: PgObservedKeyOptions) => string,
 	) => {
 		// The options of a column compare as a set, one key for one key. The name only
 		// decides which of several equal keys is left.
@@ -2389,21 +2707,30 @@ function compareKeyOptions(
 				destructive: false,
 				details: sentence(
 					`${optionsOf(key)} on the ${key.column === undefined ? 'primary key' : 'UNIQUE constraint'} ${quoteAny(key.name)} of ${quoteAny(key.table)}`,
+					key,
 				),
 				meta: { keyOptions: key },
 			});
 		}
 	};
-	report(
-		live,
-		desired,
-		(key) => `The database has ${key}, which the schema does not declare`,
-	);
+	report(live, desired, (key, { name }) => {
+		const text = `The database has ${key}, which the schema does not declare`;
+		const columns = (
+			lost.get(name)?.meta?.lostNeeds as readonly NeededColumn[] | undefined
+		)?.map(({ column }) => column!);
+		return columns === undefined
+			? text
+			: `${text}. The removal of ${quotedList(columns)} removes the key too: ${keyOutcome(db, `adds it again without ${quotedList(columns)}`)}`;
+	});
 	report(
 		desired,
 		live,
 		(key) => `The schema has ${key}, which the database does not have`,
 	);
+}
+
+function hasUniqueColumn(table: TableIR, name: string): boolean {
+	return table.columns.some((column) => column.name === name && column.unique);
 }
 
 function samePrimaryKey(left: TableIR, right: TableIR): boolean {
@@ -3118,6 +3445,8 @@ function compareIndexes(
 	logical: TableIR | undefined,
 	retiredLookupAuthorship: ReadonlySet<string> | undefined,
 	proven: ReadonlySet<string> | undefined,
+	removedColumns: ReadonlySet<string>,
+	keysAddedAgain: SchemaChange[],
 ): void {
 	const retained = new Set(
 		automatic.filter((item) => item.retained).map((item) => item.index.name),
@@ -3287,11 +3616,37 @@ function compareIndexes(
 				: [],
 		);
 		for (const index of holding) keptUniqueIndexes.add(index);
-		changes.push(
-			holding.length === 0
-				? addUniqueConstraintChange(constraint)
-				: uniqueIndexMismatch(constraint, holding),
+		if (holding.length === 0) {
+			changes.push(addUniqueConstraintChange(constraint));
+			continue;
+		}
+		// An index that stands for the constraint goes with its columns like a key. A partial,
+		// invalid or not ready one does not prove a guarantee for the whole table.
+		const standing = holding.filter(
+			({ where, valid, ready }) =>
+				where === undefined && valid !== false && ready !== false,
 		);
+		const lostOf = (index: IndexIR) =>
+			indexColumns(schema.name, index, namespace).filter((column) =>
+				removedColumns.has(column),
+			);
+		const treatsNull = (index: IndexIR) =>
+			(index.nullsNotDistinct === true) === constraint.nullsNotDistinct;
+		const gone = standing.filter((index) => lostOf(index).length > 0);
+		const former = gone.find(treatsNull) ?? gone[0];
+		const mismatch = uniqueIndexMismatch(constraint, holding);
+		if (
+			former !== undefined &&
+			!standing.some(
+				(index) =>
+					!gone.includes(index) &&
+					(treatsNull(index) || !gone.some(treatsNull)),
+			)
+		) {
+			const lost = lostOf(former);
+			keysAddedAgain.push(constraintAddedAgain(constraint, lost, former.name));
+			changes.push(declaredAgain(mismatch, lost, db));
+		} else changes.push(mismatch);
 	}
 
 	const pendingDrops: PendingIndexDrop[] = [];
