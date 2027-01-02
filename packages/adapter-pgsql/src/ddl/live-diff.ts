@@ -54,6 +54,7 @@ import {
 	observedPgConstraints,
 	observedPgKeyOptions,
 } from '../physical-model/observed-constraints.js';
+import { withProvenPolicies } from '../policy-proof.js';
 import { assertModelTarget } from '../schema-binding.js';
 import {
 	declaredSequenceNamesFromInventory,
@@ -845,6 +846,9 @@ export class IndexPredicateCanonicalizationError extends Error {
  * that cannot run. Apply the enum addition by itself first, then add or update
  * the CHECK constraint in a later migration.
  *
+ * A policy that differs only in the text of its conditions is compared by
+ * PostgreSQL, and shows no change when PostgreSQL proves that it is the live one.
+ *
  * Index expressions are intentionally not canonicalised here; partial-index
  * predicates on expression-keyed indexes are reported as unavailable and are
  * therefore rejected by strict mode. They need their own key-shape substrate.
@@ -1053,11 +1057,19 @@ async function compareLiveSchema(
 				options.schema,
 			)
 		: undefined;
+	const comparedLive = useCanonicalizer
+		? await withProvenPolicies(
+				adapter,
+				desiredForCompare,
+				dbModelForCompare,
+				options.schema,
+			)
+		: dbModelForCompare;
 	let diff: SchemaDiff;
 	try {
 		// A live comparison: every live foreign key it examines needs its catalogue facts.
 		const liveForeignKeyFacts = pgLiveForeignKeyFacts(rawDatabaseModel) ?? [];
-		diff = compareSchemata(desiredForCompare, dbModelForCompare, {
+		diff = compareSchemata(desiredForCompare, comparedLive, {
 			...toCompareOptions(physicalOptions, {
 				delegateExpressionCanonicalization:
 					options?.requireExpressionCanonicalization === true &&

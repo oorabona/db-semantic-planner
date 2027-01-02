@@ -128,7 +128,15 @@ expect(generateMigrationSQL(compareSchemata(wanted, current))).toEqual([
 ]);
 ```
 
-The comparison with a database compares the SQL of the conditions, and PostgreSQL stores them in its own form: `tenant_id = 'a'` becomes `(tenant_id = 'a'::text)`. Write them in that form, which `dbsp introspect` gives, or `dbsp verify` reports a difference.
+PostgreSQL stores a condition in its own form: `tenant_id = 'a'` becomes `(tenant_id = 'a'::text)`. When only the text of the conditions differs, a comparison with a database asks PostgreSQL whether the declared policy is the stored one, on temporary views that it rolls back, and shows no difference when the answer is yes. It shows a difference when there is no answer:
+
+- the role has no `TEMP` right on the database or no `USAGE` right on a schema that the condition names, the session is read-only, or an event trigger refuses the view;
+- PostgreSQL or dbsp refuses the condition, or it has a form that dbsp does not compare, such as a comparison of two rows or a window function;
+- `compareSchemata()`, which has no connection, and `canonicalizeExpressions: false` compare the text only.
+
+In these cases, write the condition as PostgreSQL stores it, which `dbsp introspect` gives.
+
+Two conditions with the same text are taken as the same, without a question to PostgreSQL. If somebody adds a function with the name of one that the policy calls and with other argument types, the text can then name the new function while the policy still calls the old one. On a connection with `extra_float_digits` at 0 or less, PostgreSQL rounds the floating-point constants that it gives, and a declared constant equal to the rounded one shows no difference.
 
 The RLS of a partitioned table is read and compared like that of any other table. The option `FORCE ROW LEVEL SECURITY` cannot be declared: a warning of `dbsp introspect` names the tables that have it.
 
