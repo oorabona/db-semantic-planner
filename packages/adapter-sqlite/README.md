@@ -642,12 +642,21 @@ Two transactions on the same connection run one at a time, and nested
 transactions use savepoints.
 
 Use `orm.withPinnedConnection(async (pinned) => { ... })` to keep the connection for
-several statements without a transaction. Each statement commits by itself, so an error
-in the callback undoes none of them. Work of this adapter that starts elsewhere waits
-for the end of the callback, and so does `close()`. In the callback, use `pinned`: the
-outer ORM would wait for the callback, so it is refused. A setting that you change with
-raw SQL stays after the callback. Run `exportCsv()` and `importCsv()` inside a
-`pinned.transaction()`.
+several statements without a transaction. Each statement then commits by itself, so an
+error in the callback undoes none of them. Opened from a `tx`, the callback belongs to
+that transaction: its statements commit or roll back with it.
+
+- In the callback, use `pinned`. The outer ORM would wait for the callback, so it is
+  refused. Other work of this adapter waits for the end of the callback. While a stream
+  or a transfer is open, that work is refused, as it always is.
+- `close()` stops an open stream, whose reader then gets an error, and waits for the end
+  of the callback. So the callback must not wait for work that waits behind it, and a
+  callback that never ends keeps the connection and `close()` waiting.
+- Await each `transaction()` and `withPinnedConnection()` that a callback starts, in a
+  `transaction()` too. One that the callback leaves behind does not start, or is rolled
+  back, and the outer call rejects. If it has already committed, the error says so.
+- A setting that you change with raw SQL stays after the callback. Run `exportCsv()` and
+  `importCsv()` inside a `pinned.transaction()`.
 
 A read-write transaction on a writable connection obtains the SQLite writer
 before entering its callback.
@@ -1474,7 +1483,14 @@ try {
 To calculate without a table, use `orm.selectExpression()`:
 `await orm.selectExpression(op('+', literal(1), literal(2)).as('sum')).execute()` gives
 `[{ sum: 3 }]`. Give a bound value its type with `cast(param(5), 'int')`, and name a cast
-with `.as()`. A cast keeps the value: a number can only go to a wider number type.
+with `.as()`. NULL and text need no cast, and neither does a value beside a typed one, as
+in `op('/', literal(1.5), param(2))`.
+
+A cast goes to the same type or to a wider number type. To `float8`, it can round, as on
+PostgreSQL. It takes the JavaScript values that an assignment takes: `param(true)` for a
+Boolean and `param(1.5)` for a `float8`, and not `'true'` or `'1.5'`. A text for
+`timestamptz` must have its offset. Select a scalar subquery directly, with a name:
+`subquery('employees').count().asExpr('n')`.
 
 ## Compare rows with an aggregate scalar
 
@@ -2079,7 +2095,9 @@ discards its returned rows.
 To read a large raw result row by row, use
 `for await (const row of adapter.streamRaw(sql, params, { chunkSize }))`. It takes one
 `SELECT`, `VALUES` or `WITH`, and refuses a statement that writes. As with `.stream()`,
-the connection serves nothing else until you read the last row or leave the loop.
+the connection serves nothing else until you read the last row or leave the loop. The
+rows have the shape and the value types of `executeRaw()`. The connection is read-only
+meanwhile, so a read of `pragma_query_only` gives 1.
 
 Use `transaction()` for ORM transactions and savepoints. A raw statement that
 ends a managed transaction invalidates its scope and rejects queued work. The
@@ -2180,7 +2198,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | COALESCE gives the common type of its values, and a single argument is its value. NULLIF gives NULL when its two values are equal, and otherwise the first one, which keeps its type next to an integer of another width and becomes a double precision number next to one. Two decimals are compared by value with an adapter function | Available by type |
 | `fn('lower', …)`, `fn('upper', …)` | `lower(text)`, `upper(text)` under selected collation | Native ASCII case folding, with the same folding as PostgreSQL under the `C` collation | Available for text |
 | Arbitrary `fn`, `op`, `unary`, `namedArg` | PostgreSQL built-ins, registered calls and named arguments | Admitted scalar subset. Additional SQLite calls need a known signature and value contract; PostgreSQL-only names have no automatic equivalent | Partial |
-| `.selectExpression()` | FROM-less `SELECT expression` | The same statement, for a literal, a parameter, a cast, a calculation or a scalar subquery. A bound value other than text needs a `cast()`. A sequence, a clock and `generateSeries()` are refused | Available for typed scalars |
+| `.selectExpression()` | FROM-less `SELECT expression` | The same statement, for a literal, a parameter, a cast, a calculation or a named scalar subquery. A number or a Boolean that is bound alone needs a `cast()`. A sequence, a clock and `generateSeries()` are refused | Available for typed scalars |
 | `fn('generate_series', …)` / series source | `generate_series` set-returning function | Integer recursive CTE with bounded exhaustion and verified step, or a separately admitted extension | Refused |
 | Builder `.count()`, `count`, filtered count, `count(distinct(...))` | `count(*) FILTER (WHERE …)`, `count(DISTINCT …)` | Native COUNT variants with exact bigint decoding | Available by predicate and input |
 | `sum`, `avg` on integers | SUM and AVG with PostgreSQL numeric widths and rounding | Native safe cases and exact adapter callbacks `dbsp_integer_sum` / `dbsp_integer_avg` for wider results | Available by input |
@@ -2266,7 +2284,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `statementTimeoutMs` | Server-side statement execution deadline | Requires native SQLite statement interruption or progress callbacks in the driver | Refused |
 | `transactionTimeoutMs`, `idleInTransactionTimeoutMs`, `signal` | Server/session timeouts and managed checkout cancellation | The adapter refuses these options before the transaction callback runs | Refused |
 | `connectionParameters`, `setTransactionParameters()` | PostgreSQL connection variables and transaction-scoped settings | Allowlisted PRAGMAs with verified ownership, restoration and scope, separately from PG-only variables | Refused for the PG configuration surface |
-| `withPinnedConnection()` | An exclusive physical `PoolClient` for a callback | The one connection, which other work of the adapter waits for. Each statement commits by itself, and `transaction()` inside is a real one. `signal` is refused: a callback cannot be taken off the only connection | Available |
+| `withPinnedConnection()` | An exclusive physical `PoolClient` for a callback | The one connection, which other work of the adapter waits for. Outside a transaction, each statement commits by itself, and `transaction()` inside is a real one. `signal` is refused: a callback cannot be taken off the only connection | Available |
 | Root ORM during an active transaction | Unpinned work can use another checkout | Use the callback's `tx` on its connection. A root call outside an active SQLite transaction waits in the connection queue. Finish an active transaction before waiting on another busy connection. A separate WAL reader sees committed data | SQLite scopes available |
 
 ### Schema and migrations
@@ -2359,7 +2377,7 @@ try {
 | Proxy/compile-only adapter | PostgreSQL compile-only and proxy surfaces | `createSqliteCompileOnlyAdapter()` generates SQL and binds offline | Compile-only available |
 | `orm.sql()` raw SQL | Native PostgreSQL SQL, parameters and explicit outputs | Native SQLite SQL with `?` or `?NNN` binds, native rows and the ORM transaction queue | Available outside managed migrations |
 | Typed `.stream()` | PostgreSQL cursor/FETCH and checked transaction cleanup | Statement iterator with bounded pulls, positional decoding and cancellation between native steps | Available for admitted reads |
-| Raw SQL streaming | `adapter.streamRaw()` with a raw cursor | `adapter.streamRaw()` with the rows that `executeRaw()` gives, for one `SELECT`, `VALUES` or `WITH` that writes nothing | Available on the adapter |
+| Raw SQL streaming | `adapter.streamRaw()` with a raw cursor | `adapter.streamRaw()` with the row shape and value types of `executeRaw()`, for one `SELECT`, `VALUES` or `WITH` that writes nothing | Available on the adapter |
 
 ### Command line
 

@@ -239,23 +239,36 @@ export class SqliteNative {
 		}
 		// The caller's SELECT can hold a write, such as WITH ... INSERT ... RETURNING.
 		const queryOnly = this.getFlag('query_only');
-		this.setFlag('query_only', 1);
+		/** End what had the connection read-only, and keep both failures. */
+		const giveBack = (failure?: { readonly error: unknown }): void => {
+			try {
+				this.setFlag('query_only', queryOnly);
+			} catch (cleanup) {
+				throw new SqliteConnectionCleanupError(
+					failure ? [failure.error, cleanup] : [cleanup],
+				);
+			}
+		};
+		let stream: ReturnType<typeof prepareNativeStream>;
 		try {
-			const stream = prepareNativeStream(this.database, request);
-			this.readStream = {
-				pull: stream.pull,
-				close: () => {
-					try {
-						stream.close();
-					} finally {
-						this.setFlag('query_only', queryOnly);
-					}
-				},
-			};
+			this.setFlag('query_only', 1);
+			stream = prepareNativeStream(this.database, request);
 		} catch (error) {
-			this.setFlag('query_only', queryOnly);
+			giveBack({ error });
 			throw error;
 		}
+		this.readStream = {
+			pull: stream.pull,
+			close() {
+				try {
+					stream.close();
+				} catch (error) {
+					giveBack({ error });
+					throw error;
+				}
+				giveBack();
+			},
+		};
 	}
 
 	pullReadStream(size: number) {
