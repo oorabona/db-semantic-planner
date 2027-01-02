@@ -3626,6 +3626,16 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Use integer or decimal operands to get a remainder.',
 			],
 			[
+				read.columns([fn('mod', exprRef('rate'), 2).as('value')]),
+				'Use integer or decimal operands to get a remainder.',
+			],
+			[
+				read.columns([
+					fn('coalesce', exprRef('rate'), literal('1.5')).as('value'),
+				]),
+				'Use a valid double precision value in this expression.',
+			],
+			[
 				read.columns([op('/', exprRef('hired'), 2).as('value')]),
 				'Use numeric operands in a calculation.',
 			],

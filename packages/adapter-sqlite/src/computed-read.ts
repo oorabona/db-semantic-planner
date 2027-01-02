@@ -466,7 +466,11 @@ export function sqliteComputedRead(
 		const { node } = value;
 		const raw = parameterOrLiteral(node);
 		const bits = integerBits[type];
-		const describe = bits ? `signed ${bits}-bit integer` : type;
+		const describe = bits
+			? `signed ${bits}-bit integer`
+			: type === 'float'
+				? 'double precision'
+				: type;
 		let operand: SqliteValue;
 		try {
 			operand = encodeSqliteOperand(
