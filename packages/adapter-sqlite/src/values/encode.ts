@@ -206,3 +206,34 @@ export function encodeSqliteOperand(
 		`${column.name}: expected well-formed SQLite comparison text without NUL`,
 	);
 }
+
+const castIntegerBits = { smallint: 16, integer: 32, bigint: 64 } as const;
+export type SqliteTextCast =
+	| keyof typeof castIntegerBits
+	| 'numeric'
+	| 'boolean';
+
+/** PostgreSQL accepts 1, 0 and any unambiguous start of these words. */
+function readBooleanText(value: string): bigint | undefined {
+	const text = value.replace(/^[\t-\r ]+|[\t-\r ]+$/g, '').toLowerCase();
+	if (/^(?:1|t|tr|tru|true|y|ye|yes|on)$/.test(text)) return 1n;
+	if (/^(?:0|f|fa|fal|fals|false|n|no|of|off)$/.test(text)) return 0n;
+}
+
+/** Read a stored text as a cast does, and stop on a text that is no value of the type. */
+export function castSqliteText(value: unknown, type: unknown): SqliteValue {
+	if (value === null) return null;
+	const cast = type as SqliteTextCast;
+	let result: SqliteValue | undefined;
+	if (typeof value === 'string')
+		result =
+			cast === 'boolean'
+				? readBooleanText(value)
+				: cast === 'numeric'
+					? encodeDecimal(value, undefined, undefined)
+					: encodeInteger(value, castIntegerBits[cast]);
+	if (result !== undefined) return result;
+	throw new TypeError(
+		`Cannot cast ${JSON.stringify(value)} to ${cast}: it is not a valid value of this type.`,
+	);
+}

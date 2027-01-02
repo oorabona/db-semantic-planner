@@ -26,8 +26,12 @@ import {
 	sqliteFloatValue,
 	sqliteInt32Result,
 	sqliteIntegerArithmetic,
+	sqliteTextCast,
 } from './dialect.js';
-import { refuseJsonDocumentComparison } from './json-expressions.js';
+import {
+	extractedInput,
+	refuseJsonDocumentComparison,
+} from './json-expressions.js';
 import { deferredRead } from './refusals.js';
 import { unsupportedCollation } from './schema/feature-admission.js';
 import { classifySqliteColumn } from './values/column-type.js';
@@ -35,6 +39,7 @@ import { encodeDecimal } from './values/decimal.js';
 import {
 	encodeInteger,
 	encodeSqliteOperand,
+	type SqliteTextCast,
 	type SqliteValue,
 } from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
@@ -70,6 +75,15 @@ const integerBits: Partial<Record<string, 16 | 32 | 64>> = {
 	int16: 16,
 	int32: 32,
 	int64: 64,
+};
+
+/** The types that PostgreSQL reads from a text with a cast, and that are read here too. */
+const textCasts: Partial<Record<string, SqliteTextCast>> = {
+	int16: 'smallint',
+	int32: 'integer',
+	int64: 'bigint',
+	decimal: 'numeric',
+	boolean: 'boolean',
 };
 
 type Scalar = {
@@ -215,9 +229,12 @@ export function hasResolvedComputedValue(
 	if (expression?.kind === 'case') return true;
 	if (expression?.kind === 'call')
 		return isComputedReadFunction(expression.name);
+	if (expression?.kind === 'cast')
+		return !['parameter', 'literal'].includes(expression.expression.kind);
 	return (
 		expression?.kind === 'operator' &&
-		(arithmetic.has(expression.operator) ||
+		(expression.operator === '->>' ||
+			arithmetic.has(expression.operator) ||
 			(comparisons.has(expression.operator) &&
 				expression.operands.some(
 					(operand) =>
@@ -338,39 +355,48 @@ function countCast(node: SqlNode): boolean {
 	);
 }
 
+/** A bound value or a literal takes its type without a calculation. */
+function castsValue(node: SqlNode): boolean {
+	const value = 'TypeCast' in node ? node.TypeCast.arg : undefined;
+	return (
+		value !== undefined &&
+		!('ParamRef' in value) &&
+		literalValue(value) === undefined
+	);
+}
+
 function operator(node: SqlNode): string | undefined {
 	return 'A_Expr' in node && node.A_Expr.name?.length === 1
 		? outputName(node.A_Expr.name[0])
 		: undefined;
 }
 
-function hasComputedNode(
-	node: SqlNode | undefined,
-	extractionType?: (node: SqlNode) => unknown,
-): boolean {
+function hasComputedNode(node: SqlNode | undefined): boolean {
 	if (!node) return false;
 	if (
 		'CaseExpr' in node ||
 		'CoalesceExpr' in node ||
 		isComputedReadFunction(callName(node)) ||
-		countCast(node)
+		countCast(node) ||
+		castsValue(node)
 	)
 		return true;
 	// An aggregate needs these types when its own input is calculated.
 	if ('FuncCall' in node && sqliteAggregateName(callName(node)))
 		return (
 			node.FuncCall.args?.some(
-				(arg) =>
-					extractionType?.(arg) !== undefined ||
-					hasComputedNode(arg, extractionType),
+				(arg) => extractedInput(arg) !== undefined || hasComputedNode(arg),
 			) === true
 		);
 	const name = operator(node);
 	return (
 		'A_Expr' in node &&
 		((name !== undefined && arithmetic.has(name)) ||
-			hasComputedNode(node.A_Expr.lexpr, extractionType) ||
-			hasComputedNode(node.A_Expr.rexpr, extractionType))
+			[node.A_Expr.lexpr, node.A_Expr.rexpr].some(
+				(operand) =>
+					operand &&
+					(extractedInput(operand) === 'text' || hasComputedNode(operand)),
+			))
 	);
 }
 
@@ -441,7 +467,6 @@ export function sqliteComputedRead(
 	options: {
 		readonly allowAggregateOperands?: boolean;
 		readonly localPredicate?: boolean;
-		readonly extractionType?: (node: SqlNode) => 'jsonb' | 'text' | undefined;
 	} = {},
 ) {
 	const encoded = new Map<number, SqliteValue>();
@@ -509,10 +534,7 @@ export function sqliteComputedRead(
 	}
 
 	function needsLowering(node: SqlNode): boolean {
-		return (
-			hasComputedNode(node, options.extractionType) ||
-			needsTypedComparison(node)
-		);
+		return hasComputedNode(node) || needsTypedComparison(node);
 	}
 
 	function parameterOrLiteral(node: SqlNode): unknown {
@@ -665,7 +687,7 @@ export function sqliteComputedRead(
 	}
 
 	function lower(node: SqlNode): Scalar {
-		const extracted = options.extractionType?.(node);
+		const extracted = extractedInput(node);
 		if (extracted) {
 			if (checkGrouped && !insideAggregate) refuseGroupedExtraction();
 			return { node, type: extracted };
@@ -722,6 +744,14 @@ export function sqliteComputedRead(
 				return refuse(
 					'Write the offset of a timestamp with a time zone, such as 2024-01-31T12:34:56Z or 2024-01-31T12:34:56+02:00.',
 				);
+			if (value.type === 'text' && type && textCasts[type])
+				return {
+					node: funcCall(sqliteTextCast, [
+						value.node,
+						stringConstNode(textCasts[type]),
+					]),
+					type,
+				};
 			const keepsValue =
 				type &&
 				(value.type === 'unknown' ||
@@ -732,7 +762,7 @@ export function sqliteComputedRead(
 				: refuse(
 						type === 'text'
 							? 'Select the typed value and format it in the application. Use a separate revision for an exact temporal version.'
-							: 'Cast a value to its own type, or a number to a wider one. Use a number, text, Boolean, UUID, date or time type without a length.',
+							: 'Cast a value to its own type, a number to a wider one, or a text to a number or a Boolean. Use a number, text, Boolean, UUID, date or time type without a length.',
 					);
 		}
 		if ('CaseExpr' in node) {
@@ -919,7 +949,7 @@ export function sqliteComputedRead(
 		if (
 			!hasComputedNode(node) &&
 			!('TypeCast' in node) &&
-			!options.extractionType?.(node)
+			!extractedInput(node)
 		)
 			return;
 		if ('TypeCast' in node && countCast(node)) {

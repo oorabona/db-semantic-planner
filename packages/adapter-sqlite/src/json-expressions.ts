@@ -1,3 +1,4 @@
+import type { CompilerDialect } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import type {
 	ExpressionIntent,
@@ -20,6 +21,18 @@ import {
 
 type JsonExpression = ExpressionIntent | ResolvedExpression;
 type JsonResult = 'jsonb' | 'text' | 'boolean';
+type Node = Parameters<CompilerDialect['render']>[0];
+const extractedInputs = new WeakMap<Node, 'jsonb' | 'text'>();
+
+/** Record an extraction of a declared document that a calculation can read. */
+export function recordExtractedInput(node: Node, operator: '->' | '->>'): void {
+	extractedInputs.set(node, operator === '->' ? 'jsonb' : 'text');
+}
+
+export function extractedInput(node: Node): 'jsonb' | 'text' | undefined {
+	return extractedInputs.get(node);
+}
+
 type DeclaredType = (
 	operand: ResolvedColumnOperand,
 ) => SqliteColumnType | undefined;

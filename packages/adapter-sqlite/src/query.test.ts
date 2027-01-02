@@ -4846,6 +4846,8 @@ test('refuses whole documents as keys and fields of a group before preparing SQL
 	const grouped = read.columns(['id', count().as('n')]).groupBy(['id']);
 	const comparison =
 		'JSONB document comparison in a SQLite read is not supported yet (#2341). Use ->> on a declared JSONB value to extract and compare a scalar field.';
+	const otherCast =
+		'Cast a value to its own type, a number to a wider one, or a text to a number or a Boolean.';
 	const inGroup =
 		'JSONB extraction outside an aggregate of a grouped projection in a SQLite read is not supported yet (#2341). Extract the field in a named read, then group that read by its name.';
 	const ordering = (name: string) =>
@@ -4881,6 +4883,17 @@ test('refuses whole documents as keys and fields of a group before preparing SQL
 		[read.columns([fn('nullif', payload, bound).as('value')]), comparison],
 		[read.where(fn('coalesce', payload, bound).eq(bound)), comparison],
 		[read.where(fn('coalesce', payload, bound).eq(param('{}'))), comparison],
+		[read.columns([cast(label, 'float8').as('value')]), otherCast],
+		[
+			read.columns([
+				cast(op('->', payload, literal('a')), 'numeric').as('value'),
+			]),
+			otherCast,
+		],
+		[
+			read.where(label.eq(exprRef('id'))),
+			'Use values of one type in a comparison.',
+		],
 		[grouped.columns([label.as('label')]), inGroup],
 		[grouped.columns([fn('lower', label).as('label')]), inGroup],
 		[grouped.orderBy(label), inGroup],
@@ -5996,7 +6009,7 @@ test('refuses a standalone expression whose value or name would differ', () => {
 		});
 		const prepare = vi.spyOn(database, 'prepare');
 		const otherCast =
-			'Cast a value to its own type, or a number to a wider one.';
+			'Cast a value to its own type, a number to a wider one, or a text to a number or a Boolean.';
 		for (const [expression, message] of [
 			[param(5).as('v'), 'Cast a bound value to its type to select it.'],
 			[param(true).as('v'), 'Cast a bound value to its type to select it.'],

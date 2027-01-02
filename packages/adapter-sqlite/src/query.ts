@@ -129,9 +129,11 @@ import {
 	admitJsonbLiteralKey,
 	checkJsonExpressionCondition,
 	checkJsonTextOperand,
+	extractedInput,
 	isJsonSqlNullTest,
 	jsonExpressionType,
 	jsonOperandType,
+	recordExtractedInput,
 	refuseJsonDocumentComparison,
 	refuseListPredicate,
 } from './json-expressions.js';
@@ -288,7 +290,6 @@ function lowerSqlitePredicateBody(
 	predicate: SqlNode,
 	parameters: unknown[],
 	resolveColumn: ResolveColumn,
-	extractionType?: (node: SqlNode) => 'jsonb' | 'text' | undefined,
 ): SqlNode {
 	const computed = sqliteComputedRead(
 		(field, qualifier) => {
@@ -304,7 +305,7 @@ function lowerSqlitePredicateBody(
 		range.alias,
 		parameters,
 		undefined,
-		{ localPredicate: true, ...(extractionType && { extractionType }) },
+		{ localPredicate: true },
 	);
 	const lowered = computed.predicate(predicate);
 	computed.bind();
@@ -1075,6 +1076,11 @@ function checkCondition(
 					)
 						return;
 					refuseJsonDocumentComparison();
+				}
+				if (right.kind === 'ref' || right.kind === 'column') {
+					// The computed predicate compares the text with a column of its type.
+					admitComputedFilter(allowComputed, subqueries);
+					return;
 				}
 				if (right.kind !== 'parameter' && right.kind !== 'literal')
 					deferredRead('Expression in a JSONB path comparison');
@@ -3096,9 +3102,6 @@ function prepareSqliteRead(
 	let cursorOrder: readonly CursorOrder[] | undefined;
 	const jsonExtraction = new WeakMap<SqlNode, 'jsonb' | 'text'>();
 	const resolvedColumns = resolvedColumnOrigins();
-	const scalarExtraction = new WeakSet<SqlNode>();
-	const extractedInput = (node: SqlNode) =>
-		scalarExtraction.has(node) ? jsonExtraction.get(node) : undefined;
 	const includeOutputs = new Map<string, NamedReadOutput>();
 	const collectInclude = (shape: IncludePayloadShape) => {
 		if (shape.strategy === 'json_agg' || shape.recursive) {
@@ -3242,7 +3245,6 @@ function prepareSqliteRead(
 					predicate,
 					parameters,
 					resolveColumn,
-					extractedInput,
 				);
 			},
 			encodeAggregateComparison(call, value, { literal, operator }) {
@@ -3307,8 +3309,11 @@ function prepareSqliteRead(
 				);
 				if (!compiled || (operator !== '->' && operator !== '->>'))
 					return compiled;
-				if (scalarKey && (referenceFields(left) || extractedInput(left)))
-					scalarExtraction.add(compiled);
+				if (
+					scalarKey &&
+					(referenceFields(left) || extractedInput(left) === 'jsonb')
+				)
+					recordExtractedInput(compiled, operator);
 				jsonExtraction.set(compiled, operator === '->' ? 'jsonb' : 'text');
 				return compiled;
 			},
@@ -3425,22 +3430,13 @@ function prepareSqliteRead(
 					rootQualifier,
 					parameters,
 					checkGrouped,
-					{
-						allowAggregateOperands: aggregateRead,
-						extractionType: extractedInput,
-					},
+					{ allowAggregateOperands: aggregateRead },
 				);
 				// A scalar body was checked with its enclosing ranges. Its WHERE
 				// uses ordinary predicates, whose compiled references are already scoped.
 				const whereComputed = statementRead
 					? checkGrouped
-						? sqliteComputedRead(
-								outputColumn,
-								rootQualifier,
-								parameters,
-								undefined,
-								{ extractionType: extractedInput },
-							)
+						? sqliteComputedRead(outputColumn, rootQualifier, parameters)
 						: computed
 					: undefined;
 				const havingComputed =
@@ -3450,10 +3446,7 @@ function prepareSqliteRead(
 								rootQualifier,
 								parameters,
 								checkGrouped,
-								{
-									allowAggregateOperands: true,
-									extractionType: extractedInput,
-								},
+								{ allowAggregateOperands: true },
 							)
 						: undefined;
 				const scoresUsed = { vectorDistances: false };
@@ -4343,8 +4336,6 @@ export function sqliteMutationCompiler(
 	let jsonWhere: ReturnType<typeof typedJsonPredicates> | undefined;
 	let mutationRoot: ResolvedRange | undefined;
 	const computedRanges = new Set<string>();
-	const jsonExtraction = new WeakSet<SqlNode>();
-	const jsonText = new WeakSet<SqlNode>();
 	const resolvedColumns = resolvedColumnOrigins();
 	const bindings = nqlCtes?.length ? new Map<string, ReadBinding>() : undefined;
 	const resolveColumn: ResolveColumn = ({ column, range }) => {
@@ -4389,7 +4380,6 @@ export function sqliteMutationCompiler(
 					predicate,
 					parameters,
 					resolveColumn,
-					(node) => (jsonText.has(node) ? 'text' : undefined),
 				);
 			},
 			compileJsonOperator(operator, left, right, parameters) {
@@ -4409,21 +4399,24 @@ export function sqliteMutationCompiler(
 					right,
 					parameters,
 				);
-				if (!compiled || !scalarKey) return compiled;
+				if (
+					!compiled ||
+					(operator !== '->' && operator !== '->>') ||
+					!scalarKey
+				)
+					return compiled;
 				const operand = resolvedColumns.get(left);
 				const range = operand?.range ?? mutationRoot;
 				const column = range && jsonTextSourceColumn(left, range.alias);
-				const scalarTextSource =
-					jsonExtraction.has(left) ||
+				if (
+					extractedInput(left) === 'jsonb' ||
 					(range?.source === 'declared' &&
 						column !== undefined &&
 						classifySqliteColumn(
 							resolveColumn(operand ?? { kind: 'column', range, column }),
-						).kind === 'jsonb');
-				if (scalarTextSource) {
-					if (operator === '->') jsonExtraction.add(compiled);
-					else jsonText.add(compiled);
-				}
+						).kind === 'jsonb')
+				)
+					recordExtractedInput(compiled, operator);
 				return compiled;
 			},
 			compileJsonFunction(...args) {

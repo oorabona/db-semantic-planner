@@ -19312,3 +19312,297 @@ it('chooses whole JSONB documents with COALESCE and CASE on both engines', async
 		]);
 	}
 });
+
+it('casts and compares the text of a JSON field on both engines', async (test) => {
+	const definition = schema({
+		items: {
+			id: { type: 'integer', primaryKey: true },
+			code: { type: 'text', nullable: true },
+			listed: { type: 'decimal', dbType: 'numeric(10,2)', nullable: true },
+			stock: { type: 'integer', nullable: true },
+			details: { type: 'jsonb', nullable: true },
+		},
+	});
+	const fixture = `INSERT INTO items VALUES
+		(1, 'A', '12.00', 7, '{"sku":"A","price":12,"units":" 7 ","sold":true,"old":"A"}'),
+		(2, 'B', '1.50', 2, '{"sku":"x","price":1.50,"units":"-3","sold":"off","old":"y"}'),
+		(3, 'C', NULL, NULL, '{"sku":"C","price":"1e2","units":"0012","sold":"1","old":"B"}'),
+		(4, NULL, '9.00', 9, '{"price":null}'), (5, 'E', '0.10', 1, NULL);`;
+	const text = <const K extends string>(key: K) =>
+		op('->>', exprRef('details'), literal(key));
+	const price = cast(text('price'), 'numeric');
+	const units = cast(text('units'), 'int');
+	const sold = cast(text('sold'), 'boolean');
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const physical = createPgPhysicalModel({
+		mode: 'logical',
+		schema: 'pg_temp',
+		model: definition.model,
+	});
+	for (const statement of generatePgDDL(physical))
+		await client.query(statement);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	await client.query(fixture);
+	database.exec(fixture);
+	const pg = createPgAdapter(client, {
+		borrowedClient: true,
+		managedTransactions: true,
+		schemaName: 'pg_temp',
+	});
+	for (const [engine, adapter] of [
+		['PostgreSQL', pg],
+		['SQLite', createSqliteAdapter(database)],
+	] as const) {
+		const orm = createOrm({ schema: definition, adapter });
+		const cases = [
+			[
+				orm
+					.select('items')
+					.columns([
+						'id',
+						price.as('price'),
+						units.as('units'),
+						sold.as('sold'),
+						cast(text('units'), 'bigint').as('wide'),
+					])
+					.orderBy('id'),
+				{
+					PostgreSQL: `SELECT items.id, CAST(details ->> 'price' AS numeric) AS price, CAST(details ->> 'units' AS int) AS units, CAST(details ->> 'sold' AS boolean) AS sold, CAST(details ->> 'units' AS bigint) AS wide FROM pg_temp.items ORDER BY items.id ASC`,
+					SQLite: `SELECT "items"."id", "dbsp_text_cast"("dbsp_jsonb_text"("details", 'price'), 'numeric') AS "price", "dbsp_text_cast"("dbsp_jsonb_text"("details", 'units'), 'integer') AS "units", "dbsp_text_cast"("dbsp_jsonb_text"("details", 'sold'), 'boolean') AS "sold", "dbsp_text_cast"("dbsp_jsonb_text"("details", 'units'), 'bigint') AS "wide" FROM "main"."items" ORDER BY "items"."id" ASC NULLS LAST`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[
+					{ id: 1, price: '12', units: 7, sold: true, wide: 7n },
+					{ id: 2, price: '1.50', units: -3, sold: false, wide: -3n },
+					{ id: 3, price: '100', units: 12, sold: true, wide: 12n },
+					{ id: 4, price: null, units: null, sold: null, wide: null },
+					{ id: 5, price: null, units: null, sold: null, wide: null },
+				],
+			],
+			[
+				orm
+					.select('items')
+					.columns([
+						fn('sum', price).as('total'),
+						fn('avg', price).as('mean'),
+						fn('min', price).as('low'),
+						fn('max', price).as('high'),
+						fn('sum', units).as('units'),
+						fn('sum', op('*', price, units)).as('value'),
+					]),
+				{
+					PostgreSQL: `SELECT sum(CAST(details ->> 'price' AS numeric)) AS total, avg(CAST(details ->> 'price' AS numeric)) AS mean, min(CAST(details ->> 'price' AS numeric)) AS low, max(CAST(details ->> 'price' AS numeric)) AS high, sum(CAST(details ->> 'units' AS int)) AS units, sum(CAST(details ->> 'price' AS numeric) * CAST(details ->> 'units' AS int)) AS value FROM pg_temp.items`,
+					SQLite: `SELECT "dbsp_decimal_sum"("dbsp_text_cast"("dbsp_jsonb_text"("details", 'price'), 'numeric')) AS "total", "dbsp_decimal_avg"("dbsp_text_cast"("dbsp_jsonb_text"("details", 'price'), 'numeric')) AS "mean", "dbsp_decimal_min"("dbsp_text_cast"("dbsp_jsonb_text"("details", 'price'), 'numeric')) AS "low", "dbsp_decimal_max"("dbsp_text_cast"("dbsp_jsonb_text"("details", 'price'), 'numeric')) AS "high", "sum"("dbsp_text_cast"("dbsp_jsonb_text"("details", 'units'), 'integer')) AS "units", "dbsp_decimal_sum"("dbsp_decimal_arithmetic"("dbsp_text_cast"("dbsp_jsonb_text"("details", 'price'), 'numeric'), '*', CAST("dbsp_text_cast"("dbsp_jsonb_text"("details", 'units'), 'integer') AS text))) AS "value" FROM "main"."items"`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[
+					{
+						total: '113.50',
+						mean: '37.8333333333333333',
+						low: '1.50',
+						high: '100',
+						units: 16n,
+						value: '1279.50',
+					},
+				],
+			],
+			[
+				orm
+					.select('items')
+					.columns(['id'])
+					.where(price.gt('1.5'))
+					.orderBy(price, 'desc')
+					.orderBy('id'),
+				{
+					PostgreSQL: `SELECT items.id FROM pg_temp.items WHERE CAST(items.details ->> 'price' AS numeric) > $1 ORDER BY CAST(details ->> 'price' AS numeric) DESC, items.id ASC`,
+					SQLite: `WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "dbsp_text_cast"("dbsp_jsonb_text"("details", 'price'), 'numeric') AS "__dbsp_order_value_1", "items"."id" AS "__dbsp_order_value_0" FROM "main"."items" WHERE "dbsp_decimal_compare"("dbsp_text_cast"("dbsp_jsonb_text"("items"."details", 'price'), 'numeric'), $1) > 0) SELECT "__dbsp_order_values"."__dbsp_order_value_0" AS "id" FROM "__dbsp_order_values" ORDER BY "substr"("__dbsp_order_values"."__dbsp_order_value_1", 1, 1) <> '-' DESC NULLS FIRST, "iif"(NOT ("substr"("__dbsp_order_values"."__dbsp_order_value_1", 1, 1) <> '-'), "printf"('%06d', "instr"("ltrim"("__dbsp_order_values"."__dbsp_order_value_1", '-') || '.', '.')) || "rtrim"("replace"("ltrim"("__dbsp_order_values"."__dbsp_order_value_1", '-'), '.', ''), '0'), NULL) ASC NULLS LAST, "iif"("substr"("__dbsp_order_values"."__dbsp_order_value_1", 1, 1) <> '-', "printf"('%06d', "instr"("ltrim"("__dbsp_order_values"."__dbsp_order_value_1", '-') || '.', '.')) || "rtrim"("replace"("ltrim"("__dbsp_order_values"."__dbsp_order_value_1", '-'), '.', ''), '0'), NULL) DESC NULLS FIRST, "__dbsp_order_values"."__dbsp_order_value_0" ASC NULLS LAST`,
+				},
+				{ PostgreSQL: ['1.5'], SQLite: ['1.5'] },
+				[{ id: 3 }, { id: 1 }],
+			],
+			[
+				orm
+					.select('items')
+					.columns(['id', units.as('units')])
+					.where(sold.eq(true))
+					.orderBy(units),
+				{
+					PostgreSQL: `SELECT items.id, CAST(details ->> 'units' AS int) AS units FROM pg_temp.items WHERE CAST(items.details ->> 'sold' AS boolean) = $1 ORDER BY CAST(details ->> 'units' AS int) ASC`,
+					SQLite: `SELECT "items"."id", "dbsp_text_cast"("dbsp_jsonb_text"("details", 'units'), 'integer') AS "units" FROM "main"."items" WHERE "dbsp_text_cast"("dbsp_jsonb_text"("items"."details", 'sold'), 'boolean') = $1 ORDER BY "dbsp_text_cast"("dbsp_jsonb_text"("details", 'units'), 'integer') ASC NULLS LAST`,
+				},
+				{ PostgreSQL: [true], SQLite: [1n] },
+				[
+					{ id: 1, units: 7 },
+					{ id: 3, units: 12 },
+				],
+			],
+			[
+				orm
+					.select('items')
+					.columns(['id'])
+					.where(price.eq(exprRef('listed')))
+					.where(units.lte(exprRef('stock')))
+					.orderBy(sold)
+					.orderBy('id'),
+				{
+					PostgreSQL: `SELECT items.id FROM pg_temp.items WHERE CAST(items.details ->> 'price' AS numeric) = items.listed AND CAST(items.details ->> 'units' AS int) <= items.stock ORDER BY CAST(details ->> 'sold' AS boolean) ASC, items.id ASC`,
+					SQLite: `SELECT "items"."id" FROM "main"."items" WHERE "dbsp_decimal_compare"("dbsp_text_cast"("dbsp_jsonb_text"("items"."details", 'price'), 'numeric'), "items"."listed") = 0 AND "dbsp_text_cast"("dbsp_jsonb_text"("items"."details", 'units'), 'integer') <= "items"."stock" ORDER BY "dbsp_text_cast"("dbsp_jsonb_text"("details", 'sold'), 'boolean') ASC NULLS LAST, "items"."id" ASC NULLS LAST`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[{ id: 2 }, { id: 1 }],
+			],
+			[
+				orm
+					.select('items')
+					.columns(['id'])
+					.where(text('sku').eq(exprRef('code')))
+					.orderBy('id'),
+				{
+					PostgreSQL: `SELECT items.id FROM pg_temp.items WHERE (items.details ->> 'sku') = items.code ORDER BY items.id ASC`,
+					SQLite: `SELECT "items"."id" FROM "main"."items" WHERE "dbsp_jsonb_text"("items"."details", 'sku') = "items"."code" ORDER BY "items"."id" ASC NULLS LAST`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[{ id: 1 }, { id: 3 }],
+			],
+			[
+				orm
+					.select('items')
+					.columns(['id'])
+					.where(gt('code', text('old')))
+					.orderBy('id'),
+				{
+					PostgreSQL: `SELECT items.id FROM pg_temp.items WHERE items.code > (items.details ->> 'old') ORDER BY items.id ASC`,
+					SQLite: `SELECT "items"."id" FROM "main"."items" WHERE "items"."code" > "dbsp_jsonb_text"("items"."details", 'old') ORDER BY "items"."id" ASC NULLS LAST`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[{ id: 3 }],
+			],
+			[
+				orm
+					.select('items')
+					.columns(['id'])
+					.where(op('<>', text('sku'), text('old')))
+					.orderBy('id'),
+				{
+					PostgreSQL: `SELECT items.id FROM pg_temp.items WHERE (items.details ->> 'sku') <> (items.details ->> 'old') ORDER BY items.id ASC`,
+					SQLite: `SELECT "items"."id" FROM "main"."items" WHERE "dbsp_jsonb_text"("items"."details", 'sku') <> "dbsp_jsonb_text"("items"."details", 'old') ORDER BY "items"."id" ASC NULLS LAST`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[{ id: 2 }, { id: 3 }],
+			],
+			[
+				orm
+					.select('items')
+					.columns(['id'])
+					.where(
+						inSubquery(
+							'id',
+							subquery('items')
+								.select('id')
+								.where(text('sku').eq(exprRef('code'))),
+						),
+					)
+					.orderBy('id'),
+				{
+					PostgreSQL: `SELECT items.id FROM pg_temp.items WHERE items.id = ANY (SELECT items_subq_0.id FROM pg_temp.items AS items_subq_0 WHERE (items_subq_0.details ->> 'sku') = items_subq_0.code) ORDER BY items.id ASC`,
+					SQLite: `SELECT "items"."id" FROM "main"."items" WHERE "items"."id" IN (SELECT "items_subq_0"."id" FROM "main"."items" AS "items_subq_0" WHERE "dbsp_jsonb_text"("items_subq_0"."details", 'sku') = "items_subq_0"."code") ORDER BY "items"."id" ASC NULLS LAST`,
+				},
+				{ PostgreSQL: [], SQLite: [] },
+				[{ id: 1 }, { id: 3 }],
+			],
+			[
+				orm.nql`items | where details ->> 'sku' = code | select id | order by id`,
+				{
+					PostgreSQL:
+						'SELECT items.id FROM pg_temp.items WHERE (items.details ->> $1) = items.code ORDER BY items.id ASC',
+					SQLite:
+						'SELECT "items"."id" FROM "main"."items" WHERE "dbsp_jsonb_text"("items"."details", $1) = "items"."code" ORDER BY "items"."id" ASC NULLS LAST',
+				},
+				{ PostgreSQL: ['sku'], SQLite: ['sku'] },
+				[{ id: 1 }, { id: 3 }],
+			],
+		] as const;
+		for (const [query, sql, params, rows] of cases) {
+			expect(query.dump()).toMatchObject({
+				sql: sql[engine],
+				params: params[engine],
+			});
+			expect(await query.all(), sql[engine]).toStrictEqual(rows);
+		}
+		for (const [type, written, value] of [
+			['int', '\t-12\n', -12],
+			['int', '2147483647', 2147483647],
+			['int', '2147483648', undefined],
+			['int', '12.0', undefined],
+			['int', '1e3', undefined],
+			['int', '', undefined],
+			['int', '12abc', undefined],
+			['int', 'true', undefined],
+			['smallint', '32768', undefined],
+			['bigint', '-9223372036854775808', -9223372036854775808n],
+			['bigint', '9223372036854775808', undefined],
+			['numeric', ' .50 ', '0.50'],
+			['numeric', '-0', '0'],
+			['numeric', '', undefined],
+			['numeric', '1,5', undefined],
+			['numeric', '1e131072', undefined],
+			['boolean', ' YE ', true],
+			['boolean', 'of', false],
+			['boolean', 'o', undefined],
+			['boolean', '', undefined],
+			['boolean', '2', undefined],
+		] as const) {
+			await orm
+				.update('items')
+				.set({ details: { v: written } })
+				.where(eq('id', 5))
+				.execute();
+			const read = orm
+				.select('items')
+				.columns([cast(text('v'), type).as('v')])
+				.where(eq('id', 5))
+				.all();
+			if (value === undefined)
+				await expect(read, `${type} ${written}`).rejects.toThrow(
+					engine === 'SQLite'
+						? `Cannot cast ${JSON.stringify(written)} to ${type === 'int' ? 'integer' : type}: it is not a valid value of this type.`
+						: /invalid input syntax|out of range|overflows/,
+				);
+			else
+				expect(await read, `${type} ${written}`).toStrictEqual([{ v: value }]);
+		}
+		await orm
+			.update('items')
+			.set({ code: text('sku'), listed: price, stock: units })
+			.where(text('sku').eq(exprRef('code')))
+			.execute();
+		await orm
+			.update('items')
+			.set({ details: op('->', exprRef('details'), literal('old')) })
+			.where(eq('id', 2))
+			.execute();
+		expect(
+			await orm.select('items').where(lte('id', 3)).orderBy('id').all(),
+		).toStrictEqual([
+			{
+				id: 1,
+				code: 'A',
+				listed: '12.00',
+				stock: 7,
+				details: { sku: 'A', price: 12, units: ' 7 ', sold: true, old: 'A' },
+			},
+			{ id: 2, code: 'B', listed: '1.50', stock: 2, details: 'y' },
+			{
+				id: 3,
+				code: 'C',
+				listed: '100.00',
+				stock: 12,
+				details: { sku: 'C', price: '1e2', units: '0012', sold: '1', old: 'B' },
+			},
+		]);
+	}
+});

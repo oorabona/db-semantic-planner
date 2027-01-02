@@ -42,7 +42,11 @@ import {
 	registerSqliteDecimalAggregates,
 	sqliteDecimalAggregates,
 } from './values/decimal-aggregates.js';
-import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
+import {
+	castSqliteText,
+	encodeSqliteOperand,
+	encodeSqliteValue,
+} from './values/encode.js';
 import { sourceSqliteModel, sqliteEnumType } from './values/enum.js';
 import {
 	registerSqliteIntegerAggregates,
@@ -69,6 +73,7 @@ export const sqliteIntegerArithmetic = 'dbsp_integer_arithmetic';
 export const sqliteFloatArithmetic = 'dbsp_float_arithmetic';
 export const sqliteFloatValue = 'dbsp_float_value';
 export const sqliteBatchAssignment = 'dbsp_batch_assignment';
+export const sqliteTextCast = 'dbsp_text_cast';
 export const sqliteStoredValue = 'dbsp_stored_value';
 export const sqliteUniqueBatchKeys = 'dbsp_unique_batch_keys';
 export const sqliteJsonbFunctions = {
@@ -191,6 +196,7 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 				value,
 			);
 		},
+		[sqliteTextCast]: castSqliteText,
 		[sqliteDecimalArithmetic]: calculateDecimal,
 		[sqliteDecimalCompare]: compareDecimal,
 		[sqliteDecimalNullif]: decimalNullif,

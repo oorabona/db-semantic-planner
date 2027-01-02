@@ -805,7 +805,7 @@ change a selected job's eligibility before committing the claim.
 On a declared JSONB column, `->` extracts JSON and `->>` extracts text.
 A text selector addresses one key, and an integer literal selects an array
 element. Use `@>` with a bound JSONB value to test containment. Compare `->>`
-with a literal or bound text value. JSONB operators use SQLite's limit of
+with a text value, a text column or another `->>`. JSONB operators use SQLite's limit of
 1,000 nested containers. The column can belong to the table that the query
 reads, to a joined table, or to a named read.
 
@@ -895,6 +895,15 @@ try {
   database.close();
 }
 ```
+
+To calculate with a number in a document, cast its text:
+`fn('sum', cast(op('->>', exprRef('details'), literal('price')), 'numeric'))`.
+The casts of a text go to `smallint`, `int`, `bigint`, `numeric` and `boolean`, in
+a projection, a filter, a sort, an aggregate or the value of an `update`. A text
+that is no value of the type stops the query, as on PostgreSQL: `'12.0'` is no
+`int`, and an empty text is no number. SQL NULL stays NULL. `NaN`, an infinity
+and the number forms that PostgreSQL 16 added, such as `'1_000'` and `'0x1F'`,
+are refused here. A Boolean column does not take a calculated value in an `update`.
 
 ## Filter typed JSONB and lists
 
@@ -1643,9 +1652,8 @@ A cast goes to the same type or to a wider number type. To `float8`, it can roun
 PostgreSQL. It takes the JavaScript values that an assignment takes: `param(true)` for a
 Boolean and `param(1.5)` for a `float8`, and not `'true'` or `'1.5'`. A text for
 `timestamptz` must have its offset. `time` and `timestamp` leave an offset out. Use casts
-in a projection, a sort or an assignment. A filter does not compare with a cast: compare
-with the value itself. A function in a filter can hold one, as in
-`fn('upper', cast(exprRef('name'), 'text'))`. Select a scalar subquery directly, with a name:
+in a projection, a sort, an assignment or a filter. A filter on a column does not take a
+cast of a bound value: compare with the value itself. Select a scalar subquery directly, with a name:
 `subquery('employees').count().asExpr('n')`.
 
 ## Compare rows with an aggregate scalar
@@ -2398,6 +2406,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Typed key, list and JSONB filters inside `EXISTS`, `IN` and direct relation filters | Predicates use the declarations of the inner range | Use the same inner declarations in reads and ordinary UPDATE and DELETE | Available by body |
 | JSON and JSONB constructors and aggregates | `json_build_object`, `jsonb_build_array`, `json_agg` and related functions | Native JSON assembly with typed tokens, aggregate order and JSONB normalization | Available for typed projections |
 | Extracted JSONB text as a key | `->>` in ORDER BY and aggregates, or as a named output in `GROUP BY`, `DISTINCT` and set operations | The same clauses over the text of `dbsp_jsonb_text`. Text sorts in binary order | Available |
+| A cast of text to an integer, `numeric` or `boolean` | `CAST(details ->> 'price' AS numeric)` | `dbsp_text_cast`, with an error for a text that is no value of the type | Available |
 | Whole JSONB documents in grouping, sorting, `DISTINCT` and set equality | JSONB comparison | Use a field that `->>` extracts | Refused |
 | List assignment, read and NULL test | PostgreSQL one-dimensional array value | JSON text using a declared element codec | Available for supported element types |
 | List containment, contained-by and overlap | `@>`, `<@`, `&&` on arrays | Typed `json_each` preserves SQL NULL and compares matching element types | Available for reads and ordinary UPDATE and DELETE |
