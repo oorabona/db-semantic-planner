@@ -29,12 +29,8 @@ import {
 import { compoundOutput, matchingCompoundType } from './compound-output.js';
 import { orderSqliteDecimal } from './decimal-read.js';
 import { foldSqliteIdentifier } from './names.js';
-import {
-	checkComparison,
-	compileSqliteRead,
-	deferredRead,
-	refusedRead,
-} from './query.js';
+import { checkComparison, compileSqliteRead, refusedRead } from './query.js';
+import { deferredRead } from './refusals.js';
 import { isWellFormedText } from './values/json.js';
 
 type Arm<T> = ReturnType<typeof compileSqliteRead<T>>;

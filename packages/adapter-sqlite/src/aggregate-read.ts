@@ -11,6 +11,7 @@ import type { ColumnIR } from '@dbsp/types';
 import { compareSqliteDecimals } from './decimal-read.js';
 import { sqliteStoredValue } from './dialect.js';
 import type { SqliteReadOutput } from './read.js';
+import { deferredRead } from './refusals.js';
 import { hasUnprovenDefault } from './schema/defaults.js';
 import {
 	classifySqliteColumn,
@@ -133,7 +134,13 @@ export function sqliteKeyTargets(
 }
 
 export function requireSqliteGrouping(column: ColumnIR): void {
-	if (hasSqliteGroupingEquality(classifySqliteColumn(column))) return;
+	const type = classifySqliteColumn(column);
+	if (hasSqliteGroupingEquality(type)) return;
+	if (type.kind === 'jsonb')
+		deferredRead(
+			`Grouping by JSONB document "${column.name}"`,
+			'Group by a field that ->> extracts in a named read.',
+		);
 	throw new InvalidOperationError(
 		'SQLite grouping',
 		`Use a column with a supported SQLite equality in place of "${column.name}".`,

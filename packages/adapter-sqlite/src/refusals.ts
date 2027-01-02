@@ -1,5 +1,5 @@
 import { declaresPostgresArray } from '@dbsp/adapter-pgsql/internal';
-import { InvalidOperationError } from '@dbsp/core';
+import { InvalidOperationError, NotYetSupportedError } from '@dbsp/core';
 import { forEachIntentNode } from '@dbsp/core/internal';
 import { EXPRESSION_BRAND } from '@dbsp/types';
 import {
@@ -9,6 +9,12 @@ import {
 import { isFts5Function } from './fts5.js';
 import { isSqliteListOperator } from './json-predicates.js';
 import { isVectorDistanceFunction } from './vector-distance.js';
+
+export function deferredRead(construct: string, rewrite?: string): never {
+	const error = new NotYetSupportedError(construct, 'SQLite read', 2341);
+	if (rewrite) error.message += ` ${rewrite}`;
+	throw error;
+}
 
 function registerBoundCast(node: unknown, casts: WeakSet<object>): void {
 	if (

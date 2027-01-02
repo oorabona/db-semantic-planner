@@ -75,7 +75,6 @@ import {
 	compileSqliteCteRead,
 	compileSqliteExpression,
 	compileSqliteRead,
-	deferredRead,
 	deferredWrite,
 	prepareSqliteNqlSetSources,
 	requireSqliteModel,
@@ -85,7 +84,7 @@ import {
 	type SqliteReadProjection,
 	sqliteWildcardGuard,
 } from './read.js';
-import { refuseSqliteSchema } from './refusals.js';
+import { deferredRead, refuseSqliteSchema } from './refusals.js';
 import { generateTableIndex } from './schema/ddl.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import {

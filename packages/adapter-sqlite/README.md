@@ -151,7 +151,7 @@ A single multi-row insert shares its worker round trip across all rows.
 ## Read exact scalars with NQL
 
 An ordinary read can project Boolean, text, integer and exact decimal
-literals, extract a key from a declared root JSONB column, and compare a
+literals, extract a key from a declared JSONB column, and compare a
 stored decimal with a calculation.
 
 ```js
@@ -804,9 +804,17 @@ change a selected job's eligibility before committing the claim.
 
 On a declared JSONB column, `->` extracts JSON and `->>` extracts text.
 A text selector addresses one key, and an integer literal selects an array
-element. Use `@>` with a bound JSONB value to test containment. Compare `->>`
-with a literal or bound text value. JSONB operators use SQLite's limit of
-1,000 nested containers.
+element. As on PostgreSQL, a bound number is a key: on an array, write `literal(1)`
+and not `param(1)`. Use `@>` with a bound JSONB value to test containment. Compare `->>`
+with a text value, a text column or another `->>`. JSONB operators use SQLite's limit of
+1,000 nested containers. The column can belong to the table that the query
+reads, to a joined table, or to a named read.
+
+The text that `->>` extracts can sort rows, and `count`, `min` and `max` can
+read it. [Group rows by a JSON field](#group-rows-by-a-json-field) shows its use
+as a key. As in PostgreSQL, a JSON number keeps its decimals in that text: `1` and
+`1.0` are two values, and `'10'` sorts before `'9'`. A missing key and a JSON
+null both give SQL NULL.
 
 `distinctOn()` keeps the first row in each group after filtering. For an
 ordinary joined, windowed, or grouped read, use declared source columns as
@@ -854,6 +862,49 @@ try {
   database.close();
 }
 ```
+
+## Group rows by a JSON field
+
+To group rows by an extracted text, count its distinct values or use it in a
+set operation, give it a name. `groupBy()` and `count(distinct(...))` take a
+column, so put the extraction in a named read:
+
+```js
+import { count, createOrm, exprRef, literal, op, ref, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE customers (id INTEGER PRIMARY KEY, profile jsonb_text);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, "customerId" INTEGER);
+    INSERT INTO customers VALUES (1, '{"address":{"city":"Lyon"}}'), (2, '{"address":{"city":"Paris"}}');
+    INSERT INTO orders VALUES (1, 1), (2, 1), (3, 2);
+  `);
+  const definition = schema({
+    customers: { id: { type: 'integer', primaryKey: true }, profile: 'jsonb' },
+    orders: { id: { type: 'integer', primaryKey: true }, customerId: ref('customers', { as: 'customer', inverse: 'orders' }) },
+  });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const city = op('->>', op('->', exprRef('buyer.profile'), literal('address')), literal('city'));
+  const rows = await orm.withCte('places')
+    .as(orm.select('orders').join('customer', { as: 'buyer' }).columns([city.as('city')]))
+    .query((from) => from.select('places').columns(['city', count().as('orders', { js: 'number' })]).groupBy(['city']).orderBy('city'))
+    .all();
+  console.log(JSON.stringify(rows)); // [{"city":"Lyon","orders":2},{"city":"Paris","orders":1}]
+} finally {
+  database.close();
+}
+```
+
+To calculate with a number in a document, cast its text:
+`fn('sum', cast(op('->>', exprRef('details'), literal('price')), 'numeric'))`.
+The casts of a text go to `smallint`, `int`, `bigint`, `numeric` and `boolean`, in
+a projection, a filter, a sort, an aggregate or the value of an `update`. A text
+that is no value of the type stops the query, as on PostgreSQL: `'12.0'` is no
+`int`, and an empty text is no number. SQL NULL stays NULL. `NaN`, an infinity
+and the number forms that PostgreSQL 16 added, such as `'1_000'` and `'0x1F'`,
+are refused here. A Boolean column does not take a calculated value in an `update`.
 
 ## Filter typed JSONB and lists
 
@@ -1486,7 +1537,9 @@ type, with NULL allowed. Integers, decimals and double precision values can be
 mixed. As in PostgreSQL, the result of CASE and COALESCE has the widest of their
 types. NULLIF compares in the widest type and returns its first input: two
 integers of different widths leave it its own type, and any other mix gives the
-widest type. Lists, JSON documents, bytes and enums are refused.
+widest type. CASE and COALESCE can also choose between JSONB documents, as in
+`fn('coalesce', exprRef('details'), cast(param('{}'), 'jsonb'))`. Lists, plain
+`json` documents, bytes and enums are refused, and so is NULLIF on a document.
 
 A bound value takes its type from the other values, so give each expression at
 least one column or SQL literal. Pass a JavaScript number next to double precision
@@ -1494,8 +1547,9 @@ values, and a boolean next to Booleans. A quoted literal, such as
 `literal('2024-01-31')`, also takes the type of the other values when they are
 text, integers, decimals, UUIDs, dates, times or timestamps. Next to double precision values
 or Booleans it is refused: write `literal(1.5)` or `literal(true)`. An integer
-literal keeps its own width. Use CASE to read a comparison as a Boolean output. A single `->>`
-extraction from a declared root JSONB column can supply a text input.
+literal keeps its own width. Use CASE to read a comparison as a Boolean output. A `->>`
+extraction from a declared JSONB column can supply a text input, and a `->`
+extraction a document.
 For a DISTINCT read with a computed sort, sort the selected
 rows in your application before applying pagination. For DISTINCT ON, sort
 the candidate rows first, keep the first row in each group, then paginate.
@@ -1599,9 +1653,8 @@ A cast goes to the same type or to a wider number type. To `float8`, it can roun
 PostgreSQL. It takes the JavaScript values that an assignment takes: `param(true)` for a
 Boolean and `param(1.5)` for a `float8`, and not `'true'` or `'1.5'`. A text for
 `timestamptz` must have its offset. `time` and `timestamp` leave an offset out. Use casts
-in a projection, a sort or an assignment. A filter does not compare with a cast: compare
-with the value itself. A function in a filter can hold one, as in
-`fn('upper', cast(exprRef('name'), 'text'))`. Select a scalar subquery directly, with a name:
+in a projection, a sort, an assignment or a filter. A filter on a column does not take a
+cast of a bound value: compare with the value itself. Select a scalar subquery directly, with a name:
 `subquery('employees').count().asExpr('n')`.
 
 ## Compare rows with an aggregate scalar
@@ -2303,8 +2356,8 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.distinct()` | `SELECT DISTINCT employees."departmentId"` | `SELECT DISTINCT "employees"."departmentId"` for comparable declared outputs | Available by type |
 | `.distinctOn()` | `DISTINCT ON (team)` with order selecting the representative | `row_number() OVER (PARTITION BY … ORDER BY …)` followed by a filter on the private rank | Available for admitted grouping and sort columns |
 | Joined, windowed or grouped `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the complete candidate input before paging | Available in ordinary SELECTs with declared keys and supported operands. When a name denotes both a source column and a different output, qualify the key and use `orderBy(exprRef('table.column'))` to select the source column. PostgreSQL may require a qualified name when SQLite accepts the shorter form. |
-| `caseWhen()` over numbers, text, Booleans, UUIDs, dates, times and timestamps | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available by type |
-| CASE over lists, JSON documents, bytes and enums | CASE with PostgreSQL common-type resolution | Project the column and choose in the application | Refused |
+| `caseWhen()` over numbers, text, Booleans, UUIDs, dates, times, timestamps and JSONB documents | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available by type |
+| CASE over lists, plain `json` documents, bytes and enums | CASE with PostgreSQL common-type resolution | Project the column and choose in the application | Refused |
 | `op('+')`, `op('-')`, `op('*')`, `op('/')`, `op('%')`, `fn('mod')` | Numeric operators of the common type of the operands | The same result type, with exact decimals and a check of the range and of a zero divisor at each step | Available for integer, decimal and double precision operands. `%` and `fn('mod')` are refused for double precision, as in PostgreSQL |
 | `cast(count(), 'int')` | `CAST(count(*) AS int)` | `CAST("count"(*) AS int)` | Available |
 | `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | COALESCE gives the common type of its values, and a single argument is its value. NULLIF gives NULL when its two values are equal, and otherwise the first one, which keeps its type next to an integer of another width and becomes a double precision number next to one. Two decimals are compared by value with an adapter function | Available by type |
@@ -2325,7 +2378,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Computed membership/presence filters in writes | Computed predicates in mutation subqueries | Typed predicates on the body's declared table, with ordinary column correlations | Available in ordinary UPDATE and DELETE by body |
 | Scalar subqueries | Scalar aggregate or one-column `SELECT`. More than one row raises `21000` | Scoped aggregates and one-field reads in typed projections, supported root comparisons and named write sources. Empty results yield NULL and multiple rows raise `21000` | Available for admitted positions |
 | `withCte()` and derived joins | `WITH name AS (SELECT …)` with CTE output names | Chains of typed named reads and sources, with qualified named outputs in ordinary INNER and LEFT JOINs | Available for admitted reads |
-| JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |
+| JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | The same extraction with the adapter functions | Available |
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite's native materialization hints on a named SELECT or typed source | Available |
 | Authored `orm.recursive()` reads | `WITH RECURSIVE` with a caller-provided anchor and step | Native recursive UNION or UNION ALL with one direct recursive input, typed positional outputs and an optional int32 depth bound | Available for admitted arms and receivers |
 | Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads and for the receiver of a named read |
@@ -2348,12 +2401,14 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.intersectAll()`, `.exceptAll()` | Native ALL variants | Counted occurrences in one native statement with the same typed equality | Available by input type |
 | Compound `.orderBy()`, `.limit()`, `.offset()` | Compound-tail clauses on visible left output names | Whole-result tail with explicit PostgreSQL NULL ordering. Nested compounds retain their own tail | Available for named output sorts and pagination |
 | JSONB whole-document `eq` and `neq` | JSONB equality ignores object key order, compares exact numeric values and preserves array order and multiplicity | Exact parsed comparison for typed JSONB operands | Available for reads and ordinary UPDATE and DELETE |
-| JSONB `op('->')`, `op('->>')`, `op('@>')` | Native path operators and containment | `dbsp_jsonb_extract`, `dbsp_jsonb_text`, `dbsp_jsonb_contains` with exact parsing | Available for admitted predicates and root projections |
+| JSONB `op('->')`, `op('->>')`, `op('@>')` | Native path operators and containment | `dbsp_jsonb_extract`, `dbsp_jsonb_text`, `dbsp_jsonb_contains` with exact parsing | Available for declared JSONB columns of the table read, of joined tables and of named reads |
 | Computed functions over chained JSONB extraction | `lower(payload -> 'child' ->> 'label')` | Native adapter functions preserve exact JSONB numeric text | Available for computed projections, declared predicate scopes and ordinary UPDATE and DELETE filters |
 | JSONB key existence | `?`, `?\|`, `?&` and the corresponding `jsonb_exists` functions | Native `json_each` over the top-level object or strings | Available for declared inputs in reads and ordinary UPDATE and DELETE |
 | Typed key, list and JSONB filters inside `EXISTS`, `IN` and direct relation filters | Predicates use the declarations of the inner range | Use the same inner declarations in reads and ordinary UPDATE and DELETE | Available by body |
 | JSON and JSONB constructors and aggregates | `json_build_object`, `jsonb_build_array`, `json_agg` and related functions | Native JSON assembly with typed tokens, aggregate order and JSONB normalization | Available for typed projections |
-| Joined JSON paths and JSONB grouping, sorting and set equality | Qualified JSONB operators and JSONB comparison | Read one root document or use a scalar key | Refused |
+| Extracted JSONB text as a key | `->>` in ORDER BY and aggregates, or as a named output in `GROUP BY`, `DISTINCT` and set operations | The same clauses over the text of `dbsp_jsonb_text`. Text sorts in binary order | Available |
+| A cast of text to an integer, `numeric` or `boolean` | `CAST(details ->> 'price' AS numeric)` | `dbsp_text_cast`, with an error for a text that is no value of the type | Available |
+| Whole JSONB documents in grouping, sorting, `DISTINCT` and set equality | JSONB comparison | Use a field that `->>` extracts | Refused |
 | List assignment, read and NULL test | PostgreSQL one-dimensional array value | JSON text using a declared element codec | Available for supported element types |
 | List containment, contained-by and overlap | `@>`, `<@`, `&&` on arrays | Typed `json_each` preserves SQL NULL and compares matching element types | Available for reads and ordinary UPDATE and DELETE |
 | `.array()`, `unnest()`, array aggregation | Native ARRAY, `unnest`, `array_agg` | JSON lists and `json_each` with checked element types and ordinals. General multidimensional arrays have no direct representation | Refused |
