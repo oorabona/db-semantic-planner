@@ -1908,7 +1908,7 @@ wrote an adapter.
 | The type `ExpressionIntent` | | has one more kind, `operation`: a `switch` that must cover every kind needs a case for it | `ExpressionIntent` |
 | `fullTextSearch()` with `fields: []` | `ARRAY[]` in the SQL | refused: `Operation 'textSearch' has no field to search.` | `fields` built by a program |
 | `fullTextSearch()` with an array that has a hole | refused with another message | refused: `Operation 'textSearch' has no field at index 0.`, with the index of the hole | the same |
-| `star()` as the key of `textScore()` or as a bound of a tuple, in `orm.selectExpression()` | `paradedb.score(*)` in the SQL | refused: `selectExpression() cannot read column '*'` | `star()` in `selectExpression(` |
+| `star()` as the key of `textScore()` or as a bound of a tuple, in `orm.selectExpression()` | `paradedb.score(*)`, or `*` as a bound of the range, in the SQL | refused: `selectExpression() cannot read column '*'` | `star()` in `selectExpression(` |
 | `op('@@@', ...)` and `fn('paradedb.score', ...)` with `@dbsp/adapter-sqlite` | refused, with the advice to use `fts5Match()` or `fts5Score()` | refused like any other expression that SQLite does not compute; `fullTextSearch()` and `textScore()` keep the advice | tests on the message |
 
 A hook that looked for a search now reads its name:
@@ -1932,5 +1932,5 @@ const hooks = createHookManager().beforeQuery(({ intent }) => {
 
 An adapter compiles an operation with the functions of its database, or refuses it before it runs any SQL. If you wrote an
 adapter, its compiler must check each operation that it compiles, and refuse a `name` that it does not know and an operation
-that lacks a part. Core makes these checks only where it resolves the expression, such as a condition: an operation in the
-list of columns reaches the adapter unchecked.
+that lacks a part. Core makes these checks on some paths only, such as a condition, so an operation can reach the adapter
+unchecked.

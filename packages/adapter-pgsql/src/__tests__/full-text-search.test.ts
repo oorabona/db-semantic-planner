@@ -1266,10 +1266,10 @@ describe('a text search, a score and a range at every position of a statement (#
 		const query = orm
 			.select('posts')
 			.include('author', { join: 'left' })
-			.columns([textScore().as('m')])
+			.columns([textScore(exprRef('posts.id')).as('m')])
 			.dump();
 		expect({ sql: query.sql, params: query.params }).toEqual({
-			sql: 'SELECT paradedb.score(id) AS m, author.id AS "author.id", author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts.author_id = author.id',
+			sql: 'SELECT paradedb.score(posts.id) AS m, author.id AS "author.id", author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts.author_id = author.id',
 			params: [],
 		});
 	});
