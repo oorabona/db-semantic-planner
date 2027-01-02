@@ -1529,8 +1529,8 @@ function keysLostWithColumns(
 
 /**
  * Gives each key to the planned change that removes the last of its lost columns: the
- * one of its table, or of the parent that a partition left it to. A key that a partition
- * gets in the same plan can become part of its parent's, which then keeps it.
+ * one of its table, or of the parent that a partition left it to. The keys of partitions
+ * come first: PostgreSQL then makes them a part of the parent's.
  */
 function attachKeysAddedAgain(
 	changes: readonly SchemaChange[],
@@ -1538,48 +1538,35 @@ function attachKeysAddedAgain(
 	dbTables: ReadonlyMap<string, TableIR>,
 ): readonly SchemaChange[] {
 	if (keys.length === 0) return changes;
-	const removals = new Map<string, SchemaChange>();
-	for (const change of changes)
-		if (change.kind === 'drop_column')
-			removals.set(JSON.stringify([change.table, change.column]), change);
 	const ancestorsOf = (table: string) => {
 		const catalog = dbTables.get(table)?.catalog;
 		return (catalog?.ancestors ?? [])
 			.filter(({ schema }) => schema === catalog?.schema)
 			.map(({ name }) => name);
 	};
+	const removals = new Map<string, SchemaChange>();
+	for (const change of changes)
+		if (change.kind === 'drop_column')
+			removals.set(JSON.stringify([change.table, change.column]), change);
 	const keysOf = new Map<SchemaChange, SchemaChange[]>();
-	for (const key of keys) {
+	for (const key of [...keys].sort(
+		(left, right) =>
+			ancestorsOf(right.table).length - ancestorsOf(left.table).length,
+	)) {
 		const lost = key.meta?.lostNeeds as readonly NeededColumn[];
+		const column = lost.at(-1)?.column;
 		const removal = [key.table, ...ancestorsOf(key.table)]
-			.map((table) =>
-				removals.get(JSON.stringify([table, lost.at(-1)!.column])),
-			)
+			.map((table) => removals.get(JSON.stringify([table, column])))
 			.find((change) => change !== undefined);
-		if (removal === undefined) continue;
-		const partitionDepth = dbTables.get(key.table)?.catalog?.ancestors.length;
-		const planned = keysOf.get(removal) ?? [];
-		planned.push({ ...key, meta: { ...key.meta, partitionDepth } });
-		keysOf.set(removal, planned);
+		if (removal !== undefined)
+			keysOf.set(removal, [...(keysOf.get(removal) ?? []), key]);
 	}
-	const keptBy = new Set(keys.map(({ table }) => table));
 	return changes.map((change) => {
 		const keysAddedAgain = keysOf.get(change);
-		if (keysAddedAgain !== undefined)
-			return { ...change, meta: { ...change.meta, keysAddedAgain } };
-		return isKeyAddition(change) &&
-			ancestorsOf(change.table).some((parent) => keptBy.has(parent))
-			? { ...change, meta: { ...change.meta, parentKeepsKey: true } }
-			: change;
+		return keysAddedAgain === undefined
+			? change
+			: { ...change, meta: { ...change.meta, keysAddedAgain } };
 	});
-}
-
-function isKeyAddition({ kind, meta }: SchemaChange): boolean {
-	return (
-		kind === 'add_primary_key' ||
-		kind === 'add_unique_constraint' ||
-		(kind === 'alter_column_unique' && meta?.unique === true)
-	);
 }
 
 function annotateReferencedKeyRemovals(
@@ -2269,8 +2256,7 @@ export function orderPartitionTrees(
 	for (const [position, change] of changes.entries()) {
 		const effect = partitionedObjectEffect(change);
 		if (effect === undefined || depthOf(change) === undefined) continue;
-		// The key of a parent can attach any key of a partition, whatever change adds it.
-		const key = `${isKeyAddition(change) ? 'key' : change.kind} ${effect}`;
+		const key = `${change.kind} ${effect}`;
 		const positions = slots.get(key);
 		if (positions === undefined) slots.set(key, [position]);
 		else positions.push(position);
@@ -3600,9 +3586,12 @@ function compareIndexes(
 			changes.push(addUniqueConstraintChange(constraint));
 			continue;
 		}
-		// An index that stands for the constraint goes with its columns like a key.
+		// An index that stands for the constraint goes with its columns like a key. One that
+		// is partial, invalid or not ready does not keep duplicates out.
 		const lost = holding.flatMap((index) =>
-			isQualifyingUniqueIndex(index, constraint.columns)
+			index.where === undefined &&
+			index.valid !== false &&
+			index.ready !== false
 				? [
 						indexColumns(schema.name, index, namespace).filter((column) =>
 							removedColumns.has(column),

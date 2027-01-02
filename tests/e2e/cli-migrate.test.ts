@@ -67,8 +67,9 @@ export default schema(${body}, { employees: { primaryKey: { name: 'e_id' }${pair
 			clause: 'PRIMARY KEY (id)',
 			code: "'integer'",
 			verifyExit: 0,
+			drift: ['key_option_mismatch', 'warning'],
 			applyExit: 59,
-			applied: '"outcome": "destructive-authority-refused"',
+			applied: 'containment closure is undecidable',
 			allowed: 'dependent object constraint e_id on table',
 		},
 		{
@@ -77,8 +78,9 @@ export default schema(${body}, { employees: { primaryKey: { name: 'e_id' }${pair
 			clause: 'UNIQUE (code)',
 			code: "{ type: 'integer', unique: true }",
 			verifyExit: 0,
+			drift: ['key_option_mismatch', 'warning'],
 			applyExit: 59,
-			applied: '"outcome": "destructive-authority-refused"',
+			applied: 'containment closure is undecidable',
 			allowed: 'dependent object constraint employees_code_key on table',
 		},
 		{
@@ -87,13 +89,23 @@ export default schema(${body}, { employees: { primaryKey: { name: 'e_id' }${pair
 			clause: 'UNIQUE (area, code)',
 			code: "'integer'",
 			verifyExit: 1,
+			drift: ['unique_constraint_mismatch', 'error'],
 			applyExit: 29,
 			applied: 'generator planning refuses UNIQUE constraint',
 			allowed: 'converge refuses UNIQUE constraint "e_pair"',
 		},
 	])(
 		'is refused by every command and changes nothing, for $key',
-		async ({ name, clause, code, verifyExit, applyExit, applied, allowed }) => {
+		async ({
+			name,
+			clause,
+			code,
+			verifyExit,
+			drift,
+			applyExit,
+			applied,
+			allowed,
+		}) => {
 			const pair = name === 'e_pair';
 			const fixture = await fixtures.prepared(
 				source(employees(`${code}, badge: 'integer'`), pair),
@@ -132,13 +144,24 @@ export default schema(${body}, { employees: { primaryKey: { name: 'e_id' }${pair
 
 			const verified = cli(
 				...['verify', '-s', './schema.ts', ...db, '--schema-name', schema],
+				'--json',
 			);
 			expect(verified.status, verified.output).toBe(verifyExit);
+			expect(
+				JSON.parse(verified.output).issues.map(
+					({ type, severity }: { type: string; severity: string }) => [
+						type,
+						severity,
+					],
+				),
+			).toEqual([drift, ['missing_column_in_schema', 'info']]);
 			const apply = ['apply', ...db, '--schema-file', './schema.ts'];
 			const args = [...apply, '--schema', schema, '--format', 'json'];
+			// A plan that exists is accepted, so the refusal is about the column itself.
 			const digest = /destructive-plan-accepted:[0-9a-f]{64}/.exec(
 				cli(...args, '--dry-run').output,
 			)?.[0];
+			expect(digest !== undefined).toBe(!pair);
 			const answer = cli(
 				...args,
 				'--yes',

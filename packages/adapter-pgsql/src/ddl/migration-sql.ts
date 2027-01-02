@@ -606,18 +606,16 @@ function changesAppliedByUp(
 	const pairedDrops = new Set(
 		[...indexReplacementPairs(supportedChanges).values()].flat(),
 	);
-	const applied = supportedChanges.filter(
-		(change) =>
-			change.meta?.lookupReplacement === undefined || pairedDrops.has(change),
-	);
-	// A key that goes with a removed column and stays in the schema is added again.
-	const withKeys = applied.flatMap((change) => [
-		change,
-		...((change.meta?.keysAddedAgain ?? []) as readonly SchemaChange[]),
-	]);
-	return withKeys.length === applied.length
-		? applied
-		: orderPartitionTrees(withKeys, 'up');
+	return supportedChanges
+		.filter(
+			(change) =>
+				change.meta?.lookupReplacement === undefined || pairedDrops.has(change),
+		)
+		.flatMap((change) => [
+			change,
+			// A key that goes with a removed column and stays in the schema is added again.
+			...((change.meta?.keysAddedAgain ?? []) as readonly SchemaChange[]),
+		]);
 }
 
 function assertNoRetainedLookupAddressReuse(
@@ -1324,10 +1322,8 @@ function changedObjectName(change: SchemaChange): string {
 		liveForeignKey(change)?.name ??
 		(fk && foreignKeyLabel(fk)) ??
 		removedKeyOptions(change)?.name ??
-		((meta?.name ?? meta?.constraintName) as string | undefined) ??
-		(change.column === undefined
-			? pgPrimaryKeyName(change.table)
-			: pgUniqueConstraintName(change.table, change.column))
+		(meta?.name as string | undefined) ??
+		pgPrimaryKeyName(change.table)
 	);
 }
 
@@ -1358,18 +1354,6 @@ function irreversibleChange(change: SchemaChange): DownChangeSQL | undefined {
 		sql: `-- WARNING: Cannot ${subject} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(changedObjectName(change))}" -- ${lostList(change.table, lost)}`,
 		destructive: true,
 	};
-}
-
-/** PostgreSQL refuses to remove a key that became part of the one that the parent keeps. */
-function unlessOfParent(
-	change: SchemaChange,
-	sql: string,
-	schemaName: string | undefined,
-): string {
-	const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
-	return buildDoBlock(
-		`BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = ${literal(qualifyTable(change.table, schemaName))}::pg_catalog.regclass AND conname = ${literal(changedObjectName(change))} AND conparentid <> 0) THEN ${sql} END IF; END`,
-	);
 }
 
 function addColumnUniqueSQL(
@@ -2595,11 +2579,7 @@ export function generateDownMigrationSQL(
 			if (!includeDestructive && down.destructive) continue;
 			destructive = down.destructive || destructive;
 			if (down.sql) {
-				statements.push(
-					includeDestructive && change.meta?.parentKeepsKey === true
-						? unlessOfParent(change, down.sql, schemaName)
-						: down.sql,
-				);
+				statements.push(down.sql);
 				collectChangeScopeEvidence(change, scope);
 			}
 		}

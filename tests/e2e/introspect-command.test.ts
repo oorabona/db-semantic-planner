@@ -7008,51 +7008,9 @@ void dbSchema.tables.parents.child;
 				'part_pkey PRIMARY KEY (id)',
 			]);
 			expect(result.down).toEqual([
-				'-- WARNING: Cannot restore the former definition of key "parent"."p_id" -- this migration also removes "badge"',
 				'-- WARNING: Cannot restore the former definition of key "part"."part_pkey" -- this migration also removes "badge"',
+				'-- WARNING: Cannot restore the former definition of key "parent"."p_id" -- this migration also removes "badge"',
 				'-- WARNING: Cannot reverse drop_column "parent"."badge" -- column data was lost',
-			]);
-			expect(result.undone).toEqual(result.after);
-			expect(result.left).toEqual([]);
-		});
-
-		it('gives a partition its new key before the parent gets its own again', async () => {
-			const source = await database(`
-				CREATE TABLE $S.parent (id integer NOT NULL, area integer, badge integer, CONSTRAINT p_pair UNIQUE (id, area) INCLUDE (badge)) PARTITION BY RANGE (id);
-				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10)`);
-			const pair = (name: string) => [{ name, columns: ['id', 'area'] }];
-			const result = await upAndDown(
-				source,
-				(live) =>
-					new ModelIRImpl(
-						new Map(
-							[...live.tables].map(([name, table]) => [
-								name,
-								{
-									...table,
-									columns: table.columns.filter(({ name }) => name !== 'badge'),
-									uniqueConstraints: pair(
-										name === 'part' ? 'part_id_area_key' : 'p_pair',
-									),
-								},
-							]),
-						),
-						new Map(),
-					),
-			);
-			expect(result.up).toEqual([
-				'ALTER TABLE "parent" DROP COLUMN "badge";',
-				'ALTER TABLE "part" ADD CONSTRAINT "part_id_area_key" UNIQUE ("id", "area");',
-				'ALTER TABLE "parent" ADD CONSTRAINT "p_pair" UNIQUE ("id", "area");',
-			]);
-			expect(result.down).toEqual([
-				'-- WARNING: Cannot restore the former definition of key "parent"."p_pair" -- this migration also removes "badge"',
-				`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"part"'::pg_catalog.regclass AND conname = 'part_id_area_key' AND conparentid <> 0) THEN ALTER TABLE "part" DROP CONSTRAINT IF EXISTS "part_id_area_key"; END IF; END $$;`,
-				'-- WARNING: Cannot reverse drop_column "parent"."badge" -- column data was lost',
-			]);
-			expect(result.after).toEqual([
-				'p_pair UNIQUE (id, area)',
-				'part_id_area_key UNIQUE (id, area)',
 			]);
 			expect(result.undone).toEqual(result.after);
 			expect(result.left).toEqual([]);
@@ -7260,18 +7218,22 @@ void dbSchema.tables.parents.child;
 				for (const statement of generateMigrationSQL(diff))
 					await pool.query(statement);
 				const client = await pool.connect();
+				let running = '';
 				try {
 					await client.query('BEGIN');
 					await expect(
 						(async () => {
-							for (const statement of generateDownSQL(diff))
-								await client.query(statement);
+							for (running of generateDownSQL(diff))
+								await client.query(running);
 						})(),
 					).rejects.toMatchObject({ code: '42703' });
-					await client.query('ROLLBACK');
 				} finally {
-					client.release();
+					await client.query('ROLLBACK').then(
+						() => client.release(),
+						(error) => client.release(error),
+					);
 				}
+				expect(running).toMatch(/^CREATE POLICY "own_rows" /);
 				expect(
 					(
 						await pool.query(

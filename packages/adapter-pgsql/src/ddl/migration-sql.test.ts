@@ -7309,35 +7309,173 @@ describe('a migration that removes a column and what depends on it', () => {
 	});
 
 	it.each([
-		['has no INCLUDE', { include: [] }, false],
-		['keeps its INCLUDE', { include: ['note'] }, false],
-		['also loses a column', { include: ['note', 'badge'] }, true],
+		['INCLUDE, WITHOUT OVERLAPS', '("id" WITHOUT OVERLAPS)'],
+		[
+			'INCLUDE, DEFERRABLE INITIALLY DEFERRED',
+			'("id") DEFERRABLE INITIALLY DEFERRED',
+		],
+	])('adds a primary key with %s again with its options', (options, clause) => {
+		const who = (...more: ColumnIR[]) =>
+			named(makeTable('employees', [id, ...more], 'id'), 'who');
+		const diff = diffOf([who()], [who(column('badge'))], {
+			keyOptions: [key('employees', 'who', { options })],
+		});
+		expect(sqlOf(diff).up).toEqual([
+			'ALTER TABLE "hr"."employees" DROP COLUMN "badge";',
+			`ALTER TABLE "hr"."employees" ADD CONSTRAINT "who" PRIMARY KEY ${clause};`,
+		]);
+	});
+
+	const later = { deferrable: true, initiallyDeferred: true };
+	it.each([
+		['has no INCLUDE', {}, { include: [] }, []],
+		['keeps its INCLUDE', {}, { include: ['note'] }, []],
+		[
+			'also loses a column',
+			{},
+			{ include: ['note', 'badge'] },
+			['"wide" UNIQUE ("code")', '"other" UNIQUE ("code") INCLUDE ("note")'],
+		],
 		[
 			'treats NULL in another way',
+			{},
 			{ include: [], nullsNotDistinct: true },
+			['"wide" UNIQUE ("code")'],
+		],
+		[
+			'is deferrable',
+			{},
+			{ include: [], deferrable: true },
+			['"wide" UNIQUE ("code")'],
+		],
+		[
+			'is not deferred at first',
+			later,
+			{ include: [], deferrable: true },
+			['"wide" UNIQUE ("code") DEFERRABLE INITIALLY DEFERRED'],
+		],
+		[
+			'is on another column',
+			{},
+			{ include: [], columns: ['note'] },
+			['"wide" UNIQUE ("code")'],
+		],
+	] as const)(
+		'looks at the guarantee of another UNIQUE constraint, which %s',
+		(_, wide, other, added) => {
+			const employees = [
+				id,
+				column('code', { unique: true, uniqueConstraintName: 'wide' }),
+				column('note', { unique: 'columns' in other }),
+			];
+			const diff = diffOf(
+				[makeTable('employees', employees, 'id')],
+				[makeTable('employees', [...employees, column('badge')], 'id')],
+				{ columnUnique: [unique('wide', wide), unique('other', other)] },
+			);
+			expect(sqlOf(diff).up).toEqual([
+				'ALTER TABLE "hr"."employees" DROP COLUMN "badge";',
+				...added.map(
+					(key) => `ALTER TABLE "hr"."employees" ADD CONSTRAINT ${key};`,
+				),
+			]);
+		},
+	);
+
+	it('adds the declared constraint when the one of its name loses a key column', () => {
+		const pair = (columns: readonly string[]) => ({ name: 'pair', columns });
+		const employees = [id, column('area'), column('code')];
+		const diff = diffOf(
+			[
+				{
+					...makeTable('employees', employees, 'id'),
+					uniqueConstraints: [pair(['area', 'code'])],
+				},
+			],
+			[makeTable('employees', [...employees, column('badge')], 'id')],
+			{ unique: [unique('pair', { ...pair(['area', 'badge']), include: [] })] },
+		);
+		expect(sqlOf(diff).up).toEqual([
+			'ALTER TABLE "hr"."employees" DROP COLUMN "badge";',
+			'ALTER TABLE "hr"."employees" ADD CONSTRAINT "pair" UNIQUE ("area", "code");',
+		]);
+	});
+
+	const covering = { columns: ['area', 'code'], include: ['badge'] };
+	it.each([
+		['the only one', [covering], true],
+		[
+			'one with a repeated column',
+			[{ columns: ['area', 'area', 'code'], include: ['badge'] }],
 			true,
 		],
-		['is deferrable', { include: [], deferrable: true }, true],
+		['one beside another that stays', [covering, { include: [] }], false],
+		[
+			'one beside another that stays, with a repeated column',
+			[covering, { columns: ['area', 'area', 'code'], include: [] }],
+			false,
+		],
+		[
+			'one beside an invalid one',
+			[covering, { include: [], valid: false }],
+			true,
+		],
+		[
+			'one beside one that is not ready',
+			[covering, { include: [], ready: false }],
+			true,
+		],
+		['a partial one', [{ ...covering, where: 'area > 0' }], false],
 	] as const)(
-		'looks at the guarantee of another UNIQUE constraint of the column, which %s',
-		(_, other, added) => {
-			const code = column('code', {
-				unique: true,
-				uniqueConstraintName: 'wide',
-			});
-			const employees = [id, code, column('note')];
-			const { up } = sqlOf(
-				diffOf(
-					[makeTable('employees', employees, 'id')],
-					[makeTable('employees', [...employees, column('badge')], 'id')],
-					{ columnUnique: [unique('wide'), unique('other', other)] },
-				),
+		'looks at the unique index that stands for a constraint: %s',
+		(_, indexes, added) => {
+			const employees = [id, column('area'), column('code')];
+			const diff = diffOf(
+				[
+					{
+						...makeTable('employees', employees, 'id'),
+						uniqueConstraints: [{ name: 'pair', columns: ['area', 'code'] }],
+					},
+				],
+				[
+					{
+						...makeTable('employees', [...employees, column('badge')], 'id'),
+						indexes: indexes.map((index, position) => ({
+							name: `by_pair_${position}`,
+							unique: true,
+							columns: ['area', 'code'],
+							...index,
+						})),
+					},
+				],
 			);
+			expect(diff.changes.map(({ kind }) => kind)).toEqual([
+				'drop_column',
+				'unique_constraint_mismatch',
+			]);
 			expect(
-				up.includes(
-					'ALTER TABLE "hr"."employees" ADD CONSTRAINT "wide" UNIQUE ("code");',
+				diff.changes[1]!.details.endsWith(
+					'. The removal of "badge" removes it too: the migration adds the declared constraint',
 				),
 			).toBe(added);
+			expect(sqlOf(diff)).toEqual({
+				up: [
+					'ALTER TABLE "hr"."employees" DROP COLUMN "badge";',
+					...(added
+						? [
+								'ALTER TABLE "hr"."employees" ADD CONSTRAINT "pair" UNIQUE ("area", "code");',
+							]
+						: []),
+				],
+				down: [
+					...(added
+						? [
+								'-- WARNING: Cannot restore the former definition of key "employees"."pair" -- this migration also removes "badge"',
+							]
+						: []),
+					'-- WARNING: Cannot reverse drop_column "employees"."badge" -- column data was lost',
+				],
+			});
 		},
 	);
 
@@ -7425,6 +7563,29 @@ describe('a migration that removes a column and what depends on it', () => {
 			});
 		},
 	);
+
+	it('writes a foreign key to another schema again when a table with the same name goes', () => {
+		const diff = diffOf(
+			[makeTable('employees', [id, column('team')], 'id')],
+			[
+				makeTable('teams', [id], 'id'),
+				{
+					...makeTable('employees', [id, column('team')], 'id'),
+					foreignKeys: [
+						{
+							name: 'k',
+							columns: ['team'],
+							references: { schema: 'shared', table: 'teams', columns: ['id'] },
+						},
+					],
+				},
+			],
+		);
+		expect(sqlOf(diff).down).toEqual([
+			'-- WARNING: Cannot reverse drop_table "teams" -- table data was lost',
+			'ALTER TABLE "hr"."employees" ADD CONSTRAINT "k" FOREIGN KEY ("team") REFERENCES "shared"."teams" ("id");',
+		]);
+	});
 
 	it('writes an index again only when its columns are still there', () => {
 		const index = (name: string, columns: string[]): IndexIR => ({
