@@ -160,22 +160,24 @@ posts | where id in (picked | select id) | select id, author.id`;
 		});
 		const choose = vi.spyOn(live, 'resolveIncludeStrategy');
 		const orm = createOrm({ schema: db, adapter: live });
-		const strategies = (dump: { plan?: { decisions: readonly unknown[] } }) =>
-			(dump.plan?.decisions as { type: string; choice: string }[])
+		const strategies = (dump: object) => {
+			if (!('plan' in dump)) throw new Error('Expected a planned read');
+			return (dump.plan as PlanReport).decisions
 				.filter(({ type }) => type === 'include-strategy')
 				.map(({ choice }) => choice);
+		};
 		const whole = orm.nql`posts | bind p
 p | select id, author.*`.dump();
 		expect(whole.sql).toBe(
 			`WITH p AS (SELECT posts.* FROM pg_temp.posts) SELECT p.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.users AS __t__ WHERE __t__.id = p."authorId"), '[]'::json) AS author_json FROM p`,
 		);
-		expect(strategies(whole as never)).toEqual(['json_agg']);
+		expect(strategies(whole)).toEqual(['json_agg']);
 		const column = orm.nql`posts | bind p
 p | select id, author.id`.dump();
 		expect(column.sql).toBe(
 			'WITH p AS (SELECT posts.* FROM pg_temp.posts) SELECT p.id, (SELECT rc_0.id FROM pg_temp.users AS rc_0 WHERE rc_0.id = p."authorId") AS "author.id" FROM p',
 		);
-		expect(strategies(column as never)).toEqual([]);
+		expect(strategies(column)).toEqual([]);
 		expect(choose).not.toHaveBeenCalled();
 	});
 
