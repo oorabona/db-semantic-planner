@@ -1521,7 +1521,11 @@ function checkDistinctIncludes(
 	let allRootColumns = false;
 	for (const output of outputs) {
 		if (output.kind === 'star') allRootColumns = true;
-		else if (!output.computed && output.sourceTable === undefined)
+		else if (
+			!output.computed &&
+			!output.included &&
+			output.sourceTable === undefined
+		)
 			rootColumns.add(output.column.name);
 	}
 	if (allRootColumns) return;
@@ -2562,10 +2566,12 @@ function rankedReadReferences(
 		const positions = bare === undefined ? undefined : labels.get(bare);
 		const position = positions?.[0] ?? -1;
 		const selected = targets[position];
+		const named = sources.lookup(name, qualifier);
+		// A bare name is the output that has it, also where a joined table has the name.
 		const candidates =
-			bare === undefined
-				? sources.lookup(name, qualifier)
-				: sources.lookup(bare);
+			bare !== undefined && named.some(({ key }) => key === selected?.key)
+				? named.filter(({ key }) => key === selected?.key)
+				: named;
 		const dot = bare?.lastIndexOf('.') ?? -1;
 		const qualified =
 			bare !== undefined && dot >= 0

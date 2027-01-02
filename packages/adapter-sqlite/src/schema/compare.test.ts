@@ -987,7 +987,8 @@ describe('SQLite schema comparison', () => {
 			},
 		]);
 		// SQLite fills this key by itself and ignores its default.
-		expect(changes(compareSchemata(generated, snapshot))).toStrictEqual([]);
+		const native = compareSchemata(generated, snapshot);
+		expect([changes(native), native.refusals]).toStrictEqual([[], []]);
 		const plain = open(test);
 		plain.exec(
 			`CREATE TABLE items (id INT NOT NULL PRIMARY KEY, ${intGuard('id')})`,

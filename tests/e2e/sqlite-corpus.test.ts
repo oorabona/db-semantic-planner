@@ -12695,6 +12695,66 @@ it('returns related records beside a named source, DISTINCT and a set operation 
 			],
 		],
 		[
+			'the rows of a limited flat include in a producer',
+			(orm) =>
+				orm.nql`with firsts as (authors | select id, books.title as title | flat | limit books 1)
+					firsts | select id, title`,
+			[
+				{ id: 1, title: 'A' },
+				{ id: 2, title: 'C' },
+				{ id: 3, title: 'A' },
+				{ id: 4, title: null },
+			],
+		],
+		[
+			'INTERSECT keeps one copy of a related row',
+			(orm) =>
+				orm.nql`authors | select name, books.title | flat
+					| intersect (authors | where id in (1, 3) | select name, books.title | flat)`,
+			[
+				{ name: 'Ada', 'books.title': 'A' },
+				{ name: 'Ada', 'books.title': 'B' },
+			],
+		],
+		[
+			'INTERSECT ALL keeps the copies of a related row',
+			(orm) =>
+				orm.nql`authors | select name, books.title | flat
+					| intersect all (authors | where id in (1, 3) | select name, books.title | flat)`,
+			[
+				{ name: 'Ada', 'books.title': 'A' },
+				{ name: 'Ada', 'books.title': 'A' },
+				{ name: 'Ada', 'books.title': 'B' },
+				{ name: 'Ada', 'books.title': 'B' },
+			],
+		],
+		[
+			'a flat include in an arm that reads a binding',
+			(orm) =>
+				orm.nql`authors | where name = ${'Bea'} | select id | bind picked
+					authors | where id in (picked | select id) | select id, books.title | flat
+					| union all (authors | where id = ${4} | select id, books.title | flat)`,
+			[
+				{ id: 2, 'books.title': 'C' },
+				{ id: 4, 'books.title': null },
+			],
+		],
+		[
+			'DISTINCT ON and an order by the output id beside a joined table with an id',
+			(orm) =>
+				orm
+					.select('books')
+					.columns(['id'])
+					.distinctOn('id')
+					.orderBy('id', 'desc')
+					.limit(2)
+					.include('author', { join: 'left', select: fields('name') }),
+			[
+				{ id: 14, author: { name: 'Ada' } },
+				{ id: 13, author: { name: 'Ada' } },
+			],
+		],
+		[
 			'EXCEPT ALL counts each related row',
 			(orm) =>
 				orm.nql`authors | select name, books.title | flat

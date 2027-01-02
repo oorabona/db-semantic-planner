@@ -82,6 +82,8 @@ export function renderDefault(
 			explicitSql && typeof value.sql === 'string'
 				? keyDefaultLiteral(value.sql)
 				: value;
+		if (label === undefined)
+			throw new TypeError('Use a label of the enum as its default');
 		const encoded = encodeSqliteValue(column, label);
 		if (encoded === null && nullable) return 'NULL';
 		if (encoded === null)
