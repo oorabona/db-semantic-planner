@@ -113,6 +113,9 @@ export interface SqliteCatalogueObject {
 	readonly nativeTableKind?: 'virtual' | 'shadow';
 }
 
+export const ENUM_DISAGREEMENT =
+	'SQLite enum CHECKs disagree on the ordered label list';
+
 const SAVEPOINT = 'dbsp_introspect_schema';
 
 /** Read the main catalogue in one snapshot on the supplied connection. */
@@ -422,11 +425,9 @@ function readCatalogue(
 				complete = false;
 				continue;
 			}
+			// SQLite fills this key by itself, with or without AUTOINCREMENT.
 			const generated =
-				comparablePrimaryKey.length > 0 &&
-				rowid &&
-				column.pk === 1 &&
-				clauses.autoincrement;
+				comparablePrimaryKey.length > 0 && rowid && column.pk === 1;
 			const observedEnum = enumColumns?.get(column.name);
 			const enumType = observedEnum?.definition;
 			const definition: ColumnIR = {
@@ -456,7 +457,8 @@ function readCatalogue(
 						`CHECK (${guard})`,
 					);
 				columns.push(
-					column.dflt_value === null
+					// SQLite never uses a default on a key that it fills.
+					column.dflt_value === null || generated
 						? definition
 						: {
 								...definition,
@@ -525,7 +527,7 @@ function readCatalogue(
 			warnings.push({
 				table,
 				object: name,
-				reason: 'SQLite enum CHECKs disagree on the ordered label list',
+				reason: ENUM_DISAGREEMENT,
 			});
 		}
 	}

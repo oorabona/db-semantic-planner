@@ -46,6 +46,7 @@ export interface SchemaCodegenOptions {
 				>;
 			}
 		>;
+		readonly translation: SchemaTranslationAnswers;
 		validateModel(model: ModelIR): void;
 	};
 	/** Source database URL (for comment header) */
@@ -384,21 +385,6 @@ function dbCasingWarnings(
 			];
 }
 
-const sqliteTranslationAnswers: SchemaTranslationAnswers = {
-	checkRefusal: () => undefined,
-	unnamedForeignKeyIdentity: ({ columns }) => JSON.stringify(columns),
-	columnType: ({ originalDbType, originalDbTypeSchemaScope }, enums) => {
-		if (originalDbType === undefined) return {};
-		if (originalDbTypeSchemaScope === 'target') {
-			const declaration = enums.find(
-				({ name }) => `"${name.replaceAll('"', '""')}"` === originalDbType,
-			);
-			if (declaration) return { dbType: { enum: declaration.name } };
-		}
-		return { dbType: originalDbType };
-	},
-};
-
 /**
  * Generate a TypeScript schema file from ModelIR and return diagnostics.
  *
@@ -423,7 +409,7 @@ export function generateSchemaFileWithDiagnostics(
 	const translated = translateIntrospectedModel(
 		model,
 		casing,
-		sqlite ? sqliteTranslationAnswers : pgSchemaTranslationAnswers,
+		sqlite ? sqlite.translation : pgSchemaTranslationAnswers,
 	);
 	if (sqlite && translated.notExpressed.length > 0)
 		throw new Error(
