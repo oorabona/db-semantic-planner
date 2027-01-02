@@ -13095,6 +13095,46 @@ it('adds doubles in the order of the rows and gives decimal extrema in a window 
 			await orm.nql`readings | select id, level | bind named
 named | select sum(level) as total, avg(level) as mean`.all(),
 		).toStrictEqual([{ total: 10, mean: 2 }]);
+		expect(
+			await readings
+				.columns([
+					'stationId',
+					min('level').as('low'),
+					max('level').filter(lt('id', 5)).as('high'),
+					fn('max', op('*', level, literal(2))).as('twice'),
+				])
+				.groupBy(['stationId'])
+				.having(max('level').gt(0.5))
+				.orderBy('low')
+				.all(),
+		).toStrictEqual([
+			{ stationId: 1, low: 0.25, high: 0.5, twice: 1.5 },
+			{ stationId: 2, low: 8, high: 8, twice: 16 },
+		]);
+		// Distinct values are added in ascending order: 0.3 + 0.2 + 0.1 is 0.6.
+		for (const [id, value] of [0.3, 0.2, 0.1, 0.2, 0.3].entries())
+			await orm
+				.update('readings')
+				.set({ level: value })
+				.where(eq('id', id + 1))
+				.execute();
+		expect(
+			await readings
+				.columns([
+					sum(distinct('level')).as('total'),
+					avg(distinct('level')).as('mean'),
+					count(distinct('level')).as('n'),
+					fn('sum', distinct('level'), aggOrderBy('level', 'desc')).as('down'),
+				])
+				.all(),
+		).toStrictEqual([
+			{
+				total: 0.6000000000000001,
+				mean: 0.20000000000000004,
+				n: 3n,
+				down: 0.6,
+			},
+		]);
 	}
 });
 

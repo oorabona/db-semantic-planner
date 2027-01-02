@@ -4121,7 +4121,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([max('joinedAt').as('latest')]),
-				'Use an integer or decimal column, SUM or AVG with a double precision column, or MIN and MAX with a text or date column.',
+				'Use an integer, decimal or double precision column, or use MIN and MAX with a text or date column.',
 			],
 			[
 				read.columns([op('*', param(1), param(2)).as('value')]),
@@ -6078,7 +6078,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([fn('sum', exprRef('label')).as('value')]),
-				'Use an integer or decimal column, SUM or AVG with a double precision column, or MIN and MAX with a text or date column.',
+				'Use an integer, decimal or double precision column, or use MIN and MAX with a text or date column.',
 			],
 			[
 				read.columns([

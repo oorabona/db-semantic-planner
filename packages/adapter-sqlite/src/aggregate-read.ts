@@ -193,22 +193,25 @@ export function sqliteAggregate(
 			? undefined
 			: referencedColumn(input, lookup);
 	if (calculated) args = [calculated.node];
-	if (call.agg_distinct && column) {
+	const float = column && classifySqliteColumn(column).kind === 'float';
+	if (call.agg_distinct && column && !float) {
 		requireSqliteGrouping(column);
 		args = args.map((arg) => sqliteKeyValue(arg, column));
 	}
 	const sums = name === 'sum' || name === 'avg';
-	const float = sums && column && classifySqliteColumn(column).kind === 'float';
-	const orderBy = call.agg_order?.flatMap((node) => {
+	const written = call.agg_order?.flatMap((node) => {
 		const sort = 'SortBy' in node ? node.SortBy : undefined;
 		const key = referencedColumn(sort?.node, lookup);
-		if (!float || !sort || !key)
+		if (!sums || !float || !sort || !key)
 			throw new InvalidOperationError(
 				'SQLite aggregate',
 				'Give an order only to a sum or an average of double precision numbers, by declared columns.',
 			);
 		return readOrderKeys(sort, key, true);
 	});
+	// PostgreSQL sorts distinct values before it adds them.
+	const orderBy =
+		written ?? (float && sums && call.agg_distinct ? args : undefined);
 	let resultType: ColumnIR['type'] = 'bigint';
 	let originalDbType: string | undefined;
 	let sqlName: string = name;
@@ -219,17 +222,17 @@ export function sqliteAggregate(
 			!type ||
 			(type.kind !== 'integer' &&
 				type.kind !== 'decimal' &&
-				!(sums && type.kind === 'float') &&
+				type.kind !== 'float' &&
 				!(extrema && (type.kind === 'text' || type.kind === 'date')))
 		)
 			throw new InvalidOperationError(
 				'SQLite aggregate',
-				'Use an integer or decimal column, SUM or AVG with a double precision column, or MIN and MAX with a text or date column.',
+				'Use an integer, decimal or double precision column, or use MIN and MAX with a text or date column.',
 			);
 		if (type.kind === 'float') {
 			resultType = 'number';
 			originalDbType = 'double precision';
-			sqlName = sqliteFloatAggregates[name === 'avg' ? name : 'sum'];
+			if (!extrema) sqlName = sqliteFloatAggregates[name];
 		} else if (type.kind === 'decimal') {
 			resultType = 'decimal';
 			sqlName = sqliteDecimalAggregates[name];

@@ -140,7 +140,7 @@ file stays alongside the package. Node applications can use ESM `import`
 or CommonJS `require`.
 
 The adapter of a path starts in the background. While another connection keeps the file locked, a call fails with
-`database is locked`, and the next call starts the adapter again.
+`database is locked`, and the next call starts the adapter again. The `lockTimeoutMs` of a transaction does not cover this start.
 
 A worker failure ends the adapter. The error indicates when a commit or a
 raw SQL statement may have run before the worker lost its acknowledgement.
@@ -1356,13 +1356,13 @@ Use `groupBy()` with named columns and `count`, `sum`, `avg`, `min` or
 column outside an aggregate must appear in `groupBy()`. List the grouped
 outputs in `.columns(...)`. Grouping and aggregate
 `DISTINCT` accept integers, booleans, binary text, enums, UUIDs, dates, times,
-timestamps and canonical fixed-scale decimals. Two timestamps with a time zone are
+timestamps and canonical fixed-scale decimals. Aggregate `DISTINCT` also accepts double precision numbers. Two timestamps with a time zone are
 one group when they are the same instant. NULL is one group. A value that you write with
 raw SQL must already be in the stored representation: the adapter compares dates, times,
 timestamps and UUIDs as text. It encodes the values that you give to a typed write. A
 computed SQL default can leave another form, and the grouping then stops with an error.
 
-`sum` and `avg` accept integers, decimals and double precision numbers.
+`sum`, `avg`, `min` and `max` accept integers, decimals and double precision numbers.
 `min` and `max` also accept
 binary text and SQL `date`. Date extrema decode to JavaScript `Date` using
 the runtime's local time zone. Counts are bigint by default. Decimal
@@ -1375,7 +1375,7 @@ return either stored spelling.
 the rows. Another order can give other last digits: 0.1, 1e16 and -1e16 give 0, and 1e16, -1e16 and 0.1 give 0.1.
 Without an order that says everything, the last digits can differ between the two databases, and between two runs on
 PostgreSQL. To fix them, give an order that ends with a key: `fn('sum', exprRef('level'), aggOrderBy('id'))`, or
-`.orderBy('id')` on `wSum()` and `wAvg()`.
+`.orderBy('id')` on `wSum()` and `wAvg()`. With `distinct()`, the values are added in ascending order, as on PostgreSQL.
 
 Use `having()` with a typed aggregate alias or a direct aggregate expression.
 Use safe JavaScript integers as numeric literals. Bind a bigint or integer
