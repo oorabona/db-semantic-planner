@@ -38,7 +38,14 @@ export interface SqliteMigrateOptions {
 }
 
 export interface SqliteMigrationLoss {
-	readonly type: 'table' | 'column' | 'index' | 'trigger' | 'constraint';
+	/** `values`: the column stays and its decimals are rounded to a smaller scale. */
+	readonly type:
+		| 'table'
+		| 'column'
+		| 'index'
+		| 'trigger'
+		| 'constraint'
+		| 'values';
 	readonly table: string;
 	readonly name: string;
 	readonly definition: string | null;
