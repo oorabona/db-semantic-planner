@@ -238,7 +238,9 @@ describe('E15 — Lock methods', () => {
 				.forUpdate()
 				.stream();
 			expect(warnSpy).not.toHaveBeenCalled();
-			for await (const row of rows) expect(row).toEqual({ id: 1 });
+			const read: unknown[] = [];
+			for await (const row of rows) read.push(row);
+			expect(read).toEqual([{ id: 1 }]);
 			expect(warnSpy.mock.calls).toEqual([
 				[
 					'[dbsp] This read takes a lock. The lock of this read ends with the read, or when its stream closes.',

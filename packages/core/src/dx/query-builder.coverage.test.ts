@@ -143,7 +143,7 @@ function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 }
 
 describe('adapter compilation', () => {
-	it('every dump() refuses the removed option dialectCapabilities first', () => {
+	it('the dump() that take options refuse the removed option dialectCapabilities first', () => {
 		const orm = createOrm({
 			adapter: createSpyAdapter([], true).adapter,
 			schema: testSchema,

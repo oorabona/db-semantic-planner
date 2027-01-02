@@ -4947,6 +4947,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					options: CompileOptions,
 					slots: readonly object[],
 				) {
+					refuseDialectCapabilities(options);
 					return compileReadTemplate(slots, () => this.compile(plan, options));
 				},
 				bind(
